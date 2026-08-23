@@ -20,19 +20,33 @@ logger = logging.getLogger(__name__)
 
 
 class LLMGateway:
+    # 常见本地/免费 provider 的默认端点：降级模型切换时同步切换客户端，
+    # 否则 fallback 只换模型名会把请求打到主 provider 的 endpoint 上必然失败
+    _KNOWN_PROVIDER_BASES = {
+        "ollama": "http://localhost:11434/v1",
+    }
+
     def __init__(self, config: dict):
+        import os
+
         self.providers = config.get("providers", [])
         self.default_model = config.get("default_model", "deepseek/deepseek-chat")
         self.fallback_models = config.get("fallback_models", [])
         self.max_retries = config.get("max_retries", 3)
         self.json_repair = JsonRepairEngine()
         self._token_usage: list[dict] = []
+        self._usage_totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
         # 从 default_model 中提取实际模型名（去掉 provider 前缀）
+        self._primary_prefix = self._provider_prefix(self.default_model)
         self._resolved_model = self._strip_provider_prefix(self.default_model)
 
         # 构建 OpenAI 客户端
         self._client = self._build_client()
+        self._fallback_clients: dict[str, AsyncOpenAI] = {}
+        self._ollama_base = os.environ.get(
+            "BMP_OLLAMA_BASE_URL", self._KNOWN_PROVIDER_BASES["ollama"]
+        )
 
     @staticmethod
     def _strip_provider_prefix(model: str) -> str:
@@ -113,12 +127,23 @@ class LLMGateway:
                     kwargs["response_format"] = response_format
 
                 if stream:
-                    response = await self._client.chat.completions.create(**kwargs, stream=True)
+                    client = self._get_client_for_attempt(attempt)
+                    response = await client.chat.completions.create(**kwargs, stream=True)
                     logger.info(f"[LLM] 流式响应开始 model={current_model}")
                     return self._stream_response(response)
 
-                response = await self._client.chat.completions.create(**kwargs)
-                content = response.choices[0].message.content or ""
+                client = self._get_client_for_attempt(attempt)
+                response = await client.chat.completions.create(**kwargs)
+                choice = response.choices[0]
+                content = choice.message.content or ""
+
+                # JSON 模式下输出被 max_tokens 截断会产生"看起来合法"的半截
+                # JSON，修复器救不回来还静默丢数据——按失败处理，交给上层重试
+                if response_format and choice.finish_reason == "length":
+                    raise LLMGatewayError(
+                        f"输出被max_tokens截断(finish_reason=length)，"
+                        f"输出长度={len(content)}字符"
+                    )
 
                 # 记录 token 使用量
                 if response.usage:
@@ -149,8 +174,13 @@ class LLMGateway:
                     )
                     try:
                         kwargs_no_fmt = {k: v for k, v in kwargs.items() if k != "response_format"}
-                        response = await self._client.chat.completions.create(**kwargs_no_fmt)
+                        client = self._get_client_for_attempt(attempt)
+                        response = await client.chat.completions.create(**kwargs_no_fmt)
                         content = response.choices[0].message.content or ""
+                        if response.choices[0].finish_reason == "length":
+                            raise LLMGatewayError(
+                                f"降级请求输出被max_tokens截断(finish_reason=length)"
+                            )
                         if response.usage:
                             self._record_usage(current_model, response.usage)
                         elapsed = time.monotonic() - t0
@@ -285,6 +315,19 @@ class LLMGateway:
             async for chunk in result:
                 yield chunk
 
+    @staticmethod
+    def _provider_prefix(model: str) -> str:
+        """返回 litellm 风格的 provider 前缀（无前缀时为空串）。"""
+        if "/" in model:
+            prefix = model.split("/", 1)[0]
+            if prefix in LLMGateway._KNOWN_PROVIDER_BASES or prefix in {
+                "deepseek", "openai", "ollama", "zhipu", "dashscope",
+                "azure", "anthropic", "cohere", "huggingface", "vertex_ai",
+                "gemini", "mistral", "groq", "together_ai", "replicate",
+            }:
+                return prefix
+        return ""
+
     def _get_model_for_attempt(self, attempt: int, original_model: str) -> str:
         """根据重试次数选择模型（支持降级）"""
         if attempt == 0:
@@ -294,6 +337,36 @@ class LLMGateway:
         idx = min(attempt - 1, len(self.fallback_models) - 1)
         fallback = self.fallback_models[idx]
         return self._strip_provider_prefix(fallback)
+
+    def _get_fallback_model_for_attempt(self, attempt: int) -> str | None:
+        """返回第 attempt 次重试使用的 fallback 模型原始值（含前缀）。"""
+        if attempt == 0 or not self.fallback_models:
+            return None
+        idx = min(attempt - 1, len(self.fallback_models) - 1)
+        return self.fallback_models[idx]
+
+    def _get_client_for_attempt(self, attempt: int) -> AsyncOpenAI:
+        """降级到不同 provider 时同步切换客户端（base_url/api_key）。"""
+        fallback = self._get_fallback_model_for_attempt(attempt)
+        if fallback is None:
+            return self._client
+
+        prefix = self._provider_prefix(fallback)
+        if not prefix or prefix == self._primary_prefix:
+            return self._client  # 同一 provider，继续用主客户端
+
+        if prefix not in self._fallback_clients:
+            if prefix == "ollama":
+                self._fallback_clients[prefix] = AsyncOpenAI(
+                    api_key="ollama",  # 本地服务不校验 key，但 SDK 要求非空
+                    base_url=self._ollama_base,
+                    timeout=300.0,
+                    max_retries=0,
+                )
+            else:
+                # 未知 provider 无法猜端点/密钥，退回主客户端
+                return self._client
+        return self._fallback_clients[prefix]
 
     @staticmethod
     def _is_response_format_error(error: Exception) -> bool:
@@ -317,20 +390,28 @@ class LLMGateway:
             if delta and delta.content:
                 yield delta.content
 
+    _MAX_USAGE_RECORDS = 1000
+
     def _record_usage(self, model: str, usage: Any):
         if usage:
+            self._usage_totals["requests"] += 1
+            self._usage_totals["prompt_tokens"] += getattr(usage, "prompt_tokens", 0)
+            self._usage_totals["completion_tokens"] += getattr(usage, "completion_tokens", 0)
             self._token_usage.append({
                 "model": model,
                 "prompt_tokens": getattr(usage, "prompt_tokens", 0),
                 "completion_tokens": getattr(usage, "completion_tokens", 0),
                 "total_tokens": getattr(usage, "total_tokens", 0),
             })
+            # 只保留最近 N 条明细；总数在 _usage_totals 中累计不丢失
+            if len(self._token_usage) > self._MAX_USAGE_RECORDS:
+                del self._token_usage[: len(self._token_usage) - self._MAX_USAGE_RECORDS]
 
     def get_token_summary(self) -> dict:
-        total_prompt = sum(u["prompt_tokens"] for u in self._token_usage)
-        total_completion = sum(u["completion_tokens"] for u in self._token_usage)
+        total_prompt = self._usage_totals["prompt_tokens"]
+        total_completion = self._usage_totals["completion_tokens"]
         return {
-            "total_requests": len(self._token_usage),
+            "total_requests": self._usage_totals["requests"],
             "total_prompt_tokens": total_prompt,
             "total_completion_tokens": total_completion,
             "total_tokens": total_prompt + total_completion,
@@ -362,7 +443,8 @@ class LLMGateway:
                 current_model = self._get_model_for_attempt(attempt, model_name)
                 kwargs["model"] = current_model
 
-                response = await self._client.chat.completions.create(**kwargs)
+                client = self._get_client_for_attempt(attempt)
+                response = await client.chat.completions.create(**kwargs)
                 msg = response.choices[0].message
                 self._record_usage(current_model, response.usage)
 

@@ -6,10 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db
+from services.middleware.rbac_middleware import get_current_user
 from services.models import AgentConfig
 from services.llm_factory import get_llm_gateway
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 class AgentModelConfig(BaseModel):

@@ -174,15 +174,20 @@ class MultiAgentPipelineSkill(Skill):
         skip_gates: bool,
         project_id: str,
     ) -> dict:
-        gate_name = stage.get("gate")
-        if gate_name and not skip_gates:
-            gate_passed = self._check_filesystem_gate(project_id, stage["id"])
-            if not gate_passed:
+        # 闸门语义：第 N 阶段的审核闸门（如 interpret_review）确认的是第 N 阶段的
+        # 产出。因此运行第 N 阶段前，应检查的是"上一阶段"的闸门是否已人工确认；
+        # 首个阶段无需闸门。闸门名使用 stage["gate"]（*_review），而非 stage id。
+        if not skip_gates:
+            prev_gate, prev_name = self._previous_stage_gate(stage["id"])
+            if prev_gate and not self._check_filesystem_gate(project_id, prev_gate):
                 return {
                     "success": False,
-                    "error": f"闸门 {gate_name} 未通过，请先确认上一阶段结果",
+                    "error": (
+                        f"闸门 {prev_gate} 未确认：请先在「流程闸门」中审核通过"
+                        f"「{prev_name}」的结果，再继续执行"
+                    ),
                     "gate_blocked": True,
-                    "gate_name": gate_name,
+                    "gate_name": prev_gate,
                 }
 
         stage_result = await self._execute_stage(stage, ctx, prev_results)
@@ -200,14 +205,27 @@ class MultiAgentPipelineSkill(Skill):
 
         return stage_result
 
-    def _check_filesystem_gate(self, project_id: str, stage_id: str) -> bool:
+    @staticmethod
+    def _previous_stage_gate(stage_id: str) -> tuple[str | None, str]:
+        """返回 (上一阶段的闸门名, 上一阶段名称)；首阶段返回 (None, "")。"""
+        for i, stage in enumerate(PIPELINE_STAGES):
+            if stage["id"] == stage_id:
+                if i == 0:
+                    return None, ""
+                prev = PIPELINE_STAGES[i - 1]
+                return prev.get("gate"), prev.get("name", prev["id"])
+        return None, ""
+
+    def _check_filesystem_gate(self, project_id: str, gate_name: str) -> bool:
         try:
             from core.agent_engine.gate_keeper import GateKeeper
 
             keeper = GateKeeper()
-            return keeper.is_passed(project_id, stage_id)
+            return keeper.is_passed(project_id, gate_name)
         except Exception:
-            return True
+            # fail-closed：闸门检查异常时按未通过处理，避免绕过人工审核
+            logger.exception(f"[流水线] 闸门 {gate_name} 检查异常，按未通过处理")
+            return False
 
     async def _execute_stage(
         self, stage: dict, ctx: SkillContext, prev_results: dict

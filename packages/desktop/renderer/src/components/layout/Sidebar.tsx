@@ -258,7 +258,7 @@ export default function Sidebar() {
         color: '#cbd5e1',
         textAlign: 'center',
       }}>
-        BidMaster Pro v2.0
+        BidMaster Pro v0.1.0
       </div>
     </aside>
   );

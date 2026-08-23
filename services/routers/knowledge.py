@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db
+from services.middleware.rbac_middleware import get_current_user
 from services.models import KnowledgeBase as KnowledgeBaseModel
 from services.llm_factory import get_llm_gateway
 from core.rag_engine import Embedder, VectorStore, HybridRetriever
@@ -17,7 +18,7 @@ from core.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md", ".html"}
 

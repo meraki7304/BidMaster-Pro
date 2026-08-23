@@ -6,7 +6,7 @@ import { useAppStore } from '../stores/appStore';
 export default function LoginPage() {
   const navigate = useNavigate();
   const { setUser, setToken } = useAppStore();
-  const [email, setEmail] = useState('admin@bidmaster.local');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('BidMaster@2026');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -175,7 +175,7 @@ export default function LoginPage() {
           marginTop: '24px', textAlign: 'center',
           fontSize: '12px', color: '#94a3b8',
         }}>
-          默认管理员: admin@bidmaster.local / BidMaster@2026
+          默认管理员: admin@bidmaster.pro / admin123（首次启动自动创建）
         </div>
       </div>
 

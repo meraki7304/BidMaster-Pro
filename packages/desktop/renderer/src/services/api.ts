@@ -117,7 +117,8 @@ export const authApi = {
   },
   changePassword: (oldPassword: string, newPassword: string) => {
     const token = localStorage.getItem('bidmaster_token');
-    return api.put('/auth/change-password', { token, old_password: oldPassword, new_password: newPassword });
+    // 后端 change-password 收 query 参数（非 JSON body）
+    return api.put(`/auth/change-password?token=${encodeURIComponent(token || '')}&old_password=${encodeURIComponent(oldPassword)}&new_password=${encodeURIComponent(newPassword)}`);
   },
 };
 
@@ -126,6 +127,7 @@ export const projectApi = {
   create: (name: string) => api.post(`/projects/?name=${encodeURIComponent(name)}`),
   get: (id: string) => api.get(`/projects/${id}`),
   updateStatus: (id: string, status: string) => api.patch(`/projects/${id}/status?status=${status}`),
+  delete: (id: string) => api.delete(`/projects/${id}`),
   confirmGate: (id: string, stage: string) => api.post(`/projects/${id}/gate/${stage}`),
   listGates: (id: string) => api.get(`/projects/${id}/gate`),
 };
@@ -157,8 +159,19 @@ export const interpretApi = {
       doc_metadata: Record<string, unknown> | null;
     } | null;
   }>(`/interpret/analysis/${projectId}`),
-  parse: (projectId: string) => api.post(`/interpret/parse/${projectId}`),
-  interpret: (projectId: string) => api.post(`/interpret/interpret/${projectId}`),
+  // 解析/解读为后台任务：POST 立即返回 task_id，轮询 getTask 直到完成
+  parse: (projectId: string) => api.post<{ task_id: string; task_type: string; already_running: boolean }>(`/interpret/parse/${projectId}`),
+  interpret: (projectId: string) => api.post<{ task_id: string; task_type: string; already_running: boolean }>(`/interpret/interpret/${projectId}`),
+  getTask: (taskId: string) => api.get<{
+    task_id: string;
+    task_type: string;
+    status: 'pending' | 'running' | 'completed' | 'failed';
+    progress: number;
+    progress_message: string;
+    result: unknown;
+    error: string | null;
+    elapsed_seconds: number;
+  }>(`/interpret/task/${taskId}`),
   scoringMatrix: (projectId: string) => api.post(`/interpret/scoring-matrix/${projectId}`),
   riskAlert: (projectId: string) => api.post(`/interpret/risk-alert/${projectId}`),
   exportReport: (projectId: string, format: string = 'markdown') =>
@@ -177,6 +190,9 @@ export interface ChapterInfo {
 export const generateApi = {
   generateOutline: (projectId: string, mode: string = 'aligned') =>
     api.post(`/generate/${projectId}/outline?mode=${mode}`),
+  // 保存用户在编辑器中修改后的大纲（增删改/重命名/调整属性）
+  saveOutline: (projectId: string, nodes: OutlineNode[]) =>
+    api.put(`/generate/${projectId}/outline`, { nodes }),
   getOutline: (projectId: string) =>
     api.get<{ success: boolean; has_outline: boolean; outline: Record<string, unknown> | null; mode: string | null; updated_at?: string }>(`/generate/${projectId}/outline`),
   getTaskStatus: (taskId: string) =>
@@ -184,8 +200,10 @@ export const generateApi = {
   listChapters: (projectId: string) => api.get<{ success: boolean; chapters: ChapterInfo[] }>(`/generate/${projectId}/chapters`),
   generateChapter: (projectId: string, chapterId: string, mode: string = 'A') =>
     api.post(`/generate/${projectId}/content/${chapterId}?mode=${mode}`, {}, { timeout: 300000 }),
-  streamChapter: (projectId: string, chapterId: string, mode: string = 'A') =>
-    `/api/generate/${projectId}/content/stream/${chapterId}?mode=${mode}`,
+  streamChapter: (projectId: string, chapterId: string, mode: string = 'A') => {
+    const token = localStorage.getItem('bidmaster_token') || '';
+    return `/api/generate/${projectId}/content/stream/${chapterId}?mode=${mode}&token=${encodeURIComponent(token)}`;
+  },
   mandatoryExtract: (projectId: string) =>
     api.post(`/generate/${projectId}/mandatory-extract`),
   generateStructure: (projectId: string, structureType: string) =>
@@ -203,7 +221,7 @@ export const checkApi = {
   pricing: (projectId: string) => api.post(`/check/${projectId}/pricing`),
   fitScore: (projectId: string) => api.post(`/check/${projectId}/fit-score`),
   selfcheck: (projectId: string) => api.post(`/check/${projectId}/selfcheck`),
-  fullCheck: (projectId: string) => api.post(`/check/${projectId}/full-check`),
+  fullCheck: (projectId: string) => api.post(`/check/${projectId}/full-check`, {}, { timeout: 300000 }),
   deposit: (projectId: string) => api.post(`/check/${projectId}/deposit`),
   signature: (projectId: string) => api.post(`/check/${projectId}/signature`),
   validity: (projectId: string) => api.post(`/check/${projectId}/validity`),
@@ -221,16 +239,28 @@ export const checkApi = {
   listReports: (projectId: string) => api.get(`/check/${projectId}/reports`),
   exportReport: (projectId: string, reportId: string, format: string = 'markdown') =>
     api.get(`/check/${projectId}/reports/${reportId}/export?format=${format}`, { responseType: 'blob' }),
-  uploadCheck: (bidFile: File, tenderFile: File | null, checkType: string = 'fullCheck') => {
+  uploadCheck: (bidFile: File, tenderFile: File | null, checkType: string = 'fullCheck', projectId?: string) => {
     const formData = new FormData();
     formData.append('bid_file', bidFile);
     if (tenderFile) {
       formData.append('tender_file', tenderFile);
     }
     formData.append('check_type', checkType);
+    // 关联项目时：投标文件入库 + 检查报告落库
+    if (projectId) {
+      formData.append('project_id', projectId);
+    }
     return api.post('/check/upload-check', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,
+    });
+  },
+  // 上传外部成稿的投标文件到项目（type=bid），供项目模式检查使用
+  uploadBid: (projectId: string, file: File) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return api.post(`/check/${projectId}/upload-bid`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
 };
@@ -268,6 +298,8 @@ export const formatApi = {
   getTemplate: (name: string) => api.get(`/format/templates/${name}`),
   saveTemplate: (name: string, config: Record<string, unknown>) => api.put(`/format/templates/${name}`, config),
   deleteTemplate: (name: string) => api.delete(`/format/templates/${name}`),
+  downloadFile: (path: string) =>
+    api.get(`/format/download?path=${encodeURIComponent(path)}`, { responseType: 'blob' }),
 };
 
 export const skillApi = {

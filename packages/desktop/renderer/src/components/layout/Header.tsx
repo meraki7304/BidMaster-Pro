@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Bell, User, ChevronRight, LayoutDashboard, X, LogOut } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
+import { authApi } from '../../services/api';
 
 const pipelineMeta: Record<string, { label: string; step: number; color: string }> = {
   '/interpret': { label: '招标解读', step: 1, color: '#3b82f6' },
@@ -27,6 +28,8 @@ export default function Header() {
   const [showUserMenu, setShowUserMenu] = useState(false);
 
   const handleLogout = () => {
+    // 同时通知后端销毁 session（fire-and-forget，失败不阻塞本地登出）
+    authApi.logout().catch(() => undefined);
     logout();
     navigate('/login');
   };

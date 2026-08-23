@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Upload, FileSearch, FileText, ChevronLeft, Loader2, CheckCircle2, AlertCircle, BarChart3, Shield, BookOpen, Eye, X, File, Copy } from 'lucide-react';
 import { interpretApi, projectApi, type Project } from '../services/api';
 import { useAppStore } from '../stores/appStore';
@@ -29,6 +29,11 @@ interface InterpretResult {
   data?: Record<string, unknown>;
   error?: string;
   warnings?: string[];
+}
+
+interface TaskInfo {
+  progress: number;
+  message: string;
 }
 
 const STEP_CONFIG: Array<{ key: Step; label: string; icon: typeof Upload }> = [
@@ -152,9 +157,14 @@ export default function InterpretPage() {
   const [parseResult, setParseResult] = useState<ParseResult | null>(null);
   const [interpretResult, setInterpretResult] = useState<InterpretResult | null>(null);
   const [error, setError] = useState<string>('');
+  const [notices, setNotices] = useState<string[]>([]);
+  const [taskInfo, setTaskInfo] = useState<TaskInfo | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{ name: string; content: string; metadata: Record<string, unknown> } | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const pollCancelRef = useRef(false);
+
+  useEffect(() => () => { pollCancelRef.current = true; }, []);
 
   const { currentProjectId } = useAppStore();
 
@@ -257,20 +267,62 @@ export default function InterpretPage() {
     }
   };
 
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  /** 轮询后台任务直到完成/失败；返回 task.result，取消时返回 null */
+  const pollTask = async (taskId: string): Promise<unknown | null> => {
+    setTaskInfo({ progress: 0, message: '任务已提交，等待启动...' });
+    let networkErrors = 0;
+    // 最多轮询30分钟（2s x 900），覆盖大文件解析与15维度解读
+    for (let i = 0; i < 900; i++) {
+      if (pollCancelRef.current) return null;
+      await sleep(2000);
+      if (pollCancelRef.current) return null;
+      try {
+        const res = await interpretApi.getTask(taskId);
+        const t = res.data;
+        setTaskInfo({ progress: t.progress || 0, message: t.progress_message || '' });
+        if (t.status === 'completed') return t.result;
+        if (t.status === 'failed') throw new Error(t.error || '任务执行失败');
+        networkErrors = 0;
+      } catch (e: unknown) {
+        if ((e as Error)?.message?.includes('任务执行失败')) throw e;
+        networkErrors += 1;
+        if (networkErrors >= 5) {
+          throw new Error('无法获取任务进度，请检查后端服务是否正常运行');
+        }
+      }
+    }
+    throw new Error('任务执行超时，请稍后重试');
+  };
+
   const handleParse = async () => {
     if (!selectedProjectId) return;
     setLoading(true);
     setError('');
+    setNotices([]);
     try {
       const res = await interpretApi.parse(selectedProjectId);
-      setParseResult(res.data as ParseResult);
+      const result = (await pollTask(res.data.task_id)) as
+        | (ParseResult & { success?: boolean; error?: string; warnings?: string[] })
+        | null;
+      if (result === null) return; // 组件卸载，放弃后续处理
       await loadDocuments();
+      if (result.success === false) {
+        setError(result.error || '解析失败');
+        return;
+      }
+      setParseResult(result);
+      if (result.warnings && result.warnings.length > 0) {
+        setNotices(result.warnings);
+      }
       setCurrentStep('interpret');
     } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || '解析失败';
+      const msg = (e as Error)?.message || (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || '解析失败';
       setError(msg);
     } finally {
       setLoading(false);
+      setTaskInfo(null);
     }
   };
 
@@ -278,15 +330,28 @@ export default function InterpretPage() {
     if (!selectedProjectId) return;
     setLoading(true);
     setError('');
+    setNotices([]);
     try {
       const res = await interpretApi.interpret(selectedProjectId);
-      setInterpretResult(res.data as InterpretResult);
+      const result = (await pollTask(res.data.task_id)) as (InterpretResult & { warnings?: string[] }) | null;
+      if (result === null) return;
+      if (result.success === false) {
+        setError(result.error || '解读失败');
+        setCurrentStep('done');
+        setInterpretResult({ success: false, error: result.error });
+        return;
+      }
+      setInterpretResult(result);
+      if (result.warnings && result.warnings.length > 0) {
+        setNotices(result.warnings);
+      }
       setCurrentStep('done');
     } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || '解读失败';
+      const msg = (e as Error)?.message || (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || '解读失败';
       setError(msg);
     } finally {
       setLoading(false);
+      setTaskInfo(null);
     }
   };
 
@@ -570,6 +635,15 @@ export default function InterpretPage() {
               <div style={{ textAlign: 'center', padding: '40px' }}>
                 <Loader2 size={32} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite', margin: '0 auto 12px' }} />
                 <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>正在解析文件，提取文本和表格...</p>
+                {taskInfo && (
+                  <div style={{ marginTop: '14px', maxWidth: '420px', margin: '14px auto 0' }}>
+                    <div style={{ height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
+                      <div style={{ width: `${Math.round((taskInfo.progress || 0) * 100)}%`, height: '100%', background: 'var(--color-primary)', transition: 'width 0.5s' }} />
+                    </div>
+                    <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px' }}>{taskInfo.message || '处理中...'}</p>
+                  </div>
+                )}
+                <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '10px' }}>大文件解析可能需要几分钟，可离开本页，任务在后台继续执行</p>
               </div>
             ) : parseResult ? (
               <div>
@@ -651,7 +725,15 @@ export default function InterpretPage() {
               <div style={{ textAlign: 'center', padding: '40px' }}>
                 <Loader2 size={32} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite', margin: '0 auto 12px' }} />
                 <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>正在进行15维度AI解读，请稍候...</p>
-                <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px' }}>此过程可能需要1-3分钟</p>
+                {taskInfo && (
+                  <div style={{ marginTop: '14px', maxWidth: '420px', margin: '14px auto 0' }}>
+                    <div style={{ height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
+                      <div style={{ width: `${Math.round((taskInfo.progress || 0) * 100)}%`, height: '100%', background: 'var(--color-primary)', transition: 'width 0.5s' }} />
+                    </div>
+                    <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px' }}>{taskInfo.message || '处理中...'}</p>
+                  </div>
+                )}
+                <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '10px' }}>此过程可能需要1-3分钟；重跑解读只补充缺失项，不会丢失已提取的信息</p>
               </div>
             ) : (
               <div style={{ textAlign: 'center', padding: '24px' }}>
@@ -706,6 +788,17 @@ export default function InterpretPage() {
               </button>
             </div>
           </>
+        )}
+
+        {notices.length > 0 && (
+          <div style={{ marginTop: '16px', padding: '12px', background: '#fffbeb', borderRadius: '8px', border: '1px solid #fde68a', color: '#b45309', fontSize: '13px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, marginBottom: '6px' }}>
+              <AlertCircle size={14} /> 提示（{notices.length}）
+            </div>
+            {notices.map((n, i) => (
+              <div key={i} style={{ padding: '2px 0' }}>{n}</div>
+            ))}
+          </div>
         )}
 
         {error && (

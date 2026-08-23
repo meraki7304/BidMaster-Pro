@@ -63,6 +63,8 @@ export default function GeneratePage() {
   const [error, setError] = useState<string>('');
   const [outlineMode, setOutlineMode] = useState<string>('aligned');
   const [outlineNodes, setOutlineNodes] = useState<OutlineNode[]>([]);
+  const [outlineSaving, setOutlineSaving] = useState(false);
+  const [outlineSaveMsg, setOutlineSaveMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [editingNode, setEditingNode] = useState<string | null>(null);
   const [editText, setEditText] = useState<string>('');
   const [gates, setGates] = useState<GateInfo[]>([]);
@@ -633,6 +635,23 @@ export default function GeneratePage() {
     setEditText('');
   };
 
+  // 把编辑器中的大纲（含用户增删改的章节）落库，否则手动添加的章节
+  // 无法出现在"选择章节"下拉中、也无法生成正文和导出
+  const handleSaveOutline = async () => {
+    if (!currentProjectId || outlineNodes.length === 0) return;
+    setOutlineSaving(true);
+    try {
+      await generateApi.saveOutline(currentProjectId, outlineNodes);
+      setOutlineSaveMsg({ type: 'success', text: '大纲已保存，章节列表已同步' });
+      await loadChapters();
+    } catch (e) {
+      setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '大纲保存失败') });
+    } finally {
+      setOutlineSaving(false);
+      setTimeout(() => setOutlineSaveMsg(null), 4000);
+    }
+  };
+
   const renderOutlineNode = (node: OutlineNode, depth: number = 0) => {
     const isEditing = editingNode === node.id;
     const indent = depth * 24;
@@ -760,13 +779,19 @@ export default function GeneratePage() {
     setError('');
     try {
       const res = await aiImageApi.generate(aiImagePrompt, aiImageProvider, aiImageSize);
-      const imageUrl = res.data?.image_url || res.data?.url || '';
+      // 后端返回 {success, data:{image_url, base64}}，需取内层 data
+      const body = res.data as { success?: boolean; data?: { image_url?: string; url?: string; base64?: string }; error?: string };
+      if (body.success === false) {
+        throw new Error(body.error || 'AI配图生成失败');
+      }
+      const inner = body.data || {};
+      const imageUrl = inner.image_url || inner.url || (inner.base64 ? `data:image/png;base64,${inner.base64}` : '');
       setAiImageResult(imageUrl);
       if (imageUrl) {
         setAiImageHistory(prev => [{ prompt: aiImagePrompt, url: imageUrl, timestamp: Date.now() }, ...prev].slice(0, 5));
       }
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'AI配图生成失败');
+      setError(getApiErrorMessage(e, 'AI配图生成失败'));
     } finally {
       setAiImageLoading(false);
     }
@@ -882,6 +907,30 @@ export default function GeneratePage() {
               >
                 <Plus size={14} /> 添加章节
               </button>
+              <button
+                onClick={handleSaveOutline}
+                disabled={outlineSaving || outlineNodes.length === 0}
+                title="保存编辑后的大纲并同步章节列表"
+                style={{
+                  padding: '6px 14px',
+                  background: outlineSaving ? '#94a3b8' : '#2563eb',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '6px',
+                  cursor: outlineSaving ? 'not-allowed' : 'pointer',
+                  fontSize: '13px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+              >
+                {outlineSaving ? '保存中...' : '保存大纲'}
+              </button>
+              {outlineSaveMsg && (
+                <span style={{ fontSize: '12px', color: outlineSaveMsg.type === 'success' ? '#059669' : '#dc2626' }}>
+                  {outlineSaveMsg.text}
+                </span>
+              )}
             </div>
           </div>
 

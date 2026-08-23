@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
@@ -14,6 +15,16 @@ router = APIRouter()
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".wps", ".md"}
+
+
+def _clean_filename(filename: str | None) -> str:
+    """清洗上传文件名：去目录部分与非法字符，防路径穿越与同名覆盖。"""
+    import re
+    import uuid
+
+    name = Path(filename or "").name
+    name = re.sub(r'[\\/:*?"<>|\s]+', "_", name)
+    return name or f"upload_{uuid.uuid4().hex[:8]}"
 
 
 @router.get("/")
@@ -55,7 +66,8 @@ async def create_project(
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
         upload_dir = Path(f"./projects/{project.id}")
         upload_dir.mkdir(parents=True, exist_ok=True)
-        file_path = upload_dir / tender_file.filename
+        safe_name = _clean_filename(tender_file.filename)
+        file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
         content = await tender_file.read()
         if len(content) > MAX_FILE_SIZE:
             raise HTTPException(status_code=400, detail=f"文件大小超过限制({MAX_FILE_SIZE // 1024 // 1024}MB)")
@@ -116,11 +128,63 @@ async def update_project_status(
     if project.user_id != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=403, detail="无权修改该项目")
     try:
-        project.status = ProjectStatus(status).value
+        new_status = ProjectStatus(status).value
     except ValueError:
         raise HTTPException(status_code=400, detail=f"无效状态: {status}")
+
+    # 只允许沿流水线前进或归档，禁止任意跳转（如 created → completed）
+    current = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status)
+    forward_map = {
+        ProjectStatus.CREATED.value: [ProjectStatus.ANALYZING.value, ProjectStatus.INTERPRETING.value,
+                                      ProjectStatus.OUTLINING.value, ProjectStatus.ARCHIVED.value],
+        ProjectStatus.ANALYZING.value: [ProjectStatus.INTERPRETING.value, ProjectStatus.OUTLINING.value,
+                                        ProjectStatus.ARCHIVED.value],
+        ProjectStatus.INTERPRETING.value: [ProjectStatus.OUTLINING.value, ProjectStatus.ARCHIVED.value],
+        ProjectStatus.OUTLINING.value: [ProjectStatus.GENERATING.value, ProjectStatus.CHECKING.value,
+                                        ProjectStatus.ARCHIVED.value],
+        ProjectStatus.GENERATING.value: [ProjectStatus.CHECKING.value, ProjectStatus.FORMATTING.value,
+                                         ProjectStatus.ARCHIVED.value],
+        ProjectStatus.CHECKING.value: [ProjectStatus.FORMATTING.value, ProjectStatus.GENERATING.value,
+                                       ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value],
+        ProjectStatus.FORMATTING.value: [ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value],
+        ProjectStatus.COMPLETED.value: [ProjectStatus.ARCHIVED.value],
+        ProjectStatus.ARCHIVED.value: [ProjectStatus.CREATED.value],
+    }
+    if current != new_status and new_status not in forward_map.get(current, []):
+        raise HTTPException(
+            status_code=400,
+            detail=f"不允许从 {current} 跳转到 {new_status}",
+        )
+    project.status = new_status
     await db.flush()
     return {"project_id": str(project.id), "status": project.status}
+
+
+@router.delete("/{project_id}")
+async def delete_project(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("project.delete")),
+):
+    """删除项目：清理 DB 关联记录（级联）与磁盘上传目录。"""
+    import shutil
+
+    result = await db.execute(select(Project).where(Project.id == project_id))
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if project.user_id != current_user.id and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="无权删除该项目")
+
+    await db.delete(project)  # DB 侧由 ON DELETE CASCADE / relationship 级联清理
+    await db.flush()
+
+    project_dir = Path(f"./projects/{project_id}").resolve()
+    # 只删除 projects 根下的项目目录，避免误删
+    if Path("./projects").resolve() in project_dir.parents and project_dir.exists():
+        shutil.rmtree(project_dir, ignore_errors=True)
+
+    return {"success": True, "project_id": project_id}
 
 
 @router.post("/{project_id}/gate/{stage}")
@@ -128,11 +192,25 @@ async def confirm_gate(
     project_id: str,
     stage: str,
     reviewer: str = "user",
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     from core.agent_engine.gate_keeper import GateKeeper
+    from services.models import Outline
+
     gk = GateKeeper()
     gk.mark_passed(project_id, stage, reviewer)
+
+    # 大纲闸门确认时同步 outlines.reviewed，让"已审核"状态在 DB 侧可见
+    if stage == "outline_review":
+        outline_result = await db.execute(
+            select(Outline).where(Outline.project_id == project_id)
+        )
+        outline = outline_result.scalar_one_or_none()
+        if outline:
+            outline.reviewed = True
+            await db.flush()
+
     return {"project_id": project_id, "stage": stage, "gate_passed": True}
 
 

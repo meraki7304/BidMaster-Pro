@@ -18,21 +18,21 @@ async def get_current_user(
 ) -> User:
     from services.routers.auth import verify_token
 
+    session = None
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
-        token = auth_header[7:]
-        session = verify_token(token)
-        if not session:
-            raise HTTPException(status_code=401, detail="未登录或会话已过期")
-        user_id_str = session["user_id"]
+        session = verify_token(auth_header[7:])
     else:
-        user_id_str = request.headers.get("X-User-ID", "")
+        # EventSource/文件下载等无法携带 Authorization 头的场景，
+        # 允许 ?token= 查询参数认证（替代原可伪造的 X-User-ID 头）
+        token = request.query_params.get("token", "")
+        if token:
+            session = verify_token(token)
 
-    if not user_id_str:
-        raise HTTPException(status_code=401, detail="未提供用户标识")
+    if not session:
+        raise HTTPException(status_code=401, detail="未登录或会话已过期")
 
-    if len(user_id_str) < 10:
-        raise HTTPException(status_code=401, detail="无效的用户标识")
+    user_id_str = session["user_id"]
 
     result = await db.execute(select(User).where(User.id == user_id_str))
     user = result.scalar_one_or_none()

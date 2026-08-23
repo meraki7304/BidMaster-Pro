@@ -364,19 +364,32 @@ export default function FormatPage() {
     setLoading(true);
     setError('');
 
+    // 后端统一返回 {success, data:{...}}，这里取内层 data 供结果面板直接读取
+    const unwrap = (body: unknown): Record<string, unknown> => {
+      const b = body as Record<string, unknown>;
+      if (b && typeof b === 'object' && b.data && typeof b.data === 'object') {
+        return b.data as Record<string, unknown>;
+      }
+      return b || {};
+    };
+
     try {
       if (mode === 'check') {
         const res = await formatApi.checkFormat(file, template);
-        setCheckResult(res.data);
+        if (res.data?.success === false) throw new Error(String(res.data.error || '检查失败'));
+        setCheckResult(unwrap(res.data));
       } else if (mode === 'diff') {
         const res = await formatApi.diffFormat(file, template);
-        setDiffResult(res.data);
+        if (res.data?.success === false) throw new Error(String(res.data.error || '对比失败'));
+        setDiffResult(unwrap(res.data));
       } else if (mode === 'beautify') {
         const res = await formatApi.beautify(file);
-        setBeautifyResult(res.data);
+        if (res.data?.success === false) throw new Error(String(res.data.error || '美化失败'));
+        setBeautifyResult(unwrap(res.data));
       } else {
         const res = await formatApi.format(file, template, 'format');
-        setFormatResult(res.data);
+        if (res.data?.success === false) throw new Error(String(res.data.error || '排版失败'));
+        setFormatResult(unwrap(res.data));
       }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '操作失败');
@@ -670,12 +683,22 @@ export default function FormatPage() {
         {data.output_path ? (
           <div style={{ marginTop: '12px' }}>
             <button
-              onClick={() => {
+              onClick={async () => {
                 const path = data.output_path as string;
-                const link = document.createElement('a');
-                link.href = `/api/format/download?path=${encodeURIComponent(path)}`;
-                link.download = '';
-                link.click();
+                try {
+                  const res = await formatApi.downloadFile(path);
+                  const blob = new Blob([res.data as unknown as BlobPart], {
+                    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = (data.file_name as string) || 'formatted.docx';
+                  link.click();
+                  URL.revokeObjectURL(url);
+                } catch {
+                  setError('下载失败：文件不存在或已过期');
+                }
               }}
               style={{
                 padding: '8px 16px',
@@ -720,12 +743,22 @@ export default function FormatPage() {
         {data.output_path ? (
           <div style={{ marginTop: '12px' }}>
             <button
-              onClick={() => {
+              onClick={async () => {
                 const path = data.output_path as string;
-                const link = document.createElement('a');
-                link.href = `/api/format/download?path=${encodeURIComponent(path)}`;
-                link.download = '';
-                link.click();
+                try {
+                  const res = await formatApi.downloadFile(path);
+                  const blob = new Blob([res.data as unknown as BlobPart], {
+                    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = (data.file_name as string) || 'formatted.docx';
+                  link.click();
+                  URL.revokeObjectURL(url);
+                } catch {
+                  setError('下载失败：文件不存在或已过期');
+                }
               }}
               style={{
                 padding: '8px 16px',

@@ -12,7 +12,7 @@
 
 </div>
 
-> 🚀 **全流程智能招投标 Agent**：4 阶段流水线（**招标解读 / 投标生成 / 投标检查 / 文档排版**），多 Agent 协同 + 可编排工作流，**21 项专业合规检查规则**、**多 LLM 供应商灵活切换**（DeepSeek / 硅基流动 / OpenAI / 通义等），轻量级 Skill 引擎 + 可插拔能力，RAG 知识库（支持**语义重排**与公司画像过滤），MinerU 扫描件 OCR 抽取，商机监控 + 今日热点聚合，桌面客户端 / 服务端 / Docker 一键部署。喜欢给个 ⭐ Star！
+> 🚀 **全流程智能招投标 Agent**：4 阶段流水线（**招标解读 / 投标生成 / 投标检查 / 文档排版**），多 Agent 协同 + 可编排工作流，**21 项专业合规检查规则**、**多 LLM 供应商灵活切换**（DeepSeek / 硅基流动 / OpenAI / 通义等），轻量级 Skill 引擎 + 可插拔能力，RAG 知识库（支持**语义重排**与公司画像过滤），商机监控 + 今日热点聚合，桌面客户端 / 服务端 / Docker 一键部署。喜欢给个 ⭐ Star！
 
 ---
 
@@ -26,6 +26,7 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 - **多 LLM 灵活切换**: DeepSeek / 硅基流动 / OpenAI / 通义千问 / Ollama 本地模型，可热切换
 - **RAG 知识库**: 企业资料 / 历史标书向量化存储 + 语义重排 + 公司画像过滤
 - **商机监控**: 招投标公告自动抓取 + 今日热点聚合 + 关键词精准匹配
+- **权限与安全**: 登录认证 + RBAC 角色权限，4 阶段业务路由统一鉴权，全新环境自动初始化默认管理员
 
 ---
 
@@ -77,10 +78,9 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 - **格式检查 / 差异对比**: 与期望模板逐项对比，可自动修正
 - **修订模式**: 支持多人协作审阅和批注
 
-#### 5. MinerU OCR 集成
-- **扫描件抽取**: 接入 MinerU 云端 SaaS 或自部署 OpenAPI 服务，从扫描件 PDF / 图片中抽取结构化文字与版面
-- **平台化配置**: `平台设置 → MinerU OCR` Tab 统一管理（云端 / 自部署、API Key、endpoint、超时、轮询策略）
-- **API 调用**: `POST /api/mineru/ocr` 上传任意文档即可获得 markdown 结果，可被解读/检查流程复用
+#### 5. 扫描件处理（现状）
+- **明确报错引导**: 扫描件 / 图片版 PDF 解析不到文本时会明确提示，引导用户转换为文字版 PDF 或 Word 后重新上传（`.doc` / `.wps` 老格式同样给出另存为 `.docx` 的提示）
+- **规划中**: MinerU OCR 集成（云端 SaaS / 自部署），用于扫描件结构化抽取，当前版本未实现
 
 ### 🚀 辅助功能
 
@@ -219,7 +219,7 @@ cp .env.example .env
 docker-compose up -d
 ```
 
-启动后自动运行：PostgreSQL (5432) / Redis (6379) / MinIO (9000) / FastAPI (8000) / Celery Worker
+启动后自动运行：PostgreSQL (5432) / Redis (6379) / MinIO (9000) / FastAPI (8000) / Celery Worker + Beat（定时任务调度）
 
 - API 文档: http://localhost:8000/docs
 - MinIO 控制台: http://localhost:9001
@@ -277,16 +277,17 @@ npm run electron:dev
 | `BMP_EMBEDDING_MODE` | 嵌入模式 (api/local) | `api` |
 | `BMP_EMBEDDING_MODEL` | 嵌入模型 | `text-embedding-v3` |
 
-### MinerU OCR 配置
+### 本地 Ollama 降级
+
+主模型连续失败时自动降级到本地 Ollama（默认模型 `ollama/qwen2.5`），降级时会同步切换到 Ollama 端点：
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `BMP_MINERU_MODE` | `cloud` (云端) 或 `self_hosted` (自部署) | `cloud` |
-| `BMP_MINERU_API_KEY` | 云端 API Key / 自部署 Token | - |
-| `BMP_MINERU_ENDPOINT` | 服务端点 | `https://mineru.net/api/v4` |
-| `BMP_MINERU_TIMEOUT` | 单次请求超时 (秒) | `180` |
+| `BMP_LLM_FALLBACK_MODES` | 降级模型列表（逗号分隔） | `ollama/qwen2.5` |
+| `BMP_OLLAMA_BASE_URL` | 本地 Ollama 服务地址 | `http://localhost:11434/v1` |
+| `BMP_ADMIN_PASSWORD` | 首次启动自动创建的管理员密码（账号 `admin@bidmaster.pro`） | `admin123` |
 
-也可在 `平台设置 → MinerU OCR` Tab 页面化配置（自动写入 .env）。
+> MinerU OCR 集成（`BMP_MINERU_*` 配置）为规划功能，当前版本未实现。
 
 ### LLM 提供商支持
 
@@ -362,7 +363,7 @@ if not gate_keeper.is_passed(project_id, "interpret"):
 
 **Made with ❤️ by BidMaster Team**
 
-🚀 全流程智能招投标 Agent · 4 阶段流水线 · 21 项合规检查 · 多 LLM 切换 · Skill 引擎 · RAG 知识库 · MinerU OCR · 商机监控
+🚀 全流程智能招投标 Agent · 4 阶段流水线 · 21 项合规检查 · 多 LLM 切换 · Skill 引擎 · RAG 知识库 · 商机监控
 
 ⭐ 如果这个项目对你有帮助，**请给我们一个 Star！** ✨
 

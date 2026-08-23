@@ -35,6 +35,15 @@ async def lifespan(app: FastAPI):
     from services.skill_bootstrap import register_builtin_skills
     register_builtin_skills()
     await init_db()
+    # 全新环境自动初始化 RBAC 角色/权限与默认管理员，避免"无法登录也无法建项目"
+    if is_db_ready():
+        try:
+            from services.database import async_session
+            from services.routers.rbac import seed_rbac_defaults
+            async with async_session() as db:
+                await seed_rbac_defaults(db)
+        except Exception:
+            logging.getLogger(__name__).exception("RBAC 种子数据初始化失败")
     yield
     await close_db()
 
@@ -48,8 +57,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
+    # 认证走 Authorization 头而非 cookie，无需 allow_credentials；
+    # "*" 源 + credentials 组合违反 CORS 规范且会被浏览器拒绝
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -115,7 +126,14 @@ app.include_router(agent_runtime.router, prefix="/api/agent", tags=["多Agent编
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "app": "BidMaster Pro", "version": "0.1.0", "db_ready": is_db_ready()}
+    db_ready = is_db_ready()
+    # DB 未就绪时报 degraded，编排器/探针可据此摘除实例，而不是拿到 ok
+    return {
+        "status": "ok" if db_ready else "degraded",
+        "app": "BidMaster Pro",
+        "version": "0.1.0",
+        "db_ready": db_ready,
+    }
 
 
 @app.get("/api/stats")
@@ -129,8 +147,39 @@ async def get_stats():
     except Exception:
         token_usage = {}
     return {
-        "skills_count": len(registry._skills),
+        "skills_count": len(registry.list_all()),
         "skills": registry.list_all(),
         "token_usage": token_usage,
         "db_ready": is_db_ready(),
     }
+
+
+@app.get("/api/tasks/{task_id}")
+async def get_task_status(task_id: str):
+    """统一任务查询端点（TaskManager 全局，覆盖 parse/interpret/outline 等全部任务）。
+
+    /api/interpret/task/{id} 与 /api/generate/task/{id} 为兼容保留。
+    """
+    from fastapi import HTTPException
+
+    from core.task_manager import TaskManager
+
+    task = TaskManager.instance().get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task.to_dict()
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str):
+    """取消任务（协作者通过 cancel_event 感知并提前退出）。"""
+    from fastapi import HTTPException
+
+    from core.task_manager import TaskManager
+
+    tm = TaskManager.instance()
+    task = tm.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    ok = tm.cancel_task(task_id)
+    return {"task_id": task_id, "cancelled": ok, "status": task.status.value}

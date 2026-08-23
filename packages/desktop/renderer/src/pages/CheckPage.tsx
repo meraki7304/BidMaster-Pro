@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { ShieldCheck, Loader2, AlertTriangle, CheckCircle2, XCircle, Download, FileText, Upload, FolderOpen, Copy } from 'lucide-react';
-import { checkApi, projectApi, type Project } from '../services/api';
+import { checkApi, projectApi, getApiErrorMessage, type Project } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import StepHeader from '../components/common/StepHeader';
 
@@ -29,6 +29,12 @@ export default function CheckPage() {
   const bidFileRef = useRef<HTMLInputElement>(null);
   const tenderFileRef = useRef<HTMLInputElement>(null);
 
+  // 项目模式：上传外部成稿的投标文件（type=bid 落库）
+  const [projectBidFile, setProjectBidFile] = useState<File | null>(null);
+  const [bidUploading, setBidUploading] = useState(false);
+  const [bidUploadMsg, setBidUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const projectBidFileRef = useRef<HTMLInputElement>(null);
+
   const { currentProjectId } = useAppStore();
 
   useEffect(() => {
@@ -51,7 +57,7 @@ export default function CheckPage() {
   };
 
   const checkOptions: CheckOption[] = [
-    { key: 'fullCheck', label: '全面检查', description: '运行所有检查项', color: '#1a56db' },
+    { key: 'fullCheck', label: '全面检查', description: '15项核心检查(不含自查/风险评分等)', color: '#1a56db' },
     { key: 'compliance', label: '合规性检查', description: '逐条检查硬性要求响应', color: '#059669' },
     { key: 'disqualification', label: '废标项检查', description: '检查废标条款响应', color: '#dc2626' },
     { key: 'mandatoryReq', label: '★▲参数对照', description: '强制性参数逐条响应', color: '#dc2626' },
@@ -107,7 +113,7 @@ export default function CheckPage() {
       }
       setResults(res.data);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : '检查失败');
+      setError(getApiErrorMessage(e, '检查失败'));
     } finally {
       setLoading(false);
     }
@@ -122,12 +128,28 @@ export default function CheckPage() {
     setError('');
     setResults(null);
     try {
-      const res = await checkApi.uploadCheck(bidFile, tenderFile, activeCheck);
+      const res = await checkApi.uploadCheck(bidFile, tenderFile, activeCheck, selectedProjectId || currentProjectId || undefined);
       setResults(res.data);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : '检查失败');
+      setError(getApiErrorMessage(e, '检查失败'));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleUploadBid = async () => {
+    if (!selectedProjectId || !projectBidFile) return;
+    setBidUploading(true);
+    setBidUploadMsg(null);
+    try {
+      const res = await checkApi.uploadBid(selectedProjectId, projectBidFile);
+      const textLength = (res.data as { text_length?: number })?.text_length ?? 0;
+      setBidUploadMsg({ type: 'success', text: `已入库（解析 ${textLength} 字符），检查将以该文件为准` });
+      setProjectBidFile(null);
+    } catch (e) {
+      setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '上传失败') });
+    } finally {
+      setBidUploading(false);
     }
   };
 
@@ -425,6 +447,61 @@ export default function CheckPage() {
               <option key={p.id} value={p.id}>{p.name} ({p.status})</option>
             ))}
           </select>
+
+          <div style={{ marginTop: '16px', paddingTop: '16px', borderTop: '1px dashed var(--color-border)' }}>
+            <h4 style={{ fontSize: '13px', fontWeight: 600, marginBottom: '8px' }}>上传外部成稿（可选）</h4>
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+              <input
+                ref={projectBidFileRef}
+                type="file"
+                accept=".docx,.pdf,.txt,.md"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files[0]) setProjectBidFile(e.target.files[0]);
+                }}
+              />
+              <button
+                onClick={() => projectBidFileRef.current?.click()}
+                disabled={!selectedProjectId || bidUploading}
+                style={{
+                  padding: '6px 14px',
+                  background: selectedProjectId ? '#2563eb' : '#94a3b8',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '6px',
+                  cursor: selectedProjectId && !bidUploading ? 'pointer' : 'not-allowed',
+                  fontSize: '13px',
+                }}
+              >
+                {bidUploading ? '上传中...' : '选择投标文件'}
+              </button>
+              {projectBidFile && <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{projectBidFile.name}</span>}
+              {projectBidFile && (
+                <button
+                  onClick={handleUploadBid}
+                  disabled={bidUploading}
+                  style={{
+                    padding: '6px 14px',
+                    background: '#059669',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: '6px',
+                    cursor: bidUploading ? 'not-allowed' : 'pointer',
+                    fontSize: '13px',
+                  }}
+                >
+                  上传到项目
+                </button>
+              )}
+            </div>
+            <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              {bidUploadMsg ? (
+                <span style={{ color: bidUploadMsg.type === 'success' ? '#059669' : '#dc2626' }}>{bidUploadMsg.text}</span>
+              ) : (
+                '有站内生成的正文时可跳过；上传外部成稿后将以该文件内容作为投标文件参与检查'
+              )}
+            </div>
+          </div>
         </div>
       )}
 

@@ -1,21 +1,61 @@
 from __future__ import annotations
 
+import re
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services.database import get_db
+from services.middleware.rbac_middleware import get_current_user
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
-UPLOAD_DIR = Path("./uploads/formatted")
+UPLOAD_DIR = Path("./uploads/formatted").resolve()
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+EXPORT_DIR = Path("./exports").resolve()
+EXPORT_DIR.mkdir(parents=True, exist_ok=True)
 
 TEMPLATE_DIR = Path("./templates")
 TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _safe_upload_path(filename: str, prefix: str = "") -> Path:
+    """清洗上传文件名并加唯一前缀，防路径穿越与同名覆盖。"""
+    name = Path(filename).name  # 去掉任何目录部分
+    name = re.sub(r'[\\/:*?"<>|\s]+', "_", name) or "upload.docx"
+    return UPLOAD_DIR / f"{prefix}{uuid.uuid4().hex[:8]}_{name}"
+
+
+def _resolve_download_path(path: str) -> Path:
+    """下载路径只允许指向受控目录（uploads/formatted、exports）。"""
+    if not path:
+        raise HTTPException(status_code=400, detail="缺少 path 参数")
+    resolved = Path(path).resolve()
+    for allowed in (UPLOAD_DIR, EXPORT_DIR):
+        try:
+            resolved.relative_to(allowed)
+            return resolved
+        except ValueError:
+            continue
+    raise HTTPException(status_code=403, detail="路径不在允许的下载目录内")
+
+
+@router.get("/download")
+async def download_formatted_file(path: str = Query(...)):
+    file_path = _resolve_download_path(path)
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="文件不存在或已过期")
+    return FileResponse(
+        file_path,
+        filename=file_path.name,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
 
 
 @router.post("/format")
@@ -26,7 +66,7 @@ async def format_document(
     db: AsyncSession = Depends(get_db),
 ):
     content = await file.read()
-    temp_path = UPLOAD_DIR / file.filename
+    temp_path = _safe_upload_path(file.filename)
     with open(temp_path, "wb") as f:
         f.write(content)
 
@@ -70,7 +110,7 @@ async def check_format(
     db: AsyncSession = Depends(get_db),
 ):
     content = await file.read()
-    temp_path = UPLOAD_DIR / f"check_{file.filename}"
+    temp_path = _safe_upload_path(file.filename, prefix="check_")
     with open(temp_path, "wb") as f:
         f.write(content)
 
@@ -103,7 +143,7 @@ async def diff_format(
     db: AsyncSession = Depends(get_db),
 ):
     content = await file.read()
-    temp_path = UPLOAD_DIR / f"diff_{file.filename}"
+    temp_path = _safe_upload_path(file.filename, prefix="diff_")
     with open(temp_path, "wb") as f:
         f.write(content)
 
@@ -135,7 +175,7 @@ async def beautify_document(
     db: AsyncSession = Depends(get_db),
 ):
     content = await file.read()
-    temp_path = UPLOAD_DIR / file.filename
+    temp_path = _safe_upload_path(file.filename)
     with open(temp_path, "wb") as f:
         f.write(content)
 

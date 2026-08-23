@@ -228,6 +228,10 @@ _CHINESE_KEY_MAP: dict[str, dict[str, str]] = {
         "评分细则": "scoring_items", "evaluation细则": "scoring_items",
         "business_weight": "business_weight", "technical_weight": "technical_weight",
         "price_weight": "price_weight",
+        "评分标准": "scoring_items", "评分项": "scoring_items", "分数": "scoring_items",
+        "分值": "scoring_items", "评分因素": "scoring_items", "评分内容": "scoring_items",
+        "总分数": "scoring_items", "总分": "scoring_items", "商务分": "business_weight",
+        "技术分": "technical_weight", "价格分": "price_weight", "报价分": "price_weight",
     },
     "disqualification": {
         "实质性要求": "substantive_requirements", "强制性条件": "mandatory_conditions",
@@ -310,7 +314,8 @@ def _normalize_key(dim_id: str, key: str) -> str:
 
 def _clean_value(value):
     if isinstance(value, str):
-        value = re.sub(r"(.)\1{3,}", r"\1", value)
+        # 只折叠非数字字符的异常重复；数字重复是合法值（如 100000 元），不能破坏
+        value = re.sub(r"([^\d])\1{3,}", r"\1", value)
         value = re.sub(r"[zZ]{2,}", "", value)
         value = re.sub(r"D\d+D\d*", "", value)
         value = value.strip()
@@ -323,15 +328,43 @@ def _clean_value(value):
     return value
 
 
+def _is_empty_value(value) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _fuzzy_match_key(dim_id: str, key: str) -> str | None:
+    """兜底的模糊键名匹配：去空格/符号后做包含式比对。"""
+    dim_key_map = _DIMENSION_KEY_MAP.get(dim_id, {})
+    cn_map = _CHINESE_KEY_MAP.get(dim_id, {})
+    compact = re.sub(r"[\s_\-\.]+", "", key).lower()
+    if not compact:
+        return None
+    for candidate in list(dim_key_map.keys()) + list(cn_map.keys()):
+        cand_compact = re.sub(r"[\s_\-\.]+", "", candidate).lower()
+        if not cand_compact:
+            continue
+        if cand_compact in compact or compact in cand_compact:
+            return dim_key_map.get(candidate) or cn_map.get(candidate)
+    return None
+
+
 def _normalize_dimension(dim_id: str, data: dict) -> dict:
     if not isinstance(data, dict) or "error" in data:
         return data
     schema_keys = set(DIMENSION_KEY_MAP.get(dim_id, {}).values()) if dim_id in {d["id"] for d in DIMENSIONS} else set()
-    normalized = {}
+    normalized: dict = {}
+    other_fields: dict = {}
     for key, value in data.items():
         clean_key = _normalize_key(dim_id, key)
         if schema_keys and clean_key not in schema_keys and key not in schema_keys:
-            continue
+            # 精确映射失败 → 模糊匹配 → 仍失败则保留原始键，不再静默丢弃
+            fuzzy = _fuzzy_match_key(dim_id, key)
+            if fuzzy:
+                clean_key = fuzzy
+            else:
+                if _clean_value(value) is not None:
+                    other_fields[key] = _clean_value(value)
+                continue
         if isinstance(value, dict):
             normalized[clean_key] = _normalize_dimension(dim_id, value)
         elif isinstance(value, list):
@@ -342,6 +375,8 @@ def _normalize_dimension(dim_id: str, data: dict) -> dict:
             ]
         else:
             normalized[clean_key] = _clean_value(value)
+    if other_fields:
+        normalized["other_fields"] = other_fields
     return normalized
 
 
@@ -352,7 +387,7 @@ class TenderInterpretSkill(Skill):
     name = "tender_interpret"
     description = "15维度招标文件解读"
     category = "interpret"
-    version = "3.0.0"
+    version = "3.1.0"
     triggers = ["解读", "招标解读", "分析招标文件"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -363,14 +398,25 @@ class TenderInterpretSkill(Skill):
         max_concurrent = ctx.parameters.get("max_concurrent", 3)
         semaphore = asyncio.Semaphore(max_concurrent)
         results = {}
+        progress_cb = ctx.parameters.get("progress_callback") or ctx.progress_callback
+        done_count = 0
+        total = len(DIMENSIONS)
+
+        async def _report_progress():
+            nonlocal done_count
+            done_count += 1
+            if progress_cb:
+                try:
+                    await progress_cb(self.name, "progress", {
+                        "done": done_count, "total": total,
+                    })
+                except Exception:
+                    pass
 
         async def interpret_dimension(dim: dict):
             async with semaphore:
                 prompt = self._build_prompt(dim, document_text)
                 schema_keys = list(dim["schema"].keys())
-                schema_desc = "\n".join(
-                    f'  "{k}": {v}' for k, v in dim["schema"].items()
-                )
                 example_json = "{\n" + ",\n".join(
                     f'  "{k}": null' for k in schema_keys
                 ) + "\n}"
@@ -388,17 +434,27 @@ class TenderInterpretSkill(Skill):
                             "4. 如果文件中确实未提及某项信息，对应字段填null\n"
                             "5. 所有文本内容必须逐字准确复制，不要出现任何字符重复、乱码、截断\n"
                             "6. 不要添加任何Schema中未定义的额外字段\n"
-                            f"\n返回格式示例：\n{example_json}"
+                            f"\n请输出JSON对象，返回格式示例：\n{example_json}"
                         ),
                     },
                     {"role": "user", "content": prompt},
                 ]
-                try:
-                    result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-                    normalized = _normalize_dimension(dim["id"], result)
-                    return dim["id"], normalized
-                except Exception as e:
-                    return dim["id"], {"error": str(e)}
+                # 单维度失败不再一次定生死：重试2次（共3次尝试），退避递增，
+                # 避免偶发超时/限流导致该维度整轮为error
+                last_error: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        result = await ctx.llm.collect_json(
+                            messages=messages, temperature=0.0,
+                        )
+                        await _report_progress()
+                        return dim["id"], _normalize_dimension(dim["id"], result)
+                    except Exception as e:
+                        last_error = e
+                        if attempt < 2:
+                            await asyncio.sleep(1.5 * (attempt + 1))
+                await _report_progress()
+                return dim["id"], {"error": str(last_error)}
 
         tasks = [interpret_dimension(dim) for dim in DIMENSIONS]
         completed = await asyncio.gather(*tasks, return_exceptions=True)
@@ -418,7 +474,7 @@ class TenderInterpretSkill(Skill):
         relevant_text = self._extract_relevant_text(dimension["id"], text)
         schema_keys = list(dimension["schema"].keys())
         return (
-            f"请从以下招标文件内容中{dimension['prompt']}。\n\n"
+            f"请从以下招标文件内容中{dimension['prompt']}，并以JSON格式返回结果。\n\n"
             f"必须只返回以下字段：{', '.join(schema_keys)}\n"
             f"字段名必须使用英文snake_case格式，禁止使用中文或camelCase。\n\n"
             f"招标文件内容：\n{relevant_text}\n\n"
@@ -436,7 +492,7 @@ class TenderInterpretSkill(Skill):
             "technical": ["技术", "参数", "标准", "验收", "★", "▲", "强制性"],
             "deposit": ["保证金", "保函", "投标保证", "保证金额"],
             "timeline": ["截止", "开标", "公告", "时间", "日期", "日前"],
-            "scoring": ["评分", "分值", "权重", "评标", "得分", "加分"],
+            "scoring": ["评分", "分值", "分数", "权重", "评标", "得分", "加分", "价格分", "技术分", "商务分", "报价"],
             "disqualification": ["废标", "无效", "拒绝", "实质性", "否决"],
             "opening": ["开标", "递交", "密封", "投标截止"],
             "risk": ["排他", "倾向", "不合理", "风险", "限制"],
@@ -448,19 +504,50 @@ class TenderInterpretSkill(Skill):
         }
         keywords = keyword_map.get(dim_id, [])
         if not keywords:
-            return text[:12000]
+            return text[:16000]
 
         lines = text.split("\n")
-        relevant = []
-        seen = set()
-        for i, line in enumerate(lines):
-            if any(kw in line for kw in keywords):
-                start = max(0, i - 3)
-                end = min(len(lines), i + 4)
-                for j in range(start, end):
-                    if j not in seen:
-                        relevant.append(lines[j])
-                        seen.add(j)
+        line_scores = [sum(1 for kw in keywords if kw in line) for line in lines]
 
-        result = "\n".join(relevant) if relevant else text[:12000]
-        return result[:12000]
+        if not any(line_scores):
+            # 关键词全部未命中：头部（公告/项目概况）+尾部（落款/时间）兜底
+            head = text[:10000]
+            tail = text[-6000:] if len(text) > 17000 else ""
+            return (head + "\n……\n" + tail) if tail else head
+
+        # 以连续行块为单位选取（块内按命中总分排序），并向两侧扩展裕量，
+        # 保证评分表等大段连续内容不被 ±3 行的碎片化窗口切碎
+        block_size = 50
+        margin = 10
+        budget = 20000
+
+        blocks: list[tuple[int, int, int]] = []
+        for start in range(0, len(lines), block_size):
+            end = min(start + block_size, len(lines))
+            score = sum(line_scores[start:end])
+            if score > 0:
+                blocks.append((start, end, score))
+
+        blocks.sort(key=lambda b: b[2], reverse=True)
+        chosen: list[tuple[int, int]] = []
+        used = 0
+        for start, end, _score in blocks:
+            chunk_len = sum(len(line) + 1 for line in lines[start:end])
+            if used + chunk_len > budget:
+                continue
+            chosen.append((start, end))
+            used += chunk_len
+
+        # 合并重叠/相邻块，保持原文顺序
+        expanded = sorted(
+            (max(0, s - margin), min(len(lines), e + margin)) for s, e in chosen
+        )
+        merged: list[list[int]] = []
+        for s, e in expanded:
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+
+        parts = ["\n".join(lines[s:e]) for s, e in merged]
+        return "\n……\n".join(parts)[:22000]

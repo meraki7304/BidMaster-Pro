@@ -3,14 +3,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from core.skill_engine.base import SkillContext
 from services.generate.skills.ai_image_skill import AiImageSkill
 from services.llm_factory import get_llm_gateway
+from services.middleware.rbac_middleware import get_current_user
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 _ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
 

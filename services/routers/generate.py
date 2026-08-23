@@ -10,13 +10,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db
+from services.middleware.rbac_middleware import get_current_user
 from services.models import Project, Document, Analysis, Outline, Chapter, ProjectStatus
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 from core.task_manager import TaskManager
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
+
+# project_id -> task_id，防止同项目大纲任务并发双跑（与 interpret._PROJECT_TASKS 同思路）
+_OUTLINE_TASKS: dict[str, str] = {}
+
+
+def _running_outline_task(project_id: str):
+    tid = _OUTLINE_TASKS.get(project_id)
+    if not tid:
+        return None
+    from core.task_manager import TaskStatus
+
+    task = TaskManager.instance().get_task(tid)
+    if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+        return task
+    return None
 
 
 # ─────────────────────────────────────────────
@@ -88,15 +104,14 @@ async def _do_generate_outline(project_id: str, mode: str):
             if not project:
                 return {"success": False, "error": "项目不存在"}
 
-            doc_result = await db.execute(
-                select(Document).where(Document.id == project.tender_doc_id)
-            )
-            doc = doc_result.scalar_one_or_none()
-            if not doc or not doc.parsed_content:
+            from services.routers.interpret import get_project_tender_text
+
+            tender_text = await get_project_tender_text(db, project)
+            if not tender_text:
                 return {"success": False, "error": "请先解析招标文件"}
 
             logger.info(f"[大纲生成] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
-                        f"文档长度={len(doc.parsed_content)}字符")
+                        f"文档长度={len(tender_text)}字符")
 
             analysis_result = await db.execute(
                 select(Analysis).where(Analysis.project_id == project.id)
@@ -121,7 +136,7 @@ async def _do_generate_outline(project_id: str, mode: str):
                 llm=gateway,
                 parameters={
                     "mode": mode,
-                    "document_text": doc.parsed_content,
+                    "document_text": tender_text,
                     "scoring_matrix": scoring_matrix,
                 },
             )
@@ -148,6 +163,8 @@ async def _do_generate_outline(project_id: str, mode: str):
                     outline.mode = mode
                     outline.tree = outline_data
                     outline.score_mapping = score_mapping
+                    # 重新生成大纲后，之前的人工确认失效，需重新审核
+                    outline.reviewed = False
                 else:
                     outline = Outline(
                         project_id=project.id,
@@ -204,25 +221,87 @@ async def get_outline(
     }
 
 
+def _nodes_to_outline_tree(nodes: list) -> dict:
+    """把前端大纲编辑器的节点树转成 outline.tree 存储格式（{chapters: [...]}）。"""
+    def convert(n) -> dict:
+        if not isinstance(n, dict):
+            return {"title": str(n)}
+        d = {
+            "title": (n.get("title") or "").strip() or "未命名章节",
+            "level": n.get("level", 1),
+        }
+        if n.get("score_mapping"):
+            d["score_mapping"] = n["score_mapping"]
+        if n.get("page_target"):
+            d["page_target"] = n["page_target"]
+        children = [convert(c) for c in (n.get("children") or [])]
+        if children:
+            d["children"] = children
+        return d
+
+    return {"chapters": [convert(n) for n in nodes if n]}
+
+
+@router.put("/{project_id}/outline")
+async def save_outline(
+    project_id: str,
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+):
+    """保存用户在大纲编辑器中的修改（重命名/增删/排序/属性），并同步 chapters 表。
+
+    这是"大纲编辑可落库"的关键端点：此前编辑只改前端 state，
+    用户手动添加的章节无法生成正文、也不会出现在导出文档中。
+    """
+    result = await db.execute(select(Project).where(Project.id == project_id))
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    nodes = body.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        raise HTTPException(status_code=400, detail="大纲内容为空")
+
+    outline_result = await db.execute(
+        select(Outline).where(Outline.project_id == project_id)
+    )
+    outline = outline_result.scalar_one_or_none()
+    if not outline:
+        raise HTTPException(status_code=404, detail="请先生成大纲")
+
+    outline.tree = _nodes_to_outline_tree(nodes)
+    outline.reviewed = False  # 内容已变更，需重新确认闸门
+    await db.flush()
+
+    await _sync_chapters_from_outline(db, project_id, outline, outline.tree)
+    await db.commit()
+
+    return {"success": True, "chapters_synced": len(outline.tree.get("chapters", []))}
+
+
 @router.post("/{project_id}/outline")
 async def generate_outline(
     project_id: str,
     mode: str = "aligned",
     db: AsyncSession = Depends(get_db),
 ):
-    """大纲生成（异步任务模式）。
-
-    立即返回 task_id，前端通过 GET /generate/task/{task_id} 轮询结果。
-    兼容模式：如果请求带 ?sync=1 则走同步模式（调试用）。
-    """
-    # 快速校验
+    """大纲生成（异步任务模式）。立即返回 task_id，轮询 GET /generate/task/{task_id}。"""
     result = await db.execute(select(Project).where(Project.id == project_id))
     if not result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="项目不存在")
 
-    # 提交异步任务
+    # 同项目已有大纲任务在跑则直接返回该任务，避免并发双跑竞争写 outlines/chapters
+    running = _running_outline_task(project_id)
+    if running:
+        return {
+            "task_id": running.task_id,
+            "status": running.status.value,
+            "already_running": True,
+        }
+
     tm = TaskManager.instance()
     task = await tm.submit("outline_gen", _do_generate_outline, project_id, mode)
+    _OUTLINE_TASKS[project_id] = task.task_id
 
     return {
         "task_id": task.task_id,
@@ -242,11 +321,9 @@ async def generate_structure(
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
 
-    doc_result = await db.execute(
-        select(Document).where(Document.id == project.tender_doc_id)
-    )
-    doc = doc_result.scalar_one_or_none()
-    tender_text = doc.parsed_content[:4000] if doc and doc.parsed_content else ""
+    from services.routers.interpret import get_project_tender_text
+
+    tender_text = (await get_project_tender_text(db, project))[:4000]
 
     from services.generate.skills.structure_template_skill import StructureTemplateSkill
 
@@ -400,11 +477,9 @@ async def generate_chapter(
     if not chapter:
         raise HTTPException(status_code=404, detail="章节不存在")
 
-    doc_result = await db.execute(
-        select(Document).where(Document.id == project.tender_doc_id)
-    )
-    doc = doc_result.scalar_one_or_none()
-    tender_context = doc.parsed_content[:4000] if doc and doc.parsed_content else ""
+    from services.routers.interpret import get_project_tender_text
+
+    tender_context = (await get_project_tender_text(db, project))[:4000]
 
     outline_result = await db.execute(
         select(Outline).where(Outline.project_id == project.id)
@@ -434,7 +509,7 @@ async def generate_chapter(
         chapter.mode = mode
         chapter.status = "generated"
         chapter.word_count = skill_result.data.get("word_count", len(chapter.content))
-        project.status = ProjectStatus.GENERATING
+        project.status = ProjectStatus.GENERATING.value
         await db.flush()
 
     return {
@@ -465,11 +540,9 @@ async def stream_generate_chapter(
     if not chapter:
         raise HTTPException(status_code=404, detail="章节不存在")
 
-    doc_result = await db.execute(
-        select(Document).where(Document.id == project.tender_doc_id)
-    )
-    doc = doc_result.scalar_one_or_none()
-    tender_context = doc.parsed_content[:4000] if doc and doc.parsed_content else ""
+    from services.routers.interpret import get_project_tender_text
+
+    tender_context = (await get_project_tender_text(db, project))[:4000]
 
     outline_result = await db.execute(
         select(Outline).where(Outline.project_id == project.id)
@@ -515,12 +588,25 @@ async def stream_generate_chapter(
             chapter.mode = mode
             chapter.status = "generated"
             chapter.word_count = len(full_content)
-            project.status = ProjectStatus.GENERATING
+            project.status = ProjectStatus.GENERATING.value
             await db.commit()
 
             yield f"data: {json.dumps({'done': True, 'word_count': len(full_content)}, ensure_ascii=False)}\n\n"
         except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            # 断线/异常时保留半途内容（长度够才有保留价值），避免整章丢失
+            partial = "".join(collected_content)
+            try:
+                if len(partial) > 200:
+                    chapter.content = partial
+                    chapter.mode = mode
+                    chapter.status = "partial"
+                    chapter.word_count = len(partial)
+                    await db.commit()
+                    yield f"data: {json.dumps({'error': str(e), 'partial_saved': True, 'word_count': len(partial)}, ensure_ascii=False)}\n\n"
+                else:
+                    yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            except Exception:
+                yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -581,11 +667,10 @@ async def extract_mandatory_requirements(
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
 
-    doc_result = await db.execute(
-        select(Document).where(Document.id == project.tender_doc_id)
-    )
-    doc = doc_result.scalar_one_or_none()
-    if not doc or not doc.parsed_content:
+    from services.routers.interpret import get_project_tender_text
+
+    tender_text = await get_project_tender_text(db, project)
+    if not tender_text:
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
     from services.generate.skills.mandatory_req_extract_skill import MandatoryReqExtractSkill
@@ -596,7 +681,7 @@ async def extract_mandatory_requirements(
         project_id=project_id,
         db=db,
         llm=gateway,
-        parameters={"document_text": doc.parsed_content},
+        parameters={"document_text": tender_text},
     )
     skill_result = await skill.safe_execute(ctx)
 

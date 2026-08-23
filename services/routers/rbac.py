@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,15 +10,17 @@ from sqlalchemy import select, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services.database import get_db
+from services.middleware.rbac_middleware import get_current_user
 from services.models import (
     User,
+    UserRole,
     RBACRole,
     RBACPermission,
     RBACUserRole,
     RBACRolePermission,
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 class RoleCreate(BaseModel):
@@ -543,6 +546,14 @@ async def check_permission(
 
 @router.post("/init")
 async def init_rbac(db: AsyncSession = Depends(get_db)):
+    return await seed_rbac_defaults(db)
+
+
+async def seed_rbac_defaults(db: AsyncSession) -> dict:
+    """幂等初始化 RBAC 默认角色/权限；全新库（无任何用户）时补种默认管理员。
+
+    服务启动 lifespan 与 POST /api/rbac/init 共用，保证新环境开箱可登录。
+    """
     perm_map: dict[str, str] = {}
 
     for category, perms in DEFAULT_PERMISSIONS.items():
@@ -610,9 +621,33 @@ async def init_rbac(db: AsyncSession = Depends(get_db)):
 
     await db.flush()
 
+    admin_seeded = False
+    # 全新库（无任何用户）时补种默认管理员，避免"无法登录→无法初始化"死锁；
+    # 已有用户的环境绝不覆盖
+    users_result = await db.execute(select(User).limit(1))
+    if users_result.scalar_one_or_none() is None:
+        admin_password = os.environ.get("BMP_ADMIN_PASSWORD", "admin123")
+        admin_user = User(
+            email="admin@bidmaster.pro",
+            name="系统管理员",
+            role=UserRole.ADMIN.value,
+            password_hash=hashlib.sha256(admin_password.encode("utf-8")).hexdigest(),
+        )
+        db.add(admin_user)
+        await db.flush()
+        admin_role = (
+            await db.execute(select(RBACRole).where(RBACRole.name == "admin"))
+        ).scalar_one_or_none()
+        if admin_role:
+            db.add(RBACUserRole(user_id=admin_user.id, role_id=admin_role.id))
+        admin_seeded = True
+
+    await db.commit()
+
     return {
         "success": True,
         "message": "RBAC默认角色和权限初始化完成",
         "permissions_count": len(perm_map),
         "roles_count": len(DEFAULT_ROLES),
+        "admin_seeded": admin_seeded,
     }

@@ -74,12 +74,52 @@ services:
       - ./chroma_db:/app/chroma_db
       - ./skills:/app/skills
       - ./templates:/app/templates
+      - ./exports:/app/exports
+      - ./uploads:/app/uploads
+      - ./checkpoints:/app/checkpoints
 
   celery-worker:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
     command: celery -A services.celery_app worker --loglevel=info
+    environment:
+      BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
+      BMP_REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      BMP_DEBUG: ${BMP_DEBUG:-true}
+      BMP_CHROMA_DIR: /app/chroma_db
+      BMP_PROJECTS_ROOT: /app/projects
+      BMP_LLM_DEFAULT_MODEL: ${BMP_LLM_DEFAULT_MODEL:-${LLM_MODEL:-deepseek/deepseek-chat}}
+      BMP_LLM_API_KEY: ${BMP_LLM_API_KEY:-${LLM_API_KEY:-}}
+      BMP_LLM_API_BASE: ${BMP_LLM_API_BASE:-${LLM_API_BASE:-https://api.deepseek.com}}
+      BMP_LLM_FALLBACK_MODES: ${BMP_LLM_FALLBACK_MODES:-ollama/qwen2.5}
+      BMP_LLM_MAX_RETRIES: ${BMP_LLM_MAX_RETRIES:-3}
+      BMP_EMBEDDING_MODE: ${BMP_EMBEDDING_MODE:-api}
+      BMP_EMBEDDING_MODEL: ${BMP_EMBEDDING_MODEL:-text-embedding-v3}
+      BMP_EMBEDDING_API_KEY: ${BMP_EMBEDDING_API_KEY:-}
+      BMP_EMBEDDING_API_BASE: ${BMP_EMBEDDING_API_BASE:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./services:/app/services
+      - ./core:/app/core
+      - ./projects:/app/projects
+      - ./templates:/app/templates
+      - ./exports:/app/exports
+      - ./uploads:/app/uploads
+      - ./checkpoints:/app/checkpoints
+
+  # beat 调度器：缺了它 celery_app 里的 beat_schedule（商机监控定时任务）永不执行
+  celery-beat:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    command: celery -A services.celery_app beat --loglevel=info
     environment:
       BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
       BMP_REDIS_URL: redis://redis:6379/0

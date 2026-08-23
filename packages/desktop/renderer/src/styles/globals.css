@@ -70,3 +70,10 @@ body {
 .step-slide-in {
   animation: slideInRight 0.25s ease-out;
 }
+
+
+/* 全局加载旋转动画：此前只定义在 GeneratePage 内联样式，其他页面引用无效 */
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

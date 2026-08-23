@@ -13,7 +13,7 @@ from services.middleware.rbac_middleware import get_current_user
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 class MonitorTaskCreate(BaseModel):

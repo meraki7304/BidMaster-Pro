@@ -28,12 +28,23 @@ else:
     mcp = _MCPStub()
 
 
+async def _system_admin_user(db):
+    """MCP 工具以管理员身份直调路由函数（绕过 HTTP 层鉴权依赖）。"""
+    from sqlalchemy import select
+
+    from services.models import User
+
+    result = await db.execute(select(User).where(User.role == "admin").limit(1))
+    return result.scalar_one_or_none()
+
+
 @mcp.tool()
 async def interpret_tender(project_id: str) -> str:
     from services.database import async_session
     from services.routers.interpret import interpret_tender as _interpret
     async with async_session() as db:
         result = await _interpret(project_id, db)
+        await db.commit()  # 直调路由只有 flush，需显式提交持久化
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -43,6 +54,7 @@ async def generate_outline(project_id: str, mode: str = "aligned") -> str:
     from services.routers.generate import generate_outline as _gen_outline
     async with async_session() as db:
         result = await _gen_outline(project_id, mode, db)
+        await db.commit()
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -52,6 +64,7 @@ async def run_compliance_check(project_id: str) -> str:
     from services.routers.check import check_compliance as _check
     async with async_session() as db:
         result = await _check(project_id, db)
+        await db.commit()
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -61,6 +74,7 @@ async def run_full_check(project_id: str) -> str:
     from services.routers.check import full_check as _full
     async with async_session() as db:
         result = await _full(project_id, db)
+        await db.commit()
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -70,6 +84,7 @@ async def run_selfcheck(project_id: str) -> str:
     from services.routers.check import run_selfcheck as _selfcheck
     async with async_session() as db:
         result = await _selfcheck(project_id, db)
+        await db.commit()
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -94,7 +109,10 @@ async def get_project_status(project_id: str) -> str:
     from services.database import async_session
     from services.routers.projects import get_project as _get
     async with async_session() as db:
-        result = await _get(project_id, db)
+        admin = await _system_admin_user(db)
+        if admin is None:
+            return json.dumps({"error": "系统中不存在管理员用户"}, ensure_ascii=False)
+        result = await _get(project_id, db, current_user=admin)
     return json.dumps(result, ensure_ascii=False)
 
 

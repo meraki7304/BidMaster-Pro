@@ -1,21 +1,35 @@
 from __future__ import annotations
 
+import re
 import tempfile
 import os
+import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db
+from services.middleware.rbac_middleware import get_current_user
 from services.models import (
     Project, Document, Analysis, Chapter, CheckReport,
-    ProjectStatus, CheckType,
+    ProjectStatus, CheckType, DocumentType,
 )
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
+
+MAX_FILE_SIZE = 100 * 1024 * 1024
+BID_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md"}
+
+
+def _clean_filename(filename: str) -> str:
+    """清洗上传文件名（去目录部分与非法字符），防路径穿越与覆盖。"""
+    name = Path(filename or "").name
+    name = re.sub(r'[\\/:*?"<>|\s]+', "_", name)
+    return name or f"upload_{uuid.uuid4().hex[:8]}"
 
 
 async def _get_tender_and_bid_text(project_id: str, db: AsyncSession):
@@ -24,14 +38,9 @@ async def _get_tender_and_bid_text(project_id: str, db: AsyncSession):
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
 
-    tender_text = ""
-    if project.tender_doc_id:
-        doc_result = await db.execute(
-            select(Document).where(Document.id == project.tender_doc_id)
-        )
-        doc = doc_result.scalar_one_or_none()
-        if doc and doc.parsed_content:
-            tender_text = doc.parsed_content
+    from services.routers.interpret import get_project_tender_text
+
+    tender_text = await get_project_tender_text(db, project)
 
     bid_docs = await db.execute(
         select(Document).where(
@@ -508,7 +517,11 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
 
             return "\n\n".join(paragraphs)
         except Exception as e:
-            return content_bytes.decode("utf-8", errors="replace")
+            # 解析失败明确报错，而不是把二进制当文本返回（下游 LLM 会拿到乱码）
+            raise HTTPException(
+                status_code=400,
+                detail=f"Word 文件解析失败: {e}（.doc 老格式请先另存为 .docx）",
+            )
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -528,6 +541,11 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
                         page_text = page.extract_text()
                         if page_text:
                             texts.append(page_text)
+                if not texts:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
+                    )
                 return "\n\n".join(texts)
             except ImportError:
                 pass
@@ -539,16 +557,27 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
                 for page in doc:
                     texts.append(page.get_text())
                 doc.close()
+                if not any(t.strip() for t in texts):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
+                    )
                 return "\n\n".join(texts)
             except ImportError:
                 pass
 
-            return content_bytes.decode("utf-8", errors="replace")
+            raise HTTPException(
+                status_code=400,
+                detail="PDF 解析失败：服务端未安装 pdfplumber/PyMuPDF",
+            )
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
-    return content_bytes.decode("utf-8", errors="replace")
+    raise HTTPException(
+        status_code=400,
+        detail=f"暂不支持该格式的文本解析: {suffix}（.doc 老格式请先在 Word 中另存为 .docx）",
+    )
 
 
 _CHECK_SKILL_MAP = {
@@ -573,12 +602,90 @@ _CHECK_SKILL_MAP = {
     "pricingLogic": ("services.check.skills.pricing_logic_check_skill", "PricingLogicCheckSkill"),
 }
 
+# 检查类型字符串 -> CheckType 枚举（上传检查落库用）
+_UPLOAD_CHECK_TYPE_MAP = {
+    "compliance": CheckType.COMPLIANCE,
+    "disqualification": CheckType.DISQUALIFICATION,
+    "qualification": CheckType.QUALIFICATION,
+    "pricing": CheckType.PRICING,
+    "fitScore": CheckType.FIT_SCORE,
+    "deposit": CheckType.DEPOSIT,
+    "signature": CheckType.SIGNATURE,
+    "validity": CheckType.VALIDITY,
+    "consistency": CheckType.CONSISTENCY,
+    "duplicate": CheckType.DUPLICATE,
+    "mandatoryReq": CheckType.MANDATORY,
+    "docIntegrity": CheckType.DOC_INTEGRITY,
+    "aiTextCheck": CheckType.AI_TEXT,
+    "riskScore": CheckType.RISK_SCORE,
+    "crossCheck": CheckType.CROSS_CHECK,
+    "sampleReport": CheckType.SAMPLE_REPORT,
+    "jointBid": CheckType.JOINT_BID,
+    "ebidSubmit": CheckType.EBID_SUBMIT,
+    "pricingLogic": CheckType.PRICING_LOGIC,
+    "selfcheck": CheckType.SELFCHECK,
+}
+
+
+@router.post("/{project_id}/upload-bid")
+async def upload_bid_file(
+    project_id: str,
+    file: UploadFile = File(..., description="投标文件(.docx/.pdf/.txt)"),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传投标文件并登记为 type=bid 的 Document（含解析文本）。
+
+    此前全项目没有任何入口创建 bid 文档，检查阶段只能回退用 chapters
+    拼正文；本端点补上这条链路，外部成稿（非站内生成）也能参与检查。
+    """
+    result = await db.execute(select(Project).where(Project.id == project_id))
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    file_ext = Path(file.filename or "").suffix.lower()
+    if file_ext not in BID_ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
+
+    bid_text = await _parse_uploaded_file(file)
+    if not bid_text.strip():
+        raise HTTPException(status_code=400, detail="投标文件内容为空或无法解析")
+
+    upload_dir = Path(f"./projects/{project_id}") / "bid"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = _clean_filename(file.filename or "bid_file")
+    file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+
+    # _parse_uploaded_file 已消费上传流，seek 回开头取原始字节
+    await file.seek(0)
+    raw = await file.read()
+    file_path.write_bytes(raw)
+
+    doc = Document(
+        project_id=project.id,
+        type=DocumentType.BID.value,
+        file_path=str(file_path),
+        original_name=file.filename,
+        file_size=len(raw),
+        parsed_content=bid_text,
+    )
+    db.add(doc)
+    await db.flush()
+
+    return {
+        "document_id": str(doc.id),
+        "file_name": file.filename,
+        "file_size": len(raw),
+        "text_length": len(bid_text),
+    }
+
 
 @router.post("/upload-check")
 async def upload_and_check(
     bid_file: UploadFile = File(..., description="投标文件(.docx/.pdf/.txt)"),
     tender_file: UploadFile | None = File(None, description="招标文件(可选，.docx/.pdf/.txt)"),
     check_type: str = Form("fullCheck", description="检查类型: fullCheck/compliance/disqualification/..."),
+    project_id: str = Form("", description="项目ID(可选)：提供时投标文件入库、检查报告落库"),
     db: AsyncSession = Depends(get_db),
 ):
     bid_text = await _parse_uploaded_file(bid_file)
@@ -588,6 +695,48 @@ async def upload_and_check(
     tender_text = ""
     if tender_file:
         tender_text = await _parse_uploaded_file(tender_file)
+
+    # 关联项目时：投标文件登记为 type=bid 的 Document（解析文本直接落库）
+    linked_project = None
+    if project_id:
+        proj_result = await db.execute(select(Project).where(Project.id == project_id))
+        linked_project = proj_result.scalar_one_or_none()
+        if not linked_project:
+            raise HTTPException(status_code=404, detail="项目不存在")
+
+        await bid_file.seek(0)
+        raw = await bid_file.read()
+        upload_dir = Path(f"./projects/{project_id}") / "bid"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{_clean_filename(bid_file.filename or 'bid_file')}"
+        file_path.write_bytes(raw)
+        db.add(Document(
+            project_id=linked_project.id,
+            type=DocumentType.BID.value,
+            file_path=str(file_path),
+            original_name=bid_file.filename,
+            file_size=len(raw),
+            parsed_content=bid_text,
+        ))
+        await db.flush()
+
+    async def _persist_report(ct: str, check_data: dict):
+        """检查结果落 CheckReport（需已关联项目）。"""
+        if not linked_project:
+            return
+        report_type = _UPLOAD_CHECK_TYPE_MAP.get(ct)
+        if not report_type or not isinstance(check_data, dict):
+            return
+        risk_level = "high" if (
+            check_data.get("has_critical_issues") or check_data.get("risk_level") == "high"
+        ) else "medium"
+        db.add(CheckReport(
+            project_id=linked_project.id,
+            type=report_type,
+            results=check_data,
+            risk_level=check_data.get("risk_level", risk_level),
+        ))
+        linked_project.status = ProjectStatus.CHECKING.value
 
     gateway = get_llm_gateway()
 
@@ -614,15 +763,20 @@ async def upload_and_check(
                     params = {"bid_text": bid_text, "reference_texts": []}
                 elif ct == "aiTextCheck":
                     params = {"bid_text": bid_text}
-                ctx = SkillContext(project_id="", db=db, llm=gateway, parameters=params)
+                ctx = SkillContext(project_id=project_id or "", db=db, llm=gateway, parameters=params)
                 result = await skill.safe_execute(ctx)
                 all_results[ct] = {
                     "success": result.success,
                     "data": result.data,
                     "error": result.error,
                 }
+                if result.success:
+                    await _persist_report(ct, result.data or {})
             except Exception as e:
                 all_results[ct] = {"success": False, "error": str(e)}
+
+        if linked_project:
+            await db.flush()
 
         has_critical = any(
             r.get("data", {}).get("has_critical_issues") or r.get("data", {}).get("risk_level") == "high"
@@ -635,6 +789,7 @@ async def upload_and_check(
             "data": all_results,
             "has_critical": has_critical,
             "source": "upload",
+            "project_id": project_id or None,
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
         }
@@ -659,8 +814,13 @@ async def upload_and_check(
         elif check_type == "aiTextCheck":
             params = {"bid_text": bid_text}
 
-    ctx = SkillContext(project_id="", db=db, llm=gateway, parameters=params)
+    ctx = SkillContext(project_id=project_id or "", db=db, llm=gateway, parameters=params)
     skill_result = await skill.safe_execute(ctx)
+
+    if skill_result.success:
+        await _persist_report(check_type, skill_result.data or {})
+        if linked_project:
+            await db.flush()
 
     return {
         "success": skill_result.success,
@@ -668,6 +828,7 @@ async def upload_and_check(
         "error": skill_result.error,
         "warnings": skill_result.warnings,
         "source": "upload",
+        "project_id": project_id or None,
         "bid_filename": bid_file.filename,
         "tender_filename": tender_file.filename if tender_file else None,
     }

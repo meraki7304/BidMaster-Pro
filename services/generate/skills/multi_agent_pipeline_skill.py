@@ -216,6 +216,9 @@ class MultiAgentPipelineSkill(Skill):
 
         registry = SkillRegistry.instance()
         skill_name = stage["skill"]
+        # 导出阶段按目标格式选技能：docx → 从章节生成 Word；其余走 Word→PDF
+        if stage["id"] == "export" and str(ctx.parameters.get("output_format", "pdf")).lower() == "docx":
+            skill_name = "bid_docx_export"
 
         try:
             skill_class = registry.get(skill_name)

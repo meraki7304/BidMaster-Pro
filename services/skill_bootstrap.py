@@ -31,6 +31,8 @@ from services.check.skills.sample_report_check_skill import SampleReportCheckSki
 from services.check.skills.joint_bid_check_skill import JointBidCheckSkill
 from services.check.skills.ebid_submit_check_skill import EbidSubmitCheckSkill
 from services.check.skills.pricing_logic_check_skill import PricingLogicCheckSkill
+from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+from services.format.skills.bid_package_skill import BidPackageSkill
 from services.format.skills.docx_format_skill import DocxFormatSkill
 from services.format.skills.pdf_export_skill import PdfExportSkill
 from services.format.skills.revision_skill import RevisionSkill
@@ -82,6 +84,8 @@ def register_builtin_skills():
 
     registry.register(DocxFormatSkill)
     registry.register(PdfExportSkill)
+    registry.register(BidDocxExportSkill)
+    registry.register(BidPackageSkill)
     registry.register(RevisionSkill)
 
     registry.register(NewsCrawlerSkill)

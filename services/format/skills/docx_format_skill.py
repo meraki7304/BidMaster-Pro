@@ -360,16 +360,18 @@ class DocxFormatSkill(Skill):
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 self._create_page_number(p, config)
 
+        heading_shift = int(config.get("heading_level_shift", 0) or 0)
+
         for para in doc.paragraphs:
             text = para.text.strip()
             if not text:
                 continue
             stats["paragraphs"] += 1
 
-            label = self._detect_heading_label(text)
+            label = self._detect_para_label(para, text, heading_shift)
             rules = self._get_rules_for_label(label, config)
 
-            self._apply_format_to_para(para, rules, config)
+            self._apply_format_to_para(para, rules, config, label)
 
             if label != "正文":
                 stats["headings"] += 1
@@ -455,7 +457,47 @@ class DocxFormatSkill(Skill):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def _detect_para_label(self, para, text: str, heading_shift: int = 0) -> str:
+        """判定段落级别：Word 段落样式（Title/Heading N）优先，编号正则兜底。
+
+        生成端导出的 docx 已用样式标记了文档大标题与章标题（纯文字无编号，
+        正则无法识别），必须先看样式；正则只负责识别正文中"一、/（一）/1.1"
+        等编号层级。heading_shift 用于把正文编号标题整体下移一级，
+        避免与章标题同级。
+        """
+        style_name = ""
+        try:
+            style_name = para.style.name if para.style is not None else ""
+        except Exception:
+            style_name = ""
+
+        if style_name == "Title":
+            return "title"
+        m_style = re.match(r"^Heading (\d+)$", style_name or "")
+        if m_style:
+            return f"h{min(int(m_style.group(1)), 8)}"
+
+        label = self._detect_heading_label(text)
+        if heading_shift > 0 and label.startswith("h"):
+            level = min(int(label[1:]) + heading_shift, 8)
+            label = f"h{level}"
+        return label
+
+    @staticmethod
+    def _looks_like_heading(text: str) -> bool:
+        """编号开头的行只有同时"像标题"才按标题处理：含句末标点或过长的行是正文。
+
+        防止"2.4GHz无线网络…"、"1. 本项目采用…"这类以数字开头的正文段被误判为标题。
+        """
+        if len(text) > 60:
+            return False
+        if '。' in text or '！' in text or '？' in text:
+            return False
+        return True
+
     def _detect_heading_label(self, text: str) -> str:
+        if not self._looks_like_heading(text):
+            return "正文"
         heading_format = DEFAULT_FORMAT_CONFIG.get('heading_number_format', 'decimal')
         if heading_format == 'decimal':
             for i, regex in enumerate(RE_DECIMAL_HEADING_LIST):
@@ -501,6 +543,16 @@ class DocxFormatSkill(Skill):
         return "正文"
 
     def _get_rules_for_label(self, label: str, config: dict) -> dict:
+        if label == "title":
+            return {
+                "font_name": config.get("title_font", "方正小标宋简体"),
+                "font_size": config.get("title_size", 22),
+                "bold": True,
+                "alignment": "center",
+                "first_line_indent": 0,
+                "space_before": 0,
+                "space_after": 16,
+            }
         if label.startswith("h"):
             level = label[1:]
             return {
@@ -529,7 +581,7 @@ class DocxFormatSkill(Skill):
             "line_spacing": config.get("line_spacing", 28),
         }
 
-    def _apply_format_to_para(self, para, rules: dict, config: dict):
+    def _apply_format_to_para(self, para, rules: dict, config: dict, label: str = "正文"):
         from docx.shared import Pt, Cm
         from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
         from docx.oxml.ns import qn
@@ -577,7 +629,8 @@ class DocxFormatSkill(Skill):
                     for attr in (qn('w:firstLine'), qn('w:hanging'), qn('w:hangingChars')):
                         ind.attrib.pop(attr, None)
             elif "font_size" in rules:
-                para.paragraph_format.first_line_indent = Pt(rules["font_size"] * rules["first_line_indent"] * 2)
+                # first_line_indent 单位是"字符"：1字符宽约等于字号(pt)
+                para.paragraph_format.first_line_indent = Pt(rules["font_size"] * rules["first_line_indent"])
 
         if "space_before" in rules:
             para.paragraph_format.space_before = Pt(rules["space_before"])
@@ -587,16 +640,14 @@ class DocxFormatSkill(Skill):
             para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
             para.paragraph_format.line_spacing = Pt(rules["line_spacing"])
 
-        if config.get("set_outline", False) and rules.get("alignment") == "left":
-            label = self._detect_heading_label(para.text.strip())
-            if label.startswith("h"):
-                level = int(label[1:])
-                pPr = para._p.get_or_add_pPr()
-                outlineLvl = pPr.find(qn('w:outlineLvl'))
-                if outlineLvl is None:
-                    outlineLvl = OxmlElement('w:outlineLvl')
-                    pPr.append(outlineLvl)
-                outlineLvl.set(qn('w:val'), str(level - 1))
+        if config.get("set_outline", False) and label.startswith("h"):
+            level = int(label[1:])
+            pPr = para._p.get_or_add_pPr()
+            outlineLvl = pPr.find(qn('w:outlineLvl'))
+            if outlineLvl is None:
+                outlineLvl = OxmlElement('w:outlineLvl')
+                pPr.append(outlineLvl)
+            outlineLvl.set(qn('w:val'), str(level - 1))
 
     def _create_page_number(self, paragraph, config: dict):
         from docx.shared import Pt
@@ -668,6 +719,9 @@ class DocxFormatSkill(Skill):
             elem.set(qn('w:color'), '000000')
             borders.append(elem)
 
+        if config.get('table_auto_col_width', True):
+            self._auto_fit_columns(table, config)
+
         for row_idx, row in enumerate(table.rows):
             if row_height_cm > 0:
                 row.height = Cm(row_height_cm)
@@ -702,6 +756,64 @@ class DocxFormatSkill(Skill):
                             para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
                         else:
                             para.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+    def _auto_fit_columns(self, table, config: dict):
+        """按各列内容长度加权分配列宽，表格总宽撑满版心。
+
+        生成端建表时所有列等宽，内容长短不一时非常难看；这里按每列
+        最长单元格的显示宽度（中文按1、ASCII按0.5）加权分配，并给
+        每列保留最小宽度，最后等比归一到版心总宽。
+        """
+        from docx.shared import Cm
+        from docx.oxml.ns import qn
+        from docx.oxml import OxmlElement
+
+        try:
+            col_count = len(table.columns)
+            if col_count == 0:
+                return
+            page_w = 21.0 if config.get('force_a4', True) else 21.0
+            content_w = max(10.0, page_w - float(config.get('margin_left', 2.5)) - float(config.get('margin_right', 2.5)))
+            content_w *= float(config.get('table_width_percent', 100) or 100) / 100.0
+
+            weights = []
+            for col in table.columns:
+                max_len = 2.0
+                for cell in col.cells:
+                    txt = (cell.text or "").strip()
+                    if not txt:
+                        continue
+                    w = sum(1.0 if ord(ch) > 127 else 0.5 for ch in txt)
+                    # 单行封顶 40：超长文本靠自动换行，不独占列宽
+                    max_len = max(max_len, min(w, 40.0))
+                weights.append(max_len)
+
+            total_w = sum(weights)
+            min_w = 1.2
+            widths = [max(min_w, content_w * w / total_w) for w in weights]
+            scale = content_w / sum(widths)
+            widths = [w * scale for w in widths]
+
+            table.autofit = False
+            tbl_pr = table._tbl.tblPr
+            tbl_w = tbl_pr.find(qn('w:tblW'))
+            if tbl_w is None:
+                tbl_w = OxmlElement('w:tblW')
+                tbl_pr.append(tbl_w)
+            tbl_w.set(qn('w:w'), str(int(content_w * 567)))  # 1cm = 567 twips
+            tbl_w.set(qn('w:type'), 'dxa')
+            layout = tbl_pr.find(qn('w:tblLayout'))
+            if layout is None:
+                layout = OxmlElement('w:tblLayout')
+                tbl_pr.append(layout)
+            layout.set(qn('w:type'), 'fixed')
+
+            for ci, col in enumerate(table.columns):
+                col.width = Cm(widths[ci])
+                for cell in col.cells:
+                    cell.width = Cm(widths[ci])
+        except Exception as e:
+            logger.debug(f"表格列宽自适应失败(忽略): {e}")
 
     @staticmethod
     def _is_numeric_text(text: str) -> bool:

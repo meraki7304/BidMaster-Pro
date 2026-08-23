@@ -279,6 +279,7 @@ def register_all_skill_tools(registry: ToolRegistry):
     ))
 
     # ── 格式化/导出 Skill ──
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
     from services.format.skills.docx_format_skill import DocxFormatSkill
     from services.format.skills.pdf_export_skill import PdfExportSkill
     from services.format.skills.revision_skill import RevisionSkill
@@ -304,11 +305,16 @@ def register_all_skill_tools(registry: ToolRegistry):
     ))
 
     registry.register_global(wrap_skill_for_agent(
-        PdfExportSkill, "docx_export",
-        description="将投标文件导出为 DOCX 格式",
+        BidDocxExportSkill, "docx_export",
+        description="把项目已生成正文的章节组装为排版后的 Word 文档（.docx）",
         param_schema={
             "type": "object",
-            "properties": {},
+            "properties": {
+                "template": {
+                    "type": "string",
+                    "description": "排版模板名称：default/government/engineering/none(不排版)，默认 default",
+                },
+            },
         },
     ))
 
@@ -326,14 +332,23 @@ def register_all_skill_tools(registry: ToolRegistry):
     ))
 
     # ── 打包导出 Skill ──
-    from services.check.skills.check_report_export_skill import CheckReportExportSkill
+    from services.format.skills.bid_package_skill import BidPackageSkill
 
     registry.register_global(wrap_skill_for_agent(
-        CheckReportExportSkill, "package_bundle",
-        description="打包所有投标文件（正文+附件+签章）",
+        BidPackageSkill, "package_bundle",
+        description="把项目投标文件打包为 zip（Word 正文；include_pdf=true 时尝试附上 PDF）",
         param_schema={
             "type": "object",
-            "properties": {},
+            "properties": {
+                "template": {
+                    "type": "string",
+                    "description": "排版模板名称（无导出文件时现场生成 Word 用），默认 default",
+                },
+                "include_pdf": {
+                    "type": "boolean",
+                    "description": "PDF 不存在时是否尝试现场转换（需 LibreOffice/docx2pdf），默认 false",
+                },
+            },
         },
     ))
 

@@ -531,208 +531,42 @@ async def export_bid_docx(
     template: str = Query("default", description="排版模板：default/government/engineering/自定义模板名/none(不排版)"),
     db: AsyncSession = Depends(get_db),
 ):
-    """把已生成正文的章节组装为 Word 文档（.docx）供下载。"""
-    from pathlib import Path
-    import re
+    """把已生成正文的章节组装为 Word 文档（.docx）供下载。
 
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
-
-    chapter_result = await db.execute(
-        select(Chapter)
-        .where(Chapter.project_id == project_id)
-        .order_by(Chapter.sort_order)
-    )
-    all_chapters = chapter_result.scalars().all()
-    chapters = [c for c in all_chapters if c.content and c.content.strip()]
-    if not chapters:
-        raise HTTPException(status_code=400, detail="没有已生成正文的章节，请先生成正文再导出")
-
-    try:
-        from docx import Document
-        from docx.shared import Pt, RGBColor
-        from docx.enum.text import WD_ALIGN_PARAGRAPH
-        from docx.oxml.ns import qn
-    except ImportError:
-        raise HTTPException(status_code=500, detail="服务器缺少 python-docx 库，无法导出 Word")
-
-    doc = Document()
-
-    def _style_run(run, name: str, size: float, bold: bool = False, color: "RGBColor | None" = None):
-        run.font.name = name
-        run.font.size = Pt(size)
-        run.font.bold = bold
-        if color is not None:
-            run.font.color.rgb = color
-        rPr = run._element.get_or_add_rPr()
-        rFonts = rPr.get_or_add_rFonts()
-        rFonts.set(qn("w:eastAsia"), name)
-
-    # 文档大标题：项目名
-    title_para = doc.add_paragraph()
-    title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    title_para.paragraph_format.space_after = Pt(24)
-    _style_run(title_para.add_run(project.name or "投标文件"), "黑体", 22, bold=True)
-
-    def _clean_inline(text: str) -> str:
-        """去掉行内代码反引号等残留标记"""
-        return text.replace("`", "")
-
-    def _add_runs_with_bold(p, text: str, font_name: str, size: float):
-        """把 **加粗** 片段转成真正的粗体 run，其余为常规 run"""
-        for part in re.split(r"(\*\*[^*]+\*\*)", text):
-            if not part:
-                continue
-            if part.startswith("**") and part.endswith("**") and len(part) >= 5:
-                _style_run(p.add_run(part[2:-2]), font_name, size, bold=True)
-            else:
-                _style_run(p.add_run(_clean_inline(part)), font_name, size)
-
-    def _flush_table(rows: list):
-        """把连续的 Markdown 表格行渲染成真正的 Word 表格"""
-        rows = [r for r in rows if not all(set(c) <= set("-: ") for c in r)]  # 去掉 |---|---| 分隔行
-        if not rows:
-            return
-        cols = max(len(r) for r in rows)
-        table = doc.add_table(rows=len(rows), cols=cols)
-        try:
-            table.style = "Table Grid"
-        except Exception:
-            pass
-        for ri, row in enumerate(rows):
-            for ci in range(cols):
-                cell = table.cell(ri, ci)
-                cell.text = ""
-                cp = cell.paragraphs[0]
-                txt = _clean_inline(row[ci]) if ci < len(row) else ""
-                run = cp.add_run(txt)
-                _style_run(run, "仿宋", 10.5, bold=(ri == 0))
-        doc.add_paragraph()  # 表格后留空
-
-    for ch in chapters:
-        # 章节标题（黑体三号加粗）
-        h = doc.add_paragraph()
-        h.paragraph_format.space_before = Pt(18)
-        h.paragraph_format.space_after = Pt(12)
-        _style_run(h.add_run(ch.title), "黑体", 16, bold=True)
-
-        # 正文：解析 LLM 常见的 Markdown 语法，转为对应的 Word 格式
-        table_buf: list = []
-        for raw_line in ch.content.split("\n"):
-            stripped = raw_line.strip()
-
-            # Markdown 表格行：先缓存，遇到非表格行时统一落表
-            if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
-                table_buf.append([c.strip() for c in stripped.strip("|").split("|")])
-                continue
-            if table_buf:
-                _flush_table(table_buf)
-                table_buf = []
-
-            if not stripped:
-                continue
-            # 水平线（--- / *** 等）直接跳过
-            if set(stripped) <= set("-—*_·~ "):
-                continue
-            # 引用块：去掉 > 前缀按正文处理
-            if stripped.startswith(">"):
-                stripped = stripped.lstrip("> ").strip()
-                if not stripped:
-                    continue
-
-            p = doc.add_paragraph()
-            p.paragraph_format.line_spacing = 1.5
-
-            # Markdown 标题（# ~ ######）→ 黑体子标题
-            if stripped.startswith("#"):
-                level = len(stripped) - len(stripped.lstrip("#"))
-                text = _clean_inline(stripped[level:].strip())
-                p.paragraph_format.first_line_indent = Pt(0)
-                p.paragraph_format.space_before = Pt(10)
-                p.paragraph_format.space_after = Pt(6)
-                size = 14 if level <= 2 else (13 if level == 3 else 12)
-                _style_run(p.add_run(text), "黑体", size, bold=True)
-                continue
-
-            # 无序列表（- / * / •）→ 项目符号段落
-            m_bullet = re.match(r"^[-*•]\s+(.*)$", stripped)
-            if m_bullet:
-                p.paragraph_format.first_line_indent = Pt(0)
-                p.paragraph_format.left_indent = Pt(36)
-                _add_runs_with_bold(p, "• " + m_bullet.group(1), "仿宋", 12)
-                continue
-
-            # [插图位置] 类占位标记：居中灰字显示，便于后期替换
-            if stripped.startswith("[") and stripped.endswith("]"):
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p.paragraph_format.first_line_indent = Pt(0)
-                _style_run(p.add_run(stripped), "楷体", 12, color=RGBColor(0x94, 0xA3, 0xB8))
-                continue
-
-            # 普通正文段落（仿宋小四、首行缩进2字符）
-            p.paragraph_format.first_line_indent = Pt(24)
-            _add_runs_with_bold(p, stripped, "仿宋", 12)
-
-        if table_buf:
-            _flush_table(table_buf)
-
-    export_dir = Path("./exports")
-    export_dir.mkdir(parents=True, exist_ok=True)
-    import time as _time
-    safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
-    file_path = export_dir / f"{safe_name}_{_time.strftime('%Y%m%d_%H%M%S')}.docx"
-    doc.save(str(file_path))
-
-    # 按所选模板直接排版（DocxFormatSkill 不自动加载模板 YAML，这里读出配置后显式传入）
-    final_path: Path = file_path
-    format_warning = None
-    if template and template != "none":
-        try:
-            from pathlib import Path as _P
-            template_path = _P("./templates") / f"{template}.yaml"
-            custom_config = {}
-            if template_path.exists():
-                import yaml
-                custom_config = yaml.safe_load(template_path.read_text(encoding="utf-8")) or {}
-
-            from services.format.skills.docx_format_skill import DocxFormatSkill, DEFAULT_FORMAT_CONFIG
-
-            skill = DocxFormatSkill()
-            ctx = SkillContext(
-                project_id=project_id,
-                db=db,
-                llm=get_llm_gateway(),
-                parameters={
-                    "file_path": str(file_path),
-                    "template": template,
-                    "mode": "format",
-                    "config": {**DEFAULT_FORMAT_CONFIG, **custom_config},
-                },
-            )
-            fmt_result = await skill.safe_execute(ctx)
-            out_path = (fmt_result.data or {}).get("output_path", "") if fmt_result.success else ""
-            if out_path and Path(out_path).exists():
-                final_path = Path(out_path)
-            else:
-                format_warning = (fmt_result.error or "排版未产出文件") + "，已回退为原始导出"
-        except Exception as e:
-            logger.warning(f"[导出Word] 模板排版失败 template={template}: {e}")
-            format_warning = f"排版失败：{e}，已回退为原始导出"
-
+    组装/排版逻辑统一在 BidDocxExportSkill（导出智能体的 docx_export 工具同源），
+    这里只是 HTTP 薄封装。
+    """
     from urllib.parse import quote
-
-    headers = {"X-Generated-Chapters": f"{len(chapters)}/{len(all_chapters)}"}
-    if format_warning:
-        headers["X-Format-Warning"] = quote(format_warning)
 
     from fastapi.responses import FileResponse
 
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+
+    result = await BidDocxExportSkill().safe_execute(
+        SkillContext(
+            project_id=project_id,
+            db=db,
+            llm=get_llm_gateway(),
+            parameters={"project_id": project_id, "template": template},
+        )
+    )
+    if not result.success:
+        error = result.error or "导出失败"
+        if "项目不存在" in error:
+            raise HTTPException(status_code=404, detail=error)
+        if "没有已生成正文" in error:
+            raise HTTPException(status_code=400, detail=error)
+        raise HTTPException(status_code=500, detail=error)
+
+    data = result.data or {}
+    headers = {"X-Generated-Chapters": data.get("generated_chapters", "")}
+    if data.get("format_warning"):
+        headers["X-Format-Warning"] = quote(data["format_warning"])
+
     return FileResponse(
-        str(final_path),
+        data["output_path"],
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        filename=final_path.name,
+        filename=data.get("filename") or "投标文件.docx",
         headers=headers,
     )
 

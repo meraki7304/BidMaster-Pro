@@ -206,6 +206,7 @@ async def interpret_tender(project_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
     from services.interpret.skills.tender_interpret_skill import TenderInterpretSkill
+    from services.interpret.skills.scoring_matrix_skill import build_matrix_from_dimensions
     from core.skill_engine.base import SkillContext
 
     gateway = get_llm_gateway()
@@ -219,20 +220,26 @@ async def interpret_tender(project_id: str, db: AsyncSession = Depends(get_db)):
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success:
+        # 解读只产出 dimensions；若未显式产出评分矩阵，则从 scoring 维度自动推导，
+        # 避免后续「评分覆盖/大纲生成」因 scoring_matrix 为空而报 400。
+        scoring_matrix = skill_result.data.get("scoring_matrix") or {}
+        if not scoring_matrix:
+            scoring_matrix = build_matrix_from_dimensions(skill_result.data.get("dimensions", {}))
+
         existing = await db.execute(
             select(Analysis).where(Analysis.project_id == project.id)
         )
         analysis = existing.scalar_one_or_none()
         if analysis:
             analysis.dimensions = skill_result.data.get("dimensions", {})
-            analysis.scoring_matrix = skill_result.data.get("scoring_matrix", {})
+            analysis.scoring_matrix = scoring_matrix
             analysis.risk_flags = skill_result.data.get("risk_flags", {})
             analysis.sections = skill_result.data.get("sections", [])
         else:
             analysis = Analysis(
                 project_id=project.id,
                 dimensions=skill_result.data.get("dimensions", {}),
-                scoring_matrix=skill_result.data.get("scoring_matrix", {}),
+                scoring_matrix=scoring_matrix,
                 risk_flags=skill_result.data.get("risk_flags", {}),
                 sections=skill_result.data.get("sections", []),
             )

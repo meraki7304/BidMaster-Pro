@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { PenTool, Loader2, ListTree, FileText, AlertTriangle, Shield, Play, Download, ChevronRight, ChevronDown, GripVertical, Plus, Trash2, Edit3, Check, X, ImageIcon, Copy, CheckCircle2, Info } from 'lucide-react';
-import { generateApi, projectApi, aiImageApi, type Project, type OutlineNode, type GateInfo } from '../services/api';
+import { generateApi, projectApi, aiImageApi, getApiErrorMessage, type Project, type OutlineNode, type GateInfo, type ChapterInfo } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import StepHeader from '../components/common/StepHeader';
 
@@ -68,6 +68,15 @@ export default function GeneratePage() {
   const [gates, setGates] = useState<GateInfo[]>([]);
   const [streamContent, setStreamContent] = useState<string>('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [chapters, setChapters] = useState<ChapterInfo[]>([]);
+  const [selectedChapterId, setSelectedChapterId] = useState<string>('');
+  const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
+  const [overwriteMsg, setOverwriteMsg] = useState<string>('');
+  const [pendingStructureType, setPendingStructureType] = useState<string | null>(null);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ index: number; total: number; title: string } | null>(null);
+  const batchAbortRef = useRef(false);
+  const streamResultRef = useRef<((ok: boolean) => void) | null>(null);
   const [scoreCoverage, setScoreCoverage] = useState<Record<string, unknown> | null>(null);
   const [activeSection, setActiveSection] = useState<'outline' | 'generate' | 'gate' | 'structure' | 'coverage' | 'aiimage'>('outline');
   const [outlineBasis, setOutlineBasis] = useState<{ mode: string; scoringItems: Array<{ category: string; item: string; score: unknown }>; docLength: number; matchedCount: number; totalItems: number } | null>(null);
@@ -96,8 +105,15 @@ export default function GeneratePage() {
 
   useEffect(() => {
     if (selectedProjectId) {
+      // 切换项目时先清空上一项目的数据，避免串显
+      setOutlineNodes([]);
+      setOutlineResult(null);
+      setOutlineBasis(null);
       loadGates();
+      loadChapters();
+      loadOutline();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProjectId]);
 
   const loadProjects = async () => {
@@ -118,9 +134,63 @@ export default function GeneratePage() {
     }
   };
 
+  const loadChapters = async () => {
+    if (!selectedProjectId) return;
+    try {
+      const res = await generateApi.listChapters(selectedProjectId);
+      const list = res.data?.chapters || [];
+      setChapters(list);
+      // 保持已选章节；否则默认选第一个未生成的章节
+      setSelectedChapterId(prev =>
+        prev && list.some(c => c.id === prev)
+          ? prev
+          : (list.find(c => c.status !== 'generated')?.id || list[0]?.id || '')
+      );
+    } catch (e) {
+      console.error('加载章节列表失败', e);
+    }
+  };
+
+  const loadOutline = async () => {
+    if (!selectedProjectId) return;
+    try {
+      const res = await generateApi.getOutline(selectedProjectId);
+      if (res.data?.has_outline && res.data.outline) {
+        if (res.data.mode) setOutlineMode(res.data.mode);
+        // 复用大纲结果处理逻辑恢复编辑器、评分覆盖面板等
+        _processOutlineResult({ outline: res.data.outline, mode: res.data.mode || 'aligned' });
+      }
+    } catch (e) {
+      console.error('加载已保存大纲失败', e);
+    }
+  };
+
   const [generatingProgress, setGeneratingProgress] = useState<string>('');
 
   const handleGenerateOutline = async () => {
+    if (!selectedProjectId) return;
+    // 覆盖保护：大纲是单版存储，重新生成会直接覆盖；已有生成正文时风险更高
+    try {
+      const outlineRes = await generateApi.getOutline(selectedProjectId);
+      if (outlineRes.data?.has_outline) {
+        const chapRes = await generateApi.listChapters(selectedProjectId);
+        const genCount = (chapRes.data?.chapters || [])
+          .filter(c => c.status === 'generated' && (c.word_count || 0) > 0).length;
+        setOverwriteMsg(
+          genCount > 0
+            ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文。\n重新生成将覆盖现有大纲；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
+            : '当前项目已有一版大纲，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？'
+        );
+        setShowOverwriteConfirm(true);
+        return;
+      }
+    } catch {
+      // 状态检查失败时不阻断生成流程
+    }
+    await doGenerateOutline();
+  };
+
+  const doGenerateOutline = async () => {
     if (!selectedProjectId) return;
     setLoading(true);
     setError('');
@@ -186,8 +256,21 @@ export default function GeneratePage() {
 
   const _processOutlineResult = (data: Record<string, unknown> | null) => {
     setOutlineResult(data);
-    const outline = data?.outline || data;
-    const resultMode = (data?.mode as string) || outlineMode;
+    // 兼容两种返回结构：
+    // 1. 异步任务模式（当前）：{success, data: {outline, mode}, error, warnings}
+    // 2. 同步旧模式：{outline, mode} 或直接是大纲对象
+    let payload = data;
+    if (
+      payload &&
+      !payload.outline &&
+      payload.data &&
+      typeof payload.data === 'object' &&
+      !Array.isArray(payload.data)
+    ) {
+      payload = payload.data as Record<string, unknown>;
+    }
+    const outline = payload?.outline || payload;
+    const resultMode = (payload?.mode as string) || outlineMode;
 
     // Extract basis info
     let scoringItems: Array<{ category: string; item: string; score: unknown }> = [];
@@ -236,6 +319,8 @@ export default function GeneratePage() {
         setOutlineNodes(nodes);
       }
     }
+    // 大纲落库后会同步生成章节记录，刷新供正文生成的下拉选择
+    loadChapters();
     setLoading(false);
   };
 
@@ -255,11 +340,53 @@ export default function GeneratePage() {
 
   const handleGenerateStructure = async (structureType: string) => {
     if (!selectedProjectId) return;
+    // 覆盖保护：应用模板会直接替换大纲编辑器中的现有内容
+    if (outlineNodes.length > 0) {
+      const tplLabel = STRUCTURE_TEMPLATES.find(t => t.key === structureType)?.label || structureType;
+      setPendingStructureType(structureType);
+      setOverwriteMsg(
+        `应用「${tplLabel}」结构模板将覆盖当前大纲编辑器中的内容（现有 ${outlineNodes.length} 个一级章节）。\n\n确定要继续吗？`
+      );
+      setShowOverwriteConfirm(true);
+      return;
+    }
+    await doGenerateStructure(structureType);
+  };
+
+  const doGenerateStructure = async (structureType: string) => {
+    if (!selectedProjectId) return;
     setLoading(true);
     setError('');
     try {
       const res = await generateApi.generateStructure(selectedProjectId, structureType);
       setOutlineResult(res.data);
+      // 后端包装结构: {success, data: {structures: {type: {sections: [...]}}}, error}
+      // sections 是带 level 的平铺列表，需转为树形后才能在大纲编辑器中显示
+      const payload = res.data?.data as Record<string, unknown> | undefined;
+      const structures = payload?.structures as Record<string, { sections?: Array<Record<string, unknown>> }> | undefined;
+      const flatSections = structures?.[structureType]?.sections;
+      if (Array.isArray(flatSections) && flatSections.length > 0) {
+        const roots: OutlineNode[] = [];
+        let lastLevel1: OutlineNode | null = null;
+        for (const s of flatSections) {
+          const node: OutlineNode = {
+            id: String(s.id ?? ''),
+            title: String(s.title ?? ''),
+            level: Number(s.level ?? 1),
+            children: [],
+            status: 'pending',
+            page_target: typeof s.page_target === 'number' ? s.page_target : undefined,
+          };
+          if (node.level <= 1 || !lastLevel1) {
+            roots.push(node);
+            if (node.level <= 1) lastLevel1 = node;
+          } else {
+            lastLevel1.children.push(node);
+          }
+        }
+        setOutlineNodes(roots);
+        setActiveSection('outline');
+      }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '结构模板生成失败');
     } finally {
@@ -273,9 +400,13 @@ export default function GeneratePage() {
     setError('');
     try {
       const res = await generateApi.scoreCoverage(selectedProjectId);
-      setScoreCoverage(res.data);
+      // 后端返回 { success, data, error } 包装；页面直接消费内层 data
+      const payload = (res.data && typeof res.data === 'object' && 'data' in res.data)
+        ? (res.data as { data: Record<string, unknown> }).data
+        : res.data;
+      setScoreCoverage(payload ?? null);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : '覆盖率计算失败');
+      setError(getApiErrorMessage(e, '覆盖率计算失败'));
     } finally {
       setLoading(false);
     }
@@ -291,44 +422,171 @@ export default function GeneratePage() {
     }
   };
 
-  const handleStreamGenerate = useCallback((chapterId: string, mode: string = 'A') => {
-    if (!selectedProjectId) return;
-    setIsStreaming(true);
+  const countOutlineNodes = (nodes: OutlineNode[]): number =>
+    nodes.reduce((acc, n) => acc + 1 + countOutlineNodes(n.children || []), 0);
+
+  // 每个闸门的"待审内容"摘要：直接取当前页面已加载的阶段产出
+  const getGatePreview = (stage: string): { text: string; jumpTo?: 'outline' | 'generate'; jumpLabel?: string } | null => {
+    if (stage === 'interpret_review') {
+      return { text: '审核对象：招标文件解读结果（关键信息、评分办法、废标项），请在「招标解读」页核对' };
+    }
+    if (stage === 'outline_review') {
+      if (outlineNodes.length === 0) {
+        return { text: '尚未生成大纲 —— 请先在「大纲编辑」页生成或导入大纲' };
+      }
+      const total = countOutlineNodes(outlineNodes);
+      const titles = outlineNodes.slice(0, 4).map(n => n.title).filter(Boolean).join(' / ');
+      return {
+        text: `当前大纲：${outlineNodes.length} 个一级章节、共 ${total} 个节点（${titles}${outlineNodes.length > 4 ? ' …' : ''}）`,
+        jumpTo: 'outline',
+        jumpLabel: '去查看大纲',
+      };
+    }
+    if (stage === 'content_review') {
+      if (chapters.length === 0) {
+        return { text: '尚无章节 —— 大纲确认通过后即可逐章生成正文' };
+      }
+      const done = chapters.filter(c => c.status === 'generated');
+      const words = done.reduce((s, c) => s + (c.word_count || 0), 0);
+      return {
+        text: `正文进度：${done.length}/${chapters.length} 章已生成，合计约 ${words} 字`,
+        jumpTo: 'generate',
+        jumpLabel: '去查看正文',
+      };
+    }
+    if (stage === 'check_review') {
+      return { text: scoreCoverage
+        ? '审核对象：质量检查与评分覆盖率报告（可在「覆盖率检查」页查看详情）'
+        : '审核对象：合规性与质量检查报告，建议先在「覆盖率检查」页运行检查' };
+    }
+    if (stage === 'format_review') {
+      return { text: '审核对象：排版后的 Word 文档（目录、页码、样式是否符合招标要求）' };
+    }
+    if (stage === 'final_review') {
+      return { text: '审核对象：最终完整标书，确认无误后导出提交' };
+    }
+    return null;
+  };
+
+  // 单章流式生成的核心：Promise 包装，成功 resolve(true)，失败/中断 resolve(false)
+  const runStreamOnce = useCallback((chapterId: string, mode: string, onResult: (ok: boolean) => void) => {
+    if (!selectedProjectId) { onResult(false); return; }
+    let received = false;   // 是否收到过任何内容
+    let finished = false;   // 是否已产出结论（避免 onerror 重复回调）
+
     setStreamContent('');
+    setIsStreaming(true);
 
     const url = generateApi.streamChapter(selectedProjectId, chapterId, mode);
     const eventSource = new EventSource(url);
     streamRef.current = eventSource;
+    streamResultRef.current = onResult;
+
+    const settle = (ok: boolean) => {
+      if (streamResultRef.current === onResult) streamResultRef.current = null;
+      onResult(ok);
+    };
+
+    const cleanup = () => {
+      eventSource.close();
+      setIsStreaming(false);
+      if (streamRef.current === eventSource) streamRef.current = null;
+    };
 
     eventSource.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
+        if (data.error) {
+          finished = true;
+          cleanup();
+          setError(`生成失败：${data.error}`);
+          settle(false);
+          return;
+        }
         if (data.content) {
+          received = true;
           setStreamContent(prev => prev + data.content);
         }
         if (data.done) {
-          eventSource.close();
-          setIsStreaming(false);
-          streamRef.current = null;
+          finished = true;
+          cleanup();
+          loadChapters(); // 刷新章节生成状态/字数
+          settle(true);
         }
       } catch {
+        received = true;
         setStreamContent(prev => prev + event.data);
       }
     };
 
     eventSource.onerror = () => {
-      eventSource.close();
-      setIsStreaming(false);
-      streamRef.current = null;
+      cleanup();
+      if (!finished) {
+        finished = true;
+        setError(
+          received
+            ? '连接中断，已停止接收。'
+            : '流式连接建立失败（405/404 等）。若刚更新过后端代码，请先重启 FastAPI 服务后重试。'
+        );
+        settle(false);
+      }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProjectId]);
 
+  const handleStreamGenerate = (chapterId: string, mode?: string) => {
+    if (!selectedProjectId || isStreaming || batchRunning || !chapterId) return;
+    const m = mode || (document.getElementById('gen-mode-select') as HTMLSelectElement)?.value || 'A';
+    runStreamOnce(chapterId, m, () => {});
+  };
+
   const handleStopStream = () => {
+    batchAbortRef.current = true; // 批量模式下同时中止后续排队章节
     if (streamRef.current) {
       streamRef.current.close();
       streamRef.current = null;
     }
     setIsStreaming(false);
+    // 手动 close() 不会触发 onerror，这里手动结算当前章节的 Promise，避免批量循环挂起
+    if (streamResultRef.current) {
+      streamResultRef.current(false);
+      streamResultRef.current = null;
+    }
+  };
+
+  // 一键顺序生成全部未完成章节：跳过已生成的，单章失败记录后继续，可随时停止
+  const handleBatchGenerate = async () => {
+    if (!selectedProjectId || isStreaming || batchRunning) return;
+    const pending = chapters.filter(c => c.status !== 'generated');
+    if (pending.length === 0) {
+      setError('没有待生成的章节（已生成章节不会重跑；如需重新生成请单独选择该章）');
+      return;
+    }
+    const mode = (document.getElementById('gen-mode-select') as HTMLSelectElement)?.value || 'A';
+    setError('');
+    batchAbortRef.current = false;
+    setBatchRunning(true);
+    const failed: string[] = [];
+    try {
+      for (let i = 0; i < pending.length; i++) {
+        if (batchAbortRef.current) break;
+        const ch = pending[i];
+        setBatchProgress({ index: i + 1, total: pending.length, title: ch.title });
+        const ok = await new Promise<boolean>(resolve => runStreamOnce(ch.id, mode, resolve));
+        if (!ok && batchAbortRef.current) break;
+        if (!ok) failed.push(ch.title);
+        await new Promise(r => setTimeout(r, 500)); // 章节间稍作停顿，降低请求密度
+      }
+    } finally {
+      setBatchRunning(false);
+      setBatchProgress(null);
+      await loadChapters();
+    }
+    if (batchAbortRef.current) {
+      setError('批量生成已停止。再次点击"一键生成"会自动跳过已完成章节、接着往下跑。');
+    } else if (failed.length > 0) {
+      setError(`批量生成完成，但以下 ${failed.length} 章失败，可单独重试：${failed.join('、')}`);
+    }
   };
 
   const updateNodeTitle = (nodes: OutlineNode[], nodeId: string, newTitle: string): OutlineNode[] => {
@@ -491,8 +749,8 @@ export default function GeneratePage() {
     { key: 'outline', label: '大纲编辑', icon: <ListTree size={16} /> },
     { key: 'generate', label: '正文生成', icon: <PenTool size={16} /> },
     { key: 'gate', label: '闸门审核', icon: <Shield size={16} /> },
-    { key: 'structure', label: '结构模板', icon: <FileText size={16} /> },
     { key: 'coverage', label: '评分覆盖', icon: <AlertTriangle size={16} /> },
+    { key: 'structure', label: '结构模板', icon: <FileText size={16} /> },
   ];
 
   const handleGenerateAiImage = async () => {
@@ -830,12 +1088,24 @@ export default function GeneratePage() {
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
             <div>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>章节ID</label>
-              <input
-                id="chapter-id-input"
-                placeholder="输入章节ID，如 ch1"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px' }}
-              />
+              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>选择章节</label>
+              <select
+                value={selectedChapterId}
+                onChange={(e) => setSelectedChapterId(e.target.value)}
+                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', background: 'white' }}
+              >
+                {chapters.length === 0 && <option value="">暂无章节，请先生成大纲</option>}
+                {chapters.map((ch, idx) => (
+                  <option key={ch.id} value={ch.id}>
+                    {`${idx + 1}. ${ch.title}${ch.status === 'generated' ? `（已生成 ${ch.word_count}字）` : ''}`}
+                  </option>
+                ))}
+              </select>
+              {chapters.length === 0 && (
+                <div style={{ fontSize: '11px', color: '#d97706', marginTop: '4px' }}>
+                  章节来自已生成的大纲，生成大纲后会自动出现在这里
+                </div>
+              )}
             </div>
             <div>
               <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>生成模式</label>
@@ -851,28 +1121,53 @@ export default function GeneratePage() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
+          <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', alignItems: 'center', flexWrap: 'wrap' }}>
             <button
               onClick={() => {
-                const chapterId = (document.getElementById('chapter-id-input') as HTMLInputElement)?.value || 'ch1';
+                if (!selectedChapterId) {
+                  setError('请先生成大纲，再选择要生成的章节');
+                  return;
+                }
                 const mode = (document.getElementById('gen-mode-select') as HTMLSelectElement)?.value || 'A';
-                handleStreamGenerate(chapterId, mode);
+                handleStreamGenerate(selectedChapterId, mode);
               }}
-              disabled={isStreaming || !selectedProjectId}
+              disabled={isStreaming || batchRunning || !selectedProjectId || !selectedChapterId}
               style={{
                 padding: '8px 16px',
                 background: 'var(--color-primary)',
                 color: 'white',
                 border: 'none',
                 borderRadius: '8px',
-                cursor: isStreaming || !selectedProjectId ? 'not-allowed' : 'pointer',
+                cursor: isStreaming || batchRunning || !selectedProjectId ? 'not-allowed' : 'pointer',
                 fontSize: '13px',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '6px',
               }}
             >
-              <Play size={14} /> {isStreaming ? '生成中...' : '流式生成'}
+              <Play size={14} /> {isStreaming && !batchRunning ? '生成中...' : '流式生成'}
+            </button>
+            <button
+              onClick={handleBatchGenerate}
+              disabled={isStreaming || batchRunning || !selectedProjectId || !chapters.some(c => c.status !== 'generated')}
+              style={{
+                padding: '8px 16px',
+                background: '#059669',
+                color: 'white',
+                border: 'none',
+                borderRadius: '8px',
+                cursor: isStreaming || batchRunning || !chapters.some(c => c.status !== 'generated') ? 'not-allowed' : 'pointer',
+                fontSize: '13px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+              title="按顺序自动生成所有未完成章节，已完成章节自动跳过"
+            >
+              <Play size={14} />
+              {batchRunning && batchProgress
+                ? `批量生成中 (${batchProgress.index}/${batchProgress.total})`
+                : `一键生成未完成章节${chapters.length ? ` (${chapters.filter(c => c.status !== 'generated').length})` : ''}`}
             </button>
             {isStreaming && (
               <button
@@ -907,6 +1202,14 @@ export default function GeneratePage() {
             </button>
           </div>
 
+          {batchRunning && batchProgress && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px', padding: '8px 12px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '6px', fontSize: '13px', color: '#059669' }}>
+              <Loader2 size={14} className="animate-spin" />
+              正在批量生成 第 {batchProgress.index}/{batchProgress.total} 章：{batchProgress.title}
+              <span style={{ fontSize: '11px', color: '#6b7280' }}>（点"停止"可中止，已完成的会保留）</span>
+            </div>
+          )}
+
           {(streamContent || isStreaming) && (
             <div style={{ border: '1px solid var(--color-border)', borderRadius: '8px', padding: '16px', background: '#f8fafc', maxHeight: '400px', overflow: 'auto' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
@@ -934,8 +1237,11 @@ export default function GeneratePage() {
       {activeSection === 'gate' && (
         <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
           <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>闸门审核确认</h3>
+          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '6px' }}>
+            闸门 = 各阶段 AI 产出后的人工放行关卡：核对上一阶段的成果（大纲、正文等），点击「确认通过」后流水线才允许进入下一阶段。
+          </p>
           <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
-            每个阶段完成后需确认审核，通过后才能进入下一阶段
+            每张卡片下方即为该阶段待审内容的摘要，可点击跳转按钮查看完整内容。
           </p>
 
           {gates.length > 0 ? (
@@ -973,6 +1279,36 @@ export default function GeneratePage() {
                       {gate.items && gate.items.length > 0 && (
                         <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
                           检查项: {gate.items.join('、')}
+                        </div>
+                      )}
+                      {(() => {
+                        const preview = getGatePreview(gate.stage);
+                        if (!preview) return null;
+                        return (
+                          <div style={{ marginTop: '6px', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-primary)' }}>{preview.text}</span>
+                            {preview.jumpTo && gate.status === 'pending' && (
+                              <button
+                                onClick={() => setActiveSection(preview.jumpTo!)}
+                                style={{
+                                  padding: '2px 10px',
+                                  background: 'transparent',
+                                  color: '#2563eb',
+                                  border: '1px solid #93c5fd',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  fontSize: '12px',
+                                }}
+                              >
+                                {preview.jumpLabel}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+                      {gate.status === 'confirmed' && gate.review?.timestamp && (
+                        <div style={{ fontSize: '12px', color: '#059669', marginTop: '4px' }}>
+                          {gate.review.reviewer ? `${gate.review.reviewer} ` : ''}于 {new Date(gate.review.timestamp).toLocaleString()} 确认{gate.review.notes ? `：${gate.review.notes}` : ''}
                         </div>
                       )}
                     </div>
@@ -1019,7 +1355,7 @@ export default function GeneratePage() {
         <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
           <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>标书5大结构模板</h3>
           <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
-            自动生成标书标准结构章节，确保不遗漏任何必要部分
+            标书标准章节骨架，确保不遗漏必要部分；已上传招标文件时会按其要求自动调整章节。应用后填入「大纲编辑」页（会覆盖现有大纲内容）。
           </p>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '12px' }}>
             {STRUCTURE_TEMPLATES.map(tpl => (
@@ -1106,6 +1442,42 @@ export default function GeneratePage() {
       {error && (
         <div style={{ marginTop: '16px', padding: '12px', background: '#fef2f2', borderRadius: '8px', color: '#dc2626', fontSize: '13px' }}>
           {error}
+        </div>
+      )}
+
+      {showOverwriteConfirm && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
+          <div style={{ background: 'white', borderRadius: '12px', padding: '24px', width: '440px', maxWidth: '90vw' }}>
+            <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <AlertTriangle size={18} color="#d97706" /> 覆盖大纲确认
+            </h3>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.7, whiteSpace: 'pre-line', marginBottom: '16px' }}>
+              {overwriteMsg}
+            </p>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+              <button
+                onClick={() => setShowOverwriteConfirm(false)}
+                style={{ padding: '6px 14px', background: '#f1f5f9', color: '#64748b', border: '1px solid var(--color-border)', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  setShowOverwriteConfirm(false);
+                  if (pendingStructureType) {
+                    const structureType = pendingStructureType;
+                    setPendingStructureType(null);
+                    doGenerateStructure(structureType);
+                  } else {
+                    doGenerateOutline();
+                  }
+                }}
+                style={{ padding: '6px 14px', background: '#dc2626', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+              >
+                确认覆盖并{pendingStructureType ? '应用模板' : '重新生成'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

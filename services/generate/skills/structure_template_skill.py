@@ -7,6 +7,21 @@ from core.skill_engine.base import Skill, SkillContext, SkillResult
 
 logger = logging.getLogger(__name__)
 
+
+def _coerce_score(value: Any) -> float:
+    """把分值安全转换为数字；兼容 "10"、"10分"、"10.5 分" 等字符串。"""
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        import re
+
+        m = re.search(r"\d+(?:\.\d+)?", value)
+        if m:
+            return float(m.group())
+    return 0.0
+
 BID_STRUCTURES = {
     "bid_letter": {
         "name": "投标函",
@@ -197,6 +212,11 @@ class ScoreCoverageSkill(Skill):
         score_items = self._extract_score_items(scoring_matrix)
         if not score_items:
             return SkillResult(success=False, error="评分矩阵中无评分项")
+
+        # 分值安全转数字（兼容 "10"、"10分" 等字符串），避免求和时 TypeError
+        for item in score_items:
+            if isinstance(item, dict):
+                item["score"] = _coerce_score(item.get("score", item.get("weight", 0)))
 
         coverage_map = {}
         covered_items = []

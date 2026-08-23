@@ -18,7 +18,8 @@ function createWindow() {
     frame: process.platform === 'darwin',
   });
 
-  if (process.env.NODE_ENV === 'development') {
+  if (!app.isPackaged) {
+    // 开发模式（electron . 直接运行）：加载 Vite 开发服务器
     mainWindow.loadURL('http://localhost:5173');
     mainWindow.webContents.openDevTools();
   } else {

@@ -104,7 +104,8 @@ class ContentGenSkill(Skill):
 2. 字数约{word_count}字
 3. 严格响应招标文件中的技术要求和评分标准
 4. 在适当位置标注[插图位置]以便后续插入配图
-5. 返回JSON: {{"content": "章节正文内容", "word_count": 实际字数, "illustration_suggestions": ["建议配图1描述", "建议配图2描述"]}}""",
+5. 排版使用纯文本和中文序号（一、（一）、1.、（1）），禁止任何 Markdown 标记（不得出现 #、**、- 列表符、| 表格线）
+6. 返回JSON: {{"content": "章节正文内容", "word_count": 实际字数, "illustration_suggestions": ["建议配图1描述", "建议配图2描述"]}}""",
             },
             {
                 "role": "user",

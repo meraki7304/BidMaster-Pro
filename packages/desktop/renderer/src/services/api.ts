@@ -77,6 +77,8 @@ export interface GateInfo {
   label: string;
   status: 'pending' | 'confirmed' | 'blocked';
   items?: string[];
+  order?: number;
+  review?: { reviewer?: string; timestamp?: string; notes?: string };
 }
 
 export interface LoginUser {
@@ -86,6 +88,20 @@ export interface LoginUser {
   role: string;
   avatar: string | null;
   roles: Array<{ id: string; name: string; display_name: string }>;
+}
+
+/** 从 axios 错误中提取后端返回的 detail（FastAPI HTTPException），避免只显示 "Request failed with status code xxx" */
+export function getApiErrorMessage(e: unknown, fallback = '请求失败'): string {
+  if (axios.isAxiosError(e)) {
+    const data: unknown = e.response?.data;
+    const detail = (data && typeof data === 'object' ? (data as { detail?: unknown }).detail : undefined);
+    if (typeof detail === 'string' && detail) return detail;
+    if (detail !== undefined && detail !== null) return JSON.stringify(detail);
+    if (e.response?.status) return `${fallback}（HTTP ${e.response.status}）`;
+    if (e.message) return e.message;
+  }
+  if (e instanceof Error && e.message) return e.message;
+  return fallback;
 }
 
 export const authApi = {
@@ -149,11 +165,23 @@ export const interpretApi = {
     api.post(`/interpret/export/${projectId}?format=${format}`, null, { responseType: 'blob' }),
 };
 
+export interface ChapterInfo {
+  id: string;
+  title: string;
+  status: string;
+  mode: string;
+  word_count: number;
+  sort_order: number;
+}
+
 export const generateApi = {
   generateOutline: (projectId: string, mode: string = 'aligned') =>
     api.post(`/generate/${projectId}/outline?mode=${mode}`),
+  getOutline: (projectId: string) =>
+    api.get<{ success: boolean; has_outline: boolean; outline: Record<string, unknown> | null; mode: string | null; updated_at?: string }>(`/generate/${projectId}/outline`),
   getTaskStatus: (taskId: string) =>
     api.get(`/generate/task/${taskId}`),
+  listChapters: (projectId: string) => api.get<{ success: boolean; chapters: ChapterInfo[] }>(`/generate/${projectId}/chapters`),
   generateChapter: (projectId: string, chapterId: string, mode: string = 'A') =>
     api.post(`/generate/${projectId}/content/${chapterId}?mode=${mode}`, {}, { timeout: 300000 }),
   streamChapter: (projectId: string, chapterId: string, mode: string = 'A') =>
@@ -164,6 +192,8 @@ export const generateApi = {
     api.post(`/generate/${projectId}/structure/${structureType}`),
   scoreCoverage: (projectId: string) =>
     api.get(`/generate/${projectId}/score-coverage`),
+  exportDocx: (projectId: string, template: string = 'default') =>
+    api.get(`/generate/${projectId}/export/docx?template=${template}`, { responseType: 'blob' }),
 };
 
 export const checkApi = {

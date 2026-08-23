@@ -4,6 +4,16 @@ import json
 from pathlib import Path
 from datetime import datetime
 
+# 流水线全部审核闸门（与 multi_agent_pipeline_skill.PIPELINE_STAGES 的 gate 字段对应）
+GATE_DEFINITIONS: list[dict] = [
+    {"stage": "interpret_review", "label": "招标解读审核", "items": ["关键信息提取完整", "评分办法识别准确", "废标项已标注"]},
+    {"stage": "outline_review", "label": "大纲审核", "items": ["覆盖全部评分项", "章节结构合理", "页码分配适当"]},
+    {"stage": "content_review", "label": "内容生成审核", "items": ["内容与大纲一致", "无离题内容", "引用准确"]},
+    {"stage": "check_review", "label": "质量检查审核", "items": ["无高风险问题", "合规性通过", "关键点无遗漏"]},
+    {"stage": "format_review", "label": "格式排版审核", "items": ["格式符合招标要求", "目录页码正确", "图表清晰"]},
+    {"stage": "final_review", "label": "终审", "items": ["全文一致性", "签字盖章页齐全", "可导出提交"]},
+]
+
 
 class GateKeeper:
     def __init__(self, projects_root: Path | str | None = None):
@@ -46,3 +56,27 @@ class GateKeeper:
         if not stages_dir.exists():
             return []
         return sorted([d.name for d in stages_dir.iterdir() if d.is_dir() and (d / ".reviewed").exists()])
+
+    def list_gates(self, project_id: str) -> list[dict]:
+        """返回流水线全部闸门及其状态（confirmed=已确认，pending=待确认）。"""
+        passed = set(self.list_passed_stages(project_id))
+        gates: list[dict] = []
+        for idx, definition in enumerate(GATE_DEFINITIONS, start=1):
+            stage = definition["stage"]
+            gate = {
+                "order": idx,
+                "stage": stage,
+                "label": definition["label"],
+                "items": definition["items"],
+                "status": "confirmed" if stage in passed else "pending",
+            }
+            if stage in passed:
+                info = self.get_gate_info(project_id, stage)
+                if info:
+                    gate["review"] = {
+                        "reviewer": info.get("reviewer", ""),
+                        "timestamp": info.get("timestamp", ""),
+                        "notes": info.get("notes", ""),
+                    }
+            gates.append(gate)
+        return gates

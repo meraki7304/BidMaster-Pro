@@ -13,9 +13,13 @@ export default defineConfig({
   server: {
     port: 5173,
     host: '0.0.0.0',
+    watch: {
+      // Windows 下编辑器原子保存会产生加锁的 .tmp 临时文件，fs.watch 碰到会抛 EBUSY 致命错误
+      ignored: ['**/*.tmp', '**/*.tmpdir/**', '**/*.tmp/**'],
+    },
     proxy: {
       '/api': {
-        target: 'http://localhost:18000',
+        target: 'http://localhost:8000',
         changeOrigin: true,
       },
     },

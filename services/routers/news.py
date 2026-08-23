@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 
 from services.database import get_db
-from services.models import MonitoringTask, CrawlResult
+from services.models import MonitoringTask, CrawlResult, User
+from services.middleware.rbac_middleware import get_current_user
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
@@ -25,8 +26,15 @@ class MonitorTaskCreate(BaseModel):
 
 
 @router.get("/tasks")
-async def list_monitor_tasks(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(MonitoringTask).order_by(MonitoringTask.created_at.desc()))
+async def list_monitor_tasks(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    result = await db.execute(
+        select(MonitoringTask)
+        .where(MonitoringTask.user_id == current_user.id)
+        .order_by(MonitoringTask.created_at.desc())
+    )
     tasks = result.scalars().all()
     return {"tasks": [
         {
@@ -45,9 +53,13 @@ async def list_monitor_tasks(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/tasks")
-async def create_monitor_task(task: MonitorTaskCreate, db: AsyncSession = Depends(get_db)):
+async def create_monitor_task(
+    task: MonitorTaskCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     new_task = MonitoringTask(
-        user_id="00000000-0000-0000-0000-000000000000",
+        user_id=current_user.id,
         name=task.name,
         keywords=task.keywords,
         exclude_keywords=task.exclude_keywords,
@@ -72,9 +84,13 @@ async def update_monitor_task(
     name: str | None = None,
     keywords: str | None = None,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
-        select(MonitoringTask).where(MonitoringTask.id == task_id)
+        select(MonitoringTask).where(
+            MonitoringTask.id == task_id,
+            MonitoringTask.user_id == current_user.id,
+        )
     )
     task = result.scalar_one_or_none()
     if not task:
@@ -92,9 +108,16 @@ async def update_monitor_task(
 
 
 @router.delete("/tasks/{task_id}")
-async def delete_monitor_task(task_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_monitor_task(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(
-        select(MonitoringTask).where(MonitoringTask.id == task_id)
+        select(MonitoringTask).where(
+            MonitoringTask.id == task_id,
+            MonitoringTask.user_id == current_user.id,
+        )
     )
     task = result.scalar_one_or_none()
     if not task:
@@ -201,6 +224,8 @@ async def semantic_filter_results(
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
+
+    from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
     crawler_skill = NewsCrawlerSkill()
     gateway = get_llm_gateway()

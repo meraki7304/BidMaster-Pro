@@ -144,4 +144,9 @@ async def list_gates(
     from core.agent_engine.gate_keeper import GateKeeper
     gk = GateKeeper()
     passed = gk.list_passed_stages(project_id)
-    return {"project_id": project_id, "passed_stages": passed}
+    gates = gk.list_gates(project_id)
+    return {
+        "project_id": project_id,
+        "passed_stages": passed,
+        "gates": gates,
+    }

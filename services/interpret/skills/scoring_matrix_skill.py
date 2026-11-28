@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.interpret.skills.key_points_skill import build_topic_context
 
 
 def coerce_score(value: Any) -> float:
@@ -16,6 +17,55 @@ def coerce_score(value: Any) -> float:
         if m:
             return float(m.group())
     return 0.0
+
+
+def build_matrix_from_key_points(key_points: Any) -> dict:
+    """优先从 key_points['scoring_points'] 构建高质量评分矩阵（含佐证抓手与建议章节）。"""
+    if not isinstance(key_points, dict):
+        return {}
+    scoring_points = key_points.get("scoring_points")
+    if not isinstance(scoring_points, list) or not scoring_points:
+        return {}
+
+    rows: list[dict[str, Any]] = []
+    for sp in scoring_points:
+        if not isinstance(sp, dict):
+            continue
+        item_name = str(sp.get("item") or sp.get("name") or "").strip()
+        criteria = str(sp.get("full_score_criteria") or sp.get("criteria") or sp.get("description") or "").strip()
+        if not item_name and not criteria:
+            continue
+        if not item_name:
+            item_name = criteria[:40]
+        score = round(coerce_score(sp.get("score", sp.get("max_score", 0))), 2)
+        rows.append({
+            "seq": len(rows) + 1,
+            "clause_no": str(sp.get("clause_no") or "").strip(),
+            "category": str(sp.get("category") or "未分类").strip() or "未分类",
+            "item": item_name,
+            "score": score,
+            "criteria": criteria,
+            "response_section": str(sp.get("suggested_section") or sp.get("response_section") or "").strip(),
+            "evidence_or_focus": str(sp.get("evidence_or_focus") or "").strip(),
+            "status": "pending",
+        })
+
+    if not rows:
+        return {}
+
+    total_score = round(sum(r["score"] for r in rows), 2)
+    category_scores: dict[str, float] = {}
+    for r in rows:
+        cat = r["category"] or "未分类"
+        category_scores[cat] = round(category_scores.get(cat, 0.0) + r["score"], 2)
+
+    return {
+        "rows": rows,
+        "total_score": total_score,
+        "category_scores": category_scores,
+        "row_count": len(rows),
+        "source": "key_points",
+    }
 
 
 def build_matrix_from_dimensions(dimensions: Any) -> dict:
@@ -48,18 +98,31 @@ def build_matrix_from_dimensions(dimensions: Any) -> dict:
             if not str(name).strip():
                 continue
             rows.append({
+                "seq": len(rows) + 1,
                 "category": item.get("category", ""),
                 "item": str(name).strip(),
-                "score": coerce_score(item.get("score", item.get("max_score", 0))),
+                "score": round(coerce_score(item.get("score", item.get("max_score", 0))), 2),
                 "criteria": item.get("description") or item.get("criteria") or "",
+                "response_section": item.get("response_section") or item.get("suggested_section") or "",
+                "evidence_or_focus": item.get("evidence_or_focus") or "",
+                "status": "pending",
             })
         elif isinstance(item, str) and item.strip():
-            rows.append({"category": "", "item": item.strip(), "score": 0.0, "criteria": ""})
+            rows.append({
+                "seq": len(rows) + 1,
+                "category": "",
+                "item": item.strip(),
+                "score": 0.0,
+                "criteria": "",
+                "response_section": "",
+                "evidence_or_focus": "",
+                "status": "pending",
+            })
 
     if not rows:
         return {}
 
-    total_score = sum(r["score"] for r in rows)
+    total_score = round(sum(r["score"] for r in rows), 2)
     category_scores: dict[str, float] = {}
     for r in rows:
         cat = r["category"] or "未分类"
@@ -74,57 +137,116 @@ def build_matrix_from_dimensions(dimensions: Any) -> dict:
     }
 
 
+_SCORING_KEYWORDS = [
+    "评分", "评标", "分值", "分数", "得分", "满分", "加分", "扣分", "权重",
+    "综合评分", "评分标准", "评分细则", "价格分", "技术分", "商务分", "服务分",
+    "基准价", "评审因素", "评审标准", "档次",
+]
+_SCORING_HEADINGS = [
+    "评标办法", "评分标准", "评分细则", "评审标准", "评审办法", "评分表", "打分表",
+]
+
+
 class ScoringMatrixSkill(Skill):
     name = "scoring_matrix"
     description = "构建评分矩阵"
     category = "interpret"
-    version = "1.0.0"
+    version = "2.0.0"
     triggers = ["评分矩阵", "评分标准"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
-        scoring_data = ctx.parameters.get("scoring_data", {})
-        if not scoring_data:
+        scoring_data = ctx.parameters.get("scoring_data") or {}
+        tender_text = ctx.parameters.get("tender_text") or ""
+        key_points = ctx.parameters.get("key_points")
+
+        kp_scoring = (
+            key_points.get("scoring_points", [])
+            if isinstance(key_points, dict) and isinstance(key_points.get("scoring_points"), list)
+            else []
+        )
+
+        if not scoring_data and not tender_text.strip() and not kp_scoring:
             return SkillResult(success=False, error="评分数据为空")
+
+        user_sections: list[str] = []
+        if tender_text.strip():
+            relevant_scoring_text = build_topic_context(
+                text=tender_text,
+                keywords=_SCORING_KEYWORDS,
+                heading_keywords=_SCORING_HEADINGS,
+                budget=24000,
+                include_starred=False,
+                include_redlines=False,
+                include_head_chars=1200,
+                table_boost=True,
+            )
+            user_sections.append(f"【招标文件评分相关原文片段】\n{relevant_scoring_text}")
+
+        if scoring_data:
+            user_sections.append(
+                f"【已有15维度评分摘要】\n{json.dumps(scoring_data, ensure_ascii=False)}"
+            )
+
+        if kp_scoring:
+            user_sections.append(
+                f"【已有重点提炼评分细则】\n{json.dumps(kp_scoring, ensure_ascii=False)}"
+            )
 
         messages = [
             {
                 "role": "system",
                 "content": """你是招标文件评分矩阵构建专家。
-将评分标准转换为结构化矩阵，每个评分项一行。
-返回JSON数组，每项包含：
-- seq: 序号
-- category: 类别(商务/技术/价格)
+请结合招标文件评分原文与已有摘要，将全部评分细则逐项拆解为结构化评分矩阵（每个具体子评分项一行，绝不合并遗漏，确保分值精确对齐总分）。
+返回 JSON 对象 {"rows": [...]}（或 JSON 数组），每项必须包含：
+- seq: 序号（整数，从1开始）
+- category: 类别（技术/商务/价格/服务）
 - item: 评分项名称
-- score: 分值
-- criteria: 评分标准描述
-- response_section: 建议应答章节(如"3.1技术方案")
-- status: 状态(pending)""",
+- score: 分值（纯数字，如 10.0）
+- criteria: 拿满分的具体档位与评判细则（保留精确分数档位与扣分规则）
+- evidence_or_focus: 得分抓手或需提供的佐证材料（如证书/合同/检测报告/方案重点）
+- response_section: 建议应答章节（如 "3.1 总体技术方案"）
+- status: 状态（固定 "pending"）""",
             },
             {
                 "role": "user",
-                "content": f"评分标准数据：\n{json.dumps(scoring_data, ensure_ascii=False)}",
+                "content": "\n\n".join(user_sections),
             },
         ]
 
         result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
         if isinstance(result, list):
-            matrix_rows = result
+            raw_rows = result
         elif isinstance(result, dict):
-            matrix_rows = result.get("rows", result.get("items", []))
-            if not isinstance(matrix_rows, list):
-                matrix_rows = []
+            raw_rows = result.get("rows", result.get("items", result.get("scoring_points", [])))
+            if not isinstance(raw_rows, list):
+                raw_rows = []
         else:
-            matrix_rows = []
+            raw_rows = []
 
-        for row in matrix_rows:
-            if isinstance(row, dict):
-                row["score"] = coerce_score(row.get("score", row.get("weight", 0)))
+        matrix_rows: list[dict[str, Any]] = []
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            item_name = str(row.get("item") or row.get("name") or "").strip()
+            criteria = str(row.get("criteria") or row.get("full_score_criteria") or row.get("description") or "").strip()
+            if not item_name and not criteria:
+                continue
+            matrix_rows.append({
+                "seq": len(matrix_rows) + 1,
+                "category": str(row.get("category") or "未分类").strip() or "未分类",
+                "item": item_name or criteria[:40],
+                "score": round(coerce_score(row.get("score", row.get("weight", row.get("max_score", 0)))), 2),
+                "criteria": criteria,
+                "evidence_or_focus": str(row.get("evidence_or_focus") or row.get("evidence") or "").strip(),
+                "response_section": str(row.get("response_section") or row.get("suggested_section") or "").strip(),
+                "status": str(row.get("status") or "pending").strip() or "pending",
+            })
 
-        total_score = sum(row.get("score", 0) for row in matrix_rows)
-        category_scores = {}
+        total_score = round(sum(row["score"] for row in matrix_rows), 2)
+        category_scores: dict[str, float] = {}
         for row in matrix_rows:
-            cat = row.get("category", "未分类")
-            category_scores[cat] = category_scores.get(cat, 0) + row.get("score", 0)
+            cat = row.get("category") or "未分类"
+            category_scores[cat] = round(category_scores.get(cat, 0.0) + row["score"], 2)
 
         return SkillResult(
             success=True,
@@ -133,5 +255,6 @@ class ScoringMatrixSkill(Skill):
                 "total_score": total_score,
                 "category_scores": category_scores,
                 "row_count": len(matrix_rows),
+                "source": "llm",
             },
         )

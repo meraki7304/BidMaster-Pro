@@ -77,7 +77,9 @@ class OnnxClassifier:
         self._session = None
 
         if not model_path:
-            base = Path(__file__).resolve().parent.parent.parent
+            from core.settings import get_bundle_root
+
+            base = get_bundle_root()
             model_path = str(base / "models" / "doc_classifier.onnx")
 
         if device == "auto":

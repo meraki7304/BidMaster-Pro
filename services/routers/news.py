@@ -25,6 +25,12 @@ class MonitorTaskCreate(BaseModel):
     interval_minutes: int = 60
 
 
+class MonitorTaskUpdate(BaseModel):
+    enabled: bool | None = None
+    name: str | None = None
+    keywords: str | None = None
+
+
 @router.get("/tasks")
 async def list_monitor_tasks(
     db: AsyncSession = Depends(get_db),
@@ -80,12 +86,11 @@ async def create_monitor_task(
 @router.patch("/tasks/{task_id}")
 async def update_monitor_task(
     task_id: str,
-    enabled: bool | None = None,
-    name: str | None = None,
-    keywords: str | None = None,
+    update: MonitorTaskUpdate,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """更新监控任务（启停/改名/改关键词）。前端以 JSON body 提交。"""
     result = await db.execute(
         select(MonitoringTask).where(
             MonitoringTask.id == task_id,
@@ -96,12 +101,12 @@ async def update_monitor_task(
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
-    if enabled is not None:
-        task.enabled = enabled
-    if name is not None:
-        task.name = name
-    if keywords is not None:
-        task.keywords = keywords
+    if update.enabled is not None:
+        task.enabled = update.enabled
+    if update.name is not None:
+        task.name = update.name
+    if update.keywords is not None:
+        task.keywords = update.keywords
     await db.flush()
 
     return {"id": str(task.id), "name": task.name, "enabled": task.enabled}
@@ -123,6 +128,9 @@ async def delete_monitor_task(
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
+    from sqlalchemy import delete as sa_delete
+
+    await db.execute(sa_delete(CrawlResult).where(CrawlResult.task_id == task.id))
     await db.delete(task)
     await db.flush()
     return {"success": True}
@@ -171,9 +179,12 @@ async def _save_crawl_results(db: AsyncSession, task_id: str, items: list[dict])
 
 
 @router.post("/tasks/{task_id}/run")
-async def run_monitor_task(task_id: str, db: AsyncSession = Depends(get_db)):
+async def run_monitor_task(task_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     result = await db.execute(
-        select(MonitoringTask).where(MonitoringTask.id == task_id)
+        select(MonitoringTask).where(
+            MonitoringTask.id == task_id,
+            MonitoringTask.user_id == current_user.id,
+        )
     )
     task = result.scalar_one_or_none()
     if not task:
@@ -217,9 +228,13 @@ async def semantic_filter_results(
     company_profile: str = "",
     threshold: float = 0.6,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
-        select(MonitoringTask).where(MonitoringTask.id == task_id)
+        select(MonitoringTask).where(
+            MonitoringTask.id == task_id,
+            MonitoringTask.user_id == current_user.id,
+        )
     )
     task = result.scalar_one_or_none()
     if not task:
@@ -275,7 +290,17 @@ async def semantic_filter_results(
 
 
 @router.get("/tasks/{task_id}/results")
-async def list_task_results(task_id: str, db: AsyncSession = Depends(get_db)):
+async def list_task_results(task_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    # 先校验监控任务归属，再取抓取结果
+    task_result = await db.execute(
+        select(MonitoringTask).where(
+            MonitoringTask.id == task_id,
+            MonitoringTask.user_id == current_user.id,
+        )
+    )
+    if not task_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="监控任务不存在")
+
     result = await db.execute(
         select(CrawlResult)
         .where(CrawlResult.task_id == task_id)

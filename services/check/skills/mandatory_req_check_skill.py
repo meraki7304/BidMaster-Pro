@@ -1,30 +1,141 @@
 from __future__ import annotations
 
+import re
+
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.skills._passage_matcher import (
+    extract_starred_lines,
+    match_bid_passages_for_items,
+    select_relevant_passages,
+)
+
+_MANDATORY_KEYWORDS = [
+    "★", "▲", "☆", "△", "※", "实质性", "强制性", "技术参数", "技术要求",
+    "规格指标", "偏离", "负偏离", "核心指标", "检测报告", "CMA", "CNAS", "彩页",
+]
+
+
+def _build_mandatory_checklist(tender_text: str, analysis_ctx: dict) -> list[dict]:
+    """合并已解读的 mandatory_technical 与全书确定性扫描出的所有 ★/▲/☆/△/※ 条款。"""
+    checklist: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(entry: dict) -> None:
+        req = str(entry.get("requirement") or "").strip()
+        if not req:
+            return
+        norm = re.sub(r"\s+", "", req)[:50]
+        if norm in seen:
+            return
+        seen.add(norm)
+        checklist.append(entry)
+
+    # 1) 来自 Analysis._key_points["mandatory_technical"] 或 clean_dims["technical"]
+    for idx, mt in enumerate(analysis_ctx.get("mandatory_technical") or [], start=1):
+        if not isinstance(mt, dict):
+            continue
+        req = str(mt.get("requirement") or "").strip()
+        if not req:
+            continue
+        marker = str(mt.get("marker") or ("★" if "★" in req else "▲" if "▲" in req else ""))
+        _add({
+            "param_id": str(mt.get("id") or f"MP-{idx:03d}"),
+            "clause_no": str(mt.get("clause_no") or ""),
+            "module": str(mt.get("module") or ""),
+            "marker": marker,
+            "requirement": req,
+            "evidence_required": str(mt.get("evidence_required") or ""),
+            "category": "技术",
+        })
+
+    # 2) 全书确定性扫描所有 ★/▲/☆/△/※ 行，确保 100% 不漏项
+    starred_hits = extract_starred_lines(tender_text, context_lines=1)
+    for hit in starred_hits:
+        line_text = hit["line"]
+        # 若已有高度相似条目被 Analysis 收录则去重
+        norm_line = re.sub(r"\s+", "", line_text)
+        if any((s and (s in norm_line or norm_line[:40] in s)) for s in seen):
+            continue
+        _add({
+            "param_id": f"MP-{len(checklist) + 1:03d}",
+            "clause_no": hit.get("section") or f"第{hit['line_no']}行",
+            "module": "",
+            "marker": hit["marker"],
+            "requirement": line_text,
+            "evidence_required": "",
+            "category": "技术",
+        })
+
+    return checklist
 
 
 class MandatoryReqCheckSkill(Skill):
     name = "mandatory_req_check"
     description = "实质性要求对照表(废标预防5)"
     category = "check"
-    version = "1.0.0"
+    version = "2.0.0"
     triggers = ["实质性要求对照", "★参数对照", "强制性参数检查"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         tender_text = ctx.parameters.get("tender_text", "")
         bid_text = ctx.parameters.get("bid_text", "")
+        analysis_ctx = ctx.parameters.get("analysis_context") or {}
 
         if not tender_text or not bid_text:
             return SkillResult(success=False, error="招标文件和投标文件内容不能为空")
 
+        checklist = _build_mandatory_checklist(tender_text, analysis_ctx)
+        deterministic_hits = extract_starred_lines(tender_text, context_lines=1)
+
+        checklist_lines: list[str] = []
+        query_items: list[str] = []
+        for item in checklist[:50]:
+            marker = item["marker"] or "实质性"
+            clause = item["clause_no"]
+            mod = f"[{item['module']}] " if item.get("module") else ""
+            ev = f"（佐证：{item['evidence_required']}）" if item.get("evidence_required") else ""
+            checklist_lines.append(
+                f"- [{item['param_id']}] {marker} {clause} {mod}{item['requirement']}{ev}"
+            )
+            query_items.append(f"{item.get('module', '')} {item['requirement']} {item.get('evidence_required', '')}".strip())
+
+        tender_budget = 10000 if checklist_lines else 18000
+        tender_excerpt = select_relevant_passages(
+            tender_text,
+            keywords=_MANDATORY_KEYWORDS,
+            budget=tender_budget,
+            include_starred=True,
+        )
+
+        query_items.extend([
+            "技术参数偏离表", "技术规格偏离表", "点对点应答", "实质性要求响应",
+            "检测报告", "CMA", "CNAS", "彩页", "承诺函",
+        ])
+        bid_excerpt = match_bid_passages_for_items(
+            bid_text,
+            query_items=query_items,
+            budget=18000,
+        )
+
+        user_parts = []
+        if checklist_lines:
+            user_parts.append(
+                f"【全书确定性提取的 ★/▲ 实质性要求核对清单（共{len(checklist)}项，必须逐条核查）】\n"
+                + "\n".join(checklist_lines)
+            )
+        user_parts.append(f"【招标文件相关原文片段（含全书 ★/▲ 上下文）】\n{tender_excerpt}")
+        user_parts.append(f"【投标文件对应响应段落（全书智能召回）】\n{bid_excerpt}")
+
         messages = [
             {
                 "role": "system",
-                "content": """你是实质性要求对照专家。逐条检查投标文件对招标文件中★▲强制性参数的响应：
+                "content": """你是实质性要求（★/▲参数）逐条对照检查专家。请对招标文件中的全部 ★ 实质性条款与 ▲ 重要参数进行点对点核查：
 
-1. 提取所有★▲标记的强制性技术参数
-2. 在投标文件中逐条查找对应响应
-3. 判断每项是否满足、是否有负偏离、是否有模糊表述
+核查要求：
+1. 覆盖核对清单中的每一条 ★/▲ 参数（以及招标原文片段中补充发现的实质性要求），不得遗漏；
+2. 在投标文件召回段落中查找对应的技术参数偏离表、功能指标描述、检测报告或承诺函；
+3. 精准判断每项属于：明确响应(compliant)、模糊表述/缺少佐证(vague/partial)、负偏离或未响应(non_compliant)；
+4. ★ 项出现未响应、负偏离或缺少明确要求的检测报告/佐证时，severity 必须判为 critical。
 
 返回JSON:
 {
@@ -32,39 +143,125 @@ class MandatoryReqCheckSkill(Skill):
   "fully_responded": 0,
   "negative_deviation": 0,
   "vague_response": 0,
+  "missing": 0,
   "items": [
     {
       "param_id": "MP-001",
-      "requirement": "★强制性参数描述",
-      "marker": "★/▲",
+      "requirement": "★强制性参数完整要求描述",
+      "source_location": "招标文件条款号/章节",
+      "marker": "★",
       "category": "技术/商务/资质",
-      "response_found": true/false,
-      "response_content": "投标文件中的响应内容",
+      "evidence_required": "所需佐证材料(无则空字符串)",
+      "response_found": true,
+      "response_content": "投标文件中的具体响应内容",
+      "response_location": "投标文件对应章节/偏离表位置",
       "response_quality": "明确响应/模糊表述/未响应/负偏离",
       "status": "compliant/non_compliant/partial/vague",
       "severity": "critical/major/minor",
-      "suggestion": "修改建议"
+      "gap_analysis": "偏离与差距分析",
+      "suggestion": "具体修改建议"
     }
   ],
-  "has_critical_issues": true/false,
+  "has_critical_issues": false,
   "risk_level": "high/medium/low"
 }""",
             },
-            {
-                "role": "user",
-                "content": f"招标文件：\n{tender_text[:5000]}\n\n投标文件：\n{bid_text[:5000]}",
-            },
+            {"role": "user", "content": "\n\n".join(user_parts)},
         ]
 
-        result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        if isinstance(result, dict):
-            items = result.get("items", [])
-            critical = [i for i in items if i.get("severity") == "critical" and i.get("status") != "compliant"]
-            result.setdefault("has_critical_issues", len(critical) > 0)
-            result.setdefault("risk_level", "high" if critical else "low")
+        raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        result = raw_result if isinstance(raw_result, dict) else {}
 
-        return SkillResult(
-            success=True,
-            data=result if isinstance(result, dict) else {},
-            warnings=[f"发现{len(critical)}项★▲参数未满足"] if isinstance(result, dict) and result.get("has_critical_issues") else [],
+        raw_items = result.get("items")
+        items: list[dict] = []
+        if isinstance(raw_items, list):
+            for idx, item in enumerate(raw_items, start=1):
+                if not isinstance(item, dict):
+                    continue
+                req = str(item.get("requirement") or "")
+                marker = str(item.get("marker") or ("★" if "★" in req else "▲" if "▲" in req else ""))
+                status = str(item.get("status") or "partial").strip().lower()
+                if status not in ("compliant", "non_compliant", "partial", "vague"):
+                    status = "compliant" if status in ("pass", "answered") else "non_compliant"
+                quality = str(item.get("response_quality") or "")
+                if not quality:
+                    quality = {
+                        "compliant": "明确响应",
+                        "vague": "模糊表述",
+                        "partial": "模糊表述",
+                        "non_compliant": "未响应" if not item.get("response_found") else "负偏离",
+                    }.get(status, "模糊表述")
+                severity = str(item.get("severity") or "").strip().lower()
+                if severity not in ("critical", "major", "minor"):
+                    if marker == "★" and status != "compliant":
+                        severity = "critical"
+                    elif status == "non_compliant":
+                        severity = "critical" if marker != "▲" else "major"
+                    elif status in ("partial", "vague"):
+                        severity = "major"
+                    else:
+                        severity = "minor"
+                items.append({
+                    "param_id": str(item.get("param_id") or f"MP-{idx:03d}"),
+                    "requirement": req,
+                    "source_location": str(item.get("source_location") or item.get("clause_no") or ""),
+                    "marker": marker,
+                    "category": str(item.get("category") or "技术"),
+                    "evidence_required": str(item.get("evidence_required") or ""),
+                    "response_found": bool(item.get("response_found", status == "compliant")),
+                    "response_content": str(item.get("response_content") or item.get("response") or ""),
+                    "response_location": str(item.get("response_location") or ""),
+                    "response_quality": quality,
+                    "status": status,
+                    "severity": severity,
+                    "gap_analysis": str(item.get("gap_analysis") or ""),
+                    "suggestion": str(item.get("suggestion") or ""),
+                })
+
+        result["items"] = items
+        result["deterministic_starred_count"] = len(deterministic_hits)
+
+        fully = sum(1 for i in items if i["status"] == "compliant")
+        neg_dev = sum(
+            1 for i in items
+            if i["status"] == "non_compliant" and ("负偏离" in i["response_quality"] or i["response_found"])
         )
+        missing_cnt = sum(
+            1 for i in items
+            if i["status"] == "non_compliant" and not i["response_found"] and "负偏离" not in i["response_quality"]
+        )
+        vague_cnt = sum(1 for i in items if i["status"] in ("vague", "partial"))
+        critical = [
+            i for i in items
+            if i["status"] != "compliant" and (i["severity"] == "critical" or i["marker"] == "★")
+        ]
+
+        if items:
+            result["total_mandatory"] = len(items)
+            result["fully_responded"] = fully
+            result["negative_deviation"] = neg_dev
+            result["vague_response"] = vague_cnt
+            result["missing"] = missing_cnt
+            result["has_critical_issues"] = len(critical) > 0 or (neg_dev + missing_cnt) > 0
+            if result["has_critical_issues"]:
+                result["risk_level"] = "high"
+            elif vague_cnt > 0:
+                result["risk_level"] = "medium"
+            else:
+                result["risk_level"] = "low"
+        else:
+            result.setdefault("total_mandatory", 0)
+            result.setdefault("fully_responded", 0)
+            result.setdefault("negative_deviation", 0)
+            result.setdefault("vague_response", 0)
+            result.setdefault("missing", 0)
+            result["has_critical_issues"] = bool(result.get("has_critical_issues", False))
+            result.setdefault("risk_level", "high" if result["has_critical_issues"] else "low")
+
+        warnings: list[str] = []
+        if critical:
+            warnings.append(f"发现{len(critical)}项★▲实质性参数存在严重风险或未满足")
+        elif neg_dev + missing_cnt > 0:
+            warnings.append(f"发现{neg_dev + missing_cnt}项强制性参数未响应或负偏离")
+
+        return SkillResult(success=True, data=result, warnings=warnings)

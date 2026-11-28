@@ -19,6 +19,11 @@ class Agent(ABC):
 
     def __init__(self, ctx: AgentContext):
         self.ctx = ctx
+        # 熔断器兜底：所有创建路径（含 AgentPool 透传 parent_ctx）都不保证已初始化
+        if ctx.circuit_breaker is None:
+            from core.agent_framework.circuit_breaker import CircuitBreaker
+
+            ctx.circuit_breaker = CircuitBreaker()
         self._memory = AgentMemory(
             window_size=ctx.parameters.get("memory_window", 10),
             db=ctx.db,
@@ -45,17 +50,30 @@ class Agent(ABC):
             )
 
             if response.has_tool_calls:
+                # OpenAI 兼容 API 要求 role:"tool" 消息前必须紧跟带 tool_calls 的 assistant 消息
+                messages.append({
+                    "role": "assistant",
+                    "content": response.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.function_name, "arguments": tc.arguments},
+                        }
+                        for tc in response.tool_calls
+                    ],
+                })
                 for tool_call in response.tool_calls:
                     result = await self._execute_tool_with_retry(tool_call, max_retries=2)
                     messages.append({"role": "tool", "content": result, "tool_call_id": tool_call.id})
-
-                for m in messages[-len(response.tool_calls)-1:]:
-                    self._memory.add_message(m["role"], m["content"])
+                    # 滑动窗口只记文本摘要，tool_calls 结构不进 memory（get_context 会丢结构）
+                    self._memory.add_message("assistant", f"调用工具 {tool_call.function_name}")
+                    self._memory.add_message("tool", result[:2000])
             else:
                 self._memory.add_exchange(task, response.content)
                 return AgentResult(success=True, data=response.content)
 
-        return AgentResult(success=False, error="达到最大迭代次数", partial_data=messages)
+        return AgentResult(success=False, error="达到最大迭代次数，未能产出最终回答")
 
     async def _execute_tool_with_retry(self, tool_call, max_retries: int = 2) -> str:
         tool_name = tool_call.function.name
@@ -66,8 +84,8 @@ class Agent(ABC):
         for attempt in range(max_retries + 1):
             try:
                 result = await asyncio.wait_for(
-                    self.ctx.tool_registry.execute(tool_call, agent_name=self.name),
-                    timeout=30.0,
+                    self.ctx.tool_registry.execute(tool_call, agent_name=self.name, ctx=self.ctx),
+                    timeout=60.0,
                 )
                 self.ctx.circuit_breaker.record_success(tool_name)
                 return json.dumps(result, ensure_ascii=False)[:4000]

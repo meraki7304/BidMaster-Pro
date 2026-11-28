@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.agent_framework.types import AgentContext
@@ -20,10 +21,13 @@ from services.agents.agent_bootstrap import (
 )
 from services.database import get_db
 from services.llm_factory import get_llm_gateway
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from services.models import User
 
 
-router = APIRouter(prefix="/agent", tags=["agent"], dependencies=[Depends(get_current_user)])
+# 前缀统一由 main.py 的 include_router(prefix="/api/agent") 提供；
+# 此处再挂 prefix 会得到 /api/agent/agent/... 双前缀
+router = APIRouter(tags=["agent"], dependencies=[Depends(get_current_user)])
 
 
 class RunPipelineRequest(BaseModel):
@@ -58,10 +62,47 @@ def _setup_tool_registry(ctx: AgentContext):
     ctx.tool_registry = registry
 
 
+# agent_configs 表的配置名 → Agent 类名的映射（llm_config.py 的 DEFAULT_AGENTS 用短名）
+_AGENT_CONFIG_NAME_MAP = {
+    "tender_interpret_agent": "interpret",
+    "outline_agent": "outline",
+    "content_agent": "content",
+    "compliance_check_agent": "check",
+    "format_agent": "format",
+    "export_agent": "export",
+}
+
+
+async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
+    """把 agent_configs 表的按 Agent 模型配置应用到实例。
+
+    此前该表只有 llm_config 写入、无任何读取方，界面上的配置从不生效。
+    """
+    from services.models import AgentConfig
+
+    result = await db.execute(select(AgentConfig))
+    rows = {a.name: a for a in result.scalars().all()}
+    for agent in agents:
+        cfg_name = _AGENT_CONFIG_NAME_MAP.get(agent.name)
+        row = rows.get(cfg_name) if cfg_name else None
+        if not row or not row.enabled:
+            continue
+        cfg = row.config or {}
+        if cfg.get("model"):
+            agent.default_model = cfg["model"]
+        if cfg.get("temperature") is not None:
+            agent.default_temperature = float(cfg["temperature"])
+
+
 @router.post("/run")
-async def run_pipeline(req: RunPipelineRequest, db: AsyncSession = Depends(get_db)):
+async def run_pipeline(
+    req: RunPipelineRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """启动完整的多Agent流程"""
     try:
+        await load_project_with_access(db, req.project_id, current_user)
         llm = get_llm_gateway()  # 走 llm_factory 读取 .env/平台设置中的模型配置
         ctx = _create_context(req.project_id, db, llm)
 
@@ -85,9 +126,12 @@ async def run_pipeline(req: RunPipelineRequest, db: AsyncSession = Depends(get_d
             "tender_interpret_agent", "outline_agent", "content_agent",
             "compliance_check_agent", "format_agent", "export_agent",
         ]
+        created_agents = []
         for name in agent_names:
             agent = pool.get_or_create(name, req.project_id, ctx)
             bus.register_agent(name, agent)
+            created_agents.append(agent)
+        await _apply_agent_model_overrides(created_agents, db)
 
         # 执行流程
         result = await supervisor.run(
@@ -114,9 +158,14 @@ async def run_pipeline(req: RunPipelineRequest, db: AsyncSession = Depends(get_d
 
 
 @router.post("/run_step")
-async def run_step(req: RunStepRequest, db: AsyncSession = Depends(get_db)):
+async def run_step(
+    req: RunStepRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """执行单个Agent步骤"""
     try:
+        await load_project_with_access(db, req.project_id, current_user)
         llm = get_llm_gateway()  # 走 llm_factory 读取 .env/平台设置中的模型配置
         ctx = _create_context(req.project_id, db, llm)
         agent_registry = create_agent_registry()
@@ -125,6 +174,7 @@ async def run_step(req: RunStepRequest, db: AsyncSession = Depends(get_db)):
         ctx.agent_pool = pool
 
         agent = pool.get_or_create(req.agent_name, req.project_id, ctx)
+        await _apply_agent_model_overrides([agent], db)
         result = await agent.run(req.task, project_id=req.project_id, **req.params)
 
         return {
@@ -138,9 +188,14 @@ async def run_step(req: RunStepRequest, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/status/{project_id}")
-async def get_agent_status(project_id: str):
+async def get_agent_status(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """查询Agent执行状态"""
     try:
+        await load_project_with_access(db, project_id, current_user)
         checkpoint = CheckpointManager()
         data = await checkpoint.load_latest(project_id)
         if data is None:
@@ -157,9 +212,14 @@ async def get_agent_status(project_id: str):
 
 
 @router.post("/resume/{project_id}")
-async def resume_pipeline(project_id: str, db: AsyncSession = Depends(get_db)):
+async def resume_pipeline(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """从检查点恢复执行"""
     try:
+        await load_project_with_access(db, project_id, current_user)
         llm = get_llm_gateway()  # 走 llm_factory 读取 .env/平台设置中的模型配置
         ctx = _create_context(project_id, db, llm)
         agent_registry = create_agent_registry()
@@ -178,9 +238,12 @@ async def resume_pipeline(project_id: str, db: AsyncSession = Depends(get_db)):
             "tender_interpret_agent", "outline_agent", "content_agent",
             "compliance_check_agent", "format_agent", "export_agent",
         ]
+        created_agents = []
         for name in agent_names:
             agent = pool.get_or_create(name, project_id, ctx)
             bus.register_agent(name, agent)
+            created_agents.append(agent)
+        await _apply_agent_model_overrides(created_agents, db)
 
         result = await checkpoint.resume_from_checkpoint(
             project_id,

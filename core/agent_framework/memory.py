@@ -65,7 +65,12 @@ class AgentMemory:
         )
         outline = result.scalar_one_or_none()
         if outline and outline.tree:
-            chapters = outline.tree if isinstance(outline.tree, list) else []
+            # Outline.tree 恒为 dict {"chapters": [...]}，历史数据偶有 list
+            chapters = (
+                outline.tree.get("chapters", [])
+                if isinstance(outline.tree, dict)
+                else (outline.tree if isinstance(outline.tree, list) else [])
+            )
             self.add_static_context("system",
                 f"已有大纲，共 {len(chapters)} 个章节")
 

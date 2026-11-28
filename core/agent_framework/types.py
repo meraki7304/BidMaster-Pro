@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from core.llm_gateway.gateway import LLMGateway
+
+
+CURRENT_AGENT_CTX: ContextVar[AgentContext | None] = ContextVar("CURRENT_AGENT_CTX", default=None)
 
 
 @dataclass

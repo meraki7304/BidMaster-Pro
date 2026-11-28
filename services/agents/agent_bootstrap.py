@@ -6,7 +6,7 @@
 from core.agent_framework.db_query_tools import DB_QUERY_TOOLS, DbQueryToolFactory
 from core.agent_framework.registry import AgentRegistry
 from core.agent_framework.tool import ToolRegistry
-from core.agent_framework.types import ToolDef
+from core.agent_framework.types import CURRENT_AGENT_CTX, ToolDef
 
 from services.agents.skill_tool_adapter import wrap_skill_for_agent
 
@@ -19,20 +19,21 @@ def register_tool_permissions(registry: ToolRegistry):
     """为每个 Agent 授予工具权限"""
     registry.grant_tools("tender_interpret_agent", [
         "dimension_extract", "scoring_matrix_build", "risk_identify",
-        "search_knowledge_base", "query_analysis_db",
+        "search_knowledge_base", "query_tender_doc_db", "query_analysis_db",
     ])
     registry.grant_tools("outline_agent", [
         "outline_generate", "score_alignment", "structure_template",
-        "query_analysis_db", "ask_interpret_agent",
+        "query_tender_doc_db", "query_analysis_db", "ask_interpret_agent",
     ])
     registry.grant_tools("content_agent", [
         "chapter_generate", "content_expand", "image_generate",
-        "query_analysis_db", "query_outline_db", "ask_outline_agent",
+        "query_tender_doc_db", "query_analysis_db", "query_outline_db",
+        "query_chapter_db", "ask_outline_agent",
     ])
     registry.grant_tools("compliance_check_agent", [
         "compliance_check", "mandatory_check", "consistency_check",
-        "query_analysis_db", "query_outline_db", "query_chapter_db",
-        "query_check_report_db", "ask_interpret_agent",
+        "query_tender_doc_db", "query_analysis_db", "query_outline_db",
+        "query_chapter_db", "query_check_report_db", "ask_interpret_agent",
     ])
     registry.grant_tools("format_agent", [
         "docx_format", "pdf_export", "revision_diff",
@@ -79,11 +80,16 @@ def register_all_skill_tools(registry: ToolRegistry):
         param_schema={
             "type": "object",
             "properties": {
-                "dimensions": {
-                    "type": "array", "items": {"type": "string"},
-                    "description": "需要提取的维度ID列表，空表示全部。可选: project_info, buyer_info, qualification, technical, scoring, schedule, risk, eligibility, financial, contract, legal, documentation, evaluation, compliance, special"
-                }
+                "document_text": {
+                    "type": "string",
+                    "description": "招标文件全文文本（必需，可先经 query_analysis_db 等获取）",
+                },
+                "max_concurrent": {
+                    "type": "integer",
+                    "description": "维度并发数，默认3",
+                },
             },
+            "required": ["document_text"],
         },
     ))
 
@@ -95,9 +101,10 @@ def register_all_skill_tools(registry: ToolRegistry):
             "properties": {
                 "scoring_data": {
                     "type": "string",
-                    "description": "评分相关文本内容，空则从DB获取"
+                    "description": "评分标准相关文本内容（必需）",
                 }
             },
+            "required": ["scoring_data"],
         },
     ))
 
@@ -106,7 +113,13 @@ def register_all_skill_tools(registry: ToolRegistry):
         description="识别招标文件中的潜在风险点、废标条款和注意事项",
         param_schema={
             "type": "object",
-            "properties": {},
+            "properties": {
+                "tender_text": {
+                    "type": "string",
+                    "description": "招标文件文本（必需）",
+                },
+            },
+            "required": ["tender_text"],
         },
     ))
 
@@ -124,15 +137,20 @@ def register_all_skill_tools(registry: ToolRegistry):
         param_schema={
             "type": "object",
             "properties": {
+                "document_text": {
+                    "type": "string",
+                    "description": "招标文件全文文本（必需）",
+                },
                 "mode": {
                     "type": "string", "enum": ["aligned", "free"],
                     "description": "生成模式：aligned=对齐评分项生成，free=自由生成"
                 },
-                "count": {
-                    "type": "integer",
-                    "description": "期望的章节数量"
-                }
+                "scoring_matrix": {
+                    "type": "object",
+                    "description": "评分矩阵（scoring_matrix_build 的产出），aligned 模式下用于对齐",
+                },
             },
+            "required": ["document_text"],
         },
     ))
 
@@ -141,20 +159,35 @@ def register_all_skill_tools(registry: ToolRegistry):
         description="检查大纲章节与评分项的覆盖对齐情况，识别未覆盖的评分项",
         param_schema={
             "type": "object",
-            "properties": {},
+            "properties": {
+                "scoring_matrix": {
+                    "type": "object",
+                    "description": "评分矩阵（必需，scoring_matrix_build 的产出）",
+                },
+                "outline_sections": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "大纲章节标题列表",
+                },
+            },
+            "required": ["scoring_matrix"],
         },
     ))
 
     registry.register_global(wrap_skill_for_agent(
         StructureTemplateSkill, "structure_template",
-        description="获取标准投标文件结构模板（按项目类型：工程/货物/服务）",
+        description="获取标准投标文件结构模板（投标函/资质/技术/商务/服务）",
         param_schema={
             "type": "object",
             "properties": {
-                "project_type": {
+                "structure_type": {
                     "type": "string",
-                    "description": "项目类型: engineering/goods/service"
-                }
+                    "enum": ["all", "bid_letter", "qualification", "technical", "commercial", "service"],
+                    "description": "结构类型，all=全部，默认 all"
+                },
+                "tender_text": {
+                    "type": "string",
+                    "description": "招标文件文本，提供时会按其定制章节结构",
+                },
             },
         },
     ))
@@ -187,7 +220,7 @@ def register_all_skill_tools(registry: ToolRegistry):
                 },
                 "enable_illustration": {
                     "type": "boolean",
-                    "description": "是否自动生成配图"
+                    "description": "是否调用图片服务生成配图（默认 false，正文只标注[插图位置]）",
                 }
             },
             "required": ["chapter_title"],
@@ -196,14 +229,19 @@ def register_all_skill_tools(registry: ToolRegistry):
 
     registry.register_global(wrap_skill_for_agent(
         ContentExpandSkill, "content_expand",
-        description="扩写/细化已有的投标内容",
+        description="扩写/精简/改写/润色已有的投标内容",
         param_schema={
             "type": "object",
             "properties": {
-                "content": {"type": "string", "description": "需要扩写的内容"},
-                "target_words": {"type": "integer", "description": "目标字数"},
+                "text": {"type": "string", "description": "需要处理的正文内容（必需）"},
+                "mode": {
+                    "type": "string", "enum": ["expand", "condense", "rewrite", "polish"],
+                    "description": "处理模式：expand=扩写, condense=精简, rewrite=改写, polish=润色，默认 polish",
+                },
+                "word_count": {"type": "integer", "description": "目标字数"},
+                "tender_context": {"type": "string", "description": "参考的招标要求上下文"},
             },
-            "required": ["content"],
+            "required": ["text"],
         },
     ))
 
@@ -286,21 +324,43 @@ def register_all_skill_tools(registry: ToolRegistry):
 
     registry.register_global(wrap_skill_for_agent(
         DocxFormatSkill, "docx_format",
-        description="将投标内容排版为 DOCX 格式文档",
+        description="将已有 docx 文档按模板排版/检查格式",
         param_schema={
             "type": "object",
             "properties": {
-                "template": {"type": "string", "description": "模板名称"},
+                "file_path": {
+                    "type": "string",
+                    "description": "待处理的 docx 文件绝对路径（必需，如 docx_export 的产出）",
+                },
+                "template": {
+                    "type": "string",
+                    "description": "排版模板名称：default/government/engineering/none，默认 default",
+                },
+                "mode": {
+                    "type": "string", "enum": ["format", "check"],
+                    "description": "format=排版（默认），check=仅格式检查",
+                },
             },
+            "required": ["file_path"],
         },
     ))
 
     registry.register_global(wrap_skill_for_agent(
         PdfExportSkill, "pdf_export",
-        description="将投标文件导出为 PDF 格式",
+        description="将投标文件 Word 文档导出为 PDF",
         param_schema={
             "type": "object",
-            "properties": {},
+            "properties": {
+                "input_path": {
+                    "type": "string",
+                    "description": "输入 docx 文件绝对路径（必需）",
+                },
+                "output_dir": {
+                    "type": "string",
+                    "description": "PDF 输出目录，默认与输入同目录",
+                },
+            },
+            "required": ["input_path"],
         },
     ))
 
@@ -320,14 +380,16 @@ def register_all_skill_tools(registry: ToolRegistry):
 
     registry.register_global(wrap_skill_for_agent(
         RevisionSkill, "revision_diff",
-        description="对比两个版本的投标文件差异",
+        description="对比两个版本的投标文件（docx），生成带修订追踪标记的文档",
         param_schema={
             "type": "object",
             "properties": {
-                "old_version": {"type": "string", "description": "旧版本内容"},
-                "new_version": {"type": "string", "description": "新版本内容"},
+                "original_path": {"type": "string", "description": "原始版本 docx 文件绝对路径（必需）"},
+                "revised_path": {"type": "string", "description": "修订版本 docx 文件绝对路径（必需）"},
+                "output_dir": {"type": "string", "description": "修订文档输出目录，默认与原始文件同目录"},
+                "author": {"type": "string", "description": "修订作者名，默认 BidMaster-Pro"},
             },
-            "required": ["old_version", "new_version"],
+            "required": ["original_path", "revised_path"],
         },
     ))
 
@@ -365,15 +427,14 @@ def register_agent_comm_tools(registry: ToolRegistry):
     """
 
     def _make_ask_handler(target_agent: str):
-        """为 ask_xxx_agent 创建 handler（闭包捕获 target_agent）"""
+        """为 ask_xxx_agent 创建 handler（优先从 CURRENT_AGENT_CTX 取当前调用方，并发安全）"""
         async def handler(question: str, **kw):
-            if not hasattr(handler, '_agent_ctx') or not handler._agent_ctx:
+            ctx = CURRENT_AGENT_CTX.get() or getattr(handler, "_agent_ctx", None)
+            if not ctx:
                 return {"error": "Agent上下文未初始化"}
-            ctx = handler._agent_ctx
             if not ctx.message_bus:
                 return {"error": "MessageBus 不可用"}
-            # 防御：sender 必须已设置（在 ctx_provider 中注入）
-            sender = getattr(handler, '_sender_agent', None)
+            sender = ctx.agent_name or getattr(handler, "_sender_agent", None)
             if not sender:
                 return {"error": "发送方Agent未设置"}
             result = await ctx.message_bus.request_response(
@@ -388,7 +449,7 @@ def register_agent_comm_tools(registry: ToolRegistry):
 
         def ctx_provider(ctx):
             handler._agent_ctx = ctx
-            handler._sender_agent = ctx.agent_name  # 设置发送方Agent名
+            handler._sender_agent = ctx.agent_name
 
         return handler, ctx_provider
 

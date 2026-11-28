@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
-    "electron:build": "vite build && electron-builder"
+    "electron:build": "vite build && electron-builder",
+    "electron:build:standalone": "vite build && electron-builder --config.extraResources.from=backend-dist --config.extraResources.to=backend",
+    "electron:build:standalone:dir": "vite build && electron-builder --dir --config.extraResources.from=backend-dist --config.extraResources.to=backend"
   },
   "dependencies": {
     "react": "^19.0.0",
@@ -44,5 +46,38 @@
   "allowScripts": {
     "electron@41.5.1": true,
     "esbuild@0.27.7": true
+  },
+  "build": {
+    "appId": "pro.bidmaster.desktop",
+    "productName": "BidMaster Pro",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "main/**/*",
+      "preload/**/*",
+      "logo.png",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "mac": {
+      "icon": "build/icon.png"
+    },
+    "linux": {
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "BidMaster Pro"
+    }
   }
 }

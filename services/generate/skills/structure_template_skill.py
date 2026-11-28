@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -172,6 +173,14 @@ class StructureTemplateSkill(Skill):
     async def _customize_with_tender(
         self, sections: list[dict], tender_text: str, ctx: SkillContext
     ) -> list[dict]:
+        from services.check.skills._passage_matcher import select_relevant_passages
+
+        focused_tender = select_relevant_passages(
+            tender_text,
+            keywords=["投标文件组成", "格式", "目录", "技术要求", "商务要求", "评分", "资格审查", "售后", "★", "▲"],
+            budget=10000,
+            include_starred=True,
+        )
         section_titles = [s["title"] for s in sections]
         messages = [
             {
@@ -185,7 +194,7 @@ class StructureTemplateSkill(Skill):
             },
             {
                 "role": "user",
-                "content": f"默认结构: {json.dumps(section_titles, ensure_ascii=False)}\n\n招标文件(节选):\n{tender_text[:3000]}",
+                "content": f"默认结构: {json.dumps(section_titles, ensure_ascii=False)}\n\n招标文件关键内容:\n{focused_tender}",
             },
         ]
 
@@ -199,19 +208,34 @@ class ScoreCoverageSkill(Skill):
     name = "score_coverage"
     description = "评分矩阵覆盖率计算"
     category = "generate"
-    version = "1.0.0"
+    version = "2.0.0"
     triggers = ["覆盖率", "评分覆盖", "评分矩阵"]
 
+    _SECTION_ENDINGS = (
+        "方案", "计划", "体系", "承诺", "说明", "证明", "业绩",
+        "团队", "配置", "服务", "保障", "报价", "表", "书", "设计", "措施",
+    )
+
     async def execute(self, ctx: SkillContext) -> SkillResult:
-        scoring_matrix = ctx.parameters.get("scoring_matrix", {})
+        scoring_matrix = ctx.parameters.get("scoring_matrix") or {}
+        scoring_points = ctx.parameters.get("scoring_points")
+        key_points = ctx.parameters.get("key_points")
         outline_sections = ctx.parameters.get("outline_sections", [])
 
-        if not scoring_matrix:
-            return SkillResult(success=False, error="无评分矩阵数据")
+        if not scoring_points and isinstance(key_points, dict):
+            scoring_points = key_points.get("scoring_points")
 
-        score_items = self._extract_score_items(scoring_matrix)
+        score_items = self._extract_score_items(scoring_matrix) if scoring_matrix else []
+
+        # 当 scoring_matrix 为空时，自动从 _key_points["scoring_points"] 推导评分项
+        if not score_items and isinstance(scoring_points, list) and scoring_points:
+            score_items = self._extract_from_scoring_points(scoring_points)
+        elif score_items and isinstance(scoring_points, list) and scoring_points:
+            # 用 scoring_points 补充丰富字段（criteria / suggested_section / evidence_or_focus / category）
+            score_items = self._enrich_with_scoring_points(score_items, scoring_points)
+
         if not score_items:
-            return SkillResult(success=False, error="评分矩阵中无评分项")
+            return SkillResult(success=False, error="无评分矩阵或评分细则数据")
 
         # 分值安全转数字（兼容 "10"、"10分" 等字符串），避免求和时 TypeError
         for item in score_items:
@@ -223,33 +247,65 @@ class ScoreCoverageSkill(Skill):
         uncovered_items = []
 
         for item in score_items:
-            item_name = item.get("name", item.get("item", ""))
-            item_score = item.get("score", item.get("weight", 0))
+            item_name = str(item.get("item") or item.get("name") or "").strip()
+            if not item_name:
+                continue
+            category = str(item.get("category") or "未分类").strip() or "未分类"
+            item_score = item.get("score", 0.0)
+            criteria = str(
+                item.get("criteria")
+                or item.get("full_score_criteria")
+                or item.get("description")
+                or ""
+            ).strip()
+            clause_no = str(item.get("clause_no") or "").strip()
+            evidence_or_focus = str(item.get("evidence_or_focus") or "").strip()
+            explicit_sec = str(
+                item.get("suggested_section") or item.get("response_section") or ""
+            ).strip()
+            suggested_section = self._suggest_section_title(item_name, category, explicit_sec)
+
             matched_section = self._find_matching_section(item_name, outline_sections)
+            if not matched_section and explicit_sec:
+                matched_section = self._find_matching_section(explicit_sec, outline_sections)
 
             if matched_section:
+                focus_tip = evidence_or_focus or (criteria[:60] if criteria else "评分细则得分点")
                 covered_items.append({
                     "score_item": item_name,
+                    "category": category,
                     "score": item_score,
+                    "criteria": criteria,
+                    "clause_no": clause_no,
+                    "evidence_or_focus": evidence_or_focus,
                     "matched_section": matched_section,
+                    "suggested_section": suggested_section,
+                    "suggestion": f"已由「{matched_section}」覆盖，建议重点回应：{focus_tip}",
                 })
                 coverage_map[item_name] = matched_section
             else:
+                focus_suffix = f"，重点补充：{evidence_or_focus}" if evidence_or_focus else ""
                 uncovered_items.append({
                     "score_item": item_name,
+                    "category": category,
                     "score": item_score,
-                    "suggestion": f"建议添加章节覆盖此项",
+                    "criteria": criteria,
+                    "clause_no": clause_no,
+                    "evidence_or_focus": evidence_or_focus,
+                    "matched_section": "",
+                    "suggested_section": suggested_section,
+                    "suggestion": f"建议新增章节「{suggested_section}」覆盖此评分项（{item_score:g}分）{focus_suffix}",
                 })
 
-        total_score = sum(item.get("score", 0) for item in score_items)
-        covered_score = sum(item["score"] for item in covered_items)
+        total_score = round(sum(item.get("score", 0) for item in score_items), 2)
+        covered_score = round(sum(item["score"] for item in covered_items), 2)
         coverage_rate = round(covered_score / max(total_score, 1) * 100, 1)
 
         return SkillResult(
             success=True,
             data={
                 "coverage_rate": coverage_rate,
-                "total_items": len(score_items),
+                "total_items": len(covered_items) + len(uncovered_items),
                 "covered_items": len(covered_items),
                 "uncovered_items": len(uncovered_items),
                 "total_score": total_score,
@@ -260,46 +316,167 @@ class ScoreCoverageSkill(Skill):
             },
         )
 
-    def _extract_score_items(self, matrix: dict) -> list[dict]:
-        items = []
+    def _suggest_section_title(self, item_name: str, category: str, explicit_suggestion: str = "") -> str:
+        """未覆盖项优先使用 suggested_section，缺失时按评分项名称与类别智能命名章节标题。"""
+        if explicit_suggestion:
+            return explicit_suggestion
+        name = item_name.strip()
+        if not name:
+            return "评分项专项应答方案"
+        if any(name.endswith(end) for end in self._SECTION_ENDINGS):
+            return name
+        if any(w in category for w in ("价格", "报价")):
+            return name if "报价" in name else f"{name}与报价说明"
+        if any(w in category for w in ("商务", "资质", "业绩")) or any(w in name for w in ("业绩", "资质", "证书", "信誉", "财务")):
+            return f"{name}证明与说明"
+        if any(w in category for w in ("服务", "售后")) or any(w in name for w in ("售后", "运维", "培训", "质保")):
+            return f"{name}保障方案"
+        return f"{name}应答方案"
+
+    def _extract_from_scoring_points(self, scoring_points: list) -> list[dict]:
+        items: list[dict] = []
+        for sp in scoring_points:
+            if not isinstance(sp, dict):
+                continue
+            name = str(sp.get("item") or sp.get("name") or "").strip()
+            if not name:
+                continue
+            items.append({
+                "name": name,
+                "item": name,
+                "category": str(sp.get("category") or "未分类"),
+                "score": _coerce_score(sp.get("score", sp.get("weight", 0))),
+                "criteria": str(sp.get("full_score_criteria") or sp.get("criteria") or sp.get("description") or ""),
+                "clause_no": str(sp.get("clause_no") or ""),
+                "evidence_or_focus": str(sp.get("evidence_or_focus") or ""),
+                "suggested_section": str(sp.get("suggested_section") or sp.get("response_section") or ""),
+            })
+        return items
+
+    def _enrich_with_scoring_points(self, matrix_items: list[dict], scoring_points: list) -> list[dict]:
+        sp_by_name: dict[str, dict] = {}
+        for sp in scoring_points:
+            if not isinstance(sp, dict):
+                continue
+            name = str(sp.get("item") or sp.get("name") or "").strip().lower()
+            if name:
+                sp_by_name[name] = sp
+
+        enriched: list[dict] = []
+        for item in matrix_items:
+            if not isinstance(item, dict):
+                continue
+            copy_item = dict(item)
+            name_key = str(copy_item.get("item") or copy_item.get("name") or "").strip().lower()
+            sp = sp_by_name.get(name_key)
+            if sp:
+                if not copy_item.get("category") or copy_item.get("category") == "未分类":
+                    copy_item["category"] = sp.get("category") or copy_item.get("category") or "未分类"
+                if not copy_item.get("criteria"):
+                    copy_item["criteria"] = sp.get("full_score_criteria") or sp.get("criteria") or ""
+                if not copy_item.get("suggested_section") and not copy_item.get("response_section"):
+                    copy_item["suggested_section"] = sp.get("suggested_section") or sp.get("response_section") or ""
+                if not copy_item.get("evidence_or_focus"):
+                    copy_item["evidence_or_focus"] = sp.get("evidence_or_focus") or ""
+                if not copy_item.get("clause_no"):
+                    copy_item["clause_no"] = sp.get("clause_no") or ""
+            enriched.append(copy_item)
+        return enriched
+
+    def _extract_score_items(self, matrix: dict | list) -> list[dict]:
+        items: list[dict] = []
         if isinstance(matrix, list):
-            return matrix
+            return [dict(i) if isinstance(i, dict) else {"name": str(i), "score": 0} for i in matrix]
+        if not isinstance(matrix, dict):
+            return []
+
+        # 优先读取标准数组键，避免误把 warnings 等辅助数组当评分项
+        for std_key in ("rows", "items", "scoring_points"):
+            val = matrix.get(std_key)
+            if isinstance(val, list) and val:
+                for item in val:
+                    if isinstance(item, dict):
+                        items.append(dict(item))
+                    elif isinstance(item, str) and item.strip():
+                        items.append({"name": item.strip(), "score": 0})
+                return items
 
         for key, value in matrix.items():
+            if key in ("warnings", "errors", "notes"):
+                continue
             if isinstance(value, list):
                 for item in value:
                     if isinstance(item, dict):
-                        items.append(item)
-                    elif isinstance(item, str):
-                        items.append({"name": item, "score": 0})
+                        copy_item = dict(item)
+                        if not copy_item.get("category"):
+                            copy_item["category"] = str(key)
+                        items.append(copy_item)
+                    elif isinstance(item, str) and item.strip():
+                        items.append({"name": item.strip(), "category": str(key), "score": 0})
             elif isinstance(value, dict):
                 sub_items = self._extract_score_items(value)
+                for si in sub_items:
+                    if not si.get("category"):
+                        si["category"] = str(key)
                 items.extend(sub_items)
 
         return items
 
+    _STOP_WORDS = {"方案", "部分", "情况", "要求", "内容", "标准", "评分", "细则", "说明", "项目", "提供", "具有", "相关", "能力", "水平"}
+
+    def _collect_section_titles(self, sections: list) -> list[str]:
+        titles: list[str] = []
+        for section in sections or []:
+            if isinstance(section, str) and section.strip():
+                titles.append(section.strip())
+            elif isinstance(section, dict):
+                title = str(section.get("title", "")).strip()
+                if title:
+                    titles.append(title)
+                children = section.get("children") or []
+                if isinstance(children, list) and children:
+                    titles.extend(self._collect_section_titles(children))
+        return titles
+
     def _find_matching_section(self, score_item: str, sections: list) -> str:
-        if not sections:
+        if not score_item or not sections:
             return ""
 
-        score_lower = score_item.lower()
+        titles = self._collect_section_titles(sections)
+        if not titles:
+            return ""
 
-        for section in sections:
-            if isinstance(section, dict):
-                title = section.get("title", "")
-                if title and (title.lower() in score_lower or score_lower in title.lower()):
-                    return title
-                children = section.get("children", [])
-                if children:
-                    result = self._find_matching_section(score_item, children)
-                    if result:
-                        return result
+        score_lower = score_item.strip().lower()
 
-        keywords = score_lower.split()
-        for section in sections:
-            if isinstance(section, dict):
-                title = section.get("title", "").lower()
-                if any(kw in title for kw in keywords if len(kw) >= 2):
-                    return section.get("title", "")
+        # 1) 直接子串包含匹配
+        for title in titles:
+            tl = title.lower()
+            if tl in score_lower or score_lower in tl:
+                return title
 
-        return ""
+        # 2) 中文分词关键词匹配（兼容无空格中文评分项，如"总体架构方案"匹配"总体技术架构设计方案"）
+        tokens: list[str] = []
+        try:
+            import jieba
+
+            tokens = [
+                w.strip()
+                for w in jieba.cut(score_lower)
+                if len(w.strip()) >= 2 and w.strip() not in self._STOP_WORDS
+            ]
+        except Exception:
+            tokens = [w for w in score_lower.split() if len(w) >= 2]
+
+        if not tokens and len(score_lower) >= 2:
+            tokens = [score_lower[i : i + 2] for i in range(len(score_lower) - 1) if score_lower[i : i + 2] not in self._STOP_WORDS]
+
+        best_title = ""
+        best_hits = 0
+        for title in titles:
+            tl = title.lower()
+            hits = sum(1 for kw in tokens if kw in tl)
+            if hits > best_hits:
+                best_hits = hits
+                best_title = title
+
+        return best_title if best_hits >= 1 else ""

@@ -4,7 +4,7 @@ import logging
 import traceback
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -27,11 +27,29 @@ from core.exceptions import (
     ProjectNotFoundError,
 )
 from services.database import init_db, close_db, is_db_ready
+from services.middleware.rbac_middleware import get_current_user
 from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 把 .env 的裸键（VOLCENGINE_API_KEY 等运行期写入的配置）载入进程环境；
+    # 已存在的环境变量不覆盖。BMP_ 前缀键由 pydantic Settings 自行读取
+    from dotenv import load_dotenv
+
+    settings = get_settings()
+    load_dotenv(settings.get_env_file_path())
+
+    # 启动时确保本地可写持久化数据目录存在
+    for data_dir in (
+        settings.get_chroma_dir(),
+        settings.get_projects_dir(),
+        settings.get_uploads_dir(),
+        settings.get_exports_dir(),
+        settings.get_checkpoints_dir(),
+    ):
+        data_dir.mkdir(parents=True, exist_ok=True)
+
     from services.skill_bootstrap import register_builtin_skills
     register_builtin_skills()
     await init_db()
@@ -40,7 +58,8 @@ async def lifespan(app: FastAPI):
         try:
             from services.database import async_session
             from services.routers.rbac import seed_rbac_defaults
-            async with async_session() as db:
+            session_factory = async_session()
+            async with session_factory() as db:
                 await seed_rbac_defaults(db)
         except Exception:
             logging.getLogger(__name__).exception("RBAC 种子数据初始化失败")
@@ -127,16 +146,19 @@ app.include_router(agent_runtime.router, prefix="/api/agent", tags=["多Agent编
 @app.get("/api/health")
 async def health_check():
     db_ready = is_db_ready()
+    settings = get_settings()
     # DB 未就绪时报 degraded，编排器/探针可据此摘除实例，而不是拿到 ok
     return {
         "status": "ok" if db_ready else "degraded",
         "app": "BidMaster Pro",
         "version": "0.1.0",
         "db_ready": db_ready,
+        "db_type": settings.effective_db_type(),
+        "auth_required": settings.is_auth_required(),
     }
 
 
-@app.get("/api/stats")
+@app.get("/api/stats", dependencies=[Depends(get_current_user)])
 async def get_stats():
     from core.skill_engine.registry import SkillRegistry
     from services.llm_factory import get_llm_gateway
@@ -154,7 +176,7 @@ async def get_stats():
     }
 
 
-@app.get("/api/tasks/{task_id}")
+@app.get("/api/tasks/{task_id}", dependencies=[Depends(get_current_user)])
 async def get_task_status(task_id: str):
     """统一任务查询端点（TaskManager 全局，覆盖 parse/interpret/outline 等全部任务）。
 
@@ -170,7 +192,7 @@ async def get_task_status(task_id: str):
     return task.to_dict()
 
 
-@app.post("/api/tasks/{task_id}/cancel")
+@app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(get_current_user)])
 async def cancel_task(task_id: str):
     """取消任务（协作者通过 cancel_event 感知并提前退出）。"""
     from fastapi import HTTPException

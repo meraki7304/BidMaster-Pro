@@ -27,14 +27,29 @@ class TenderInterpretAgent(Agent):
         "scoring_matrix_build",
         "risk_identify",
         "search_knowledge_base",
+        "query_tender_doc_db",
+        "query_analysis_db",
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
-        # 确定性前置步骤：查DB获取招标文件文本
+        # 确定性前置步骤：查DB获取招标文件文本与已有解读上下文
         project_id = kwargs.get("project_id", "")
 
-        if project_id and self.ctx.db:
-            # 1. 通过 ToolRegistry 查询招标文件文本
+        if project_id and self.ctx.db and self.ctx.tool_registry:
+            try:
+                doc_res = await self.ctx.tool_registry.execute(
+                    ToolCallItem(id="tender_doc_preload", function_name="query_tender_doc_db", arguments=json.dumps({})),
+                    agent_name=self.name,
+                    ctx=self.ctx,
+                )
+                if isinstance(doc_res, dict) and "error" not in doc_res and doc_res.get("document_text"):
+                    self._memory.add_static_context(
+                        "system",
+                        f"已加载招标文件原文（共 {doc_res['text_length']} 字符）：\n{doc_res['document_text'][:6000]}",
+                    )
+            except Exception:
+                pass
+
             try:
                 tool_call = ToolCallItem(
                     id="tender_preload",
@@ -42,12 +57,12 @@ class TenderInterpretAgent(Agent):
                     arguments=json.dumps({}),
                 )
                 result = await self.ctx.tool_registry.execute(
-                    tool_call, agent_name=self.name,
+                    tool_call, agent_name=self.name, ctx=self.ctx,
                 )
                 if isinstance(result, dict) and "error" not in result:
                     self._memory.add_message(
                         "system",
-                        f"已加载招标文件解读上下文：{json.dumps(result, ensure_ascii=False)}",
+                        f"已加载招标文件解读上下文：{json.dumps(result, ensure_ascii=False)[:1500]}",
                     )
             except Exception:
                 pass

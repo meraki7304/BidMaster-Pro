@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext
-from core.agent_framework.types import AgentContext, ToolDef
+from core.agent_framework.types import CURRENT_AGENT_CTX, AgentContext, ToolDef
 
 
 def wrap_skill_for_agent(
@@ -35,10 +35,9 @@ def wrap_skill_for_agent(
         kwargs 是 LLM 传入的参数（如 tender_text/bid_text 等）。
         project_id/db/llm 从 handler 的 _agent_ctx 属性注入。
         """
-        if not hasattr(handler, '_agent_ctx') or handler._agent_ctx is None:
+        ctx: AgentContext | None = CURRENT_AGENT_CTX.get() or getattr(handler, "_agent_ctx", None)
+        if ctx is None:
             return {"error": "Agent上下文未初始化，请通过 ctx_provider 注入"}
-
-        ctx: AgentContext = handler._agent_ctx
 
         # 分离 LLM 传入的参数和注入的上下文
         llm_params = dict(kwargs)  # LLM Function Calling 传入的参数

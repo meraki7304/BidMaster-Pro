@@ -6,14 +6,13 @@ import { useAppStore } from '../../stores/appStore';
 export default function AppLayout() {
   const token = useAppStore((s) => s.token);
   const hydrated = useAppStore((s) => s._hydrated);
+  const authRequired = useAppStore((s) => s.authRequired);
 
-  if (!hydrated) {
-    const lsToken = localStorage.getItem('bidmaster_token');
-    if (!lsToken) {
+  if (authRequired) {
+    const hasToken = hydrated ? Boolean(token) : Boolean(localStorage.getItem('bidmaster_token'));
+    if (!hasToken) {
       return <Navigate to="/login" replace />;
     }
-  } else if (!token) {
-    return <Navigate to="/login" replace />;
   }
 
   return (

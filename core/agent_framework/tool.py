@@ -1,7 +1,7 @@
 import json
 from typing import Any
 
-from core.agent_framework.types import ToolDef
+from core.agent_framework.types import CURRENT_AGENT_CTX, AgentContext, ToolDef
 from core.skill_engine.base import SkillContext
 
 
@@ -26,9 +26,15 @@ class ToolRegistry:
     def get_global(self, tool_name: str) -> ToolDef | None:
         return self._global_tools.get(tool_name)
 
-    async def execute(self, tool_call, agent_name: str | None = None) -> Any:
+    async def execute(
+        self,
+        tool_call,
+        agent_name: str | None = None,
+        ctx: AgentContext | None = None,
+    ) -> Any:
         tool_name = tool_call.function.name
-        tool_args = json.loads(tool_call.function.arguments)
+        raw_args = tool_call.function.arguments
+        tool_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
 
         if agent_name and agent_name in self._agent_scopes:
             if tool_name not in self._agent_scopes[agent_name]:
@@ -38,7 +44,16 @@ class ToolRegistry:
         if not tool:
             return {"error": f"工具 {tool_name} 不存在"}
 
-        return await tool.handler(**tool_args)
+        token = None
+        if ctx is not None:
+            token = CURRENT_AGENT_CTX.set(ctx)
+            if tool.ctx_provider:
+                tool.ctx_provider(ctx)
+        try:
+            return await tool.handler(**tool_args)
+        finally:
+            if token is not None:
+                CURRENT_AGENT_CTX.reset(token)
 
     def wrap_skill(self, skill_class: type, tool_name: str, description: str, param_schema: dict):
         async def handler(**kwargs):

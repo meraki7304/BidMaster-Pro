@@ -37,6 +37,14 @@ RE_HEADING_H2 = re.compile(r'^[（\(]' + CHINESE_NUM_PATTERN + r'[）\)]')
 RE_HEADING_H3 = re.compile(r'^\d+\s*[\.．]')
 RE_HEADING_H4 = re.compile(r'^[（\(]\d+[）\)]')
 RE_ATTACHMENT = re.compile(r'^附件\s*(\d+|[一二三四五六七八九十百千万零]+)?\s*[:：]?$')
+# 生成端写入的插图占位段（[插图位置：…] / 【插图】），排版时保持居中灰字原样
+RE_FIGURE_PLACEHOLDER = re.compile(r'^[\[【]插图[^\]】]*[\]】]$')
+# 生成端写入的项目符号段（"• xxx"），排版时保留悬挂缩进、不按正文首行缩进
+RE_BULLET_LINE = re.compile(r'^[•·▪]\s+\S')
+# 图/表题注（"图3-1 系统架构"、"表2 设备清单"），短行居中小字号，
+# 与插图占位区分：占位保留生成端灰字，题注按模板题注字体落格
+RE_FIG_CAPTION = re.compile(r'^图\s*[\d一二三四五六七八九十]+(?:[\-—.．][\d]+)*\s*\S')
+RE_TBL_CAPTION = re.compile(r'^表\s*[\d一二三四五六七八九十]+(?:[\-—.．][\d]+)*\s*\S')
 RE_DECIMAL_H2 = re.compile(r'^(\d+)\s*[\.．]\s*(\d+)\s*[^\d\.．]')
 RE_DECIMAL_H3 = re.compile(r'^(\d+)\s*[\.．]\s*(\d+)\s*[\.．]\s*(\d+)\s*[^\d\.．]')
 RE_DECIMAL_H4 = re.compile(r'^(\d+)\s*[\.．]\s*(\d+)\s*[\.．]\s*(\d+)\s*[\.．]\s*(\d+)\s*[^\d\.．]')
@@ -55,36 +63,40 @@ DEFAULT_INDENT_H5 = 480
 
 DEFAULT_FORMAT_CONFIG = {
     'page_number_align': '居中',
-    'footer_distance': 2.5,
+    'footer_distance': 1.5,
     'line_spacing': 28,
     'line_spacing_mode': '固定值(磅)',
+    'left_indent_cm': 0.0,
+    'right_indent_cm': 0.0,
     'margin_top': 2.6,
     'margin_bottom': 2.2,
     'margin_left': 2.5,
     'margin_right': 2.5,
-    'title_font': '方正小标宋简体',
+    # 默认字体只用中文 Windows 自带的字体（宋体/黑体/仿宋/楷体）。
+    'title_font': '宋体',
+    'subtitle_font': '楷体',
     'h1_font': '黑体',
     'h2_font': '黑体',
     'h3_font': '黑体',
-    'h4_font': '楷体_GB2312',
-    'h5_font': '楷体_GB2312',
+    'h4_font': '楷体',
+    'h5_font': '楷体',
     'h6_font': '宋体',
     'h7_font': '宋体',
     'h8_font': '宋体',
-    'body_font': '仿宋_GB2312',
+    'body_font': '仿宋',
     'page_number_font': '宋体',
     'table_caption_font': '宋体',
     'figure_caption_font': '宋体',
     'attachment_font': '黑体',
-    'subtitle_font': '楷体_GB2312',
-    'table_font': '仿宋_GB2312',
-    'table_header_font': '仿宋_GB2312',
+    'table_font': '仿宋',
+    'table_header_font': '仿宋',
     'english_font': 'Times New Roman',
     'title_size': 22,
+    'subtitle_size': 16,
     'h1_size': 16,
     'h2_size': 15,
-    'h3_size': 15,
-    'h4_size': 14,
+    'h3_size': 14,
+    'h4_size': 12,
     'h5_size': 12,
     'h6_size': 10.5,
     'h7_size': 10.5,
@@ -94,10 +106,9 @@ DEFAULT_FORMAT_CONFIG = {
     'table_caption_size': 10.5,
     'figure_caption_size': 10.5,
     'attachment_size': 16,
-    'subtitle_size': 16,
     'table_size': 12,
     'title_line_spacing': 33,
-    'subtitle_line_spacing': 33,
+    'subtitle_line_spacing': 28,
     'h1_bold': True,
     'h2_bold': True,
     'h3_bold': True,
@@ -116,13 +127,9 @@ DEFAULT_FORMAT_CONFIG = {
     'h4_space_after': 2.4,
     'h5_space_before': 1.2,
     'h5_space_after': 1.2,
-    'left_indent_cm': 0.0,
-    'right_indent_cm': 0.0,
     'set_outline': True,
-    'enable_attachment_formatting': True,
     'force_a4': True,
     'use_custom_english_font': True,
-    'normalize_punctuation': True,
     'enable_table_formatting': True,
     'table_auto_col_width': True,
     'table_width_percent': 100,
@@ -133,6 +140,8 @@ DEFAULT_FORMAT_CONFIG = {
     'table_row_height_cm': 0.7,
     'table_line_spacing': 22,
     'heading_number_format': 'decimal',
+    'enable_attachment_formatting': True,
+    'normalize_punctuation': False,
     'bold_before_colon': False,
     'indent_h4': DEFAULT_INDENT_H4,
     'indent_h5': DEFAULT_INDENT_H5,
@@ -143,19 +152,41 @@ class DocxFormatSkill(Skill):
     name = "docx_format"
     description = "智能排版(集成Word-Formatter-Pro引擎)"
     category = "output"
-    version = "2.0.0"
+    version = "2.1.0"
     triggers = ["排版", "格式化", "格式调整", "美化", "格式检查"]
+
+    @classmethod
+    def _load_template_config(cls, template_name: str) -> dict:
+        """读取 templates/{name}.yaml（优先用户自定义目录，再回退打包/源码只读 templates/）。"""
+        if not template_name or template_name == "none":
+            return {}
+        from core.settings import get_bundle_root, get_settings
+
+        candidates = [
+            get_settings().get_uploads_dir() / "templates" / f"{template_name}.yaml",
+            get_bundle_root() / "templates" / f"{template_name}.yaml",
+        ]
+        path = next((p for p in candidates if p.exists()), None)
+        if path is None:
+            return {}
+        try:
+            import yaml
+
+            return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception as e:
+            logger.warning(f"模板加载失败 template={template_name}: {e}")
+            return {}
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         file_path = ctx.parameters.get("file_path", "")
         template_name = ctx.parameters.get("template", "default")
         mode = ctx.parameters.get("mode", "format")
-        custom_config = ctx.parameters.get("config", {})
+        custom_config = ctx.parameters.get("config", {}) or {}
 
         if not file_path or not Path(file_path).exists():
             return SkillResult(success=False, error=f"文件不存在: {file_path}")
 
-        config = {**DEFAULT_FORMAT_CONFIG, **custom_config}
+        config = {**DEFAULT_FORMAT_CONFIG, **self._load_template_config(template_name), **custom_config}
 
         if mode == "check":
             return await self._check_format(file_path, config)
@@ -175,17 +206,30 @@ class DocxFormatSkill(Skill):
         except Exception as e:
             return SkillResult(success=False, error=f"文件打开失败: {e}")
 
+        # 系统导出的文档（Title 样式大标题）在排版时把正文编号标题整体降了一级
+        # （heading_level_shift=1），检查期望必须用同一 shift，否则对导出产物
+        # 必然误报（"一、xxx"排版按 h2 落格、检查却按 h1 期望）
+        heading_shift = self._detect_export_heading_shift(doc)
+
+        has_chinese_headings = self._doc_has_chinese_headings(doc)
+        config = {**config, "_has_chinese_headings": has_chinese_headings}
+
         issues: list[dict[str, Any]] = []
         total_paragraphs = 0
         checked_paragraphs = 0
 
         for para in doc.paragraphs:
+            if self._is_toc_field_para(para):
+                continue
             text = para.text.strip()
             if not text:
                 continue
             total_paragraphs += 1
 
-            expected_label = self._detect_heading_label(text)
+            # 与排版同一套判定（样式优先+编号正则），检查结果才和实际排版一致
+            expected_label = self._detect_para_label(para, text, heading_shift, config)
+            if expected_label == "toc":
+                continue
             expected_rules = self._get_rules_for_label(expected_label, config)
 
             for run in para.runs:
@@ -353,27 +397,44 @@ class DocxFormatSkill(Skill):
                 section.page_height = Cm(29.7)
             stats["margins_fixed"] += 1
 
-            if config.get("page_number_align") == "居中":
+            page_align_str = str(config.get("page_number_align", "居中") or "").strip()
+            if page_align_str in ("居中", "左对齐", "右对齐"):
                 footer = section.footer
                 p = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
                 p.clear()
-                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p.alignment = {
+                    "居中": WD_ALIGN_PARAGRAPH.CENTER,
+                    "左对齐": WD_ALIGN_PARAGRAPH.LEFT,
+                    "右对齐": WD_ALIGN_PARAGRAPH.RIGHT,
+                }[page_align_str]
                 self._create_page_number(p, config)
 
-        heading_shift = int(config.get("heading_level_shift", 0) or 0)
+        # 显式指定的 heading_level_shift 优先；未指定时自动检测
+        if "heading_level_shift" in config:
+            heading_shift = int(config.get("heading_level_shift", 0) or 0)
+        else:
+            heading_shift = self._detect_export_heading_shift(doc)
+
+        has_chinese_headings = self._doc_has_chinese_headings(doc)
+        config = {**config, "_has_chinese_headings": has_chinese_headings}
+        self._neutralize_heading_styles(doc)
 
         for para in doc.paragraphs:
+            if self._is_toc_field_para(para):
+                continue
             text = para.text.strip()
             if not text:
                 continue
             stats["paragraphs"] += 1
 
-            label = self._detect_para_label(para, text, heading_shift)
+            label = self._detect_para_label(para, text, heading_shift, config)
+            if label == "toc":
+                continue
             rules = self._get_rules_for_label(label, config)
 
-            self._apply_format_to_para(para, rules, config, label)
+            self._apply_format_to_para(para, rules, config, label, doc=doc)
 
-            if label != "正文":
+            if label not in ("正文", "caption", "list", "fig_caption", "tbl_caption"):
                 stats["headings"] += 1
             else:
                 stats["body"] += 1
@@ -457,27 +518,106 @@ class DocxFormatSkill(Skill):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def _detect_para_label(self, para, text: str, heading_shift: int = 0) -> str:
-        """判定段落级别：Word 段落样式（Title/Heading N）优先，编号正则兜底。
+    @staticmethod
+    def _detect_export_heading_shift(doc) -> int:
+        """检测文档是否为本系统导出产物（BidDocxExportSkill 用 Title 样式标记
+        大标题、正文编号标题整体降一级）。是则检查/排版用 shift=1，
+        普通上传文档（无 Title 样式）用 shift=0。"""
+        try:
+            for para in doc.paragraphs:
+                style_name = para.style.name if para.style is not None else ""
+                if style_name == "Title":
+                    return 1
+        except Exception:
+            pass
+        return 0
 
-        生成端导出的 docx 已用样式标记了文档大标题与章标题（纯文字无编号，
-        正则无法识别），必须先看样式；正则只负责识别正文中"一、/（一）/1.1"
-        等编号层级。heading_shift 用于把正文编号标题整体下移一级，
-        避免与章标题同级。
+    @staticmethod
+    def _is_toc_field_para(para) -> bool:
+        """检测段落是否包含 Word TOC 自动目录域"""
+        try:
+            from docx.oxml.ns import qn
+
+            for instr in para._p.findall(".//" + qn("w:instrText")):
+                if instr.text and "TOC" in instr.text.upper():
+                    return True
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def _doc_has_chinese_headings(cls, doc) -> bool:
+        """判断文档正文中是否采用了中文序号（一、/（一））标题体系。
+        用于区分：
+        - 中文体系：一、(h1) → （一）(h2) → 1.(h3) → 1.1(h4)
+        - 纯数字体系：1.(h1) → 1.1(h2) → 1.1.1(h3)，避免 1. 比 1.1 级别更低的倒置问题。
         """
+        try:
+            for para in doc.paragraphs:
+                t = (para.text or "").strip()
+                if not t or not cls._looks_like_heading(t):
+                    continue
+                if RE_HEADING_H1.match(t) or RE_HEADING_H2.match(t):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _neutralize_heading_styles(doc) -> None:
+        """清除内置 Title / Heading 样式自带的主题蓝色、斜体与边框"""
+        try:
+            from docx.oxml.ns import qn
+
+            for sname in ["Title", "Subtitle"] + [f"Heading {i}" for i in range(1, 9)]:
+                if sname not in doc.styles:
+                    continue
+                style_el = doc.styles[sname].element
+                pPr = style_el.find(qn("w:pPr"))
+                if pPr is not None:
+                    pBdr = pPr.find(qn("w:pBdr"))
+                    if pBdr is not None:
+                        pPr.remove(pBdr)
+                rPr = style_el.find(qn("w:rPr"))
+                if rPr is not None:
+                    for tag in ("w:color", "w:spacing", "w:i", "w:iCs"):
+                        el = rPr.find(qn(tag))
+                        if el is not None:
+                            rPr.remove(el)
+        except Exception:
+            pass
+
+    def _detect_para_label(self, para, text: str, heading_shift: int = 0, config: dict | None = None) -> str:
+        """判定段落级别：Word 段落样式（Title/Subtitle/Heading N）优先，编号正则兜底。"""
         style_name = ""
         try:
             style_name = para.style.name if para.style is not None else ""
         except Exception:
             style_name = ""
 
-        if style_name == "Title":
+        if style_name in ("Title", "标题"):
             return "title"
-        m_style = re.match(r"^Heading (\d+)$", style_name or "")
+        if style_name in ("Subtitle", "副标题"):
+            return "subtitle"
+        if style_name.upper().startswith("TOC") or re.sub(r"\s+", "", text) == "目录":
+            return "toc_heading" if re.sub(r"\s+", "", text) == "目录" else "toc"
+        m_style = re.match(r"^Heading (\d+)$", style_name or "") or re.match(
+            r"^标题\s*(\d+)$", style_name or ""
+        )
         if m_style:
             return f"h{min(int(m_style.group(1)), 8)}"
 
-        label = self._detect_heading_label(text)
+        if RE_FIGURE_PLACEHOLDER.match(text):
+            return "caption"
+        if RE_BULLET_LINE.match(text):
+            return "list"
+        if len(text) <= 60:
+            if RE_FIG_CAPTION.match(text):
+                return "fig_caption"
+            if RE_TBL_CAPTION.match(text):
+                return "tbl_caption"
+
+        label = self._detect_heading_label(text, config)
         if heading_shift > 0 and label.startswith("h"):
             level = min(int(label[1:]) + heading_shift, 8)
             label = f"h{level}"
@@ -485,25 +625,44 @@ class DocxFormatSkill(Skill):
 
     @staticmethod
     def _looks_like_heading(text: str) -> bool:
-        """编号开头的行只有同时"像标题"才按标题处理：含句末标点或过长的行是正文。
-
-        防止"2.4GHz无线网络…"、"1. 本项目采用…"这类以数字开头的正文段被误判为标题。
-        """
+        """编号开头的行只有同时"像标题"才按标题处理：含句末标点或过长的行是正文。"""
         if len(text) > 60:
             return False
         if '。' in text or '！' in text or '？' in text:
             return False
+        if '：' in text or '；' in text:
+            return False
         return True
 
-    def _detect_heading_label(self, text: str) -> str:
+    def _detect_heading_label(self, text: str, config: dict | None = None) -> str:
+        cfg = config or DEFAULT_FORMAT_CONFIG
+        heading_format = cfg.get('heading_number_format', 'decimal')
+        if heading_format == 'none':
+            if cfg.get('enable_attachment_formatting', True) and RE_ATTACHMENT.match(text):
+                return "attachment"
+            return "正文"
+
         if not self._looks_like_heading(text):
             return "正文"
-        heading_format = DEFAULT_FORMAT_CONFIG.get('heading_number_format', 'decimal')
+
+        has_cn = bool(cfg.get("_has_chinese_headings", False))
+
         if heading_format == 'decimal':
+            if RE_HEADING_H1.match(text):
+                return "h1"
+            if RE_HEADING_H2.match(text):
+                return "h2"
             for i, regex in enumerate(RE_DECIMAL_HEADING_LIST):
                 if regex.match(text):
-                    level = 8 - i
+                    base_level = 8 - i  # 1.1 -> 2, 1.1.1 -> 3 ...
+                    # 若同篇采用了中文标题体系(一、/（一）/1.)，1.1 应位于 1.(h3) 之下即 h4+
+                    level = min(base_level + (2 if has_cn else 0), 8)
                     return f"h{level}"
+            if RE_HEADING_H3.match(text):
+                # 纯数字体系下 "1. xxx" 是一级数字标题(h1)，中文体系下是三级(h3)
+                return "h3" if has_cn else "h1"
+            if RE_HEADING_H4.match(text):
+                return "h4" if has_cn else "h2"
         elif heading_format == 'decimal_paren':
             if re.match(r'^\d+\s*[）\)]', text):
                 return "h1"
@@ -513,7 +672,7 @@ class DocxFormatSkill(Skill):
                 return "h3"
         elif heading_format == 'chinese_paren':
             if re.match(r'^[（\(]' + CHINESE_NUM_PATTERN + r'\s*[）\)]', text):
-                return "h2"
+                return "h1"
         elif heading_format == 'mixed':
             if RE_HEADING_H1.match(text):
                 return "h1"
@@ -530,6 +689,7 @@ class DocxFormatSkill(Skill):
                 return "h2"
             if re.match(r'^[A-Z]\s*[\.．]\s*\d+\s*[\.．]\s*\d+', text):
                 return "h3"
+
         if RE_HEADING_H1.match(text):
             return "h1"
         if RE_HEADING_H2.match(text):
@@ -538,20 +698,44 @@ class DocxFormatSkill(Skill):
             return "h3"
         if RE_HEADING_H4.match(text):
             return "h4"
-        if RE_ATTACHMENT.match(text):
+        if cfg.get('enable_attachment_formatting', True) and RE_ATTACHMENT.match(text):
             return "attachment"
         return "正文"
 
     def _get_rules_for_label(self, label: str, config: dict) -> dict:
         if label == "title":
             return {
-                "font_name": config.get("title_font", "方正小标宋简体"),
+                "font_name": config.get("title_font", "宋体"),
                 "font_size": config.get("title_size", 22),
                 "bold": True,
                 "alignment": "center",
                 "first_line_indent": 0,
                 "space_before": 0,
                 "space_after": 16,
+                "line_spacing": config.get("title_line_spacing", 33),
+                "line_spacing_exact": True,
+            }
+        if label == "subtitle":
+            return {
+                "font_name": config.get("subtitle_font", "楷体"),
+                "font_size": config.get("subtitle_size", 16),
+                "bold": False,
+                "alignment": "center",
+                "first_line_indent": 0,
+                "space_before": 0,
+                "space_after": 12,
+                "line_spacing": config.get("subtitle_line_spacing", 28),
+                "line_spacing_exact": True,
+            }
+        if label == "toc_heading":
+            return {
+                "font_name": config.get("h1_font", "黑体"),
+                "font_size": config.get("h1_size", 16),
+                "bold": True,
+                "alignment": "center",
+                "first_line_indent": 0,
+                "space_before": 12,
+                "space_after": 12,
             }
         if label.startswith("h"):
             level = label[1:]
@@ -572,23 +756,94 @@ class DocxFormatSkill(Skill):
                 "alignment": "left",
                 "first_line_indent": 0,
             }
+        if label == "caption":
+            return {
+                "alignment": "center",
+                "first_line_indent": 0,
+            }
+        if label == "fig_caption":
+            return {
+                "font_name": config.get("figure_caption_font", "宋体"),
+                "font_size": config.get("figure_caption_size", 10.5),
+                "alignment": "center",
+                "first_line_indent": 0,
+            }
+        if label == "tbl_caption":
+            return {
+                "font_name": config.get("table_caption_font", "宋体"),
+                "font_size": config.get("table_caption_size", 10.5),
+                "alignment": "center",
+                "first_line_indent": 0,
+            }
+        if label == "list":
+            return {
+                "font_name": config.get("body_font", "仿宋"),
+                "font_size": config.get("body_size", 12),
+                "alignment": "justify",
+                "first_line_indent": 0,
+                "line_spacing": config.get("line_spacing", 28),
+            }
         return {
-            "font_name": config.get("body_font", "仿宋_GB2312"),
+            "font_name": config.get("body_font", "仿宋"),
             "font_size": config.get("body_size", 12),
-            "bold": False,
             "alignment": "justify",
             "first_line_indent": 2,
             "line_spacing": config.get("line_spacing", 28),
         }
 
-    def _apply_format_to_para(self, para, rules: dict, config: dict, label: str = "正文"):
-        from docx.shared import Pt, Cm
+    @staticmethod
+    def _normalize_cn_punctuation(text: str) -> str:
+        """中文语境标点规范化：把邻近汉字的半角标点统一转为全角中文标点"""
+        text = re.sub(r"(?<=[\u4e00-\u9fff]),\s*", "，", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff]);\s*", "；", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff]):\s*", "：", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\?\s*", "？", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])!\s*", "！", text)
+        text = re.sub(r"\((?=[^()]*[\u4e00-\u9fff])", "（", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\)", "）", text)
+        return text
+
+    def _apply_format_to_para(self, para, rules: dict, config: dict, label: str = "正文", doc=None):
         from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
-        from docx.oxml.ns import qn
         from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.shared import Cm, Pt, RGBColor
+
+        # 含嵌入图片的段落不重写文本样式，仅保持居中与同页不断开
+        if para._p.findall(".//" + qn("w:drawing")):
+            para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            para.paragraph_format.first_line_indent = None
+            para.paragraph_format.keep_with_next = True
+            return
 
         if not para.runs:
             return
+
+        # 标点规范化与冒号前加粗（仅针对正文/项目符号段）
+        if label in ("正文", "list"):
+            if config.get("normalize_punctuation", False):
+                for run in para.runs:
+                    if run.text:
+                        run.text = self._normalize_cn_punctuation(run.text)
+            if config.get("bold_before_colon", False):
+                full_txt = para.text
+                m_colon = re.match(r"^([^：:\n]{1,20}[：:])(.+)$", full_txt)
+                if m_colon:
+                    para.clear()
+                    r_head = para.add_run(m_colon.group(1))
+                    r_head.font.bold = True
+                    r_tail = para.add_run(m_colon.group(2))
+                    r_tail.font.bold = False
+
+        # 将识别到的编号子标题同步赋予 Word 内置 Heading 样式（导航窗格/目录/PDF 书签全部可见）
+        if doc is not None and label.startswith("h"):
+            lvl = min(int(label[1:]), 8)
+            style_candidate = f"Heading {lvl}"
+            if style_candidate in doc.styles:
+                try:
+                    para.style = doc.styles[style_candidate]
+                except Exception:
+                    pass
 
         en_font = config.get("english_font", "Times New Roman") if config.get("use_custom_english_font", False) else rules.get("font_name", "宋体")
 
@@ -609,6 +864,8 @@ class DocxFormatSkill(Skill):
                 run.font.size = Pt(rules["font_size"])
             if "bold" in rules:
                 run.font.bold = rules["bold"]
+            if label != "caption":
+                run.font.color.rgb = RGBColor(0, 0, 0)
 
         if "alignment" in rules:
             align_map = {
@@ -629,16 +886,39 @@ class DocxFormatSkill(Skill):
                     for attr in (qn('w:firstLine'), qn('w:hanging'), qn('w:hangingChars')):
                         ind.attrib.pop(attr, None)
             elif "font_size" in rules:
-                # first_line_indent 单位是"字符"：1字符宽约等于字号(pt)
                 para.paragraph_format.first_line_indent = Pt(rules["font_size"] * rules["first_line_indent"])
+
+        if label == "正文":
+            left_cm = float(config.get("left_indent_cm", 0) or 0)
+            right_cm = float(config.get("right_indent_cm", 0) or 0)
+            if left_cm > 0:
+                para.paragraph_format.left_indent = Cm(left_cm)
+            if right_cm > 0:
+                para.paragraph_format.right_indent = Cm(right_cm)
 
         if "space_before" in rules:
             para.paragraph_format.space_before = Pt(rules["space_before"])
         if "space_after" in rules:
             para.paragraph_format.space_after = Pt(rules["space_after"])
         if "line_spacing" in rules:
-            para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
-            para.paragraph_format.line_spacing = Pt(rules["line_spacing"])
+            spacing_val = float(rules["line_spacing"])
+            spacing_mode = "固定值(磅)" if rules.get("line_spacing_exact") else str(config.get("line_spacing_mode", "固定值(磅)"))
+            if spacing_mode == "最小值":
+                para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+                para.paragraph_format.line_spacing = Pt(spacing_val)
+            elif spacing_mode == "多倍行距":
+                para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+                para.paragraph_format.line_spacing = spacing_val if spacing_val <= 5.0 else round(spacing_val / 18.0, 2)
+            else:
+                para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+                para.paragraph_format.line_spacing = Pt(spacing_val)
+
+        # 标题、表题注与插图占位强制"与下段同页 + 段中不分页"，杜绝页底孤行标题
+        if label.startswith("h") or label in ("toc_heading", "attachment", "tbl_caption", "caption"):
+            para.paragraph_format.keep_with_next = True
+            para.paragraph_format.keep_together = True
+        elif label in ("title", "subtitle", "fig_caption"):
+            para.paragraph_format.keep_together = True
 
         if config.get("set_outline", False) and label.startswith("h"):
             level = int(label[1:])
@@ -650,23 +930,29 @@ class DocxFormatSkill(Skill):
             outlineLvl.set(qn('w:val'), str(level - 1))
 
     def _create_page_number(self, paragraph, config: dict):
-        from docx.shared import Pt
-        from docx.oxml.ns import qn
         from docx.oxml import OxmlElement
-        from docx.shared import RGBColor
+        from docx.oxml.ns import qn
+        from docx.shared import Pt, RGBColor
 
         font_name = config.get('page_number_font', '宋体')
+        en_font = config.get('english_font', 'Times New Roman') if config.get('use_custom_english_font', True) else font_name
         font_size = config.get('page_number_size', 14)
 
+        def _fmt_pn_run(r):
+            r.font.size = Pt(font_size)
+            r.font.color.rgb = RGBColor(0, 0, 0)
+            r.font.name = en_font
+            rPr = r._element.get_or_add_rPr()
+            rFonts = rPr.get_or_add_rFonts()
+            rFonts.set(qn('w:eastAsia'), font_name)
+            rFonts.set(qn('w:ascii'), en_font)
+            rFonts.set(qn('w:hAnsi'), en_font)
+
         run_prefix = paragraph.add_run('— ')
-        run_prefix.font.size = Pt(font_size)
-        run_prefix.font.color.rgb = RGBColor(0, 0, 0)
-        run_prefix.font.name = font_name
+        _fmt_pn_run(run_prefix)
 
         run_field = paragraph.add_run()
-        run_field.font.size = Pt(font_size)
-        run_field.font.color.rgb = RGBColor(0, 0, 0)
-        run_field.font.name = font_name
+        _fmt_pn_run(run_field)
 
         fldChar1 = OxmlElement('w:fldChar')
         fldChar1.set(qn('w:fldCharType'), 'begin')
@@ -678,9 +964,7 @@ class DocxFormatSkill(Skill):
         run_field._r.extend([fldChar1, instrText, fldChar2])
 
         run_suffix = paragraph.add_run(' —')
-        run_suffix.font.size = Pt(font_size)
-        run_suffix.font.color.rgb = RGBColor(0, 0, 0)
-        run_suffix.font.name = font_name
+        _fmt_pn_run(run_suffix)
 
     def _format_table(self, table, config: dict):
         from docx.shared import Pt, Cm
@@ -704,42 +988,53 @@ class DocxFormatSkill(Skill):
         if tbl_pr is None:
             tbl_pr = OxmlElement('w:tblPr')
             tbl.insert(0, tbl_pr)
-        borders = tbl_pr.find(qn('w:tblBorders'))
-        if borders is None:
-            borders = OxmlElement('w:tblBorders')
-            tbl_pr.append(borders)
-        else:
-            for child in list(borders):
-                borders.remove(child)
-        for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
-            elem = OxmlElement(f'w:{edge}')
-            elem.set(qn('w:val'), 'single')
-            elem.set(qn('w:sz'), str(size))
-            elem.set(qn('w:space'), '0')
-            elem.set(qn('w:color'), '000000')
-            borders.append(elem)
+        if config.get('table_unified_borders', True):
+            borders = tbl_pr.find(qn('w:tblBorders'))
+            if borders is None:
+                borders = OxmlElement('w:tblBorders')
+                tbl_pr.append(borders)
+            else:
+                for child in list(borders):
+                    borders.remove(child)
+            for edge in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+                elem = OxmlElement(f'w:{edge}')
+                elem.set(qn('w:val'), 'single')
+                elem.set(qn('w:sz'), str(size))
+                elem.set(qn('w:space'), '0')
+                elem.set(qn('w:color'), '000000')
+                borders.append(elem)
 
         if config.get('table_auto_col_width', True):
             self._auto_fit_columns(table, config)
 
+        en_font = config.get('english_font', 'Times New Roman') if config.get('use_custom_english_font', True) else None
+
         for row_idx, row in enumerate(table.rows):
+            trPr = row._tr.get_or_add_trPr()
+            if row_idx == 0 and trPr.find(qn('w:tblHeader')) is None:
+                trPr.append(OxmlElement('w:tblHeader'))
+            if trPr.find(qn('w:cantSplit')) is None:
+                trPr.append(OxmlElement('w:cantSplit'))
             if row_height_cm > 0:
                 row.height = Cm(row_height_cm)
                 row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
             for cell in row.cells:
                 for para in cell.paragraphs:
+                    font_name = table_header_font if row_idx == 0 else table_font
+                    ascii_font = en_font or font_name
                     if para.text.strip():
                         for run in para.runs:
-                            font_name = table_header_font if row_idx == 0 else table_font
-                            run.font.name = font_name
+                            run.font.name = ascii_font
                             rPr = run._element.get_or_add_rPr()
                             rFonts = rPr.find(qn('w:rFonts'))
                             if rFonts is None:
                                 rFonts = OxmlElement('w:rFonts')
                                 rPr.insert(0, rFonts)
+                            for theme_attr in ('w:eastAsiaTheme', 'w:asciiTheme', 'w:hAnsiTheme', 'w:cstheme', 'w:csTheme'):
+                                rFonts.attrib.pop(qn(theme_attr), None)
                             rFonts.set(qn('w:eastAsia'), font_name)
-                            rFonts.set(qn('w:ascii'), font_name)
-                            rFonts.set(qn('w:hAnsi'), font_name)
+                            rFonts.set(qn('w:ascii'), ascii_font)
+                            rFonts.set(qn('w:hAnsi'), ascii_font)
                             run.font.size = Pt(table_size)
                             if row_idx == 0 and header_bold:
                                 run.font.bold = True

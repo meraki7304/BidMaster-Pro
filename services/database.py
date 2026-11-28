@@ -18,18 +18,46 @@ def get_engine():
     global _engine
     if _engine is None:
         settings = get_settings()
+        db_type = settings.effective_db_type()
         database_url = settings.get_database_url()
-        logger.info(f"数据库类型: {settings.db_type}, 连接串: {database_url.split('@')[-1] if '@' in database_url else database_url}")
-        engine_kwargs = {
-            "echo": settings.debug,
-            "pool_size": 20,
-            "max_overflow": 10,
-        }
-        if settings.db_type == "mysql":
-            engine_kwargs["pool_recycle"] = 3600
-            engine_kwargs["pool_pre_ping"] = True
-            engine_kwargs["connect_args"] = {"charset": "utf8mb4"}
-        _engine = create_async_engine(database_url, **engine_kwargs)
+        logger.info(
+            f"数据库类型: {db_type}, 连接串: {database_url.split('@')[-1] if '@' in database_url else database_url}"
+        )
+        if db_type == "sqlite":
+            engine_kwargs = {
+                "echo": settings.debug,
+                "connect_args": {"timeout": 30},
+            }
+            _engine = create_async_engine(database_url, **engine_kwargs)
+            lower_url = database_url.lower()
+            is_memory = (
+                ":memory:" in lower_url
+                or "mode=memory" in lower_url
+                or lower_url.rstrip("/") in ("sqlite:", "sqlite+aiosqlite:")
+            )
+
+            @event.listens_for(_engine.sync_engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                try:
+                    cursor.execute("PRAGMA busy_timeout=30000")
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+                    if not is_memory:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                finally:
+                    cursor.close()
+        else:
+            engine_kwargs = {
+                "echo": settings.debug,
+                "pool_size": 20,
+                "max_overflow": 10,
+            }
+            if db_type == "mysql":
+                engine_kwargs["pool_recycle"] = 3600
+                engine_kwargs["pool_pre_ping"] = True
+                engine_kwargs["connect_args"] = {"charset": "utf8mb4"}
+            _engine = create_async_engine(database_url, **engine_kwargs)
     return _engine
 
 
@@ -78,7 +106,9 @@ async def init_db():
 
 
 async def close_db():
-    global _engine
+    global _engine, _async_session_factory, _db_ready
     if _engine is not None:
         await _engine.dispose()
         _engine = None
+    _async_session_factory = None
+    _db_ready = False

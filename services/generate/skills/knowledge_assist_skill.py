@@ -8,6 +8,54 @@ from core.skill_engine.base import Skill, SkillContext, SkillResult
 logger = logging.getLogger(__name__)
 
 
+async def search_all_knowledge(query: str, top_k: int = 5) -> list[dict]:
+    """跨全部知识库 collection 检索（全局兜底），供正文生成等技能复用。
+
+    无知识库/检索失败时返回空列表，由调用方决定降级策略。
+    """
+    try:
+        from core.rag_engine.vector_store import VectorStore
+        from core.rag_engine.embedder import Embedder
+        from core.rag_engine.retriever import HybridRetriever
+
+        from core.settings import get_settings
+
+        settings = get_settings()
+        vector_store = VectorStore(persist_dir=str(settings.get_chroma_dir()))
+        embedder = Embedder({
+            "mode": settings.embedding_mode,
+            "model": settings.embedding_model,
+            "api_key": settings.embedding_api_key,
+            "api_base": settings.embedding_api_base,
+        })
+        retriever = HybridRetriever(vector_store=vector_store, embedder=embedder)
+        results: list[dict] = []
+        for collection_name in vector_store.list_collections():
+            results.extend(
+                await retriever.retrieve(query, collection_name, top_k=top_k)
+            )
+        results.sort(key=lambda r: r.get("score", 0), reverse=True)
+        return results[:top_k]
+    except Exception as e:
+        logger.warning(f"全局知识检索失败: {e}")
+        return []
+
+
+def format_kb_context(results: list[dict]) -> str:
+    """把检索结果格式化为可注入 prompt 的参考资料文本。"""
+    if not results:
+        return ""
+
+    parts = []
+    for i, r in enumerate(results, 1):
+        content = r.get("content", r.get("text", ""))
+        score = r.get("score", 0)
+        source = r.get("metadata", {}).get("source", "未知来源")
+        parts.append(f"[参考资料{i}] (来源: {source}, 相关度: {score:.2f})\n{content}")
+
+    return "\n\n".join(parts)
+
+
 class KnowledgeAssistSkill(Skill):
     name = "knowledge_assist"
     description = "知识库辅助生成(检索+注入)"
@@ -68,7 +116,12 @@ class KnowledgeAssistSkill(Skill):
             from services.routers.knowledge import search_knowledge_base
             from services.database import async_session
 
-            async with async_session() as db:
+            if ctx.db is not None:
+                result = await search_knowledge_base(kb_id, query, top_k, ctx.db)
+                return result.get("results", [])
+
+            session_factory = async_session()
+            async with session_factory() as db:
                 result = await search_knowledge_base(kb_id, query, top_k, db)
                 return result.get("results", [])
         except Exception as e:
@@ -78,32 +131,10 @@ class KnowledgeAssistSkill(Skill):
     async def _search_all_knowledge(
         self, query: str, top_k: int, ctx: SkillContext
     ) -> list[dict]:
-        try:
-            from core.rag_engine.vector_store import VectorStore
-            from core.rag_engine.embedder import Embedder
-            from core.rag_engine.retriever import HybridRetriever
-
-            vector_store = VectorStore()
-            embedder = Embedder()
-            retriever = HybridRetriever(vector_store=vector_store, embedder=embedder)
-            results = await retriever.retrieve(query, top_k=top_k)
-            return results
-        except Exception as e:
-            logger.warning(f"全局知识检索失败: {e}")
-            return []
+        return await search_all_knowledge(query, top_k)
 
     def _format_context(self, results: list[dict]) -> str:
-        if not results:
-            return ""
-
-        parts = []
-        for i, r in enumerate(results, 1):
-            content = r.get("content", r.get("text", ""))
-            score = r.get("score", 0)
-            source = r.get("metadata", {}).get("source", "未知来源")
-            parts.append(f"[参考资料{i}] (来源: {source}, 相关度: {score:.2f})\n{content}")
-
-        return "\n\n".join(parts)
+        return format_kb_context(results)
 
     def _build_enhanced_prompt(
         self, chapter_title: str, tender_context: str, kb_context: str

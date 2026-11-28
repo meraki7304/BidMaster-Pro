@@ -1,3 +1,15 @@
+# BidMaster Pro Docker Compose 分层编排配置
+#
+# 三种推荐启动方式：
+#   1. 核心模式（默认，最低资源开销，仅启动 postgres + api）：
+#        docker compose up -d
+#   2. 含商机监控 / 异步队列模式（启动 postgres + api + redis + celery-worker + celery-beat）：
+#        docker compose --profile monitor up -d
+#   3. 全量模式（启动全部服务，含对象存储 minio）：
+#        docker compose --profile full up -d
+#
+# （按需仅启用 MinIO 对象存储时也可使用：docker compose --profile storage up -d）
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -17,6 +29,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    profiles: ["monitor", "full"]
     ports:
       - "16379:6379"
     volumes:
@@ -29,6 +42,7 @@ services:
 
   minio:
     image: minio/minio:latest
+    profiles: ["storage", "full"]
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: minioadmin
@@ -46,6 +60,7 @@ services:
     ports:
       - "8000:8000"
     environment:
+      BMP_DB_TYPE: postgresql
       BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
       BMP_REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
@@ -65,8 +80,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
+    healthcheck:
+      # /api/health 在 DB 未就绪时返回 degraded，探针据此摘除实例
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/health | grep -q '\"status\":\"ok\"'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     volumes:
       - ./services:/app/services
       - ./core:/app/core
@@ -82,8 +102,10 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
+    profiles: ["monitor", "full"]
     command: celery -A services.celery_app worker --loglevel=info
     environment:
+      BMP_DB_TYPE: postgresql
       BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
       BMP_REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
@@ -119,8 +141,10 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
+    profiles: ["monitor", "full"]
     command: celery -A services.celery_app beat --loglevel=info
     environment:
+      BMP_DB_TYPE: postgresql
       BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
       BMP_REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1

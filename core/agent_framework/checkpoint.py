@@ -12,8 +12,13 @@ class CheckpointManager:
     存储方式：JSON 文件（原子写入，支持多进程安全）。
     """
 
-    def __init__(self, storage_dir: str = "./checkpoints"):
-        self.storage_dir = Path(storage_dir)
+    def __init__(self, storage_dir: str | Path | None = None):
+        if storage_dir is None:
+            from core.settings import get_settings
+
+            self.storage_dir = get_settings().get_checkpoints_dir()
+        else:
+            self.storage_dir = Path(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
     async def save(self, project_id: str, step_id: str, pipeline_type: str,

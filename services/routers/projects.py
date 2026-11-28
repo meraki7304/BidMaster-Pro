@@ -7,9 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from core.settings import get_settings
 from services.database import get_db
 from services.models import Project, ProjectStatus, Document, DocumentType, User
-from services.middleware.rbac_middleware import get_current_user, require_permission
+from services.middleware.rbac_middleware import get_current_user, require_permission, load_project_with_access
 
 router = APIRouter()
 
@@ -64,7 +65,7 @@ async def create_project(
         file_ext = Path(tender_file.filename).suffix.lower() if tender_file.filename else ""
         if file_ext not in ALLOWED_EXTENSIONS:
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
-        upload_dir = Path(f"./projects/{project.id}")
+        upload_dir = get_settings().get_projects_dir() / str(project.id)
         upload_dir.mkdir(parents=True, exist_ok=True)
         safe_name = _clean_filename(tender_file.filename)
         file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
@@ -176,12 +177,25 @@ async def delete_project(
     if project.user_id != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=403, detail="无权删除该项目")
 
-    await db.delete(project)  # DB 侧由 ON DELETE CASCADE / relationship 级联清理
+    from sqlalchemy import delete as sa_delete
+
+    from services.models import Analysis, Chapter, CheckReport, Outline
+
+    # 显式按依赖顺序删除子记录（FK 无 ondelete、relationship 无 cascade，
+    # 依赖 DB 级联会 IntegrityError）；tender_doc_id 先置空避免引用悬挂
+    project.tender_doc_id = None
+    await db.execute(sa_delete(CheckReport).where(CheckReport.project_id == project.id))
+    await db.execute(sa_delete(Chapter).where(Chapter.project_id == project.id))
+    await db.execute(sa_delete(Outline).where(Outline.project_id == project.id))
+    await db.execute(sa_delete(Analysis).where(Analysis.project_id == project.id))
+    await db.execute(sa_delete(Document).where(Document.project_id == project.id))
+    await db.delete(project)
     await db.flush()
 
-    project_dir = Path(f"./projects/{project_id}").resolve()
+    projects_root = get_settings().get_projects_dir().resolve()
+    project_dir = (projects_root / project_id).resolve()
     # 只删除 projects 根下的项目目录，避免误删
-    if Path("./projects").resolve() in project_dir.parents and project_dir.exists():
+    if projects_root in project_dir.parents and project_dir.exists():
         shutil.rmtree(project_dir, ignore_errors=True)
 
     return {"success": True, "project_id": project_id}
@@ -197,6 +211,9 @@ async def confirm_gate(
 ):
     from core.agent_engine.gate_keeper import GateKeeper
     from services.models import Outline
+
+    # 闸门状态按项目归属校验，防止对他人项目放行阶段
+    await load_project_with_access(db, project_id, current_user)
 
     gk = GateKeeper()
     gk.mark_passed(project_id, stage, reviewer)
@@ -217,9 +234,11 @@ async def confirm_gate(
 @router.get("/{project_id}/gate")
 async def list_gates(
     project_id: str,
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     from core.agent_engine.gate_keeper import GateKeeper
+    await load_project_with_access(db, project_id, current_user)
     gk = GateKeeper()
     passed = gk.list_passed_stages(project_id)
     gates = gk.list_gates(project_id)

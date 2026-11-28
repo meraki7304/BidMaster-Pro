@@ -1,10 +1,10 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { FileText, Upload, CheckCircle, AlertTriangle, Download, Settings, Eye, Wand2, Palette, Save, Plus, Trash2, RotateCcw, ChevronDown, ChevronRight, Copy } from 'lucide-react';
+import { FileText, Upload, CheckCircle, AlertTriangle, Download, Settings, Eye, Wand2, Palette, Save, Plus, Trash2, RotateCcw, ChevronDown, ChevronRight, Copy, Archive } from 'lucide-react';
 import { formatApi, projectApi, generateApi, getApiErrorMessage, type Project } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import StepHeader from '../components/common/StepHeader';
 
-type FormatMode = 'format' | 'check' | 'diff' | 'beautify';
+type FormatMode = 'format' | 'pdf' | 'check' | 'diff' | 'beautify';
 type PageTab = 'export' | 'format' | 'config';
 
 interface FormatIssue {
@@ -43,7 +43,7 @@ interface ConfigField {
 }
 
 const FONT_OPTIONS = [
-  '方正小标宋简体', '黑体', '宋体', '仿宋_GB2312', '楷体_GB2312',
+  '方正小标宋简体', '黑体', '宋体', '仿宋', '楷体', '仿宋_GB2312', '楷体_GB2312',
   '华文中宋', '华文楷体', '华文仿宋', '微软雅黑', '等线',
   'Times New Roman', 'Arial', 'Calibri', 'Cambria',
 ];
@@ -208,7 +208,7 @@ export default function FormatPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [exportProjectId, setExportProjectId] = useState<string>('');
   const [exportTemplate, setExportTemplate] = useState<string>('default');
-  const [exporting, setExporting] = useState(false);
+  const [exportingType, setExportingType] = useState<'docx' | 'pdf' | 'zip' | null>(null);
   const [exportMsg, setExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [template, setTemplate] = useState<string>('default');
@@ -218,6 +218,7 @@ export default function FormatPage() {
   const [checkResult, setCheckResult] = useState<Record<string, unknown> | null>(null);
   const [diffResult, setDiffResult] = useState<Record<string, unknown> | null>(null);
   const [formatResult, setFormatResult] = useState<Record<string, unknown> | null>(null);
+  const [pdfResult, setPdfResult] = useState<Record<string, unknown> | null>(null);
   const [beautifyResult, setBeautifyResult] = useState<Record<string, unknown> | null>(null);
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -264,30 +265,45 @@ export default function FormatPage() {
     }
   }, [currentProjectId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleExportDocx = async () => {
+  const handleExportProjectFile = async (kind: 'docx' | 'pdf' | 'zip') => {
     if (!exportProjectId) return;
-    setExporting(true);
+    setExportingType(kind);
     setExportMsg(null);
     try {
-      const res = await generateApi.exportDocx(exportProjectId, exportTemplate);
-      const blob = new Blob([res.data as unknown as BlobPart], {
-        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      });
+      const res = kind === 'pdf'
+        ? await generateApi.exportPdf(exportProjectId, exportTemplate)
+        : kind === 'zip'
+          ? await generateApi.exportPackage(exportProjectId, exportTemplate, true)
+          : await generateApi.exportDocx(exportProjectId, exportTemplate);
+
+      const mimeType = kind === 'pdf'
+        ? 'application/pdf'
+        : kind === 'zip'
+          ? 'application/zip'
+          : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      const ext = kind === 'pdf' ? 'pdf' : kind === 'zip' ? 'zip' : 'docx';
+
+      const blob = new Blob([res.data as unknown as BlobPart], { type: mimeType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       const proj = projects.find(p => p.id === exportProjectId);
       a.href = url;
-      a.download = `${proj?.name || '投标文件'}.docx`;
+      a.download = `${proj?.name || '投标文件'}.${ext}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      // 延迟释放：立即 revoke 可能中断尚未开始的下载
       setTimeout(() => URL.revokeObjectURL(url), 3000);
+
       const stats = String(res.headers?.['x-generated-chapters'] || '');
       const [done, total] = stats.split('/');
+      const kindLabel = kind === 'pdf' ? 'PDF' : kind === 'zip' ? 'ZIP 压缩包（含 Word + PDF）' : 'Word';
       let text = done && total
-        ? `导出成功：已导出 ${done}/${total} 章${done !== total ? '（未生成正文的章节未包含）' : ''}`
-        : '导出成功';
+        ? `${kindLabel}导出成功：已包含 ${done}/${total} 章${done !== total ? '（未生成正文的章节未包含）' : ''}`
+        : `${kindLabel}导出成功`;
+      const pdfPages = res.headers?.['x-pdf-pages'];
+      if (kind === 'pdf' && pdfPages) {
+        text += `，共 ${pdfPages} 页`;
+      }
       text += `，文件 ${(blob.size / 1024).toFixed(0)} KB，已保存到默认下载目录`;
       const rawWarning = res.headers?.['x-format-warning'];
       if (rawWarning) {
@@ -295,7 +311,6 @@ export default function FormatPage() {
       }
       setExportMsg({ type: 'success', text });
     } catch (e: unknown) {
-      // blob 请求出错时，错误体也是 Blob，需要先读出文本才能拿到后端的 detail
       let msg = '';
       const err = e as { response?: { status?: number; data?: unknown } };
       if (err?.response?.data instanceof Blob) {
@@ -315,7 +330,7 @@ export default function FormatPage() {
       }
       setExportMsg({ type: 'error', text: msg });
     } finally {
-      setExporting(false);
+      setExportingType(null);
     }
   };
 
@@ -352,6 +367,7 @@ export default function FormatPage() {
       setCheckResult(null);
       setDiffResult(null);
       setFormatResult(null);
+      setPdfResult(null);
       setBeautifyResult(null);
     }
   };
@@ -363,6 +379,11 @@ export default function FormatPage() {
     }
     setLoading(true);
     setError('');
+    setCheckResult(null);
+    setDiffResult(null);
+    setFormatResult(null);
+    setPdfResult(null);
+    setBeautifyResult(null);
 
     // 后端统一返回 {success, data:{...}}，这里取内层 data 供结果面板直接读取
     const unwrap = (body: unknown): Record<string, unknown> => {
@@ -386,6 +407,10 @@ export default function FormatPage() {
         const res = await formatApi.beautify(file);
         if (res.data?.success === false) throw new Error(String(res.data.error || '美化失败'));
         setBeautifyResult(unwrap(res.data));
+      } else if (mode === 'pdf') {
+        const res = await formatApi.exportPdf(file, template);
+        if (res.data?.success === false) throw new Error(String(res.data.error || 'PDF导出失败'));
+        setPdfResult(unwrap(res.data));
       } else {
         const res = await formatApi.format(file, template, 'format');
         if (res.data?.success === false) throw new Error(String(res.data.error || '排版失败'));
@@ -489,6 +514,7 @@ export default function FormatPage() {
 
   const modeOptions: Array<{ key: FormatMode; label: string; icon: React.ReactNode; desc: string }> = [
     { key: 'format', label: '一键排版', icon: <Wand2 size={16} />, desc: '自动应用模板格式' },
+    { key: 'pdf', label: '排版转PDF', icon: <FileText size={16} />, desc: '按模板排版并导出PDF' },
     { key: 'check', label: '格式检查', icon: <CheckCircle size={16} />, desc: '检查格式合规性' },
     { key: 'diff', label: '差异对比', icon: <Eye size={16} />, desc: '对比期望与实际格式' },
     { key: 'beautify', label: 'XML美化', icon: <Palette size={16} />, desc: '深度XML级别美化' },
@@ -721,6 +747,62 @@ export default function FormatPage() {
     );
   };
 
+  const renderPdfResult = () => {
+    if (!pdfResult) return null;
+    const data = pdfResult as Record<string, unknown>;
+
+    return (
+      <div style={{ marginTop: '20px', padding: '20px', background: '#eff6ff', borderRadius: '12px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+          <CheckCircle size={20} color="#2563eb" />
+          <span style={{ fontSize: '16px', fontWeight: 600, color: '#2563eb' }}>PDF 导出完成</span>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px', fontSize: '13px' }}>
+          <div>总页数: <strong>{Number(data.page_count || 0)}</strong></div>
+          <div>目录书签: <strong>{Number(data.bookmark_count || 0)}</strong></div>
+          <div>渲染方式: <strong>{String(data.method || 'auto')}</strong></div>
+        </div>
+        {data.output_path ? (
+          <div style={{ marginTop: '12px' }}>
+            <button
+              onClick={async () => {
+                const path = data.output_path as string;
+                try {
+                  const res = await formatApi.downloadFile(path);
+                  const blob = new Blob([res.data as unknown as BlobPart], {
+                    type: 'application/pdf',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = (data.file_name as string) || 'formatted.pdf';
+                  link.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 3000);
+                } catch {
+                  setError('下载失败：文件不存在或已过期');
+                }
+              }}
+              style={{
+                padding: '8px 16px',
+                background: '#2563eb',
+                color: 'white',
+                border: 'none',
+                borderRadius: '6px',
+                cursor: 'pointer',
+                fontSize: '13px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+            >
+              <Download size={14} /> 下载 PDF 文件
+            </button>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   const renderBeautifyResult = () => {
     if (!beautifyResult) return null;
     const data = beautifyResult as Record<string, unknown>;
@@ -882,7 +964,7 @@ export default function FormatPage() {
           </div>
         )}
 
-        {!checkResult && !diffResult && !formatResult && !beautifyResult && !error && (
+        {!checkResult && !diffResult && !formatResult && !pdfResult && !beautifyResult && !error && (
           <div style={{ textAlign: 'center', padding: '60px', color: 'var(--color-text-secondary)', fontSize: '14px' }}>
             <FileText size={48} color="#cbd5e1" style={{ margin: '0 auto 12px' }} />
             上传文件并选择操作模式后查看结果
@@ -892,6 +974,7 @@ export default function FormatPage() {
         {renderCheckResult()}
         {renderDiffResult()}
         {renderFormatResult()}
+        {renderPdfResult()}
         {renderBeautifyResult()}
       </div>
     </div>
@@ -1093,11 +1176,11 @@ export default function FormatPage() {
 
   const renderExportTab = () => (
     <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-      <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '8px' }}>从项目导出 Word</h3>
+      <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '8px' }}>从项目导出标书（Word / PDF / ZIP）</h3>
       <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.7, marginBottom: '16px' }}>
-        将"投标生成"步骤中已生成正文的章节自动组装为 Word 文档，可同时选择排版模板一步出成品：
-        项目名为文档大标题，章节标题黑体加粗，正文仿宋小四、首行缩进两字符、1.5 倍行距；
-        正文中的 [插图位置] 标记会以灰色居中显示，便于后期替换配图。
+        将"投标生成"步骤中已生成正文的章节按所选标书模板一键组装并正式排版：自动生成文档大标题、自动目录（TOC）、
+        多级标题层级（防倒置与孤行）、正文首行缩进、跨页重复表头表格、居中页脚页码（— 1 —），并自动嵌入章节已绑定的 AI 配图；
+        导出 PDF 时同步保留中文字体、版心边距与 PDF 大纲书签。
       </p>
       <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap' }}>
         <select
@@ -1125,15 +1208,15 @@ export default function FormatPage() {
           <option value="none">不排版（原始内容）</option>
         </select>
         <button
-          onClick={handleExportDocx}
-          disabled={exporting || !exportProjectId}
+          onClick={() => handleExportProjectFile('docx')}
+          disabled={!!exportingType || !exportProjectId}
           style={{
-            padding: '8px 18px',
-            background: exporting || !exportProjectId ? '#94a3b8' : '#059669',
+            padding: '8px 16px',
+            background: exportingType || !exportProjectId ? '#94a3b8' : '#059669',
             color: 'white',
             border: 'none',
             borderRadius: '8px',
-            cursor: exporting || !exportProjectId ? 'not-allowed' : 'pointer',
+            cursor: exportingType || !exportProjectId ? 'not-allowed' : 'pointer',
             fontSize: '13px',
             display: 'flex',
             alignItems: 'center',
@@ -1141,7 +1224,45 @@ export default function FormatPage() {
             whiteSpace: 'nowrap',
           }}
         >
-          <Download size={14} /> {exporting ? '导出中...' : '导出 Word'}
+          <Download size={14} /> {exportingType === 'docx' ? '导出 Word 中...' : '导出 Word'}
+        </button>
+        <button
+          onClick={() => handleExportProjectFile('pdf')}
+          disabled={!!exportingType || !exportProjectId}
+          style={{
+            padding: '8px 16px',
+            background: exportingType || !exportProjectId ? '#94a3b8' : '#2563eb',
+            color: 'white',
+            border: 'none',
+            borderRadius: '8px',
+            cursor: exportingType || !exportProjectId ? 'not-allowed' : 'pointer',
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <FileText size={14} /> {exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF'}
+        </button>
+        <button
+          onClick={() => handleExportProjectFile('zip')}
+          disabled={!!exportingType || !exportProjectId}
+          style={{
+            padding: '8px 16px',
+            background: exportingType || !exportProjectId ? '#94a3b8' : '#0f766e',
+            color: 'white',
+            border: 'none',
+            borderRadius: '8px',
+            cursor: exportingType || !exportProjectId ? 'not-allowed' : 'pointer',
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <Archive size={14} /> {exportingType === 'zip' ? '打包中...' : '打包导出 (Word+PDF)'}
         </button>
       </div>
       {exportMsg && (

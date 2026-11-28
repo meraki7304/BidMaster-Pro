@@ -36,8 +36,9 @@ def run_news_monitor(self):
     import asyncio
 
     async def _run():
-        engine = get_engine()
-        async with async_session() as db:
+        get_engine()
+        session_factory = async_session()
+        async with session_factory() as db:
             result = await db.execute(
                 select(MonitoringTask).where(MonitoringTask.enabled == True)
             )
@@ -59,25 +60,34 @@ def run_full_check(self, project_id: str):
     import asyncio
 
     async def _run():
+        from sqlalchemy import select
+        from services.models import Project, User
         from services.routers.check import _get_tender_and_bid_text
         from services.database import async_session
         from services.llm_factory import get_llm_gateway
         from core.skill_engine.base import SkillContext
-        from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
+        from services.check.skills.full_check_skill import FullCheckSkill
 
-        async with async_session() as db:
-            _, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+        session_factory = async_session()
+        async with session_factory() as db:
+            proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
+            if not proj:
+                return {"error": "项目不存在"}
+            owner = (await db.execute(select(User).where(User.id == proj.user_id))).scalar_one_or_none()
+            if not owner:
+                return {"error": "项目归属用户不存在"}
+            _, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, owner)
             if not tender_text or not bid_text:
                 return {"error": "招标文件或投标文件内容为空"}
 
             gateway = get_llm_gateway()
-            skill = SelfcheckListSkill()
+            skill = FullCheckSkill()
             ctx = SkillContext(
                 project_id=project_id, db=db, llm=gateway,
                 parameters={"tender_text": tender_text, "bid_text": bid_text},
             )
             result = await skill.safe_execute(ctx)
-            return {"success": result.success, "data": result.data}
+            return {"success": result.success, "data": result.data, "error": result.error}
 
     loop = asyncio.new_event_loop()
     try:

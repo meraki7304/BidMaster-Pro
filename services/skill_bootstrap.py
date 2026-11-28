@@ -1,4 +1,5 @@
 from services.interpret.skills.tender_interpret_skill import TenderInterpretSkill
+from services.interpret.skills.key_points_skill import KeyPointsExtractSkill
 from services.interpret.skills.scoring_matrix_skill import ScoringMatrixSkill
 from services.interpret.skills.risk_alert_skill import RiskAlertSkill
 from services.interpret.skills.interpret_export_skill import InterpretExportSkill
@@ -47,6 +48,7 @@ def register_builtin_skills():
     registry = SkillRegistry.instance()
 
     registry.register(TenderInterpretSkill)
+    registry.register(KeyPointsExtractSkill)
     registry.register(ScoringMatrixSkill)
     registry.register(RiskAlertSkill)
     registry.register(InterpretExportSkill)

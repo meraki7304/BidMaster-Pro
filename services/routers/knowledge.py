@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from pydantic import BaseModel
@@ -24,26 +25,75 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md", ".html"}
 
 _embedder_instance: Embedder | None = None
 _vector_store_instance: VectorStore | None = None
+_vector_store_dir: str | None = None
+
+
+def _is_local_url(url: str | None) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    return (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+
+
+def _normalize_api_base(api_base: str | None) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if not re.search(r"/v\d+$", base):
+        base = f"{base}/v1"
+    return base
+
+
+def _ensure_embedding_configured() -> None:
+    settings = get_settings()
+    if (
+        not _is_local_url(settings.embedding_api_base)
+        and not (settings.embedding_api_key or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="尚未配置 Embedding 向量模型 API Key，请先前往「平台设置 → 模型配置」完成配置后再使用知识库",
+        )
+
+
+def reset_embedder() -> None:
+    global _embedder_instance
+    _embedder_instance = None
+
+
+def reset_vector_store() -> None:
+    global _vector_store_instance, _vector_store_dir
+    _vector_store_instance = None
+    _vector_store_dir = None
 
 
 def _get_embedder() -> Embedder:
     global _embedder_instance
     if _embedder_instance is None:
         settings = get_settings()
+        protocol = settings.embedding_protocol
+        api_base = _normalize_api_base(settings.embedding_api_base) if settings.embedding_api_base else ""
+        api_key = settings.embedding_api_key
+        if not (api_key or "").strip() and _is_local_url(api_base):
+            api_key = "ollama"
         _embedder_instance = Embedder({
-            "mode": settings.embedding_mode,
+            "mode": "api",
+            "protocol": protocol,
             "model": settings.embedding_model,
-            "api_key": settings.embedding_api_key,
-            "api_base": settings.embedding_api_base,
+            "api_key": api_key,
+            "api_base": api_base,
         })
     return _embedder_instance
 
 
 def _get_vector_store() -> VectorStore:
-    global _vector_store_instance
-    if _vector_store_instance is None:
-        settings = get_settings()
-        _vector_store_instance = VectorStore(persist_dir=settings.chroma_dir)
+    global _vector_store_instance, _vector_store_dir
+    settings = get_settings()
+    target_dir = str(settings.get_chroma_dir())
+    if _vector_store_instance is None or _vector_store_dir != target_dir:
+        _vector_store_instance = VectorStore(persist_dir=target_dir)
+        _vector_store_dir = target_dir
     return _vector_store_instance
 
 
@@ -53,7 +103,7 @@ def _get_retriever() -> HybridRetriever:
 
 class KnowledgeBaseCreate(BaseModel):
     name: str
-    embedding_model: str = "text-embedding-v3"
+    embedding_model: str = ""
 
 
 def _smart_chunk(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
@@ -124,9 +174,10 @@ async def list_knowledge_bases(db: AsyncSession = Depends(get_db)):
 @router.post("/")
 async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depends(get_db)):
     collection_name = f"kb_{uuid.uuid4().hex[:12]}"
+    effective_embedding_model = (kb.embedding_model or "").strip() or get_settings().embedding_model
     new_kb = KnowledgeBaseModel(
         name=kb.name,
-        embedding_model=kb.embedding_model,
+        embedding_model=effective_embedding_model,
         collection_name=collection_name,
     )
     db.add(new_kb)
@@ -183,6 +234,8 @@ async def upload_documents(
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
 
+    _ensure_embedding_configured()
+
     content = await file.read()
     text = content.decode("utf-8", errors="ignore")
 
@@ -221,6 +274,7 @@ async def upload_documents(
             collection_name=kb.collection_name,
             texts=chunks,
             metadatas=chunk_metadatas,
+            ids=chunk_ids,
         )
     except Exception as e:
         logger.error(f"向量入库失败 [{file.filename}]: {e}", exc_info=True)
@@ -252,6 +306,8 @@ async def search_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+
+    _ensure_embedding_configured()
 
     retriever = _get_retriever()
 

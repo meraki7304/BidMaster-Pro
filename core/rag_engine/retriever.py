@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import uuid
 from collections import Counter
 from typing import List
 
@@ -29,6 +30,8 @@ class HybridRetriever:
     ) -> list[dict]:
         vector_results = await self._vector_search(query, collection_name, top_k)
         keyword_results = self._bm25_search(query, top_k)
+        if not keyword_results:
+            return vector_results[:top_k]
         fused = self._rrf_fusion(vector_results, keyword_results, k=60)
         return fused[:top_k]
 
@@ -51,10 +54,12 @@ class HybridRetriever:
         if not results.get("documents") or not results["documents"][0]:
             return []
 
+        distances = results.get("distances")
+        metadatas = results.get("metadatas")
         scored = []
         for i, doc in enumerate(results["documents"][0]):
-            dist = results["distances"][0][i] if results.get("distances") else 0
-            metadata = results["metadatas"][0][i] if results.get("metadatas") else {}
+            dist = distances[0][i] if distances and distances[0] and i < len(distances[0]) else 0
+            metadata = (metadatas[0][i] or {}) if metadatas and metadatas[0] and i < len(metadatas[0]) else {}
             similarity = max(0.0, 1 - dist) if dist is not None else 0.0
             scored.append({
                 "text": doc,
@@ -182,9 +187,26 @@ class HybridRetriever:
         collection_name: str,
         texts: List[str],
         metadatas: List[dict] | None = None,
+        ids: List[str] | None = None,
     ):
         if not texts:
             return
+
+        if ids is None:
+            doc_ids = [f"doc_{uuid.uuid4().hex}" for _ in texts]
+        else:
+            if len(ids) != len(texts):
+                raise ValueError(f"ids 长度 ({len(ids)}) 与 texts 长度 ({len(texts)}) 不一致")
+            doc_ids = list(ids)
+
+        embeddings = await self.embedder.embed(texts)
+        await self.vector_store.add_documents(
+            collection_name=collection_name,
+            ids=doc_ids,
+            texts=texts,
+            embeddings=embeddings,
+            metadatas=metadatas,
+        )
 
         self._documents.extend(texts)
         if metadatas:
@@ -193,13 +215,3 @@ class HybridRetriever:
             self._doc_metadatas.extend([{}] * len(texts))
 
         self._build_tfidf(self._documents)
-
-        embeddings = await self.embedder.embed(texts)
-        ids = [f"doc_{i}" for i in range(len(texts))]
-        await self.vector_store.add_documents(
-            collection_name=collection_name,
-            ids=ids,
-            texts=texts,
-            embeddings=embeddings,
-            metadatas=metadatas,
-        )

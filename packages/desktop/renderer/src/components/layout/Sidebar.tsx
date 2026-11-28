@@ -5,11 +5,13 @@ import {
   PenTool,
   ShieldCheck,
   FileText,
+  BookOpen,
   Newspaper,
   Settings,
   ChevronRight,
 } from 'lucide-react';
 import logoImg from '../../assets/logo.png';
+import { useAppStore } from '../../stores/appStore';
 
 const pipelineSteps = [
   { path: '/interpret', icon: FileSearch, label: '招标解读', step: 1, desc: '上传招标文件，AI智能解读', color: '#3b82f6' },
@@ -18,15 +20,23 @@ const pipelineSteps = [
   { path: '/format', icon: FileText, label: '文档输出', step: 4, desc: '一键排版，模板配置', color: '#475569' },
 ];
 
-const otherNavItems = [
-  { path: '/news', icon: Newspaper, label: '资讯中心', desc: '今日热点/商机', color: '#3b82f6' },
-  { path: '/settings', icon: Settings, label: '平台设置', desc: '模型/权限/技能', color: '#475569' },
-];
-
 export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
+  const authRequired = useAppStore((s) => s.authRequired);
   const currentPath = location.pathname;
+
+  const otherNavItems = [
+    { path: '/knowledge', icon: BookOpen, label: '企业知识库', desc: '历史标书/企业资料', color: '#059669' },
+    { path: '/news', icon: Newspaper, label: '资讯中心', desc: '今日热点/商机', color: '#3b82f6' },
+    {
+      path: '/settings',
+      icon: Settings,
+      label: '平台设置',
+      desc: authRequired ? '模型/权限/技能' : '模型/连接/技能',
+      color: '#475569',
+    },
+  ];
 
   const getStepStatus = (stepPath: string, stepIndex: number): 'completed' | 'active' | 'upcoming' => {
     if (currentPath === stepPath) return 'active';

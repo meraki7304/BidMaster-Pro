@@ -77,13 +77,33 @@ class MultiAgentPipelineSkill(Skill):
     triggers = ["流水线", "多Agent", "全流程", "自动生成"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
-        project_id = ctx.parameters.get("project_id", "")
+        project_id = ctx.parameters.get("project_id") or ctx.project_id or ""
         start_stage = ctx.parameters.get("start_stage", "interpret")
         skip_gates = ctx.parameters.get("skip_gates", False)
         max_concurrent = ctx.parameters.get("max_concurrent", 3)
 
         if not project_id:
             return SkillResult(success=False, error="缺少project_id")
+
+        # 自动从数据库补齐 tender_text / bid_text，避免调用方未传文本导致流水线中断
+        if ctx.db is not None:
+            from sqlalchemy import select
+            from services.models import Chapter, Project
+            from services.routers.interpret import get_project_tender_text
+
+            proj = (await ctx.db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
+            if proj and not ctx.parameters.get("tender_text"):
+                ctx.parameters["tender_text"] = await get_project_tender_text(ctx.db, proj)
+            if proj and not ctx.parameters.get("bid_text"):
+                chs = (
+                    await ctx.db.execute(
+                        select(Chapter).where(Chapter.project_id == project_id).order_by(Chapter.sort_order)
+                    )
+                ).scalars().all()
+                if any(c.content for c in chs):
+                    ctx.parameters["bid_text"] = "\n\n".join(
+                        f"## {c.title}\n{c.content}" for c in chs if c.content
+                    )
 
         stage_results = {}
         errors = []
@@ -233,25 +253,135 @@ class MultiAgentPipelineSkill(Skill):
         from core.skill_engine.registry import SkillRegistry
 
         registry = SkillRegistry.instance()
-        skill_name = stage["skill"]
-        # 导出阶段按目标格式选技能：docx → 从章节生成 Word；其余走 Word→PDF
-        if stage["id"] == "export" and str(ctx.parameters.get("output_format", "pdf")).lower() == "docx":
-            skill_name = "bid_docx_export"
+        project_id = ctx.parameters.get("project_id") or ctx.project_id or ""
 
         try:
+            # 第 3 阶段 content：若已有大纲章节，逐章生成并落库，拼装完整 bid_text 供后续检查和导出
+            if stage["id"] == "content" and ctx.db is not None and not ctx.parameters.get("chapter_title"):
+                from sqlalchemy import select
+                from services.models import Chapter, Outline
+                from services.routers.generate import _sync_chapters_from_outline
+
+                outline_obj = (
+                    await ctx.db.execute(select(Outline).where(Outline.project_id == project_id))
+                ).scalar_one_or_none()
+                outline_tree = (
+                    (prev_results.get("outline", {}).get("data") or {}).get("outline")
+                    or (outline_obj.tree if outline_obj else None)
+                    or {}
+                )
+                if outline_tree and isinstance(outline_tree, dict) and outline_tree.get("chapters"):
+                    if outline_obj is None:
+                        outline_obj = Outline(project_id=project_id, mode="aligned", tree=outline_tree)
+                        ctx.db.add(outline_obj)
+                        await ctx.db.flush()
+                    await _sync_chapters_from_outline(ctx.db, project_id, outline_obj, outline_tree)
+
+                chapters = list(
+                    (
+                        await ctx.db.execute(
+                            select(Chapter).where(Chapter.project_id == project_id).order_by(Chapter.sort_order)
+                        )
+                    ).scalars().all()
+                )
+                if chapters:
+                    content_cls = registry.get("content_gen")
+                    generated_parts: list[str] = []
+                    for ch in chapters:
+                        if ch.content and ch.content.strip():
+                            generated_parts.append(f"## {ch.title}\n{ch.content}")
+                            continue
+                        ch_ctx = SkillContext(
+                            project_id=project_id,
+                            db=ctx.db,
+                            llm=ctx.llm,
+                            parameters={
+                                "mode": ctx.parameters.get("mode", "A"),
+                                "chapter_title": ch.title,
+                                "chapter_outline": json.dumps(outline_tree, ensure_ascii=False)[:3000],
+                                "tender_context": ctx.parameters.get("tender_text", "")[:4000],
+                            },
+                        )
+                        ch_res = await content_cls().safe_execute(ch_ctx)
+                        if ch_res.success and isinstance(ch_res.data, dict) and ch_res.data.get("content"):
+                            ch.content = ch_res.data["content"]
+                            ch.status = "generated"
+                            ch.word_count = len(ch.content)
+                            generated_parts.append(f"## {ch.title}\n{ch.content}")
+                    await ctx.db.flush()
+                    ctx.parameters["bid_text"] = "\n\n".join(generated_parts)
+                    return {
+                        "success": len(generated_parts) > 0,
+                        "data": {"generated_count": len(generated_parts), "total_chapters": len(chapters)},
+                        "error": None if generated_parts else "章节正文生成失败",
+                        "warnings": [],
+                    }
+
+            # 第 5 阶段 format：若未提供现成 docx 路径，先调用 bid_docx_export 组装排版 Word
+            if stage["id"] == "format" and not ctx.parameters.get("file_path") and ctx.db is not None:
+                export_cls = registry.get("bid_docx_export")
+                exp_res = await export_cls().safe_execute(
+                    SkillContext(
+                        project_id=project_id,
+                        db=ctx.db,
+                        llm=ctx.llm,
+                        parameters={
+                            "project_id": project_id,
+                            "template": ctx.parameters.get("template", "default"),
+                        },
+                    )
+                )
+                if exp_res.success and (exp_res.data or {}).get("output_path"):
+                    ctx.parameters["file_path"] = exp_res.data["output_path"]
+                    return {
+                        "success": True,
+                        "data": exp_res.data,
+                        "error": None,
+                        "warnings": exp_res.warnings,
+                    }
+                return {"success": False, "error": exp_res.error or "组装Word文档失败"}
+
+            skill_name = stage["skill"]
+            if stage["id"] == "export" and str(ctx.parameters.get("output_format", "pdf")).lower() == "docx":
+                skill_name = "bid_docx_export"
+
             skill_class = registry.get(skill_name)
             if not skill_class:
                 return {"success": False, "error": f"Skill未注册: {skill_name}"}
 
             skill = skill_class()
             stage_ctx = SkillContext(
-                project_id=ctx.project_id,
+                project_id=project_id,
                 db=ctx.db,
                 llm=ctx.llm,
                 parameters=self._build_stage_params(stage, prev_results, ctx),
             )
 
             result = await skill.safe_execute(stage_ctx)
+            # outline 产出同步落库，保证后续阶段可读
+            if stage["id"] == "outline" and result.success and ctx.db is not None:
+                outline_data = (result.data or {}).get("outline")
+                if isinstance(outline_data, dict) and outline_data.get("chapters"):
+                    from sqlalchemy import select
+                    from services.models import Outline
+                    from services.routers.generate import _sync_chapters_from_outline
+
+                    existing = (
+                        await ctx.db.execute(select(Outline).where(Outline.project_id == project_id))
+                    ).scalar_one_or_none()
+                    if existing:
+                        existing.tree = outline_data
+                        existing.score_mapping = outline_data.get("score_mapping", {})
+                    else:
+                        existing = Outline(
+                            project_id=project_id,
+                            mode="aligned",
+                            tree=outline_data,
+                            score_mapping=outline_data.get("score_mapping", {}),
+                        )
+                        ctx.db.add(existing)
+                    await ctx.db.flush()
+                    await _sync_chapters_from_outline(ctx.db, project_id, existing, outline_data)
             return {
                 "success": result.success,
                 "data": result.data,
@@ -264,7 +394,8 @@ class MultiAgentPipelineSkill(Skill):
     def _build_stage_params(
         self, stage: dict, prev_results: dict, ctx: SkillContext
     ) -> dict:
-        base_params = {"project_id": ctx.project_id}
+        project_id = ctx.parameters.get("project_id") or ctx.project_id or ""
+        base_params = {"project_id": project_id}
 
         if stage["id"] == "interpret":
             base_params["document_text"] = ctx.parameters.get("tender_text", "")
@@ -272,7 +403,18 @@ class MultiAgentPipelineSkill(Skill):
         elif stage["id"] == "outline":
             interpret_data = prev_results.get("interpret", {}).get("data", {})
             base_params["mode"] = "aligned"
-            base_params["scoring_matrix"] = interpret_data.get("scoring_matrix", {})
+            base_params["document_text"] = ctx.parameters.get("tender_text", "")
+            # TenderInterpretSkill 只产出 dimensions，评分矩阵从 scoring 维度推导
+            scoring_matrix = interpret_data.get("scoring_matrix") or {}
+            if not scoring_matrix:
+                from services.interpret.skills.scoring_matrix_skill import (
+                    build_matrix_from_dimensions,
+                )
+
+                scoring_matrix = build_matrix_from_dimensions(
+                    interpret_data.get("dimensions", {})
+                )
+            base_params["scoring_matrix"] = scoring_matrix
 
         elif stage["id"] == "content":
             outline_data = prev_results.get("outline", {}).get("data", {})

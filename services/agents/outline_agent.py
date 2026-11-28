@@ -23,7 +23,7 @@ DB优先原则：
     default_temperature: float = 0.4
     available_tools: list[str] = [
         "outline_generate", "score_alignment", "structure_template",
-        "query_analysis_db", "ask_interpret_agent",
+        "query_tender_doc_db", "query_analysis_db", "ask_interpret_agent",
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
@@ -36,6 +36,7 @@ DB优先原则：
                     ToolCallItem(id="pre_check", function_name="query_analysis_db",
                                  arguments=json.dumps({"fields": ["scoring", "risk_flags"]})),
                     agent_name=self.name,
+                    ctx=self.ctx,
                 )
                 if not isinstance(analysis_result, dict) or "error" not in analysis_result:
                     self._memory.add_message("system",

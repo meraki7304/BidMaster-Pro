@@ -1,0 +1,36 @@
+# 政府采购标书/公文风格排版模板。
+# 字体只用中文 Windows 自带字体；标题按公文惯例用宋体二号加粗
+# （标准方正小标宋简体多数机器未安装，Word 会整篇替换字体）。
+margin_top: 3.7
+margin_bottom: 3.5
+margin_left: 2.8
+margin_right: 2.6
+line_spacing: 28
+title_font: 宋体
+title_size: 22
+h1_font: 黑体
+h1_size: 16
+h2_font: 楷体
+h2_size: 16
+h3_font: 仿宋
+h3_size: 15
+h3_bold: true
+h4_font: 仿宋
+h4_size: 14
+h4_bold: true
+h5_font: 仿宋
+h5_size: 12
+h5_bold: true
+h6_font: 宋体
+h7_font: 宋体
+h8_font: 宋体
+body_font: 仿宋
+body_size: 12
+page_number_font: 宋体
+page_number_size: 14
+table_caption_font: 宋体
+figure_caption_font: 宋体
+attachment_font: 黑体
+table_font: 仿宋
+table_header_font: 仿宋
+english_font: Times New Roman

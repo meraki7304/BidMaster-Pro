@@ -1,6 +1,21 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { Project, LoginUser } from '../services/api';
+import {
+  getApiBase,
+  isLocalApiBase,
+  registerUnauthorizedHandler,
+  type Project,
+  type LoginUser,
+} from '../services/api';
+
+export const DEFAULT_LOCAL_USER: LoginUser = {
+  id: 'local-admin',
+  name: '本地单机',
+  email: 'local@sqlite',
+  role: 'admin',
+  avatar: null,
+  roles: [{ id: 'local-admin-role', name: 'admin', display_name: '本地管理员' }],
+};
 
 interface AppState {
   currentProjectId: string | null;
@@ -8,15 +23,21 @@ interface AppState {
   sidebarCollapsed: boolean;
   user: LoginUser | null;
   token: string | null;
+  authRequired: boolean;
+  dbType: string;
   _hydrated: boolean;
   setCurrentProject: (id: string | null) => void;
   setProjects: (projects: Project[]) => void;
   toggleSidebar: () => void;
   setUser: (user: LoginUser | null) => void;
   setToken: (token: string | null) => void;
+  setAuthRequired: (required: boolean) => void;
+  setDbType: (dbType: string) => void;
   setHydrated: () => void;
   logout: () => void;
 }
+
+const initialLocalMode = isLocalApiBase(getApiBase());
 
 export const useAppStore = create<AppState>()(
   persist(
@@ -26,12 +47,16 @@ export const useAppStore = create<AppState>()(
       sidebarCollapsed: false,
       user: null,
       token: null,
+      authRequired: !initialLocalMode,
+      dbType: 'sqlite',
       _hydrated: false,
       setCurrentProject: (id) => set({ currentProjectId: id }),
       setProjects: (projects) => set({ projects }),
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setUser: (user) => set({ user }),
       setToken: (token) => set({ token }),
+      setAuthRequired: (authRequired) => set({ authRequired }),
+      setDbType: (dbType) => set({ dbType }),
       setHydrated: () => set({ _hydrated: true }),
       logout: () => {
         localStorage.removeItem('bidmaster_token');
@@ -57,3 +82,13 @@ export const useAppStore = create<AppState>()(
     }
   )
 );
+
+registerUnauthorizedHandler(() => {
+  localStorage.removeItem('bidmaster_token');
+  localStorage.removeItem('bidmaster_user');
+  useAppStore.setState({
+    user: null,
+    token: null,
+    authRequired: true,
+  });
+});

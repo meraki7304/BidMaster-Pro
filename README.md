@@ -74,7 +74,7 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 #### 4. 文档输出 (Format)
 - **智能排版**: 自动调整格式、字体、段落样式
 - **模板配置**: 支持自定义投标文件模板
-- **多格式导出**: docx (源) / doc / PDF 三种格式一键导出，docx 为唯一中间格式
+- **多格式导出**: docx 一键导出（排版模板可选）；PDF 在打包导出（zip）内可选附带（需 LibreOffice/docx2pdf），`.doc` 暂不支持
 - **格式检查 / 差异对比**: 与期望模板逐项对比，可自动修正
 - **修订模式**: 支持多人协作审阅和批注
 
@@ -166,7 +166,6 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 | **LangGraph** | Agent 工作流编排 | >=0.2 |
 | **LangChain-Core** | LLM 基础组件 | >=0.3 |
 | **ChromaDB** | 向量数据库 | >=0.5 |
-| **Sentence-Transformers** | 文本嵌入 | >=3.0 |
 | **ONNX Runtime** | 文档分类模型 | >=1.17 |
 
 #### 前端 (Frontend)
@@ -196,65 +195,153 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 
 ## 🚀 快速开始
 
+BidMaster Pro 支持 **个人/单机桌面模式（SQLite，零外部依赖）** 与 **团队集中服务端部署（PostgreSQL + Docker 分层编排 + Electron 远程连接）** 两种部署架构，且可在 Electron 登录页随时切换连接模式：
+
+| 对比维度 | 模式一：个人 / 单机桌面模式 | 模式二：团队集中服务端部署 |
+| :--- | :--- | :--- |
+| **适用场景** | 个人试用、单机离线办公、轻量快速评估 | 多人协作、权限隔离、团队共享知识库与项目 |
+| **数据库** | SQLite（WAL 模式，自动建表，默认 `./data/bidmaster.db`） | PostgreSQL 16（AsyncPG，支持高并发读写） |
+| **外部中间件** | **无需** PostgreSQL / Redis / MinIO / Docker | Docker Compose 分层按需启动（核心仅需 `postgres` + `api`） |
+| **桌面端连接** | 默认本地单机模式（自动复用或拉起本地后端） | 登录页切换为远程服务器模式，或通过 `BMP_API_URL` 注入 |
+| **安装包构建** | 一键全内置单机安装包（`build_standalone.bat` / `scripts/build_standalone.py`） | 轻量客户端壳（`electron:build`，不含 Python 运行时） |
+
 ### 环境要求
 
-- **Python**: 3.12+
-- **Node.js**: 18+
-- **PostgreSQL**: 16+
-- **Redis**: 7+
-- **Docker & Docker Compose** (推荐)
+- **模式一（个人/单机）**：Python 3.12+；源码运行或打包桌面端另需 Node.js 18+（无需 Docker / PostgreSQL / Redis）
+- **模式二（团队服务端）**：Docker & Docker Compose（推荐），或手动部署 PostgreSQL 16+（可选 Redis 7+ / MinIO）
 
-### 方式一：Docker 部署（推荐）
+---
+
+### 模式一：个人 / 单机桌面模式（SQLite 免 Docker）
+
+#### 1. 源码一键启动（开箱即用）
 
 ```bash
 # 1. 克隆项目
 git clone <repository-url>
 cd BidMaster-Pro
 
-# 2. 配置环境变量
-cp .env.example .env
-# 编辑 .env 文件，填写 LLM API Key 等配置
-
-# 3. 启动服务
-docker-compose up -d
-```
-
-启动后自动运行：PostgreSQL (5432) / Redis (6379) / MinIO (9000) / FastAPI (8000) / Celery Worker + Beat（定时任务调度）
-
-- API 文档: http://localhost:8000/docs
-- MinIO 控制台: http://localhost:9001
-
-### 方式二：本地开发
-
-```bash
-# 后端
+# 2. 创建并激活虚拟环境，安装后端依赖
 python -m venv venv
 source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -e .
 
-# 前端
+# 3. 生成配置文件（默认已启用 BMP_DB_TYPE=sqlite，免装 PG/Docker）
+cp .env.example .env
+# 编辑 .env，填写 BMP_LLM_API_KEY（也可启动后在界面设置中配置）
+
+# 4. 启动本地后端（自动创建 ./data 目录并初始化 SQLite 库与默认管理员）
+python start.py
+# Windows 也可直接双击 start.bat，或显式传参：start.bat --db sqlite --port 8000
+```
+
+另开终端启动桌面端（开发模式）：
+
+```bash
 cd packages/desktop
 npm install
-
-# 启动基础设施
-docker-compose up -d postgres redis minio
-
-# 配置环境变量
-cp .env.example .env
-# 编辑 .env，至少配置 BMP_LLM_API_KEY / BMP_DATABASE_URL / BMP_REDIS_URL
-
-# 初始化数据库
-alembic upgrade head
-
-# 启动后端
-uvicorn services.main:app --reload --host 0.0.0.0 --port 8000
-
-# 启动 Celery Worker
-celery -A services.celery_app worker --loglevel=info
-
-# 启动前端桌面应用
-cd packages/desktop
 npm run electron:dev
+```
+
+> 桌面端默认处于 **本地单机模式**：若本机已有 `start.py` / Docker 后端运行，将自动复用而不重复拉起；若未运行，会自动启动本地 SQLite 后端子进程。
+
+#### 2. 一键构建全内置单机桌面安装包（推荐）
+
+如需打包给非技术用户双击安装、开箱即用的完整单机安装包（内置 PyInstaller 后端与 SQLite 驱动，安装向导支持自定义安装目录并自动创建桌面/开始菜单快捷方式），只需运行一条命令：
+
+```bash
+# Windows：直接双击根目录 build_standalone.bat，或在终端执行：
+build_standalone.bat
+
+# 跨平台 / 命令行直接调用总控脚本：
+python scripts/build_standalone.py
+```
+
+常用可选参数（`build_standalone.bat` 与 `scripts/build_standalone.py` 均支持）：
+- `--dry-run`：仅预览全流程 5 步命令与配置，不实际执行编译
+- `--dir-only`：仅生成免安装绿色目录版（`packages/desktop/release/win-unpacked/`），速度更快且不受 Windows NSIS 2GB 封包上限限制
+- `--skip-backend`：跳过后端编译，直接复用已有的 `packages/desktop/backend-dist/`
+- `--skip-smoke-test`：跳过内置后端 SQLite 启动冒烟测试
+- `--clean`：构建前清理历史缓存与产物
+- `--no-pause`（仅 `build_standalone.bat`）：构建完成后不等待按键，适合 CI / 脚本调用
+
+> 全流程自动完成：**环境与依赖自检补齐** → **多尺寸图标生成**（`packages/desktop/build/icon.ico` / `icon.png`） → **内置后端编译** → **临时隔离目录 SQLite 真实启动 `/api/health` 冒烟校验** → **前端编译与 Electron 安装包封包**，最终产物输出在 `packages/desktop/release/`。
+
+如需手动分步构建，也可分别执行：
+
+```bash
+# 1. 在仓库根目录构建内置后端（产物输出至 packages/desktop/backend-dist/）
+python scripts/build_backend.py
+
+# 2. 打包全内置单机桌面安装包（或使用 electron:build:standalone:dir 生成免安装目录版）
+cd packages/desktop
+npm run build
+npm run electron:build:standalone
+```
+
+> 打包态运行期数据（`data/bidmaster.db`、`.env`、`chroma_db/`、`projects/`）会自动保存在操作系统应用数据目录（Electron `userData`）下，避免写入只读安装目录。
+
+---
+
+### 模式二：团队集中服务端部署（PostgreSQL + Docker 分层部署 + Electron 远程连接）
+
+#### 1. 服务端 Docker 分层部署（推荐）
+
+`docker-compose.yml` 采用按需分层编排，且容器内已显式固定 `BMP_DB_TYPE=postgresql`（即使宿主机本地 `.env` 配了 `BMP_DB_TYPE=sqlite` 用于本地开发，也不会互相干扰）：
+
+```bash
+# 1. 克隆项目并准备环境变量
+git clone <repository-url>
+cd BidMaster-Pro
+cp .env.example .env
+# 编辑 .env，填写 BMP_LLM_API_KEY、BMP_ADMIN_PASSWORD 等配置
+
+# 2. 按需选择启动档位：
+# (A) 核心模式（默认，最低资源开销，仅启动 postgres + api）
+docker compose up -d
+
+# (B) 含商机监控 / 异步队列模式（追加启动 redis + celery-worker + celery-beat）
+docker compose --profile monitor up -d
+
+# (C) 全量模式（启动全部服务，追加对象存储 minio）
+docker compose --profile full up -d
+```
+
+服务端口与地址：
+- FastAPI 服务 / 文档：`http://<server>:8000` / `http://<server>:8000/docs`
+- PostgreSQL：宿主 `15432` → 容器 `5432`
+- Redis（`--profile monitor` / `full`）：宿主 `16379` → 容器 `6379`
+- MinIO（`--profile storage` / `full`）：API `9000` / 控制台 `http://<server>:9001`
+
+#### 2. 服务端源码运行（连接已有 PostgreSQL）
+
+如需在宿主机直接以源码方式连接 PostgreSQL（例如连接 Docker 映射的 `15432` 端口或外部 PG 实例）：
+
+```bash
+# 编辑 .env 启用 PostgreSQL 配置（注释 BMP_DB_TYPE=sqlite，取消 PostgreSQL 段注释）：
+#   BMP_DB_TYPE=postgresql
+#   BMP_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:15432/bidmaster
+
+# 启动后端（自动解析 BMP_DATABASE_URL 检查并创建数据库；Redis 未启动不阻塞核心 API）
+python start.py --db postgresql
+
+# （可选）需要商机定时监控/异步任务时另开终端启动 Celery：
+celery -A services.celery_app worker --loglevel=info
+celery -A services.celery_app beat --loglevel=info
+```
+
+#### 3. Electron 桌面端远程连接与轻量客户端打包
+
+团队成员只需安装轻量桌面客户端，连接到集中服务端即可协作：
+
+- **可视化切换（推荐）**：打开桌面端，在登录页点击 **「服务连接模式」**，切换为 **远程服务器模式**，输入服务端地址（如 `http://<server>:8000` 或 `http://<server>:8000/api`），点击 **测试连接** 确认健康状态与数据库类型后保存即可生效。
+- **环境变量注入**：启动桌面端前设置 `BMP_API_URL=http://<server>:8000/api`（须含 `/api` 前缀），应用将自动以远程模式连接该地址。
+- **构建轻量远程客户端安装包**（不内置后端，体积极小）：
+
+```bash
+cd packages/desktop
+npm install
+npm run electron:build
 ```
 
 ---
@@ -266,15 +353,21 @@ npm run electron:dev
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
 | `BMP_DEBUG` | 调试模式 | `true` |
+| `BMP_HOST` | 服务监听地址 | `0.0.0.0` |
 | `BMP_PORT` | 服务端口 | `8000` |
-| `BMP_DATABASE_URL` | PostgreSQL 连接串 | `postgresql+asyncpg://...` |
-| `BMP_REDIS_URL` | Redis 连接串 | `redis://localhost:6379/0` |
+| `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql` / `mysql`） | `.env.example` 默认 `sqlite`（Docker 固定 `postgresql`） |
+| `BMP_SQLITE_PATH` | SQLite 数据库文件路径（`BMP_DB_TYPE=sqlite` 时生效） | `./data/bidmaster.db` |
+| `BMP_DATABASE_URL` | PostgreSQL 连接串（`BMP_DB_TYPE=postgresql` 时生效） | `postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster` |
+| `BMP_ENV_FILE` | 可选：自定义运行期 `.env` 文件路径（供单机打包态写入 `userData/.env`） | `.env` |
+| `BMP_API_URL` | 可选：Electron 客户端连接的后端 API 地址（须含 `/api`） | `http://127.0.0.1:8000/api` |
+| `BMP_REDIS_URL` | Redis 连接串（可选，仅监控/Celery 队列需要） | `redis://localhost:6379/0` |
 | `BMP_CHROMA_DIR` | ChromaDB 存储路径 | `./chroma_db` |
+| `BMP_PROJECTS_ROOT` | 项目文件存储根目录 | `./projects` |
 | `BMP_LLM_DEFAULT_MODEL` | 默认 LLM 模型 | `deepseek/deepseek-chat` |
 | `BMP_LLM_API_KEY` | LLM API Key | - |
 | `BMP_LLM_API_BASE` | LLM API 地址 | `https://api.deepseek.com` |
 | `BMP_LLM_FALLBACK_MODES` | 降级模型列表 | `ollama/qwen2.5` |
-| `BMP_EMBEDDING_MODE` | 嵌入模式 (api/local) | `api` |
+| `BMP_EMBEDDING_MODE` | 嵌入模式（固定 `api`，支持云端 OpenAI 兼容 API 与本机 Ollama） | `api` |
 | `BMP_EMBEDDING_MODEL` | 嵌入模型 | `text-embedding-v3` |
 
 ### 本地 Ollama 降级

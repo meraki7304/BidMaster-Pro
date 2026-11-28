@@ -25,7 +25,8 @@ class ContentAgent(Agent):
     default_temperature: float = 0.6
     available_tools: list[str] = [
         "chapter_generate", "content_expand", "image_generate",
-        "query_analysis_db", "query_outline_db", "ask_outline_agent",
+        "query_tender_doc_db", "query_analysis_db", "query_outline_db",
+        "query_chapter_db", "ask_outline_agent",
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:

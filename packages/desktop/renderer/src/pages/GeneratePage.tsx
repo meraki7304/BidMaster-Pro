@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { PenTool, Loader2, ListTree, FileText, AlertTriangle, Shield, Play, Download, ChevronRight, ChevronDown, GripVertical, Plus, Trash2, Edit3, Check, X, ImageIcon, Copy, CheckCircle2, Info } from 'lucide-react';
+import { PenTool, Loader2, ListTree, FileText, AlertTriangle, Shield, Play, Download, ChevronRight, ChevronDown, GripVertical, Plus, Trash2, Edit3, Check, X, ImageIcon, Copy, CheckCircle2, Info, XCircle, ArrowRight } from 'lucide-react';
 import { generateApi, projectApi, aiImageApi, getApiErrorMessage, type Project, type OutlineNode, type GateInfo, type ChapterInfo } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import StepHeader from '../components/common/StepHeader';
@@ -54,6 +54,785 @@ function CopyableJson({ data, maxheight = '200px' }: { data: unknown; maxheight?
   );
 }
 
+function asRecordList(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      return item as Record<string, unknown>;
+    }
+    return { content: String(item ?? '') };
+  });
+}
+
+function pickString(obj: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const v = obj[key];
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      return String(v).trim();
+    }
+  }
+  return '';
+}
+
+function formatWeightValue(val: unknown): string {
+  if (val === undefined || val === null || val === '') return '-';
+  if (typeof val === 'number') return `${val}%`;
+  const s = String(val).trim();
+  if (/^\d+(?:\.\d+)?$/.test(s)) return `${s}%`;
+  return s;
+}
+
+function collectOutlineTitles(nodes: OutlineNode[]): Set<string> {
+  const titles = new Set<string>();
+  const walk = (list: OutlineNode[]) => {
+    for (const node of list) {
+      if (node.title) titles.add(node.title.trim().toLowerCase());
+      if (node.children && node.children.length > 0) walk(node.children);
+    }
+  };
+  walk(nodes);
+  return titles;
+}
+
+function MandatoryResultPanel({ mandatoryResult }: { mandatoryResult: Record<string, unknown> }) {
+  const mData: Record<string, unknown> = (
+    mandatoryResult?.data &&
+    typeof mandatoryResult.data === 'object' &&
+    !Array.isArray(mandatoryResult.data)
+  )
+    ? (mandatoryResult.data as Record<string, unknown>)
+    : mandatoryResult;
+
+  const isFailed = mandatoryResult?.success === false;
+  const errorMsg = typeof mandatoryResult?.error === 'string' ? mandatoryResult.error : '';
+
+  const mandatoryParams = asRecordList(mData.mandatory_params);
+  const disqualificationClauses = asRecordList(mData.disqualification_clauses);
+  const hardQualifications = asRecordList(mData.hard_qualifications);
+  const commercialRedlines = asRecordList(mData.commercial_redlines);
+  const scoringWeights = (
+    mData.scoring_weights &&
+    typeof mData.scoring_weights === 'object' &&
+    !Array.isArray(mData.scoring_weights)
+  )
+    ? (mData.scoring_weights as Record<string, unknown>)
+    : null;
+
+  const classifyMarker = (item: Record<string, unknown>): 'star' | 'triangle' | 'other' => {
+    const marker = pickString(item, 'marker');
+    const level = pickString(item, 'level').toLowerCase();
+    const content = pickString(item, 'content', 'requirement');
+    if (marker.includes('★') || level === 'star' || content.startsWith('★')) return 'star';
+    if (marker.includes('▲') || level === 'triangle' || content.startsWith('▲')) return 'triangle';
+    return 'other';
+  };
+
+  const starCount = mandatoryParams.filter((p) => classifyMarker(p) === 'star').length;
+  const triangleCount = mandatoryParams.filter((p) => classifyMarker(p) === 'triangle').length;
+
+  const weightEntries: Array<{ label: string; value: string; color: string }> = [];
+  if (scoringWeights) {
+    const weightMap: Array<[string, string, string]> = [
+      ['commercial', '商务', '#2563eb'],
+      ['technical', '技术', '#059669'],
+      ['price', '价格', '#d97706'],
+      ['service', '服务', '#7c3aed'],
+    ];
+    for (const [k, label, color] of weightMap) {
+      if (scoringWeights[k] !== undefined && scoringWeights[k] !== null && scoringWeights[k] !== '') {
+        weightEntries.push({ label, value: formatWeightValue(scoringWeights[k]), color });
+      }
+    }
+    for (const [k, v] of Object.entries(scoringWeights)) {
+      if (!['commercial', 'technical', 'price', 'service'].includes(k) && v !== undefined && v !== null && v !== '') {
+        weightEntries.push({ label: k, value: formatWeightValue(v), color: '#475569' });
+      }
+    }
+  }
+
+  const hasAnyStructured =
+    mandatoryParams.length > 0 ||
+    disqualificationClauses.length > 0 ||
+    hardQualifications.length > 0 ||
+    commercialRedlines.length > 0 ||
+    weightEntries.length > 0;
+
+  return (
+    <div style={{ marginTop: '18px', border: '1px solid var(--color-border)', borderRadius: '10px', padding: '16px', background: '#ffffff' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <Shield size={16} color="#d97706" />
+          <h4 style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>实质性要求提取结果</h4>
+        </div>
+        {commercialRedlines.length > 0 && (
+          <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontWeight: 500 }}>
+            含 {commercialRedlines.length} 条商务红线
+          </span>
+        )}
+      </div>
+
+      {isFailed && errorMsg && (
+        <div style={{ marginBottom: '12px', padding: '10px 12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', color: '#dc2626', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <XCircle size={14} /> {errorMsg}
+        </div>
+      )}
+
+      {/* 顶部统计条 */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', marginBottom: '16px' }}>
+        <div style={{ padding: '12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px' }}>
+          <div style={{ fontSize: '20px', fontWeight: 700, color: '#b45309' }}>{mandatoryParams.length}</div>
+          <div style={{ fontSize: '11px', color: '#92400e', fontWeight: 500, marginTop: '2px' }}>★/▲ 强制与重要参数</div>
+          {(starCount > 0 || triangleCount > 0) && (
+            <div style={{ fontSize: '11px', color: '#78350f', marginTop: '4px', display: 'flex', gap: '8px' }}>
+              <span style={{ color: '#dc2626', fontWeight: 600 }}>★ {starCount}</span>
+              <span style={{ color: '#d97706', fontWeight: 600 }}>▲ {triangleCount}</span>
+            </div>
+          )}
+        </div>
+        <div style={{ padding: '12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px' }}>
+          <div style={{ fontSize: '20px', fontWeight: 700, color: '#dc2626' }}>{disqualificationClauses.length}</div>
+          <div style={{ fontSize: '11px', color: '#991b1b', fontWeight: 500, marginTop: '2px' }}>废标红线条款</div>
+          <div style={{ fontSize: '11px', color: '#b91c1c', marginTop: '4px' }}>
+            {disqualificationClauses.length > 0 ? '须逐条正面响应' : '未识别到显式红线'}
+          </div>
+        </div>
+        <div style={{ padding: '12px', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '8px' }}>
+          <div style={{ fontSize: '20px', fontWeight: 700, color: '#1d4ed8' }}>{hardQualifications.length}</div>
+          <div style={{ fontSize: '11px', color: '#1e40af', fontWeight: 500, marginTop: '2px' }}>硬性资格要求</div>
+          <div style={{ fontSize: '11px', color: '#3b82f6', marginTop: '4px' }}>
+            资质 / 业绩 / 人员门槛
+          </div>
+        </div>
+        <div style={{ padding: '12px', background: '#f8fafc', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
+          <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600, marginBottom: '6px' }}>评分权重占比</div>
+          {weightEntries.length > 0 ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              {weightEntries.map((w) => (
+                <span
+                  key={w.label}
+                  style={{
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    padding: '2px 7px',
+                    borderRadius: '6px',
+                    background: 'white',
+                    border: `1px solid ${w.color}33`,
+                    color: w.color,
+                  }}
+                >
+                  {w.label} {w.value}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <div style={{ fontSize: '12px', color: '#94a3b8' }}>未提取到权重分布</div>
+          )}
+        </div>
+      </div>
+
+      {!hasAnyStructured && !isFailed && (
+        <div style={{ padding: '20px', textAlign: 'center', fontSize: '13px', color: 'var(--color-text-secondary)', background: '#f8fafc', borderRadius: '8px' }}>
+          暂未提取到结构化实质性条目，可展开下方原始 JSON 查看详情
+        </div>
+      )}
+
+      {/* 分组 1: ★/▲ 强制与重要参数 */}
+      {mandatoryParams.length > 0 && (
+        <div style={{ marginBottom: '16px' }}>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-block', width: '4px', height: '14px', borderRadius: '2px', background: '#dc2626' }} />
+            ★/▲ 强制与重要参数（{mandatoryParams.length} 项）
+          </div>
+          <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
+                <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: 'var(--color-text-secondary)' }}>
+                  <th style={{ padding: '8px 10px', width: '90px', fontWeight: 600 }}>编号</th>
+                  <th style={{ padding: '8px 10px', width: '90px', fontWeight: 600 }}>级别标记</th>
+                  <th style={{ padding: '8px 10px', width: '110px', fontWeight: 600 }}>分类/模块</th>
+                  <th style={{ padding: '8px 10px', fontWeight: 600 }}>具体参数要求</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mandatoryParams.map((item, idx) => {
+                  const kind = classifyMarker(item);
+                  const idStr = pickString(item, 'id', 'param_id') || `MP-${String(idx + 1).padStart(3, '0')}`;
+                  const cat = pickString(item, 'category', 'module') || '技术';
+                  const content = pickString(item, 'content', 'requirement', 'description') || '-';
+                  const clauseNo = pickString(item, 'clause_no', 'source_location');
+                  const evidence = pickString(item, 'evidence_required');
+                  const rawMarker = pickString(item, 'marker');
+
+                  return (
+                    <tr key={`${idStr}-${idx}`} style={{ borderBottom: '1px solid #f1f5f9', background: kind === 'star' ? '#fffafa' : 'white' }}>
+                      <td style={{ padding: '8px 10px', fontFamily: 'monospace', color: '#475569', verticalAlign: 'top' }}>{idStr}</td>
+                      <td style={{ padding: '8px 10px', verticalAlign: 'top' }}>
+                        {kind === 'star' ? (
+                          <span style={{ display: 'inline-block', padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
+                            ★ 强制
+                          </span>
+                        ) : kind === 'triangle' ? (
+                          <span style={{ display: 'inline-block', padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: '#fffbeb', color: '#d97706', border: '1px solid #fde68a' }}>
+                            ▲ 重要
+                          </span>
+                        ) : (
+                          <span style={{ display: 'inline-block', padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 500, background: '#f1f5f9', color: '#475569' }}>
+                            {rawMarker || '实质性'}
+                          </span>
+                        )}
+                      </td>
+                      <td style={{ padding: '8px 10px', verticalAlign: 'top' }}>
+                        <span style={{ display: 'inline-block', padding: '2px 7px', borderRadius: '4px', fontSize: '11px', background: '#eff6ff', color: '#1d4ed8' }}>
+                          {cat}
+                        </span>
+                      </td>
+                      <td style={{ padding: '8px 10px', color: 'var(--color-text)', lineHeight: 1.6, verticalAlign: 'top' }}>
+                        <div>{content}</div>
+                        {(clauseNo || evidence) && (
+                          <div style={{ marginTop: '4px', display: 'flex', gap: '10px', flexWrap: 'wrap', fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                            {clauseNo && <span>条款来源：{clauseNo}</span>}
+                            {evidence && <span style={{ color: '#b45309' }}>所需佐证：{evidence}</span>}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 分组 2: 废标红线条款 */}
+      {disqualificationClauses.length > 0 && (
+        <div style={{ marginBottom: '16px' }}>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-block', width: '4px', height: '14px', borderRadius: '2px', background: '#b91c1c' }} />
+            废标红线条款（{disqualificationClauses.length} 条）
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {disqualificationClauses.map((item, idx) => {
+              const idStr = pickString(item, 'id', 'clause_id') || `DQ-${String(idx + 1).padStart(3, '0')}`;
+              const content = pickString(item, 'content', 'clause_content', 'requirement', 'description') || '-';
+              const sevRaw = pickString(item, 'severity').toLowerCase();
+              const isCritical = sevRaw === '' || sevRaw === 'critical' || sevRaw === 'high' || sevRaw.includes('致命') || sevRaw.includes('废标');
+              const clauseNo = pickString(item, 'clause_no');
+              const consequence = pickString(item, 'consequence');
+
+              return (
+                <div
+                  key={`${idStr}-${idx}`}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    border: `1px solid ${isCritical ? '#fecaca' : '#fde68a'}`,
+                    borderLeft: `4px solid ${isCritical ? '#dc2626' : '#d97706'}`,
+                    background: isCritical ? '#fef2f2' : '#fffbeb',
+                    fontSize: '12px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', flexWrap: 'wrap' }}>
+                    <span style={{ fontFamily: 'monospace', fontSize: '11px', color: '#64748b', fontWeight: 600 }}>{idStr}</span>
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        padding: '1px 7px',
+                        borderRadius: '999px',
+                        background: isCritical ? '#dc2626' : '#d97706',
+                        color: 'white',
+                      }}
+                    >
+                      {isCritical ? '致命废标' : '警告风险'}
+                    </span>
+                    {clauseNo && <span style={{ fontSize: '11px', color: '#64748b' }}>条款：{clauseNo}</span>}
+                  </div>
+                  <div style={{ color: 'var(--color-text)', lineHeight: 1.6 }}>{content}</div>
+                  {consequence && (
+                    <div style={{ marginTop: '4px', fontSize: '11px', color: '#b91c1c' }}>后果：{consequence}</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 分组 3: 硬性资格要求 */}
+      {hardQualifications.length > 0 && (
+        <div style={{ marginBottom: '16px' }}>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-block', width: '4px', height: '14px', borderRadius: '2px', background: '#2563eb' }} />
+            硬性资格要求（{hardQualifications.length} 项）
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '8px' }}>
+            {hardQualifications.map((item, idx) => {
+              const idStr = pickString(item, 'id') || `HQ-${String(idx + 1).padStart(3, '0')}`;
+              const typeStr = pickString(item, 'type', 'category') || '资格门槛';
+              const content = pickString(item, 'content', 'requirement', 'description') || '-';
+              const clauseNo = pickString(item, 'clause_no');
+              const evidence = pickString(item, 'evidence_required');
+
+              return (
+                <div
+                  key={`${idStr}-${idx}`}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    border: '1px solid #dbeafe',
+                    background: '#f8fafc',
+                    fontSize: '12px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginBottom: '6px' }}>
+                    <span style={{ padding: '2px 7px', borderRadius: '4px', background: '#dbeafe', color: '#1d4ed8', fontSize: '11px', fontWeight: 600 }}>
+                      {typeStr}
+                    </span>
+                    <span style={{ fontFamily: 'monospace', fontSize: '11px', color: '#94a3b8' }}>
+                      {clauseNo ? `${idStr} · ${clauseNo}` : idStr}
+                    </span>
+                  </div>
+                  <div style={{ color: 'var(--color-text)', lineHeight: 1.6 }}>{content}</div>
+                  {evidence && (
+                    <div style={{ marginTop: '4px', fontSize: '11px', color: '#0369a1' }}>佐证材料：{evidence}</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 分组 4: 商务红线（如有） */}
+      {commercialRedlines.length > 0 && (
+        <div style={{ marginBottom: '12px' }}>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-block', width: '4px', height: '14px', borderRadius: '2px', background: '#d97706' }} />
+            商务与合同红线（{commercialRedlines.length} 项）
+          </div>
+          <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
+                <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: 'var(--color-text-secondary)' }}>
+                  <th style={{ padding: '8px 10px', width: '130px', fontWeight: 600 }}>主题</th>
+                  <th style={{ padding: '8px 10px', width: '200px', fontWeight: 600 }}>核心指标/限额</th>
+                  <th style={{ padding: '8px 10px', fontWeight: 600 }}>具体规则说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                {commercialRedlines.map((item, idx) => {
+                  const topic = pickString(item, 'topic', 'category', 'name') || `商务条款 ${idx + 1}`;
+                  const val = pickString(item, 'value', 'content', 'requirement') || '-';
+                  const detail = pickString(item, 'detail', 'description');
+                  const clauseNo = pickString(item, 'clause_no');
+                  const isRedline = item.is_redline !== false;
+
+                  return (
+                    <tr key={`${topic}-${idx}`} style={{ borderBottom: '1px solid #f1f5f9', background: isRedline ? '#fffdf5' : 'white' }}>
+                      <td style={{ padding: '8px 10px', fontWeight: 600, color: isRedline ? '#b45309' : 'var(--color-text)', verticalAlign: 'top' }}>
+                        {topic}
+                        {clauseNo && <div style={{ fontSize: '10px', fontWeight: 400, color: '#94a3b8', marginTop: '2px' }}>{clauseNo}</div>}
+                      </td>
+                      <td style={{ padding: '8px 10px', fontWeight: 600, color: isRedline ? '#dc2626' : 'var(--color-text)', verticalAlign: 'top' }}>
+                        {val}
+                      </td>
+                      <td style={{ padding: '8px 10px', color: 'var(--color-text-secondary)', lineHeight: 1.5, verticalAlign: 'top' }}>
+                        {detail || '-'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <details style={{ marginTop: '12px' }}>
+        <summary style={{ fontSize: '12px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+          查看原始 JSON 数据
+        </summary>
+        <CopyableJson data={mandatoryResult} maxheight="260px" />
+      </details>
+    </div>
+  );
+}
+
+interface CoverageRow {
+  key: string;
+  covered: boolean;
+  category: string;
+  score_item: string;
+  score: string;
+  criteria: string;
+  matched_section: string;
+  suggested_section: string;
+  suggestion: string;
+}
+
+function ScoreCoveragePanel({
+  scoreCoverage,
+  outlineNodes,
+  onAddSectionToOutline,
+  onAddAllUncovered,
+  onGoToOutline,
+}: {
+  scoreCoverage: Record<string, unknown>;
+  outlineNodes: OutlineNode[];
+  onAddSectionToOutline: (title: string, scoreItem: string) => boolean;
+  onAddAllUncovered: (items: Array<{ title: string; scoreItem: string }>) => number;
+  onGoToOutline: () => void;
+}) {
+  const [filter, setFilter] = useState<'all' | 'uncovered' | 'covered'>('all');
+  const [feedbackMsg, setFeedbackMsg] = useState<string>('');
+
+  const cData: Record<string, unknown> = (
+    scoreCoverage?.data &&
+    typeof scoreCoverage.data === 'object' &&
+    !Array.isArray(scoreCoverage.data)
+  )
+    ? (scoreCoverage.data as Record<string, unknown>)
+    : scoreCoverage;
+
+  const existingTitles = collectOutlineTitles(outlineNodes);
+
+  const uncoveredRaw = asRecordList(cData.uncovered_detail);
+  const coveredRaw = asRecordList(cData.covered_detail);
+
+  const uncoveredRows: CoverageRow[] = uncoveredRaw.map((item, idx) => ({
+    key: `uncov-${idx}`,
+    covered: false,
+    category: pickString(item, 'category', 'type'),
+    score_item: pickString(item, 'score_item', 'item', 'name') || `未命名评分项 ${idx + 1}`,
+    score: item.score !== undefined && item.score !== null && String(item.score) !== '' ? String(item.score) : '0',
+    criteria: pickString(item, 'criteria', 'full_score_criteria', 'scoring_criteria', 'description'),
+    matched_section: '',
+    suggested_section: pickString(item, 'suggested_section'),
+    suggestion: pickString(item, 'suggestion'),
+  }));
+
+  let coveredRows: CoverageRow[] = coveredRaw.map((item, idx) => ({
+    key: `cov-${idx}`,
+    covered: true,
+    category: pickString(item, 'category', 'type'),
+    score_item: pickString(item, 'score_item', 'item', 'name') || `评分项 ${idx + 1}`,
+    score: item.score !== undefined && item.score !== null && String(item.score) !== '' ? String(item.score) : '0',
+    criteria: pickString(item, 'criteria', 'full_score_criteria', 'scoring_criteria', 'description'),
+    matched_section: pickString(item, 'matched_section', 'section'),
+    suggested_section: '',
+    suggestion: pickString(item, 'suggestion'),
+  }));
+
+  // 兜底兼容：旧结构若只有 coverage_map 而无 covered_detail
+  if (coveredRows.length === 0 && uncoveredRows.length === 0 && cData.coverage_map && typeof cData.coverage_map === 'object' && !Array.isArray(cData.coverage_map)) {
+    coveredRows = Object.entries(cData.coverage_map as Record<string, unknown>).map(([k, v], idx) => ({
+      key: `map-${idx}`,
+      covered: true,
+      category: '',
+      score_item: k,
+      score: '-',
+      criteria: '',
+      matched_section: String(v ?? ''),
+      suggested_section: '',
+      suggestion: '',
+    }));
+  }
+
+  // 未覆盖项排前，便于第一时间定位缺漏
+  const allRows: CoverageRow[] = [...uncoveredRows, ...coveredRows];
+  const filteredRows = allRows.filter((row) => {
+    if (filter === 'uncovered') return !row.covered;
+    if (filter === 'covered') return row.covered;
+    return true;
+  });
+
+  const coverageRateNum = parseFloat(String(cData.coverage_rate ?? '0')) || 0;
+  const coveredScore = parseFloat(String(cData.covered_score ?? 0)) || 0;
+  const totalScore = parseFloat(String(cData.total_score ?? 0)) || 0;
+  const missingScore = Math.max(0, Number((totalScore - coveredScore).toFixed(1)));
+  const coveredItemsCount = coveredRows.length || Number(cData.covered_items ?? 0);
+  const uncoveredItemsCount = uncoveredRows.length || Number(cData.uncovered_items ?? 0);
+  const totalItemsCount = allRows.length || Number(cData.total_items ?? (coveredItemsCount + uncoveredItemsCount));
+
+  const rateColor = coverageRateNum >= 90 ? '#059669' : coverageRateNum >= 70 ? '#d97706' : '#dc2626';
+
+  const pendingToAdd = uncoveredRows.filter((row) => {
+    const targetTitle = (row.suggested_section || row.score_item).trim().toLowerCase();
+    return targetTitle !== '' && !existingTitles.has(targetTitle);
+  });
+
+  const handleAddSingle = (row: CoverageRow) => {
+    const targetTitle = (row.suggested_section || row.score_item).trim();
+    if (!targetTitle) return;
+    const added = onAddSectionToOutline(targetTitle, row.score_item);
+    if (added) {
+      setFeedbackMsg(`已将「${targetTitle}」作为一级章节加入大纲，请前往「大纲编辑」页点击「保存大纲」完成同步。`);
+    } else {
+      setFeedbackMsg(`大纲中已存在「${targetTitle}」，无需重复添加。`);
+    }
+  };
+
+  const handleAddAll = () => {
+    const items = pendingToAdd.map((r) => ({
+      title: (r.suggested_section || r.score_item).trim(),
+      scoreItem: r.score_item,
+    }));
+    const count = onAddAllUncovered(items);
+    if (count > 0) {
+      setFeedbackMsg(`已批量将 ${count} 个未覆盖评分项加入大纲，请前往「大纲编辑」页点击「保存大纲」完成同步。`);
+    } else {
+      setFeedbackMsg('所有未覆盖项均已加入大纲，请前往「大纲编辑」页保存同步。');
+    }
+  };
+
+  return (
+    <div>
+      {/* 顶部统计卡片 */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '16px' }}>
+        <div style={{ padding: '14px 16px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', textAlign: 'center' }}>
+          <div style={{ fontSize: '24px', fontWeight: 700, color: rateColor }}>
+            {String(cData.coverage_rate ?? '0').replace('%', '')}%
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>评分覆盖率</div>
+          <div style={{ marginTop: '8px', height: '5px', background: '#d1fae5', borderRadius: '999px', overflow: 'hidden' }}>
+            <div style={{ width: `${Math.min(100, Math.max(0, coverageRateNum))}%`, height: '100%', background: rateColor, transition: 'width 0.3s' }} />
+          </div>
+        </div>
+        <div style={{ padding: '14px 16px', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '8px', textAlign: 'center' }}>
+          <div style={{ fontSize: '22px', fontWeight: 700, color: '#1d4ed8' }}>
+            {coveredScore} <span style={{ fontSize: '14px', fontWeight: 500, color: '#64748b' }}>/ {totalScore}</span>
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>已覆盖分值 / 总分值</div>
+          {missingScore > 0 ? (
+            <div style={{ fontSize: '11px', color: '#dc2626', marginTop: '4px', fontWeight: 500 }}>缺漏风险分：{missingScore} 分</div>
+          ) : (
+            <div style={{ fontSize: '11px', color: '#059669', marginTop: '4px', fontWeight: 500 }}>全部分值已覆盖</div>
+          )}
+        </div>
+        <div style={{ padding: '14px 16px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '8px', textAlign: 'center' }}>
+          <div style={{ fontSize: '24px', fontWeight: 700, color: '#059669' }}>
+            {coveredItemsCount} <span style={{ fontSize: '14px', fontWeight: 500, color: '#64748b' }}>/ {totalItemsCount}</span>
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>已覆盖评分项</div>
+        </div>
+        <div style={{ padding: '14px 16px', background: uncoveredItemsCount > 0 ? '#fef2f2' : '#f8fafc', border: `1px solid ${uncoveredItemsCount > 0 ? '#fecaca' : 'var(--color-border)'}`, borderRadius: '8px', textAlign: 'center' }}>
+          <div style={{ fontSize: '24px', fontWeight: 700, color: uncoveredItemsCount > 0 ? '#dc2626' : '#059669' }}>
+            {uncoveredItemsCount}
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>未覆盖（缺漏预警）</div>
+        </div>
+      </div>
+
+      {/* 加入大纲操作反馈条 */}
+      {feedbackMsg && (
+        <div style={{ marginBottom: '12px', padding: '10px 14px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#065f46', fontWeight: 500 }}>
+            <CheckCircle2 size={15} color="#059669" />
+            <span>{feedbackMsg}</span>
+          </div>
+          <button
+            onClick={onGoToOutline}
+            style={{
+              padding: '4px 10px',
+              background: '#059669',
+              color: 'white',
+              border: 'none',
+              borderRadius: '6px',
+              cursor: 'pointer',
+              fontSize: '12px',
+              fontWeight: 500,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+            }}
+          >
+            前往「大纲编辑」保存 <ArrowRight size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* 交互筛选栏 + 一键补齐按钮 */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '10px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          {([
+            { key: 'all' as const, label: `全部 (${allRows.length})`, activeBg: '#1e293b', activeColor: 'white' },
+            { key: 'uncovered' as const, label: `未覆盖·缺漏预警 (${uncoveredRows.length})`, activeBg: '#dc2626', activeColor: 'white' },
+            { key: 'covered' as const, label: `已覆盖 (${coveredRows.length})`, activeBg: '#059669', activeColor: 'white' },
+          ]).map((btn) => (
+            <button
+              key={btn.key}
+              onClick={() => setFilter(btn.key)}
+              style={{
+                padding: '5px 12px',
+                borderRadius: '999px',
+                fontSize: '12px',
+                fontWeight: 500,
+                cursor: 'pointer',
+                border: filter === btn.key ? `1px solid ${btn.activeBg}` : '1px solid var(--color-border)',
+                background: filter === btn.key ? btn.activeBg : 'white',
+                color: filter === btn.key ? btn.activeColor : 'var(--color-text-secondary)',
+              }}
+            >
+              {btn.label}
+            </button>
+          ))}
+        </div>
+
+        {uncoveredRows.length > 0 && (
+          <button
+            onClick={handleAddAll}
+            disabled={pendingToAdd.length === 0}
+            style={{
+              padding: '6px 14px',
+              background: pendingToAdd.length === 0 ? '#e2e8f0' : '#dc2626',
+              color: pendingToAdd.length === 0 ? '#64748b' : 'white',
+              border: 'none',
+              borderRadius: '6px',
+              cursor: pendingToAdd.length === 0 ? 'not-allowed' : 'pointer',
+              fontSize: '12px',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+            }}
+          >
+            <Plus size={14} />
+            {pendingToAdd.length === 0
+              ? '全部未覆盖项已加入大纲'
+              : `一键将全部未覆盖项加入大纲 (${pendingToAdd.length})`}
+          </button>
+        )}
+      </div>
+
+      {/* 评分细则 ↔ 投标大纲逐项对照表 */}
+      {filteredRows.length > 0 ? (
+        <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+            <thead>
+              <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: 'var(--color-text-secondary)' }}>
+                <th style={{ padding: '10px', width: '88px', fontWeight: 600 }}>状态</th>
+                <th style={{ padding: '10px', width: '84px', fontWeight: 600 }}>类别</th>
+                <th style={{ padding: '10px', width: '160px', fontWeight: 600 }}>评分项名称</th>
+                <th style={{ padding: '10px', width: '68px', fontWeight: 600 }}>分值</th>
+                <th style={{ padding: '10px', fontWeight: 600 }}>评分标准要求</th>
+                <th style={{ padding: '10px', width: '210px', fontWeight: 600 }}>对应大纲章节 / 建议补充章节</th>
+                <th style={{ padding: '10px', width: '112px', fontWeight: 600, textAlign: 'center' }}>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRows.map((row) => {
+                const targetTitle = (row.suggested_section || row.score_item).trim();
+                const alreadyInOutline = !row.covered && existingTitles.has(targetTitle.toLowerCase());
+
+                return (
+                  <tr
+                    key={row.key}
+                    style={{
+                      borderBottom: '1px solid #f1f5f9',
+                      background: row.covered ? 'white' : '#fffafa',
+                    }}
+                  >
+                    <td style={{ padding: '10px', verticalAlign: 'top' }}>
+                      {row.covered ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', borderRadius: '999px', fontSize: '11px', fontWeight: 600, background: '#ecfdf5', color: '#059669', border: '1px solid #a7f3d0', whiteSpace: 'nowrap' }}>
+                          <CheckCircle2 size={11} /> 已覆盖
+                        </span>
+                      ) : (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', borderRadius: '999px', fontSize: '11px', fontWeight: 600, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', whiteSpace: 'nowrap' }}>
+                          <AlertTriangle size={11} /> 未覆盖
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ padding: '10px', verticalAlign: 'top' }}>
+                      {row.category ? (
+                        <span style={{ display: 'inline-block', padding: '2px 7px', borderRadius: '4px', fontSize: '11px', background: '#f1f5f9', color: '#334155', whiteSpace: 'nowrap' }}>
+                          {row.category}
+                        </span>
+                      ) : (
+                        <span style={{ color: '#94a3b8' }}>-</span>
+                      )}
+                    </td>
+                    <td style={{ padding: '10px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.5, verticalAlign: 'top' }}>
+                      {row.score_item}
+                    </td>
+                    <td style={{ padding: '10px', verticalAlign: 'top' }}>
+                      <span style={{ display: 'inline-block', padding: '2px 7px', borderRadius: '6px', fontSize: '11px', fontWeight: 700, background: '#eff6ff', color: '#1d4ed8', whiteSpace: 'nowrap' }}>
+                        {row.score === '-' ? '-' : `${row.score}分`}
+                      </span>
+                    </td>
+                    <td style={{ padding: '10px', color: 'var(--color-text-secondary)', lineHeight: 1.55, verticalAlign: 'top' }}>
+                      {row.criteria || <span style={{ color: '#94a3b8' }}>-</span>}
+                    </td>
+                    <td style={{ padding: '10px', verticalAlign: 'top', lineHeight: 1.5 }}>
+                      {row.covered ? (
+                        <span style={{ display: 'inline-block', padding: '3px 8px', borderRadius: '6px', background: '#eff6ff', color: '#1e40af', border: '1px solid #dbeafe', fontWeight: 500 }}>
+                          {row.matched_section || '已匹配大纲章节'}
+                        </span>
+                      ) : (
+                        <div>
+                          <div style={{ color: '#b45309', fontWeight: 600 }}>
+                            建议章节：{targetTitle}
+                          </div>
+                          {row.suggestion && (
+                            <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>
+                              {row.suggestion}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ padding: '10px', verticalAlign: 'top', textAlign: 'center' }}>
+                      {row.covered ? (
+                        <span style={{ fontSize: '11px', color: '#059669', fontWeight: 500 }}>已覆盖</span>
+                      ) : alreadyInOutline ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '11px', color: '#059669', background: '#ecfdf5', padding: '3px 8px', borderRadius: '6px', border: '1px solid #a7f3d0', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                          <Check size={12} /> 已加入大纲
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => handleAddSingle(row)}
+                          style={{
+                            padding: '4px 10px',
+                            background: '#2563eb',
+                            color: 'white',
+                            border: 'none',
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            fontSize: '11px',
+                            fontWeight: 500,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <Plus size={12} /> 加入大纲
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div style={{ padding: '28px', textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px', background: '#f8fafc', borderRadius: '8px', border: '1px solid var(--color-border)' }}>
+          {filter === 'uncovered' ? '太棒了！当前没有未覆盖的评分项。' : '当前筛选条件下无数据'}
+        </div>
+      )}
+
+      <details style={{ marginTop: '14px' }}>
+        <summary style={{ fontSize: '12px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+          查看原始 JSON 数据
+        </summary>
+        <CopyableJson data={scoreCoverage} maxheight="260px" />
+      </details>
+    </div>
+  );
+}
+
 export default function GeneratePage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
@@ -90,7 +869,7 @@ export default function GeneratePage() {
   const [aiImageLoading, setAiImageLoading] = useState(false);
   const [aiImageResult, setAiImageResult] = useState<string>('');
   const [aiImageHistory, setAiImageHistory] = useState<Array<{ prompt: string; url: string; timestamp: number }>>([]);
-  const [enableIllustration, setEnableIllustration] = useState(true);
+  const [enableIllustration, setEnableIllustration] = useState(false);
   const [removeWatermark, setRemoveWatermark] = useState(true);
 
   const { currentProjectId } = useAppStore();
@@ -111,6 +890,8 @@ export default function GeneratePage() {
       setOutlineNodes([]);
       setOutlineResult(null);
       setOutlineBasis(null);
+      setMandatoryResult(null);
+      setScoreCoverage(null);
       loadGates();
       loadChapters();
       loadOutline();
@@ -231,9 +1012,9 @@ export default function GeneratePage() {
             }
             _processOutlineResult(result);
             return;
-          } else if (task.status === 'failed') {
+          } else if (task.status === 'failed' || task.status === 'cancelled') {
             setGeneratingProgress('');
-            setError(task.error || '大纲生成失败');
+            setError(task.error || (task.status === 'cancelled' ? '大纲生成已取消' : '大纲生成失败'));
             setLoading(false);
             return;
           } else {
@@ -402,6 +1183,11 @@ export default function GeneratePage() {
     setError('');
     try {
       const res = await generateApi.scoreCoverage(selectedProjectId);
+      if (res.data && typeof res.data === 'object' && (res.data as { success?: boolean }).success === false) {
+        setError(String((res.data as { error?: unknown }).error || '覆盖率计算失败'));
+        setScoreCoverage(null);
+        return;
+      }
       // 后端返回 { success, data, error } 包装；页面直接消费内层 data
       const payload = (res.data && typeof res.data === 'object' && 'data' in res.data)
         ? (res.data as { data: Record<string, unknown> }).data
@@ -479,7 +1265,13 @@ export default function GeneratePage() {
     setStreamContent('');
     setIsStreaming(true);
 
-    const url = generateApi.streamChapter(selectedProjectId, chapterId, mode);
+    const url = generateApi.streamChapter(selectedProjectId, chapterId, mode, {
+      enableIllustration,
+      provider: aiImageProvider,
+      imageSize: aiImageSize,
+      removeWatermark,
+      prompt: aiImagePrompt,
+    });
     const eventSource = new EventSource(url);
     streamRef.current = eventSource;
     streamResultRef.current = onResult;
@@ -534,12 +1326,29 @@ export default function GeneratePage() {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProjectId]);
+  }, [selectedProjectId, enableIllustration, aiImageProvider, aiImageSize, removeWatermark, aiImagePrompt]);
 
   const handleStreamGenerate = (chapterId: string, mode?: string) => {
     if (!selectedProjectId || isStreaming || batchRunning || !chapterId) return;
     const m = mode || (document.getElementById('gen-mode-select') as HTMLSelectElement)?.value || 'A';
     runStreamOnce(chapterId, m, () => {});
+  };
+
+  // 回显已生成章节内容：重开项目/断线后查看落库的正文（复用流式结果展示区）
+  const handleViewChapter = async () => {
+    if (!selectedProjectId || !selectedChapterId) return;
+    setError('');
+    try {
+      const res = await generateApi.getChapterContent(selectedProjectId, selectedChapterId);
+      const ch = res.data?.chapter;
+      if (!ch?.content) {
+        setError('该章节还没有已生成的内容');
+        return;
+      }
+      setStreamContent(ch.content);
+    } catch (e) {
+      setError(getApiErrorMessage(e));
+    }
   };
 
   const handleStopStream = () => {
@@ -635,13 +1444,58 @@ export default function GeneratePage() {
     setEditText('');
   };
 
+  // 从评分覆盖对照表一键补齐单个未覆盖章节到大纲编辑器
+  const handleAddCoverageSection = (title: string, scoreItem: string): boolean => {
+    const cleanTitle = title.trim();
+    if (!cleanTitle) return false;
+    const existing = collectOutlineTitles(outlineNodes);
+    if (existing.has(cleanTitle.toLowerCase())) return false;
+    const newNode: OutlineNode = {
+      id: `cov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: cleanTitle,
+      level: 1,
+      children: [],
+      score_mapping: scoreItem ? [scoreItem] : undefined,
+      status: 'pending',
+    };
+    setOutlineNodes((prev) => [...prev, newNode]);
+    return true;
+  };
+
+  // 批量将全部未覆盖评分项补齐到大纲编辑器（自动去重）
+  const handleAddAllUncoveredSections = (items: Array<{ title: string; scoreItem: string }>): number => {
+    const existing = collectOutlineTitles(outlineNodes);
+    const toAdd: OutlineNode[] = [];
+    const baseTs = Date.now();
+    items.forEach((item, idx) => {
+      const cleanTitle = item.title.trim();
+      const key = cleanTitle.toLowerCase();
+      if (!cleanTitle || existing.has(key)) return;
+      existing.add(key);
+      toAdd.push({
+        id: `cov_${baseTs}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        title: cleanTitle,
+        level: 1,
+        children: [],
+        score_mapping: item.scoreItem ? [item.scoreItem] : undefined,
+        status: 'pending',
+      });
+    });
+    if (toAdd.length > 0) {
+      setOutlineNodes((prev) => [...prev, ...toAdd]);
+    }
+    return toAdd.length;
+  };
+
   // 把编辑器中的大纲（含用户增删改的章节）落库，否则手动添加的章节
   // 无法出现在"选择章节"下拉中、也无法生成正文和导出
   const handleSaveOutline = async () => {
-    if (!currentProjectId || outlineNodes.length === 0) return;
+    // 必须用页面当前选中的项目：用户可能已在下拉中切换项目，
+    // store 的 currentProjectId 只是"最近创建"的项目，两者会不一致
+    if (!selectedProjectId || outlineNodes.length === 0) return;
     setOutlineSaving(true);
     try {
-      await generateApi.saveOutline(currentProjectId, outlineNodes);
+      await generateApi.saveOutline(selectedProjectId, outlineNodes);
       setOutlineSaveMsg({ type: 'success', text: '大纲已保存，章节列表已同步' });
       await loadChapters();
     } catch (e) {
@@ -789,6 +1643,12 @@ export default function GeneratePage() {
       setAiImageResult(imageUrl);
       if (imageUrl) {
         setAiImageHistory(prev => [{ prompt: aiImagePrompt, url: imageUrl, timestamp: Date.now() }, ...prev].slice(0, 5));
+        if (selectedProjectId && selectedChapterId) {
+          generateApi.saveChapterIllustration(selectedProjectId, selectedChapterId, {
+            image_url: inner.image_url || inner.url,
+            base64: inner.base64,
+          }).catch(() => { /* 落盘失败不阻断前端预览 */ });
+        }
       }
     } catch (e: unknown) {
       setError(getApiErrorMessage(e, 'AI配图生成失败'));
@@ -1197,6 +2057,25 @@ export default function GeneratePage() {
               <Play size={14} /> {isStreaming && !batchRunning ? '生成中...' : '流式生成'}
             </button>
             <button
+              onClick={handleViewChapter}
+              disabled={isStreaming || batchRunning || !selectedProjectId || !selectedChapterId || !['generated', 'partial'].includes(chapters.find(c => c.id === selectedChapterId)?.status || '')}
+              title="查看当前选中章节已落库的正文（重开项目后也可查看）"
+              style={{
+                padding: '8px 16px',
+                background: 'white',
+                color: 'var(--color-text-secondary)',
+                border: '1px solid var(--color-border)',
+                borderRadius: '8px',
+                cursor: isStreaming || batchRunning || !selectedProjectId || !selectedChapterId ? 'not-allowed' : 'pointer',
+                fontSize: '13px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+            >
+              <FileText size={14} /> 查看已生成
+            </button>
+            <button
               onClick={handleBatchGenerate}
               disabled={isStreaming || batchRunning || !selectedProjectId || !chapters.some(c => c.status !== 'generated')}
               style={{
@@ -1275,10 +2154,7 @@ export default function GeneratePage() {
           )}
 
           {mandatoryResult && (
-            <div style={{ marginTop: '16px' }}>
-              <h4 style={{ fontSize: '13px', fontWeight: 600, marginBottom: '8px' }}>实质性要求提取结果</h4>
-              <CopyableJson data={mandatoryResult} maxheight="300px" />
-            </div>
+            <MandatoryResultPanel mandatoryResult={mandatoryResult} />
           )}
         </div>
       )}
@@ -1457,29 +2333,13 @@ export default function GeneratePage() {
           </div>
 
           {scoreCoverage ? (
-            <div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px', marginBottom: '16px' }}>
-                <div style={{ padding: '16px', background: '#ecfdf5', borderRadius: '8px', textAlign: 'center' }}>
-                  <div style={{ fontSize: '24px', fontWeight: 700, color: '#059669' }}>
-                    {String((scoreCoverage as Record<string, unknown>).coverage_rate || '0')}%
-                  </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>覆盖率</div>
-                </div>
-                <div style={{ padding: '16px', background: '#eff6ff', borderRadius: '8px', textAlign: 'center' }}>
-                  <div style={{ fontSize: '24px', fontWeight: 700, color: '#2563eb' }}>
-                    {String((scoreCoverage as Record<string, unknown>).covered_items || '0')}
-                  </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>已覆盖评分项</div>
-                </div>
-                <div style={{ padding: '16px', background: '#fef2f2', borderRadius: '8px', textAlign: 'center' }}>
-                  <div style={{ fontSize: '24px', fontWeight: 700, color: '#dc2626' }}>
-                    {String((scoreCoverage as Record<string, unknown>).uncovered_items || '0')}
-                  </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>未覆盖评分项</div>
-                </div>
-              </div>
-              <CopyableJson data={scoreCoverage} maxheight="300px" />
-            </div>
+            <ScoreCoveragePanel
+              scoreCoverage={scoreCoverage}
+              outlineNodes={outlineNodes}
+              onAddSectionToOutline={handleAddCoverageSection}
+              onAddAllUncovered={handleAddAllUncoveredSections}
+              onGoToOutline={() => setActiveSection('outline')}
+            />
           ) : (
             <div style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-secondary)', fontSize: '14px' }}>
               点击"计算覆盖率"查看评分项覆盖情况

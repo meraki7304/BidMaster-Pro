@@ -26,8 +26,8 @@ class ComplianceCheckAgent(Agent):
     default_temperature: float = 0.1
     available_tools: list[str] = [
         "compliance_check", "mandatory_check", "consistency_check",
-        "query_analysis_db", "query_outline_db", "query_chapter_db",
-        "ask_interpret_agent",
+        "query_tender_doc_db", "query_analysis_db", "query_outline_db",
+        "query_chapter_db", "query_check_report_db", "ask_interpret_agent",
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:

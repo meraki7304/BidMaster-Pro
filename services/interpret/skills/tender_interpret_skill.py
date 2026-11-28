@@ -4,6 +4,12 @@ import asyncio
 import re
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.interpret.skills.key_points_skill import (
+    build_topic_context,
+    parse_document_blocks,
+    scan_redline_lines,
+    scan_starred_lines,
+)
 
 DIMENSIONS = [
     {
@@ -387,7 +393,7 @@ class TenderInterpretSkill(Skill):
     name = "tender_interpret"
     description = "15维度招标文件解读"
     category = "interpret"
-    version = "3.1.0"
+    version = "3.2.0"
     triggers = ["解读", "招标解读", "分析招标文件"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -402,6 +408,11 @@ class TenderInterpretSkill(Skill):
         done_count = 0
         total = len(DIMENSIONS)
 
+        # 预先切块并确定性扫描一次全书，供 15 个维度共享，避免重复扫描长标书
+        doc_blocks = parse_document_blocks(document_text)
+        starred_hits = scan_starred_lines(document_text, context_lines=3)
+        redline_hits = scan_redline_lines(document_text, context_lines=3)
+
         async def _report_progress():
             nonlocal done_count
             done_count += 1
@@ -415,7 +426,13 @@ class TenderInterpretSkill(Skill):
 
         async def interpret_dimension(dim: dict):
             async with semaphore:
-                prompt = self._build_prompt(dim, document_text)
+                prompt = self._build_prompt(
+                    dim,
+                    document_text,
+                    blocks=doc_blocks,
+                    starred_hits=starred_hits,
+                    redline_hits=redline_hits,
+                )
                 schema_keys = list(dim["schema"].keys())
                 example_json = "{\n" + ",\n".join(
                     f'  "{k}": null' for k in schema_keys
@@ -431,9 +448,10 @@ class TenderInterpretSkill(Skill):
                             + "\n"
                             "2. 禁止使用中文作为字段名，禁止使用camelCase字段名\n"
                             "3. 字段值必须从招标文件原文中准确提取，不要编造或猜测\n"
-                            "4. 如果文件中确实未提及某项信息，对应字段填null\n"
-                            "5. 所有文本内容必须逐字准确复制，不要出现任何字符重复、乱码、截断\n"
-                            "6. 不要添加任何Schema中未定义的额外字段\n"
+                            "4. 必须保留具体数字（金额及单位如万元、分值、天数、比例、规格参数）、精确条款号/章节号、完整资质证书与检测报告名称，避免笼统概括\n"
+                            "5. 如果文件中确实未提及某项信息，对应字段填null\n"
+                            "6. 所有文本内容必须逐字准确复制，不要出现任何字符重复、乱码、截断\n"
+                            "7. 不要添加任何Schema中未定义的额外字段\n"
                             f"\n请输出JSON对象，返回格式示例：\n{example_json}"
                         ),
                     },
@@ -449,6 +467,8 @@ class TenderInterpretSkill(Skill):
                         )
                         await _report_progress()
                         return dim["id"], _normalize_dimension(dim["id"], result)
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as e:
                         last_error = e
                         if attempt < 2:
@@ -460,6 +480,8 @@ class TenderInterpretSkill(Skill):
         completed = await asyncio.gather(*tasks, return_exceptions=True)
 
         for item in completed:
+            if isinstance(item, asyncio.CancelledError):
+                raise item
             if isinstance(item, Exception):
                 continue
             dim_id, result = item
@@ -470,8 +492,22 @@ class TenderInterpretSkill(Skill):
             data={"dimensions": results},
         )
 
-    def _build_prompt(self, dimension: dict, text: str) -> str:
-        relevant_text = self._extract_relevant_text(dimension["id"], text)
+    def _build_prompt(
+        self,
+        dimension: dict,
+        text: str,
+        *,
+        blocks=None,
+        starred_hits=None,
+        redline_hits=None,
+    ) -> str:
+        relevant_text = self._extract_relevant_text(
+            dimension["id"],
+            text,
+            blocks=blocks,
+            starred_hits=starred_hits,
+            redline_hits=redline_hits,
+        )
         schema_keys = list(dimension["schema"].keys())
         return (
             f"请从以下招标文件内容中{dimension['prompt']}，并以JSON格式返回结果。\n\n"
@@ -479,75 +515,112 @@ class TenderInterpretSkill(Skill):
             f"字段名必须使用英文snake_case格式，禁止使用中文或camelCase。\n\n"
             f"招标文件内容：\n{relevant_text}\n\n"
             "重要提醒：\n"
+            "- 必须精确提取具体数字（含单位）、条款号、资质/证书全称及★/▲参数要求，严禁笼统概括\n"
             "- 逐字准确复制原文内容，不要出现任何字符重复或乱码\n"
             "- 未提及的字段填null\n"
             "- 不要添加额外字段"
         )
 
-    def _extract_relevant_text(self, dim_id: str, text: str) -> str:
-        keyword_map = {
-            "project_info": ["项目", "招标", "采购", "预算", "编号", "公告"],
-            "buyer_info": ["采购人", "招标人", "甲方", "联系人", "地址", "电话", "主管部门"],
-            "qualification": ["资格", "资质", "注册资金", "业绩", "人员要求"],
-            "technical": ["技术", "参数", "标准", "验收", "★", "▲", "强制性"],
-            "deposit": ["保证金", "保函", "投标保证", "保证金额"],
-            "timeline": ["截止", "开标", "公告", "时间", "日期", "日前"],
-            "scoring": ["评分", "分值", "分数", "权重", "评标", "得分", "加分", "价格分", "技术分", "商务分", "报价"],
-            "disqualification": ["废标", "无效", "拒绝", "实质性", "否决"],
-            "opening": ["开标", "递交", "密封", "投标截止"],
-            "risk": ["排他", "倾向", "不合理", "风险", "限制"],
-            "contract": ["付款", "违约", "质保", "验收标准", "争议"],
-            "commercial": ["商务", "资质分", "业绩分", "财务", "信誉"],
-            "evaluation": ["评标", "评审", "综合评分", "最低评标价"],
-            "competition": ["竞争", "市场", "对手"],
-            "contacts": ["联系人", "电话", "地址", "代理机构"],
+    def _extract_relevant_text(
+        self,
+        dim_id: str,
+        text: str,
+        *,
+        blocks=None,
+        starred_hits=None,
+        redline_hits=None,
+    ) -> str:
+        dim_configs: dict[str, dict] = {
+            "project_info": {
+                "keywords": ["项目", "招标", "采购", "预算", "最高限价", "编号", "公告", "万元"],
+                "headings": ["招标公告", "项目概况", "前附表", "投标人须知"],
+                "include_head_chars": 3000,
+            },
+            "buyer_info": {
+                "keywords": ["采购人", "招标人", "甲方", "联系人", "地址", "电话", "主管部门"],
+                "headings": ["招标公告", "采购人", "联系方式", "前附表"],
+                "include_head_chars": 3000,
+            },
+            "qualification": {
+                "keywords": ["资格", "资质", "注册资金", "业绩", "人员要求", "社保", "项目经理", "联合体", "证书"],
+                "headings": ["资格要求", "投标人资格", "资格审查", "招标公告", "前附表"],
+                "include_redlines": True,
+                "include_head_chars": 2000,
+            },
+            "technical": {
+                "keywords": ["技术", "参数", "标准", "验收", "★", "▲", "☆", "△", "※", "强制性", "性能", "规格", "检测报告"],
+                "headings": ["采购需求", "技术需求", "技术参数", "技术规格", "技术标准", "服务要求"],
+                "include_starred": True,
+            },
+            "deposit": {
+                "keywords": ["保证金", "保函", "投标保证", "保证金额", "退还", "账户"],
+                "headings": ["投标保证金", "前附表", "投标人须知", "招标公告"],
+                "include_redlines": True,
+                "include_head_chars": 2000,
+            },
+            "timeline": {
+                "keywords": ["截止", "开标", "公告", "时间", "日期", "日前", "答疑", "澄清", "签订"],
+                "headings": ["招标公告", "前附表", "开标", "答疑", "时间"],
+                "include_head_chars": 3000,
+            },
+            "scoring": {
+                "keywords": ["评分", "分值", "分数", "权重", "评标", "得分", "加分", "扣分", "价格分", "技术分", "商务分", "报价"],
+                "headings": ["评标办法", "评分标准", "评分细则", "评审标准", "评分表", "打分表"],
+            },
+            "disqualification": {
+                "keywords": ["废标", "无效", "无效标", "拒绝", "实质性", "否决", "★", "▲", "强制"],
+                "headings": ["废标", "无效投标", "符合性审查", "资格审查", "实质性", "评标办法"],
+                "include_starred": True,
+                "include_redlines": True,
+            },
+            "opening": {
+                "keywords": ["开标", "递交", "密封", "投标截止", "正本", "副本", "电子标", "CA", "签字", "盖章"],
+                "headings": ["开标", "投标文件", "密封", "递交", "前附表", "招标公告"],
+                "include_head_chars": 2500,
+            },
+            "risk": {
+                "keywords": ["排他", "倾向", "不合理", "风险", "限制", "指定", "品牌", "型号", "原厂", "★", "▲", "违约"],
+                "headings": ["采购需求", "技术参数", "评标办法", "合同", "资格要求", "前附表"],
+                "include_starred": True,
+                "include_redlines": True,
+            },
+            "contract": {
+                "keywords": ["付款", "违约", "质保", "验收标准", "争议", "工期", "交货期", "履约", "保修"],
+                "headings": ["合同", "付款", "违约", "质保", "验收", "商务条款"],
+            },
+            "commercial": {
+                "keywords": ["商务", "资质分", "业绩分", "财务", "信誉", "认证", "评分", "分值"],
+                "headings": ["评标办法", "商务评分", "评分标准", "评分细则"],
+            },
+            "evaluation": {
+                "keywords": ["评标", "评审", "综合评分", "最低评标价", "评标委员会", "流程"],
+                "headings": ["评标办法", "评标委员会", "评标程序", "评审办法"],
+            },
+            "competition": {
+                "keywords": ["竞争", "市场", "对手", "资质", "业绩", "预算", "技术"],
+                "headings": ["项目概况", "采购需求", "资格要求", "评标办法"],
+                "include_head_chars": 2000,
+            },
+            "contacts": {
+                "keywords": ["联系人", "电话", "地址", "代理机构", "邮箱", "传真", "采购人"],
+                "headings": ["招标公告", "联系方式", "联系人", "代理机构"],
+                "include_head_chars": 3000,
+            },
         }
-        keywords = keyword_map.get(dim_id, [])
-        if not keywords:
-            return text[:16000]
+        cfg = dim_configs.get(dim_id)
+        if not cfg:
+            return text[:25000]
 
-        lines = text.split("\n")
-        line_scores = [sum(1 for kw in keywords if kw in line) for line in lines]
-
-        if not any(line_scores):
-            # 关键词全部未命中：头部（公告/项目概况）+尾部（落款/时间）兜底
-            head = text[:10000]
-            tail = text[-6000:] if len(text) > 17000 else ""
-            return (head + "\n……\n" + tail) if tail else head
-
-        # 以连续行块为单位选取（块内按命中总分排序），并向两侧扩展裕量，
-        # 保证评分表等大段连续内容不被 ±3 行的碎片化窗口切碎
-        block_size = 50
-        margin = 10
-        budget = 20000
-
-        blocks: list[tuple[int, int, int]] = []
-        for start in range(0, len(lines), block_size):
-            end = min(start + block_size, len(lines))
-            score = sum(line_scores[start:end])
-            if score > 0:
-                blocks.append((start, end, score))
-
-        blocks.sort(key=lambda b: b[2], reverse=True)
-        chosen: list[tuple[int, int]] = []
-        used = 0
-        for start, end, _score in blocks:
-            chunk_len = sum(len(line) + 1 for line in lines[start:end])
-            if used + chunk_len > budget:
-                continue
-            chosen.append((start, end))
-            used += chunk_len
-
-        # 合并重叠/相邻块，保持原文顺序
-        expanded = sorted(
-            (max(0, s - margin), min(len(lines), e + margin)) for s, e in chosen
+        return build_topic_context(
+            text=text,
+            keywords=cfg["keywords"],
+            heading_keywords=cfg.get("headings"),
+            budget=25000,
+            include_starred=bool(cfg.get("include_starred", False)),
+            include_redlines=bool(cfg.get("include_redlines", False)),
+            include_head_chars=int(cfg.get("include_head_chars", 0)),
+            table_boost=True,
+            blocks=blocks,
+            starred_hits=starred_hits,
+            redline_hits=redline_hits,
         )
-        merged: list[list[int]] = []
-        for s, e in expanded:
-            if merged and s <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], e)
-            else:
-                merged.append([s, e])
-
-        parts = ["\n".join(lines[s:e]) for s, e in merged]
-        return "\n……\n".join(parts)[:22000]

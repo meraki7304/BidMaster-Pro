@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 from collections import defaultdict
 
@@ -10,7 +9,7 @@ from sqlalchemy import select, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services.database import get_db
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import require_permission
 from services.models import (
     User,
     UserRole,
@@ -20,7 +19,9 @@ from services.models import (
     RBACRolePermission,
 )
 
-router = APIRouter(dependencies=[Depends(get_current_user)])
+# 用户/角色/权限管理属管理面能力，统一要求 settings.rbac 权限
+# （admin 角色持有全部权限，普通角色默认不含）
+router = APIRouter(dependencies=[Depends(require_permission("settings.rbac"))])
 
 
 class RoleCreate(BaseModel):
@@ -144,7 +145,10 @@ DEFAULT_ROLES = {
 
 
 def _hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    # 加盐 PBKDF2（与 auth.py 登录验证共用 core.security）
+    from core.security import hash_password
+
+    return hash_password(password)
 
 
 @router.get("/roles")
@@ -434,6 +438,8 @@ async def update_user(
 
 @router.delete("/users/{user_id}")
 async def delete_user(user_id: str, db: AsyncSession = Depends(get_db)):
+    from services.models import CrawlResult, MonitoringTask, Notification, Project
+
     result = await db.execute(
         select(User).where(User.id == user_id)
     )
@@ -441,6 +447,22 @@ async def delete_user(user_id: str, db: AsyncSession = Depends(get_db)):
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
+    proj_exists = (
+        await db.execute(select(Project.id).where(Project.user_id == user.id).limit(1))
+    ).scalar_one_or_none()
+    if proj_exists:
+        raise HTTPException(status_code=400, detail="该用户下仍有关联项目，请先删除或转移项目后再删除用户")
+
+    task_ids = [
+        row[0]
+        for row in (
+            await db.execute(select(MonitoringTask.id).where(MonitoringTask.user_id == user.id))
+        ).all()
+    ]
+    if task_ids:
+        await db.execute(sa_delete(CrawlResult).where(CrawlResult.task_id.in_(task_ids)))
+        await db.execute(sa_delete(MonitoringTask).where(MonitoringTask.user_id == user.id))
+    await db.execute(sa_delete(Notification).where(Notification.user_id == user.id))
     await db.execute(
         sa_delete(RBACUserRole).where(
             RBACUserRole.user_id == user.id
@@ -626,12 +648,14 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
     # 已有用户的环境绝不覆盖
     users_result = await db.execute(select(User).limit(1))
     if users_result.scalar_one_or_none() is None:
+        from core.security import hash_password
+
         admin_password = os.environ.get("BMP_ADMIN_PASSWORD", "admin123")
         admin_user = User(
             email="admin@bidmaster.pro",
             name="系统管理员",
             role=UserRole.ADMIN.value,
-            password_hash=hashlib.sha256(admin_password.encode("utf-8")).hexdigest(),
+            password_hash=hash_password(admin_password),
         )
         db.add(admin_user)
         await db.flush()

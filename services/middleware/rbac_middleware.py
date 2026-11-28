@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings import get_settings
 from services.database import get_db
 from services.models import (
     User,
@@ -13,33 +15,91 @@ from services.models import (
 )
 
 
+async def get_or_create_local_user(db: AsyncSession) -> User:
+    """单机免登录模式下获取或按需创建本地默认管理员用户。
+
+    查找顺序：email == "admin@bidmaster.pro" -> 任意 role == "admin" -> 库中首个 User；
+    若用户表为空（例如未跑 seed 的单测环境），自动创建默认本地管理员并 flush 返回。
+    """
+    result = await db.execute(
+        select(User).where(User.email == "admin@bidmaster.pro").limit(1)
+    )
+    user = result.scalars().first()
+    if user:
+        return user
+
+    result = await db.execute(
+        select(User).where(User.role == "admin").order_by(User.created_at.asc()).limit(1)
+    )
+    user = result.scalars().first()
+    if user:
+        return user
+
+    result = await db.execute(
+        select(User).order_by(User.created_at.asc()).limit(1)
+    )
+    user = result.scalars().first()
+    if user:
+        return user
+
+    local_user = User(
+        email="admin@bidmaster.pro",
+        name="本地用户",
+        role="admin",
+    )
+    try:
+        async with db.begin_nested():
+            db.add(local_user)
+            await db.flush()
+        return local_user
+    except IntegrityError:
+        result = await db.execute(
+            select(User).where(User.email == "admin@bidmaster.pro").limit(1)
+        )
+        existing = result.scalars().first()
+        if existing:
+            return existing
+        raise
+
+
+def _extract_request_token(request: Request) -> str:
+    """从 Authorization: Bearer 或 ?token= 提取有效形态的 token（忽略空值和 'null'）。"""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header[:7].lower() == "bearer ":
+        candidate = auth_header[7:].strip()
+        if candidate.lower() not in ("", "null", "undefined"):
+            return candidate
+    # EventSource/文件下载等无法携带 Authorization 头的场景，
+    # 允许 ?token= 查询参数认证（替代原可伪造的 X-User-ID 头）
+    query_token = (request.query_params.get("token", "") or "").strip()
+    if query_token.lower() not in ("", "null", "undefined"):
+        return query_token
+    return ""
+
+
 async def get_current_user(
     request: Request, db: AsyncSession = Depends(get_db)
 ) -> User:
     from services.routers.auth import verify_token
 
-    session = None
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        session = verify_token(auth_header[7:])
-    else:
-        # EventSource/文件下载等无法携带 Authorization 头的场景，
-        # 允许 ?token= 查询参数认证（替代原可伪造的 X-User-ID 头）
-        token = request.query_params.get("token", "")
-        if token:
-            session = verify_token(token)
+    auth_required = get_settings().is_auth_required()
+    token = _extract_request_token(request)
+    session = verify_token(token) if token else None
 
-    if not session:
-        raise HTTPException(status_code=401, detail="未登录或会话已过期")
+    if session:
+        user_id_str = session["user_id"]
+        result = await db.execute(select(User).where(User.id == user_id_str))
+        user = result.scalar_one_or_none()
+        if user:
+            return user
+        if auth_required:
+            raise HTTPException(status_code=401, detail="用户不存在")
+        return await get_or_create_local_user(db)
 
-    user_id_str = session["user_id"]
+    if not auth_required:
+        return await get_or_create_local_user(db)
 
-    result = await db.execute(select(User).where(User.id == user_id_str))
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=401, detail="用户不存在")
-
-    return user
+    raise HTTPException(status_code=401, detail="未登录或会话已过期")
 
 
 async def check_user_permission(
@@ -75,6 +135,8 @@ def require_permission(permission_code: str):
         request: Request, db: AsyncSession = Depends(get_db)
     ) -> User:
         user = await get_current_user(request, db)
+        if not get_settings().is_auth_required():
+            return user
 
         has_perm = await check_user_permission(user.id, permission_code, db)
         if not has_perm:
@@ -85,3 +147,24 @@ def require_permission(permission_code: str):
         return user
 
     return permission_dependency
+
+
+async def load_project_with_access(
+    db: AsyncSession, project_id: str, user: User
+):
+    """按 id 加载项目并校验归属：非本人且非 admin 一律 403。
+
+    供 interpret/generate/check 等按 project_id 操作的业务端点复用，
+    与 projects.py 的归属检查保持同一语义。
+    """
+    from fastapi import HTTPException
+
+    from services.models import Project
+
+    result = await db.execute(select(Project).where(Project.id == project_id))
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if project.user_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="无权访问该项目")
+    return project

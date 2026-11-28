@@ -4,6 +4,8 @@ import path from 'path';
 
 export default defineConfig({
   plugins: [react()],
+  // Electron 打包后以 file:// 加载，资源必须用相对路径（绝对 /assets 会解析到文件系统根）
+  base: './',
   root: 'renderer',
   resolve: {
     alias: {

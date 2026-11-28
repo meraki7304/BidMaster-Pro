@@ -11,15 +11,55 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, load_project_with_access
 from services.models import (
     Project, Document, Analysis, Chapter, CheckReport,
-    ProjectStatus, CheckType, DocumentType,
+    ProjectStatus, CheckType, DocumentType, User,
 )
 from services.llm_factory import get_llm_gateway
+from core.settings import get_settings
 from core.skill_engine.base import SkillContext
+from services.check.skills._passage_matcher import extract_analysis_context
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
+
+
+async def _load_analysis_context(db: AsyncSession, project_id: str | None) -> dict:
+    """加载并规范化项目 Analysis 上下文（兼容 _key_points、旧 15 维度及无 Analysis 场景）。"""
+    if not project_id:
+        return extract_analysis_context(None)
+    analysis_result = await db.execute(
+        select(Analysis).where(Analysis.project_id == project_id)
+    )
+    analysis = analysis_result.scalar_one_or_none()
+    return extract_analysis_context(analysis)
+
+
+def _build_skill_params(
+    check_type: str,
+    tender_text: str,
+    bid_text: str,
+    analysis_ctx: dict,
+) -> dict:
+    """按检查类型统一拼装 Skill 参数，自动注入已提炼的招标要点与正确单位的限价/截止日。"""
+    if check_type == "duplicate":
+        return {"bid_text": bid_text, "reference_texts": []}
+    if check_type == "aiTextCheck":
+        return {"bid_text": bid_text}
+
+    params: dict = {
+        "tender_text": tender_text,
+        "bid_text": bid_text,
+        "analysis_context": analysis_ctx,
+    }
+    if check_type == "disqualification":
+        params["disqualification_clauses"] = analysis_ctx.get("disqualification_clauses", [])
+    elif check_type == "qualification":
+        params["bid_deadline"] = analysis_ctx.get("bid_deadline", "")
+    elif check_type == "pricing":
+        params["max_price"] = analysis_ctx.get("max_price_yuan")
+        params["budget_display"] = analysis_ctx.get("budget_display", "")
+    return params
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
 BID_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md"}
@@ -32,11 +72,8 @@ def _clean_filename(filename: str) -> str:
     return name or f"upload_{uuid.uuid4().hex[:8]}"
 
 
-async def _get_tender_and_bid_text(project_id: str, db: AsyncSession):
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
+async def _get_tender_and_bid_text(project_id: str, db: AsyncSession, current_user: User):
+    project = await load_project_with_access(db, project_id, current_user)
 
     from services.routers.interpret import get_project_tender_text
 
@@ -65,11 +102,13 @@ async def _get_tender_and_bid_text(project_id: str, db: AsyncSession):
 
 
 @router.post("/{project_id}/compliance")
-async def check_compliance(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_compliance(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
     if not tender_text or not bid_text:
         raise HTTPException(status_code=400, detail="招标文件或投标文件内容为空")
+
+    analysis_ctx = await _load_analysis_context(db, project.id)
 
     from services.check.skills.compliance_check_skill import ComplianceCheckSkill
 
@@ -79,20 +118,22 @@ async def check_compliance(project_id: str, db: AsyncSession = Depends(get_db)):
         project_id=project_id,
         db=db,
         llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
+        parameters=_build_skill_params("compliance", tender_text, bid_text, analysis_ctx),
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success:
+        data = skill_result.data if isinstance(skill_result.data, dict) else {}
+        risk_level = data.get("risk_level") or ("high" if data.get("has_critical_issues") else "low")
         report = CheckReport(
             project_id=project.id,
             type=CheckType.COMPLIANCE,
-            results=skill_result.data,
-            risk_level="high" if skill_result.data.get("has_critical_issues") else "low",
+            results=data,
+            risk_level=risk_level,
             summary={
-                "total": skill_result.data.get("total_requirements", 0),
-                "compliant": skill_result.data.get("compliant", 0),
-                "non_compliant": skill_result.data.get("non_compliant", 0),
+                "total": data.get("total_requirements", 0),
+                "compliant": data.get("compliant", 0),
+                "non_compliant": data.get("non_compliant", 0),
             },
         )
         db.add(report)
@@ -108,21 +149,13 @@ async def check_compliance(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/disqualification")
-async def check_disqualification(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_disqualification(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
     if not tender_text or not bid_text:
         raise HTTPException(status_code=400, detail="招标文件或投标文件内容为空")
 
-    analysis_result = await db.execute(
-        select(Analysis).where(Analysis.project_id == project.id)
-    )
-    analysis = analysis_result.scalar_one_or_none()
-    dq_clauses = []
-    if analysis and analysis.dimensions:
-        dq_data = analysis.dimensions.get("disqualification", {})
-        if dq_data and not dq_data.get("error"):
-            dq_clauses = dq_data.get("clauses", [])
+    analysis_ctx = await _load_analysis_context(db, project.id)
 
     from services.check.skills.disqualification_check_skill import DisqualificationCheckSkill
 
@@ -132,20 +165,18 @@ async def check_disqualification(project_id: str, db: AsyncSession = Depends(get
         project_id=project_id,
         db=db,
         llm=gateway,
-        parameters={
-            "tender_text": tender_text,
-            "bid_text": bid_text,
-            "disqualification_clauses": dq_clauses,
-        },
+        parameters=_build_skill_params("disqualification", tender_text, bid_text, analysis_ctx),
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success:
+        data = skill_result.data if isinstance(skill_result.data, dict) else {}
+        risk_level = data.get("risk_level") or ("high" if data.get("missing", 0) > 0 else "low")
         report = CheckReport(
             project_id=project.id,
             type=CheckType.DISQUALIFICATION,
-            results=skill_result.data,
-            risk_level="high" if skill_result.data.get("missing", 0) > 0 else "low",
+            results=data,
+            risk_level=risk_level,
         )
         db.add(report)
         await db.flush()
@@ -159,17 +190,12 @@ async def check_disqualification(project_id: str, db: AsyncSession = Depends(get
 
 
 @router.post("/{project_id}/qualification")
-async def check_qualification(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_qualification(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
     from services.check.skills.qualification_check_skill import QualificationCheckSkill
 
-    analysis_result = await db.execute(
-        select(Analysis).where(Analysis.project_id == project.id)
-    )
-    analysis = analysis_result.scalar_one_or_none()
-    timeline = analysis.dimensions.get("timeline", {}) if analysis and analysis.dimensions else {}
-    bid_deadline = timeline.get("投标截止日", "") if isinstance(timeline, dict) else ""
+    analysis_ctx = await _load_analysis_context(db, project.id)
 
     gateway = get_llm_gateway()
     skill = QualificationCheckSkill()
@@ -177,11 +203,7 @@ async def check_qualification(project_id: str, db: AsyncSession = Depends(get_db
         project_id=project_id,
         db=db,
         llm=gateway,
-        parameters={
-            "tender_text": tender_text,
-            "bid_text": bid_text,
-            "bid_deadline": bid_deadline,
-        },
+        parameters=_build_skill_params("qualification", tender_text, bid_text, analysis_ctx),
     )
     skill_result = await skill.safe_execute(ctx)
 
@@ -204,23 +226,10 @@ async def check_qualification(project_id: str, db: AsyncSession = Depends(get_db
 
 
 @router.post("/{project_id}/pricing")
-async def check_pricing(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_pricing(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
-    analysis_result = await db.execute(
-        select(Analysis).where(Analysis.project_id == project.id)
-    )
-    analysis = analysis_result.scalar_one_or_none()
-    max_price = None
-    if analysis and analysis.dimensions:
-        project_info = analysis.dimensions.get("project_info", {})
-        if isinstance(project_info, dict):
-            budget_str = project_info.get("预算金额", "")
-            if budget_str:
-                import re
-                match = re.search(r"[\d.]+", str(budget_str))
-                if match:
-                    max_price = float(match.group())
+    analysis_ctx = await _load_analysis_context(db, project.id)
 
     from services.check.skills.pricing_check_skill import PricingCheckSkill
 
@@ -230,11 +239,7 @@ async def check_pricing(project_id: str, db: AsyncSession = Depends(get_db)):
         project_id=project_id,
         db=db,
         llm=gateway,
-        parameters={
-            "tender_text": tender_text,
-            "bid_text": bid_text,
-            "max_price": max_price,
-        },
+        parameters=_build_skill_params("pricing", tender_text, bid_text, analysis_ctx),
     )
     skill_result = await skill.safe_execute(ctx)
 
@@ -257,11 +262,13 @@ async def check_pricing(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/fit-score")
-async def check_fit_score(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_fit_score(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
     if not tender_text or not bid_text:
         raise HTTPException(status_code=400, detail="招标文件或投标文件内容为空")
+
+    analysis_ctx = await _load_analysis_context(db, project.id)
 
     from services.check.skills.fit_score_skill import FitScoreSkill
 
@@ -271,15 +278,17 @@ async def check_fit_score(project_id: str, db: AsyncSession = Depends(get_db)):
         project_id=project_id,
         db=db,
         llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
+        parameters=_build_skill_params("fitScore", tender_text, bid_text, analysis_ctx),
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success:
+        data = skill_result.data if isinstance(skill_result.data, dict) else {}
         report = CheckReport(
             project_id=project.id,
             type=CheckType.FIT_SCORE,
-            results=skill_result.data,
+            results=data,
+            risk_level=data.get("risk_level", "low"),
         )
         db.add(report)
         await db.flush()
@@ -293,19 +302,20 @@ async def check_fit_score(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/selfcheck")
-async def run_selfcheck(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def run_selfcheck(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
     check_results = {}
 
     if tender_text and bid_text:
         gateway = get_llm_gateway()
+        analysis_ctx = await _load_analysis_context(db, project.id)
 
         from services.check.skills.compliance_check_skill import ComplianceCheckSkill
         compliance_skill = ComplianceCheckSkill()
         compliance_ctx = SkillContext(
             project_id=project_id, db=db, llm=gateway,
-            parameters={"tender_text": tender_text, "bid_text": bid_text},
+            parameters=_build_skill_params("compliance", tender_text, bid_text, analysis_ctx),
         )
         compliance_result = await compliance_skill.safe_execute(compliance_ctx)
         if compliance_result.success:
@@ -315,7 +325,7 @@ async def run_selfcheck(project_id: str, db: AsyncSession = Depends(get_db)):
         pricing_skill = PricingCheckSkill()
         pricing_ctx = SkillContext(
             project_id=project_id, db=db, llm=gateway,
-            parameters={"tender_text": tender_text, "bid_text": bid_text},
+            parameters=_build_skill_params("pricing", tender_text, bid_text, analysis_ctx),
         )
         pricing_result = await pricing_skill.safe_execute(pricing_ctx)
         if pricing_result.success:
@@ -325,7 +335,7 @@ async def run_selfcheck(project_id: str, db: AsyncSession = Depends(get_db)):
         qual_skill = QualificationCheckSkill()
         qual_ctx = SkillContext(
             project_id=project_id, db=db, llm=gateway,
-            parameters={"tender_text": tender_text, "bid_text": bid_text},
+            parameters=_build_skill_params("qualification", tender_text, bid_text, analysis_ctx),
         )
         qual_result = await qual_skill.safe_execute(qual_ctx)
         if qual_result.success:
@@ -361,75 +371,66 @@ async def run_selfcheck(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/full-check")
-async def full_check(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def full_check(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
 
     if not tender_text or not bid_text:
         raise HTTPException(status_code=400, detail="招标文件或投标文件内容为空")
 
+    analysis_ctx = await _load_analysis_context(db, project.id)
     gateway = get_llm_gateway()
     all_results = {}
 
-    from services.check.skills.compliance_check_skill import ComplianceCheckSkill
-    compliance_skill = ComplianceCheckSkill()
-    compliance_ctx = SkillContext(
-        project_id=project_id, db=db, llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
-    )
-    compliance_result = await compliance_skill.safe_execute(compliance_ctx)
-    all_results["compliance"] = {"success": compliance_result.success, "data": compliance_result.data}
-
-    from services.check.skills.disqualification_check_skill import DisqualificationCheckSkill
-    dq_skill = DisqualificationCheckSkill()
-    dq_ctx = SkillContext(
-        project_id=project_id, db=db, llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
-    )
-    dq_result = await dq_skill.safe_execute(dq_ctx)
-    all_results["disqualification"] = {"success": dq_result.success, "data": dq_result.data}
-
-    from services.check.skills.qualification_check_skill import QualificationCheckSkill
-    qual_skill = QualificationCheckSkill()
-    qual_ctx = SkillContext(
-        project_id=project_id, db=db, llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
-    )
-    qual_result = await qual_skill.safe_execute(qual_ctx)
-    all_results["qualification"] = {"success": qual_result.success, "data": qual_result.data}
-
-    from services.check.skills.pricing_check_skill import PricingCheckSkill
-    pricing_skill = PricingCheckSkill()
-    pricing_ctx = SkillContext(
-        project_id=project_id, db=db, llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
-    )
-    pricing_result = await pricing_skill.safe_execute(pricing_ctx)
-    all_results["pricing"] = {"success": pricing_result.success, "data": pricing_result.data}
-
-    from services.check.skills.fit_score_skill import FitScoreSkill
-    fit_skill = FitScoreSkill()
-    fit_ctx = SkillContext(
-        project_id=project_id, db=db, llm=gateway,
-        parameters={"tender_text": tender_text, "bid_text": bid_text},
-    )
-    fit_result = await fit_skill.safe_execute(fit_ctx)
-    all_results["fit_score"] = {"success": fit_result.success, "data": fit_result.data}
+    # 与上传模式 fullCheck 同一份 15 项清单（此前项目模式只跑 5 项，
+    # 与前端"全面检查-15项核心检查"的文案不符）
+    check_types = [
+        "compliance", "disqualification", "qualification", "pricing",
+        "fitScore", "deposit", "signature", "validity",
+        "consistency", "duplicate", "mandatoryReq", "docIntegrity",
+        "aiTextCheck", "crossCheck", "pricingLogic",
+    ]
+    for ct in check_types:
+        skill_info = _CHECK_SKILL_MAP.get(ct)
+        if not skill_info:
+            continue
+        module_path, class_name = skill_info
+        try:
+            import importlib
+            module = importlib.import_module(module_path)
+            skill_class = getattr(module, class_name)
+            skill = skill_class()
+            params = _build_skill_params(ct, tender_text, bid_text, analysis_ctx)
+            ctx = SkillContext(project_id=project_id, db=db, llm=gateway, parameters=params)
+            result = await skill.safe_execute(ctx)
+            all_results[ct] = {
+                "success": result.success,
+                "data": result.data,
+                "error": result.error,
+            }
+            # 逐项落报告（与上传模式关联项目时的行为一致），不再汇总成
+            # 一条 SELFCHECK 记录与自查报告混淆
+            if result.success:
+                report_type = _UPLOAD_CHECK_TYPE_MAP.get(ct)
+                if report_type and isinstance(result.data, dict):
+                    risk_level = result.data.get("risk_level") or (
+                        "high" if result.data.get("has_critical_issues") else "low"
+                    )
+                    db.add(CheckReport(
+                        project_id=project.id,
+                        type=report_type,
+                        results=result.data,
+                        risk_level=risk_level,
+                    ))
+        except Exception as e:
+            all_results[ct] = {"success": False, "error": str(e)}
 
     has_critical = any(
-        r["data"].get("has_critical_issues") or r["data"].get("risk_level") == "high"
+        r.get("data", {}).get("has_critical_issues") or r.get("data", {}).get("risk_level") == "high"
         for r in all_results.values()
-        if r["success"] and isinstance(r["data"], dict)
+        if r.get("success") and isinstance(r.get("data"), dict)
     )
 
-    report = CheckReport(
-        project_id=project.id,
-        type=CheckType.SELFCHECK,
-        results=all_results,
-        risk_level="high" if has_critical else "low",
-        summary={"checks_run": len(all_results), "has_critical": has_critical},
-    )
-    db.add(report)
-    project.status = ProjectStatus.CHECKING
+    project.status = ProjectStatus.CHECKING.value
     await db.flush()
 
     return {
@@ -440,11 +441,8 @@ async def full_check(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{project_id}/reports")
-async def list_check_reports(project_id: str, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
+async def list_check_reports(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project = await load_project_with_access(db, project_id, current_user)
 
     reports_result = await db.execute(
         select(CheckReport).where(CheckReport.project_id == project.id)
@@ -464,8 +462,8 @@ async def list_check_reports(project_id: str, db: AsyncSession = Depends(get_db)
 
 
 @router.post("/{project_id}/deposit")
-async def check_deposit(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_deposit(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.deposit_check_skill import DepositCheckSkill
     gateway = get_llm_gateway()
     skill = DepositCheckSkill()
@@ -632,16 +630,14 @@ async def upload_bid_file(
     project_id: str,
     file: UploadFile = File(..., description="投标文件(.docx/.pdf/.txt)"),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """上传投标文件并登记为 type=bid 的 Document（含解析文本）。
 
     此前全项目没有任何入口创建 bid 文档，检查阶段只能回退用 chapters
     拼正文；本端点补上这条链路，外部成稿（非站内生成）也能参与检查。
     """
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
+    project = await load_project_with_access(db, project_id, current_user)
 
     file_ext = Path(file.filename or "").suffix.lower()
     if file_ext not in BID_ALLOWED_EXTENSIONS:
@@ -651,7 +647,7 @@ async def upload_bid_file(
     if not bid_text.strip():
         raise HTTPException(status_code=400, detail="投标文件内容为空或无法解析")
 
-    upload_dir = Path(f"./projects/{project_id}") / "bid"
+    upload_dir = get_settings().get_projects_dir() / project_id / "bid"
     upload_dir.mkdir(parents=True, exist_ok=True)
     safe_name = _clean_filename(file.filename or "bid_file")
     file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
@@ -687,6 +683,7 @@ async def upload_and_check(
     check_type: str = Form("fullCheck", description="检查类型: fullCheck/compliance/disqualification/..."),
     project_id: str = Form("", description="项目ID(可选)：提供时投标文件入库、检查报告落库"),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     bid_text = await _parse_uploaded_file(bid_file)
     if not bid_text.strip():
@@ -696,17 +693,22 @@ async def upload_and_check(
     if tender_file:
         tender_text = await _parse_uploaded_file(tender_file)
 
-    # 关联项目时：投标文件登记为 type=bid 的 Document（解析文本直接落库）
+    # 关联项目时：投标文件登记为 type=bid 的 Document（解析文本直接落库），并加载项目解读要点
     linked_project = None
+    analysis_ctx = extract_analysis_context(None)
     if project_id:
-        proj_result = await db.execute(select(Project).where(Project.id == project_id))
-        linked_project = proj_result.scalar_one_or_none()
-        if not linked_project:
-            raise HTTPException(status_code=404, detail="项目不存在")
+        linked_project = await load_project_with_access(db, project_id, current_user)
+        analysis_ctx = await _load_analysis_context(db, linked_project.id)
+
+        # 未单独上传招标文件时，自动回退读取关联项目已解析的招标文本
+        if not tender_text:
+            from services.routers.interpret import get_project_tender_text
+
+            tender_text = await get_project_tender_text(db, linked_project)
 
         await bid_file.seek(0)
         raw = await bid_file.read()
-        upload_dir = Path(f"./projects/{project_id}") / "bid"
+        upload_dir = get_settings().get_projects_dir() / project_id / "bid"
         upload_dir.mkdir(parents=True, exist_ok=True)
         file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{_clean_filename(bid_file.filename or 'bid_file')}"
         file_path.write_bytes(raw)
@@ -727,14 +729,14 @@ async def upload_and_check(
         report_type = _UPLOAD_CHECK_TYPE_MAP.get(ct)
         if not report_type or not isinstance(check_data, dict):
             return
-        risk_level = "high" if (
+        fallback_risk = "high" if (
             check_data.get("has_critical_issues") or check_data.get("risk_level") == "high"
-        ) else "medium"
+        ) else "low"
         db.add(CheckReport(
             project_id=linked_project.id,
             type=report_type,
             results=check_data,
-            risk_level=check_data.get("risk_level", risk_level),
+            risk_level=check_data.get("risk_level") or fallback_risk,
         ))
         linked_project.status = ProjectStatus.CHECKING.value
 
@@ -758,11 +760,7 @@ async def upload_and_check(
                 module = importlib.import_module(module_path)
                 skill_class = getattr(module, class_name)
                 skill = skill_class()
-                params = {"tender_text": tender_text, "bid_text": bid_text}
-                if ct == "duplicate":
-                    params = {"bid_text": bid_text, "reference_texts": []}
-                elif ct == "aiTextCheck":
-                    params = {"bid_text": bid_text}
+                params = _build_skill_params(ct, tender_text, bid_text, analysis_ctx)
                 ctx = SkillContext(project_id=project_id or "", db=db, llm=gateway, parameters=params)
                 result = await skill.safe_execute(ctx)
                 all_results[ct] = {
@@ -808,11 +806,7 @@ async def upload_and_check(
         module = importlib.import_module(module_path)
         skill_class = getattr(module, class_name)
         skill = skill_class()
-        params = {"tender_text": tender_text, "bid_text": bid_text}
-        if check_type == "duplicate":
-            params = {"bid_text": bid_text, "reference_texts": []}
-        elif check_type == "aiTextCheck":
-            params = {"bid_text": bid_text}
+        params = _build_skill_params(check_type, tender_text, bid_text, analysis_ctx)
 
     ctx = SkillContext(project_id=project_id or "", db=db, llm=gateway, parameters=params)
     skill_result = await skill.safe_execute(ctx)
@@ -835,8 +829,8 @@ async def upload_and_check(
 
 
 @router.post("/{project_id}/signature")
-async def check_signature(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_signature(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.signature_check_skill import SignatureCheckSkill
     gateway = get_llm_gateway()
     skill = SignatureCheckSkill()
@@ -850,8 +844,8 @@ async def check_signature(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/validity")
-async def check_validity(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_validity(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.validity_check_skill import ValidityCheckSkill
     gateway = get_llm_gateway()
     skill = ValidityCheckSkill()
@@ -865,8 +859,8 @@ async def check_validity(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/consistency")
-async def check_consistency(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_consistency(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.consistency_check_skill import ConsistencyCheckSkill
     gateway = get_llm_gateway()
     skill = ConsistencyCheckSkill()
@@ -880,8 +874,8 @@ async def check_consistency(project_id: str, db: AsyncSession = Depends(get_db))
 
 
 @router.post("/{project_id}/duplicate")
-async def check_duplicate(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_duplicate(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.duplicate_check_skill import DuplicateCheckSkill
     gateway = get_llm_gateway()
     skill = DuplicateCheckSkill()
@@ -895,17 +889,25 @@ async def check_duplicate(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/mandatory-req")
-async def check_mandatory_req(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_mandatory_req(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     if not tender_text or not bid_text:
         raise HTTPException(status_code=400, detail="招标文件或投标文件内容为空")
+    analysis_ctx = await _load_analysis_context(db, project.id)
     from services.check.skills.mandatory_req_check_skill import MandatoryReqCheckSkill
     gateway = get_llm_gateway()
     skill = MandatoryReqCheckSkill()
-    ctx = SkillContext(project_id=project_id, db=db, llm=gateway, parameters={"tender_text": tender_text, "bid_text": bid_text})
+    ctx = SkillContext(
+        project_id=project_id,
+        db=db,
+        llm=gateway,
+        parameters=_build_skill_params("mandatoryReq", tender_text, bid_text, analysis_ctx),
+    )
     skill_result = await skill.safe_execute(ctx)
     if skill_result.success:
-        report = CheckReport(project_id=project.id, type=CheckType.MANDATORY, results=skill_result.data, risk_level=skill_result.data.get("risk_level", "low"))
+        data = skill_result.data if isinstance(skill_result.data, dict) else {}
+        risk_level = data.get("risk_level") or ("high" if data.get("has_critical_issues") else "low")
+        report = CheckReport(project_id=project.id, type=CheckType.MANDATORY, results=data, risk_level=risk_level)
         db.add(report)
         await db.flush()
     return {"success": skill_result.success, "data": skill_result.data, "error": skill_result.error, "warnings": skill_result.warnings}
@@ -917,17 +919,23 @@ async def export_check_report(
     report_id: str,
     format: str = "markdown",
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     from fastapi.responses import PlainTextResponse
 
-    result = await db.execute(select(CheckReport).where(CheckReport.id == report_id))
+    # 先校验项目归属，再限定报告必须属于该项目，防止跨项目读取他人报告
+    project = await load_project_with_access(db, project_id, current_user)
+    project_name = project.name
+
+    result = await db.execute(
+        select(CheckReport).where(
+            CheckReport.id == report_id,
+            CheckReport.project_id == project_id,
+        )
+    )
     report = result.scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="报告不存在")
-
-    project_result = await db.execute(select(Project).where(Project.id == project_id))
-    project = project_result.scalar_one_or_none()
-    project_name = project.name if project else "未命名项目"
 
     from services.check.skills.check_report_export_skill import CheckReportExportSkill
     from services.llm_factory import get_llm_gateway
@@ -955,8 +963,8 @@ async def export_check_report(
 
 
 @router.post("/{project_id}/doc-integrity")
-async def check_doc_integrity(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_doc_integrity(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.doc_integrity_check_skill import DocIntegrityCheckSkill
     gateway = get_llm_gateway()
     skill = DocIntegrityCheckSkill()
@@ -970,8 +978,8 @@ async def check_doc_integrity(project_id: str, db: AsyncSession = Depends(get_db
 
 
 @router.post("/{project_id}/ai-text-check")
-async def check_ai_text(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_ai_text(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.ai_text_check_skill import AITextCheckSkill
     gateway = get_llm_gateway()
     skill = AITextCheckSkill()
@@ -985,8 +993,8 @@ async def check_ai_text(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/risk-score")
-async def check_risk_score(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_risk_score(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     reports_result = await db.execute(
         select(CheckReport).where(CheckReport.project_id == project.id)
     )
@@ -996,27 +1004,47 @@ async def check_risk_score(project_id: str, db: AsyncSession = Depends(get_db)):
     skill = RiskScoreSkill()
     ctx = SkillContext(project_id=project_id, db=db, llm=get_llm_gateway(), parameters={"check_results": check_results})
     skill_result = await skill.safe_execute(ctx)
+    # 与其他 20 项检查一致：结果落 CheckReport，报告列表可见
+    if skill_result.success:
+        report = CheckReport(
+            project_id=project.id,
+            type=CheckType.RISK_SCORE,
+            results=skill_result.data,
+            risk_level=skill_result.data.get("risk_level", "low"),
+        )
+        db.add(report)
+        await db.flush()
     return {"success": skill_result.success, "data": skill_result.data, "error": skill_result.error}
 
 
 @router.post("/{project_id}/cross-check")
-async def check_cross(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_cross(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
+    if not tender_text or not bid_text:
+        raise HTTPException(status_code=400, detail="招标文件或投标文件内容为空")
+    analysis_ctx = await _load_analysis_context(db, project.id)
     from services.check.skills.cross_check_skill import CrossCheckSkill
     gateway = get_llm_gateway()
     skill = CrossCheckSkill()
-    ctx = SkillContext(project_id=project_id, db=db, llm=gateway, parameters={"tender_text": tender_text, "bid_text": bid_text})
+    ctx = SkillContext(
+        project_id=project_id,
+        db=db,
+        llm=gateway,
+        parameters=_build_skill_params("crossCheck", tender_text, bid_text, analysis_ctx),
+    )
     skill_result = await skill.safe_execute(ctx)
     if skill_result.success:
-        report = CheckReport(project_id=project.id, type=CheckType.CROSS_CHECK, results=skill_result.data, risk_level=skill_result.data.get("risk_level", "low"))
+        data = skill_result.data if isinstance(skill_result.data, dict) else {}
+        risk_level = data.get("risk_level") or ("high" if data.get("has_critical_issues") else "low")
+        report = CheckReport(project_id=project.id, type=CheckType.CROSS_CHECK, results=data, risk_level=risk_level)
         db.add(report)
         await db.flush()
     return {"success": skill_result.success, "data": skill_result.data, "error": skill_result.error, "warnings": skill_result.warnings}
 
 
 @router.post("/{project_id}/sample-report")
-async def check_sample_report(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_sample_report(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.sample_report_check_skill import SampleReportCheckSkill
     gateway = get_llm_gateway()
     skill = SampleReportCheckSkill()
@@ -1030,8 +1058,8 @@ async def check_sample_report(project_id: str, db: AsyncSession = Depends(get_db
 
 
 @router.post("/{project_id}/joint-bid")
-async def check_joint_bid(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_joint_bid(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.joint_bid_check_skill import JointBidCheckSkill
     gateway = get_llm_gateway()
     skill = JointBidCheckSkill()
@@ -1045,8 +1073,8 @@ async def check_joint_bid(project_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{project_id}/ebid-submit")
-async def check_ebid_submit(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_ebid_submit(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.ebid_submit_check_skill import EbidSubmitCheckSkill
     gateway = get_llm_gateway()
     skill = EbidSubmitCheckSkill()
@@ -1060,8 +1088,8 @@ async def check_ebid_submit(project_id: str, db: AsyncSession = Depends(get_db))
 
 
 @router.post("/{project_id}/pricing-logic")
-async def check_pricing_logic(project_id: str, db: AsyncSession = Depends(get_db)):
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db)
+async def check_pricing_logic(project_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     from services.check.skills.pricing_logic_check_skill import PricingLogicCheckSkill
     gateway = get_llm_gateway()
     skill = PricingLogicCheckSkill()

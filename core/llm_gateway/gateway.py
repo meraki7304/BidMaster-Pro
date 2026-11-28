@@ -1,22 +1,128 @@
-"""LLM Gateway — 直接使用 OpenAI SDK 调用，绕过 litellm 的参数转发问题。
+"""多协议 LLM Gateway — 原生支持 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages。
 
-参考 ai_bidding (requests.post) 和 OpenBidKit (fetch) 的直接调用方式，
-改用 openai.AsyncOpenAI 客户端直接调用 OpenAI 兼容 API，
-确保 response_format、temperature、max_tokens 等参数被正确传递。
+复用项目已有的 openai.AsyncOpenAI 与 httpx.AsyncClient 直接对接各协议原生接口，
+无需引入额外第三方 SDK，并避免聚合网关带斜杠模型名被误剥离前缀。
 """
+from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import time
-from typing import AsyncGenerator, Any, Callable
+from typing import Any, AsyncGenerator, Callable
+from urllib.parse import urlparse
 
-from openai import AsyncOpenAI, APIError, APITimeoutError, APIConnectionError
+import httpx
+from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI
 
-from core.llm_gateway.json_repair import JsonRepairEngine
-from core.exceptions import LLMGatewayError
 from core.agent_framework.types import ToolCallItem, ToolCallResponse
+from core.exceptions import LLMGatewayError
+from core.llm_gateway.json_repair import JsonRepairEngine
+from core.settings import normalize_llm_protocol
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_PROTOCOL_BASES: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "openai_responses": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+}
+
+# 历史旧 .env 写法（如 api.deepseek.com 配 deepseek/deepseek-chat）中，
+# 仅当模型前缀与当前请求端点域名归属同一官方供应商时才剥离前缀，
+# 避免把 OpenRouter / 硅基流动 / NewAPI 等聚合网关上的真实模型名（如 openai/gpt-5）误删前缀。
+_HOST_LEGACY_PREFIXES: tuple[tuple[tuple[str, ...], frozenset[str]], ...] = (
+    (("api.deepseek.com",), frozenset({"deepseek"})),
+    (("api.openai.com",), frozenset({"openai"})),
+    (("api.anthropic.com",), frozenset({"anthropic"})),
+    (("api.siliconflow.cn",), frozenset({"siliconflow"})),
+    (("dashscope.aliyuncs.com",), frozenset({"dashscope"})),
+    (("localhost", "127.0.0.1", "::1"), frozenset({"ollama"})),
+    (("open.bigmodel.cn",), frozenset({"zhipu"})),
+    (("qianfan.baidubce.com",), frozenset({"qianfan"})),
+    (("ark.cn-beijing.volces.com",), frozenset({"volcengine"})),
+    (("api.moonshot.cn",), frozenset({"moonshot"})),
+)
+
+# 仅在静态调用未提供 api_base 时剥离的旧 litellm 风格前缀（绝不包含 openai/anthropic/deepseek 等常见聚合命名空间）
+_STATIC_LEGACY_PREFIXES: frozenset[str] = frozenset({
+    "siliconflow",
+    "dashscope",
+    "ollama",
+    "zhipu",
+    "qianfan",
+    "volcengine",
+    "moonshot",
+})
+
+_KNOWN_PROVIDER_PREFIXES: frozenset[str] = frozenset().union(
+    *(prefixes for _, prefixes in _HOST_LEGACY_PREFIXES)
+)
+
+
+class _ProtocolHTTPError(Exception):
+    """原生 HTTP 协议调用返回的非 2xx 异常。"""
+
+    def __init__(self, status_code: int, body: str):
+        self.status_code = status_code
+        self.body = body
+        preview = (body or "").strip()[:400]
+        super().__init__(f"HTTP {status_code}: {preview}" if preview else f"HTTP {status_code}")
+
+
+def _extract_host(url: str | None) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    return (parsed.hostname or "").lower()
+
+
+def _match_host_prefixes(api_base: str | None) -> frozenset[str]:
+    host = _extract_host(api_base)
+    if not host:
+        return frozenset()
+    for domains, prefixes in _HOST_LEGACY_PREFIXES:
+        for domain in domains:
+            if host == domain or host.endswith(f".{domain}"):
+                return prefixes
+    return frozenset()
+
+
+def _content_to_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _safe_json_loads_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"value": parsed}
+        except Exception:
+            return {}
+    return {}
 
 
 class LLMGateway:
@@ -27,9 +133,15 @@ class LLMGateway:
     }
 
     def __init__(self, config: dict):
-        import os
-
         self.providers = config.get("providers", [])
+        provider0 = self.providers[0] if self.providers else {}
+
+        raw_protocol = config.get("protocol") or provider0.get("protocol") or "openai"
+        self.protocol = normalize_llm_protocol(raw_protocol)
+
+        self._api_key = (provider0.get("api_key") or "").strip()
+        self._api_base = (provider0.get("api_base") or "").strip() or _DEFAULT_PROTOCOL_BASES[self.protocol]
+
         self.default_model = config.get("default_model", "deepseek/deepseek-chat")
         self.fallback_models = config.get("fallback_models", [])
         self.max_retries = config.get("max_retries", 3)
@@ -37,42 +149,51 @@ class LLMGateway:
         self._token_usage: list[dict] = []
         self._usage_totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
-        # 从 default_model 中提取实际模型名（去掉 provider 前缀）
+        # 仅当模型前缀与当前主机归属一致时剥离旧前缀，保留聚合网关真实带斜杠模型名
         self._primary_prefix = self._provider_prefix(self.default_model)
-        self._resolved_model = self._strip_provider_prefix(self.default_model)
+        self._resolved_model = self._strip_provider_prefix(self.default_model, api_base=self._api_base)
 
-        # 构建 OpenAI 客户端
-        self._client = self._build_client()
+        # 构建 OpenAI 客户端（openai 协议使用）
+        self._client = self._build_client() if self.protocol == "openai" else None
         self._fallback_clients: dict[str, AsyncOpenAI] = {}
         self._ollama_base = os.environ.get(
             "BMP_OLLAMA_BASE_URL", self._KNOWN_PROVIDER_BASES["ollama"]
         )
 
     @staticmethod
-    def _strip_provider_prefix(model: str) -> str:
-        """去掉 litellm 风格的 provider 前缀，如 'deepseek/deepseek-chat' -> 'deepseek-chat'"""
-        known_prefixes = {
-            "deepseek", "openai", "ollama", "zhipu", "dashscope",
-            "azure", "anthropic", "cohere", "huggingface", "vertex_ai",
-            "gemini", "mistral", "groq", "together_ai", "replicate",
-        }
-        if "/" in model:
-            prefix, rest = model.split("/", 1)
-            if prefix in known_prefixes:
+    def _strip_provider_prefix(model: str, api_base: str | None = None) -> str:
+        """按请求端点主机谨慎剥离历史 litellm 风格前缀。
+
+        - 传入 api_base 时：仅当模型前缀与 api_base 对应官方主机匹配时剥离
+          （如 api.deepseek.com + 'deepseek/deepseek-chat' -> 'deepseek-chat'）；
+          对 OpenRouter/硅基流动/NewAPI 等聚合网关拉取到的 'openai/gpt-5'、
+          'anthropic/claude-sonnet-4-5'、'deepseek-ai/DeepSeek-V3' 绝不剥离。
+        - 未传 api_base（兼容旧静态调用）时：仅剥离明确的非聚合历史前缀（如 qianfan/）。
+        """
+        raw = (model or "").strip()
+        if "/" not in raw:
+            return raw
+
+        prefix, rest = raw.split("/", 1)
+        prefix_lower = prefix.lower()
+
+        if api_base is not None:
+            matched = _match_host_prefixes(api_base)
+            if prefix_lower in matched:
                 return rest
-        return model
+            return raw
+
+        if prefix_lower in _STATIC_LEGACY_PREFIXES:
+            return rest
+        return raw
 
     def _build_client(self) -> AsyncOpenAI:
         """根据配置构建 OpenAI AsyncClient"""
-        api_key = ""
-        api_base = "https://api.openai.com/v1"
-        if self.providers:
-            provider = self.providers[0]
-            api_key = provider.get("api_key") or ""
-            api_base = provider.get("api_base") or api_base
+        api_key = self._api_key
+        api_base = self._api_base or _DEFAULT_PROTOCOL_BASES["openai"]
 
-        # 确保 api_base 以 /v1 结尾（兼容不同格式）
-        if api_base and not api_base.rstrip("/").endswith("/v1"):
+        # 仅在未携带版本路径后缀（如 /v1、/v2、/v4）时补 /v1
+        if api_base and not re.search(r"/v\d+$", api_base.rstrip("/")):
             api_base = api_base.rstrip("/") + "/v1"
 
         return AsyncOpenAI(
@@ -81,6 +202,26 @@ class LLMGateway:
             timeout=300.0,  # 5分钟总超时，与 OpenBidKit 一致
             max_retries=0,  # 我们自己控制重试
         )
+
+    @staticmethod
+    def _build_responses_url(api_base: str) -> str:
+        base = (api_base or _DEFAULT_PROTOCOL_BASES["openai_responses"]).strip().rstrip("/")
+        if base.endswith("/responses"):
+            return base
+        if re.search(r"/v\d+$", base):
+            return f"{base}/responses"
+        return f"{base}/v1/responses"
+
+    @staticmethod
+    def _build_anthropic_url(api_base: str) -> str:
+        base = (api_base or _DEFAULT_PROTOCOL_BASES["anthropic"]).strip().rstrip("/")
+        if base.endswith("/v1/messages") or base.endswith("/messages"):
+            return base
+        if base.endswith("/v1"):
+            base = base[:-3]
+        return f"{base}/v1/messages"
+
+    # ==================== 公开接口 ====================
 
     async def chat(
         self,
@@ -91,121 +232,77 @@ class LLMGateway:
         response_format: dict | None = None,
         max_tokens: int | None = None,
     ) -> str | AsyncGenerator[str, None]:
-        """调用 LLM 获取文本响应。
-
-        关键改进：
-        1. 使用 OpenAI SDK 直接调用，确保参数正确传递
-        2. response_format 不支持时自动降级重试
-        3. 详细的日志记录
-        """
-        model_name = model or self._resolved_model
+        """调用 LLM 获取文本响应（自动按当前协议分派并支持降级重试）。"""
         effective_max_tokens = max_tokens or 8192
 
-        last_error = None
+        last_error: Exception | None = None
         for attempt in range(self.max_retries):
-            # 每次尝试可能使用不同的模型（降级）
-            current_model = self._get_model_for_attempt(attempt, model_name)
-
+            attempt_protocol, current_model, client, api_base, api_key = self._get_attempt_route(
+                attempt, model
+            )
+            t0 = time.monotonic()
             try:
-                t0 = time.monotonic()
                 logger.info(
-                    f"[LLM] 请求开始 model={current_model}, "
+                    f"[LLM] 请求开始 protocol={attempt_protocol}, model={current_model}, "
                     f"attempt={attempt+1}/{self.max_retries}, "
                     f"messages={len(messages)}条, temperature={temperature}, "
                     f"max_tokens={effective_max_tokens}, "
                     f"response_format={response_format}, stream={stream}"
                 )
 
-                # 构建 kwargs
-                kwargs: dict = {
-                    "model": current_model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "max_tokens": effective_max_tokens,
-                }
-                if response_format:
-                    kwargs["response_format"] = response_format
-
-                if stream:
-                    client = self._get_client_for_attempt(attempt)
-                    response = await client.chat.completions.create(**kwargs, stream=True)
-                    logger.info(f"[LLM] 流式响应开始 model={current_model}")
-                    return self._stream_response(response)
-
-                client = self._get_client_for_attempt(attempt)
-                response = await client.chat.completions.create(**kwargs)
-                choice = response.choices[0]
-                content = choice.message.content or ""
-
-                # JSON 模式下输出被 max_tokens 截断会产生"看起来合法"的半截
-                # JSON，修复器救不回来还静默丢数据——按失败处理，交给上层重试
-                if response_format and choice.finish_reason == "length":
-                    raise LLMGatewayError(
-                        f"输出被max_tokens截断(finish_reason=length)，"
-                        f"输出长度={len(content)}字符"
+                if attempt_protocol == "openai":
+                    result = await self._chat_openai(
+                        client=client or self._ensure_openai_client(),
+                        model=current_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=effective_max_tokens,
+                        stream=stream,
+                        response_format=response_format,
+                        t0=t0,
                     )
-
-                # 记录 token 使用量
-                if response.usage:
-                    self._record_usage(current_model, response.usage)
-                    usage_info = (
-                        f"prompt_tokens={response.usage.prompt_tokens}, "
-                        f"completion_tokens={response.usage.completion_tokens}"
+                elif attempt_protocol == "openai_responses":
+                    result = await self._chat_openai_responses(
+                        api_base=api_base,
+                        api_key=api_key,
+                        model=current_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=effective_max_tokens,
+                        stream=stream,
+                        response_format=response_format,
+                        t0=t0,
+                    )
+                elif attempt_protocol == "anthropic":
+                    result = await self._chat_anthropic(
+                        api_base=api_base,
+                        api_key=api_key,
+                        model=current_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=effective_max_tokens,
+                        stream=stream,
+                        response_format=response_format,
+                        t0=t0,
                     )
                 else:
-                    usage_info = "usage=N/A"
+                    raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
 
+                return result
+
+            except (APIError, APITimeoutError, APIConnectionError, _ProtocolHTTPError, httpx.HTTPError) as e:
                 elapsed = time.monotonic() - t0
-                logger.info(
-                    f"[LLM] 请求完成 model={current_model}, "
-                    f"耗时={elapsed:.2f}s, "
-                    f"输出长度={len(content)}字符, {usage_info}"
-                )
-                return content
-
-            except (APIError, APITimeoutError, APIConnectionError) as e:
-                elapsed = time.monotonic() - t0
-                error_msg = str(e)
-
-                # 检查是否是 response_format 不支持的错误
-                if response_format and self._is_response_format_error(e):
-                    logger.warning(
-                        f"[LLM] response_format 不支持，去掉后重试 model={current_model}"
-                    )
-                    try:
-                        kwargs_no_fmt = {k: v for k, v in kwargs.items() if k != "response_format"}
-                        client = self._get_client_for_attempt(attempt)
-                        response = await client.chat.completions.create(**kwargs_no_fmt)
-                        content = response.choices[0].message.content or ""
-                        if response.choices[0].finish_reason == "length":
-                            raise LLMGatewayError(
-                                f"降级请求输出被max_tokens截断(finish_reason=length)"
-                            )
-                        if response.usage:
-                            self._record_usage(current_model, response.usage)
-                        elapsed = time.monotonic() - t0
-                        logger.info(
-                            f"[LLM] 降级请求完成(无response_format) model={current_model}, "
-                            f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符"
-                        )
-                        return content
-                    except Exception as fallback_err:
-                        logger.error(f"[LLM] 降级请求也失败: {fallback_err}")
-                        last_error = fallback_err
-                        continue
-
                 logger.error(
-                    f"[LLM] 请求失败 model={current_model}, "
+                    f"[LLM] 请求失败 protocol={attempt_protocol}, model={current_model}, "
                     f"attempt={attempt+1}/{self.max_retries}, "
-                    f"耗时={elapsed:.2f}s, 错误={error_msg[:200]}"
+                    f"耗时={elapsed:.2f}s, 错误={str(e)[:200]}"
                 )
                 last_error = e
                 continue
-
             except Exception as e:
                 elapsed = time.monotonic() - t0
                 logger.error(
-                    f"[LLM] 未知异常 model={current_model}, "
+                    f"[LLM] 未知异常 protocol={attempt_protocol}, model={current_model}, "
                     f"attempt={attempt+1}/{self.max_retries}, "
                     f"耗时={elapsed:.2f}s, 错误={str(e)[:200]}"
                 )
@@ -224,23 +321,16 @@ class LLMGateway:
         max_repair_attempts: int = 2,
         max_tokens: int | None = None,
     ) -> dict:
-        """调用 LLM 获取 JSON 响应，带修复和校验。
-
-        改进：
-        1. 增加重试机制（最多3次尝试，与 OpenBidKit 一致）
-        2. 每次 LLM 调用都强制 response_format=json_object
-        3. 详细的日志记录
-        4. 支持 max_tokens 参数控制输出长度
-        """
+        """调用 LLM 获取 JSON 响应，带修复和校验。"""
         t0 = time.monotonic()
         logger.info(
-            f"[LLM.collect_json] 开始 model={model or self._resolved_model}, "
+            f"[LLM.collect_json] 开始 protocol={self.protocol}, model={model or self._resolved_model}, "
             f"temperature={temperature}, max_repair={max_repair_attempts}, "
             f"max_tokens={max_tokens or 'default'}"
         )
 
         max_attempts = 3  # 与 OpenBidKit 一致：1次正常 + 2次重试
-        last_error = None
+        last_error: Exception | None = None
 
         for attempt in range(max_attempts):
             try:
@@ -259,7 +349,7 @@ class LLMGateway:
                         async for chunk in response_text:
                             chunks.append(chunk)
                     finally:
-                        if hasattr(response_text, 'aclose'):
+                        if hasattr(response_text, "aclose"):
                             await response_text.aclose()
                     response_text = "".join(chunks)
 
@@ -271,7 +361,6 @@ class LLMGateway:
                     f"前200字符={response_text[:200]}"
                 )
 
-                # 尝试解析和修复 JSON
                 result = await self.json_repair.repair_and_validate(
                     raw_text=response_text,
                     schema=schema,
@@ -304,39 +393,843 @@ class LLMGateway:
         messages: list[dict],
         model: str | None = None,
         temperature: float = 0.7,
+        max_tokens: int | None = None,
     ) -> AsyncGenerator[str, None]:
         result = await self.chat(
             messages=messages,
             model=model,
             temperature=temperature,
             stream=True,
+            max_tokens=max_tokens,
         )
         if isinstance(result, AsyncGenerator):
             async for chunk in result:
                 yield chunk
+        elif isinstance(result, str) and result:
+            yield result
+
+    async def chat_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        tool_choice: str = "auto",
+        model: str | None = None,
+        temperature: float = 0.3,
+    ) -> ToolCallResponse:
+        """支持多协议 function calling 的聊天接口。"""
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries):
+            attempt_protocol, current_model, client, api_base, api_key = self._get_attempt_route(
+                attempt, model
+            )
+            try:
+                if attempt_protocol == "openai":
+                    return await self._chat_with_tools_openai(
+                        client=client or self._ensure_openai_client(),
+                        model=current_model,
+                        messages=messages,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        temperature=temperature,
+                    )
+                if attempt_protocol == "openai_responses":
+                    return await self._chat_with_tools_openai_responses(
+                        api_base=api_base,
+                        api_key=api_key,
+                        model=current_model,
+                        messages=messages,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        temperature=temperature,
+                    )
+                if attempt_protocol == "anthropic":
+                    return await self._chat_with_tools_anthropic(
+                        api_base=api_base,
+                        api_key=api_key,
+                        model=current_model,
+                        messages=messages,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        temperature=temperature,
+                    )
+                raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
+            except Exception as e:
+                last_error = e
+                logger.error(
+                    f"[LLM.chat_with_tools] 失败 protocol={attempt_protocol}, "
+                    f"attempt={attempt+1}: {e}"
+                )
+                continue
+
+        raise LLMGatewayError(f"chat_with_tools 所有重试失败: {last_error}") from last_error
+
+    # ==================== 协议 1: OpenAI Chat Completions ====================
+
+    def _ensure_openai_client(self) -> AsyncOpenAI:
+        if self._client is None:
+            self._client = self._build_client()
+        return self._client
+
+    async def _chat_openai(
+        self,
+        client: AsyncOpenAI,
+        model: str,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        stream: bool,
+        response_format: dict | None,
+        t0: float,
+    ) -> str | AsyncGenerator[str, None]:
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+
+        # 允许同一次尝试内依次降级 temperature 和 response_format
+        for _ in range(3):
+            try:
+                if stream:
+                    response = await client.chat.completions.create(**kwargs, stream=True)
+                    logger.info(f"[LLM] 流式响应开始 protocol=openai, model={model}")
+                    return self._stream_response(response)
+
+                response = await client.chat.completions.create(**kwargs)
+                choice = response.choices[0]
+                content = choice.message.content or ""
+
+                # JSON 模式下输出被 max_tokens 截断会产生半截 JSON，按失败交给上层重试
+                if response_format and choice.finish_reason == "length":
+                    raise LLMGatewayError(
+                        f"输出被max_tokens截断(finish_reason=length)，输出长度={len(content)}字符"
+                    )
+
+                if response.usage:
+                    self._record_usage(model, response.usage)
+                    usage_info = (
+                        f"prompt_tokens={response.usage.prompt_tokens}, "
+                        f"completion_tokens={response.usage.completion_tokens}"
+                    )
+                else:
+                    usage_info = "usage=N/A"
+
+                elapsed = time.monotonic() - t0
+                logger.info(
+                    f"[LLM] 请求完成 protocol=openai, model={model}, "
+                    f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符, {usage_info}"
+                )
+                return content
+
+            except (APIError, APITimeoutError, APIConnectionError) as e:
+                if "temperature" in kwargs and self._is_temperature_error(e):
+                    logger.warning(f"[LLM] 模型不支持 temperature，去掉后重试 model={model}")
+                    kwargs.pop("temperature", None)
+                    continue
+                if "response_format" in kwargs and self._is_response_format_error(e):
+                    logger.warning(f"[LLM] response_format 不支持，去掉后重试 model={model}")
+                    kwargs.pop("response_format", None)
+                    continue
+                raise
+
+        raise LLMGatewayError("OpenAI Chat Completions 参数降级重试耗尽")
+
+    async def _chat_with_tools_openai(
+        self,
+        client: AsyncOpenAI,
+        model: str,
+        messages: list[dict],
+        tools: list[dict] | None,
+        tool_choice: str,
+        temperature: float,
+    ) -> ToolCallResponse:
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = tool_choice
+
+        for _ in range(2):
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                break
+            except APIError as e:
+                if "temperature" in kwargs and self._is_temperature_error(e):
+                    logger.warning(f"[LLM.chat_with_tools] 模型不支持 temperature，去掉后重试 model={model}")
+                    kwargs.pop("temperature", None)
+                    continue
+                raise
+
+        msg = response.choices[0].message
+        self._record_usage(model, response.usage)
+
+        if msg.tool_calls:
+            calls = [
+                ToolCallItem(
+                    id=tc.id,
+                    function_name=tc.function.name,
+                    arguments=tc.function.arguments,
+                )
+                for tc in msg.tool_calls
+            ]
+            return ToolCallResponse(
+                has_tool_calls=True,
+                tool_calls=calls,
+                content=msg.content or "",
+            )
+        return ToolCallResponse(
+            has_tool_calls=False,
+            content=msg.content or "",
+        )
+
+    # ==================== 协议 2: OpenAI Responses (/v1/responses) ====================
+
+    @staticmethod
+    def _convert_messages_for_responses(messages: list[dict]) -> tuple[str, list[dict]]:
+        system_parts: list[str] = []
+        input_items: list[dict] = []
+
+        for msg in messages:
+            role = (msg.get("role") or "user").strip().lower()
+            content = msg.get("content")
+            if role == "system":
+                text = _content_to_text(content).strip()
+                if text:
+                    system_parts.append(text)
+            elif role == "tool":
+                output_text = (
+                    content
+                    if isinstance(content, str)
+                    else json.dumps(content, ensure_ascii=False)
+                )
+                input_items.append({
+                    "type": "function_call_output",
+                    "call_id": msg.get("tool_call_id") or "",
+                    "output": output_text,
+                })
+            elif role == "assistant" and msg.get("tool_calls"):
+                text = _content_to_text(content)
+                if text:
+                    input_items.append({"role": "assistant", "content": text})
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments", "{}")
+                    if not isinstance(args, str):
+                        args = json.dumps(args, ensure_ascii=False)
+                    input_items.append({
+                        "type": "function_call",
+                        "call_id": tc.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "arguments": args,
+                    })
+            else:
+                input_items.append({
+                    "role": role,
+                    "content": _content_to_text(content),
+                })
+
+        return "\n\n".join(system_parts), input_items
+
+    @staticmethod
+    def _contains_json_keyword(instructions: str, input_items: list[dict]) -> bool:
+        if "json" in (instructions or "").lower():
+            return True
+        for item in input_items:
+            for field in ("content", "output"):
+                val = item.get(field)
+                if isinstance(val, str) and "json" in val.lower():
+                    return True
+        return False
+
+    @staticmethod
+    def _extract_responses_text(data: dict[str, Any]) -> str:
+        parts: list[str] = []
+        for item in data.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "message" or isinstance(item.get("content"), list):
+                for block in item.get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") in ("output_text", "text"):
+                        text = block.get("text")
+                        if isinstance(text, str) and text:
+                            parts.append(text)
+        if parts:
+            return "".join(parts)
+        top_text = data.get("output_text")
+        return top_text if isinstance(top_text, str) else ""
+
+    @staticmethod
+    def _extract_responses_usage(data: dict[str, Any]) -> dict[str, int] | None:
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        prompt = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+        completion = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
+        total = int(usage.get("total_tokens", prompt + completion) or (prompt + completion))
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+        }
+
+    @staticmethod
+    def _convert_tools_for_responses(tools: list[dict]) -> list[dict]:
+        converted: list[dict] = []
+        for t in tools:
+            if t.get("type") == "function" and isinstance(t.get("function"), dict):
+                fn = t["function"]
+                converted.append({
+                    "type": "function",
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+                })
+            else:
+                converted.append(t)
+        return converted
+
+    async def _chat_openai_responses(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        stream: bool,
+        response_format: dict | None,
+        t0: float,
+    ) -> str | AsyncGenerator[str, None]:
+        url = self._build_responses_url(api_base)
+        headers = {
+            "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+            "Content-Type": "application/json",
+        }
+        instructions, input_items = self._convert_messages_for_responses(messages)
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "input": input_items,
+            "max_output_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if instructions:
+            payload["instructions"] = instructions
+
+        if response_format:
+            fmt_type = response_format.get("type")
+            if fmt_type == "json_object":
+                payload["text"] = {"format": {"type": "json_object"}}
+                if not self._contains_json_keyword(instructions, input_items):
+                    instructions = (
+                        f"{instructions}\n\nRespond in valid JSON."
+                        if instructions
+                        else "Respond in valid JSON."
+                    )
+                    payload["instructions"] = instructions
+            elif fmt_type:
+                payload["text"] = {"format": response_format}
+
+        if stream:
+            payload["stream"] = True
+
+        for _ in range(3):
+            try:
+                if stream:
+                    client = httpx.AsyncClient(timeout=300.0)
+                    try:
+                        req = client.build_request("POST", url, headers=headers, json=payload)
+                        resp = await client.send(req, stream=True)
+                    except Exception:
+                        await client.aclose()
+                        raise
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        await resp.aclose()
+                        await client.aclose()
+                        raise _ProtocolHTTPError(resp.status_code, body)
+                    logger.info(f"[LLM] 流式响应开始 protocol=openai_responses, model={model}")
+                    return self._stream_responses_sse(client, resp, model)
+
+                async with httpx.AsyncClient(timeout=300.0) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code >= 400:
+                        raise _ProtocolHTTPError(resp.status_code, resp.text)
+                    data = resp.json()
+
+                content = self._extract_responses_text(data)
+                status = data.get("status")
+                incomplete_reason = (data.get("incomplete_details") or {}).get("reason")
+                if response_format and status == "incomplete" and incomplete_reason == "max_output_tokens":
+                    raise LLMGatewayError(
+                        f"输出被max_output_tokens截断(status=incomplete)，输出长度={len(content)}字符"
+                    )
+
+                usage = self._extract_responses_usage(data)
+                if usage:
+                    self._record_usage(model, usage)
+
+                elapsed = time.monotonic() - t0
+                logger.info(
+                    f"[LLM] 请求完成 protocol=openai_responses, model={model}, "
+                    f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符"
+                )
+                return content
+
+            except _ProtocolHTTPError as e:
+                if e.status_code == 400 and "temperature" in payload and self._is_temperature_error(e):
+                    logger.warning(f"[LLM] Responses 推理模型不支持 temperature，去掉后重试 model={model}")
+                    payload.pop("temperature", None)
+                    continue
+                if e.status_code == 400 and "text" in payload and self._is_response_format_error(e):
+                    logger.warning(f"[LLM] Responses text.format 不支持，去掉后重试 model={model}")
+                    payload.pop("text", None)
+                    continue
+                raise
+
+        raise LLMGatewayError("OpenAI Responses 参数降级重试耗尽")
+
+    async def _stream_responses_sse(
+        self,
+        client: httpx.AsyncClient,
+        resp: httpx.Response,
+        model: str,
+    ) -> AsyncGenerator[str, None]:
+        current_event = ""
+        try:
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    current_event = ""
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    event_obj = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event_obj, dict):
+                    continue
+                ev_type = event_obj.get("type") or current_event
+                if ev_type == "response.output_text.delta":
+                    delta = event_obj.get("delta")
+                    if isinstance(delta, str) and delta:
+                        yield delta
+                elif ev_type == "response.completed":
+                    resp_obj = event_obj.get("response")
+                    if isinstance(resp_obj, dict):
+                        usage = self._extract_responses_usage(resp_obj)
+                        if usage:
+                            self._record_usage(model, usage)
+                elif ev_type in ("error", "response.failed"):
+                    raise LLMGatewayError(f"Responses 流式返回错误: {event_obj}")
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    async def _chat_with_tools_openai_responses(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        messages: list[dict],
+        tools: list[dict] | None,
+        tool_choice: str,
+        temperature: float,
+    ) -> ToolCallResponse:
+        url = self._build_responses_url(api_base)
+        headers = {
+            "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+            "Content-Type": "application/json",
+        }
+        instructions, input_items = self._convert_messages_for_responses(messages)
+        payload: dict[str, Any] = {
+            "model": model,
+            "input": input_items,
+            "temperature": temperature,
+        }
+        if instructions:
+            payload["instructions"] = instructions
+        if tools:
+            payload["tools"] = self._convert_tools_for_responses(tools)
+            payload["tool_choice"] = tool_choice
+
+        data: dict[str, Any] = {}
+        for _ in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=300.0) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code >= 400:
+                        raise _ProtocolHTTPError(resp.status_code, resp.text)
+                    data = resp.json()
+                break
+            except _ProtocolHTTPError as e:
+                if e.status_code == 400 and "temperature" in payload and self._is_temperature_error(e):
+                    logger.warning(f"[LLM.chat_with_tools] Responses 不支持 temperature，去掉后重试 model={model}")
+                    payload.pop("temperature", None)
+                    continue
+                raise
+
+        usage = self._extract_responses_usage(data)
+        if usage:
+            self._record_usage(model, usage)
+
+        content = self._extract_responses_text(data)
+        calls: list[ToolCallItem] = []
+        for idx, item in enumerate(data.get("output") or []):
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "function_call":
+                args = item.get("arguments", "{}")
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                calls.append(ToolCallItem(
+                    id=item.get("call_id") or item.get("id") or f"resp_call_{idx}",
+                    function_name=item.get("name") or "",
+                    arguments=args,
+                ))
+
+        return ToolCallResponse(
+            has_tool_calls=bool(calls),
+            tool_calls=calls,
+            content=content,
+        )
+
+    # ==================== 协议 3: Anthropic Messages (/v1/messages) ====================
+
+    @staticmethod
+    def _merge_anthropic_content(existing: Any, incoming: Any) -> Any:
+        if isinstance(existing, str) and isinstance(incoming, str):
+            if not existing:
+                return incoming
+            if not incoming:
+                return existing
+            return f"{existing}\n\n{incoming}"
+
+        def _to_blocks(val: Any) -> list[dict]:
+            if isinstance(val, list):
+                return list(val)
+            text = _content_to_text(val)
+            return [{"type": "text", "text": text}] if text else []
+
+        return _to_blocks(existing) + _to_blocks(incoming)
+
+    @classmethod
+    def _convert_messages_for_anthropic(cls, messages: list[dict]) -> tuple[str, list[dict]]:
+        system_parts: list[str] = []
+        converted: list[dict] = []
+
+        for msg in messages:
+            role = (msg.get("role") or "user").strip().lower()
+            content = msg.get("content")
+            if role == "system":
+                text = _content_to_text(content).strip()
+                if text:
+                    system_parts.append(text)
+                continue
+
+            if role == "tool":
+                out_role = "user"
+                out_content: Any = [{
+                    "type": "tool_result",
+                    "tool_use_id": msg.get("tool_call_id") or "",
+                    "content": (
+                        content
+                        if isinstance(content, str)
+                        else json.dumps(content, ensure_ascii=False)
+                    ),
+                }]
+            elif role == "assistant" and msg.get("tool_calls"):
+                out_role = "assistant"
+                blocks: list[dict] = []
+                text = _content_to_text(content)
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "input": _safe_json_loads_dict(fn.get("arguments")),
+                    })
+                out_content = blocks
+            else:
+                out_role = "assistant" if role == "assistant" else "user"
+                out_content = _content_to_text(content)
+
+            if converted and converted[-1]["role"] == out_role:
+                converted[-1]["content"] = cls._merge_anthropic_content(
+                    converted[-1]["content"], out_content
+                )
+            else:
+                converted.append({"role": out_role, "content": out_content})
+
+        if not converted or converted[0]["role"] != "user":
+            converted.insert(0, {"role": "user", "content": "请继续"})
+
+        return "\n\n".join(system_parts), converted
+
+    @staticmethod
+    def _convert_tools_for_anthropic(tools: list[dict]) -> list[dict]:
+        converted: list[dict] = []
+        for t in tools:
+            if t.get("type") == "function" and isinstance(t.get("function"), dict):
+                fn = t["function"]
+                converted.append({
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
+                })
+            else:
+                converted.append(t)
+        return converted
+
+    @staticmethod
+    def _map_anthropic_tool_choice(tool_choice: Any) -> dict[str, Any] | None:
+        if tool_choice is None:
+            return None
+        if isinstance(tool_choice, str):
+            val = tool_choice.strip().lower()
+            if val == "auto":
+                return {"type": "auto"}
+            if val in ("required", "any"):
+                return {"type": "any"}
+            if val == "none":
+                return {"type": "none"}
+            return {"type": "auto"}
+        if isinstance(tool_choice, dict):
+            if tool_choice.get("type") == "function" and isinstance(tool_choice.get("function"), dict):
+                return {"type": "tool", "name": tool_choice["function"].get("name", "")}
+            return tool_choice
+        return {"type": "auto"}
+
+    async def _chat_anthropic(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        stream: bool,
+        response_format: dict | None,
+        t0: float,
+    ) -> str | AsyncGenerator[str, None]:
+        url = self._build_anthropic_url(api_base)
+        headers = {
+            "x-api-key": api_key or "sk-placeholder",
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        system_prompt, anthropic_messages = self._convert_messages_for_anthropic(messages)
+        if response_format and response_format.get("type") == "json_object":
+            if "json" not in system_prompt.lower():
+                json_hint = "请仅输出合法的 JSON 对象，不要包含额外解释。"
+                system_prompt = f"{system_prompt}\n\n{json_hint}" if system_prompt else json_hint
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": anthropic_messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+        if stream:
+            payload["stream"] = True
+
+        if stream:
+            client = httpx.AsyncClient(timeout=300.0)
+            try:
+                req = client.build_request("POST", url, headers=headers, json=payload)
+                resp = await client.send(req, stream=True)
+            except Exception:
+                await client.aclose()
+                raise
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")
+                await resp.aclose()
+                await client.aclose()
+                raise _ProtocolHTTPError(resp.status_code, body)
+            logger.info(f"[LLM] 流式响应开始 protocol=anthropic, model={model}")
+            return self._stream_anthropic_sse(client, resp, model)
+
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                raise _ProtocolHTTPError(resp.status_code, resp.text)
+            data = resp.json()
+
+        text_parts = [
+            block.get("text", "")
+            for block in (data.get("content") or [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        content = "".join(text_parts)
+
+        if response_format and data.get("stop_reason") == "max_tokens":
+            raise LLMGatewayError(
+                f"输出被max_tokens截断(stop_reason=max_tokens)，输出长度={len(content)}字符"
+            )
+
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            inp = int(usage.get("input_tokens", 0) or 0)
+            out = int(usage.get("output_tokens", 0) or 0)
+            self._record_usage(model, {
+                "prompt_tokens": inp,
+                "completion_tokens": out,
+                "total_tokens": inp + out,
+            })
+
+        elapsed = time.monotonic() - t0
+        logger.info(
+            f"[LLM] 请求完成 protocol=anthropic, model={model}, "
+            f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符"
+        )
+        return content
+
+    async def _stream_anthropic_sse(
+        self,
+        client: httpx.AsyncClient,
+        resp: httpx.Response,
+        model: str,
+    ) -> AsyncGenerator[str, None]:
+        input_tokens = 0
+        output_tokens = 0
+        try:
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    event = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                ev_type = event.get("type")
+                if ev_type == "message_start":
+                    msg_usage = (event.get("message") or {}).get("usage") or {}
+                    input_tokens = int(msg_usage.get("input_tokens", 0) or 0)
+                elif ev_type == "content_block_delta":
+                    delta = event.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        text = delta.get("text")
+                        if isinstance(text, str) and text:
+                            yield text
+                elif ev_type == "message_delta":
+                    delta_usage = event.get("usage") or {}
+                    if "output_tokens" in delta_usage:
+                        output_tokens = int(delta_usage.get("output_tokens", 0) or 0)
+                elif ev_type == "error":
+                    raise LLMGatewayError(f"Anthropic 流式返回错误: {event}")
+            if input_tokens or output_tokens:
+                self._record_usage(model, {
+                    "prompt_tokens": input_tokens,
+                    "completion_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                })
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    async def _chat_with_tools_anthropic(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        messages: list[dict],
+        tools: list[dict] | None,
+        tool_choice: str,
+        temperature: float,
+    ) -> ToolCallResponse:
+        url = self._build_anthropic_url(api_base)
+        headers = {
+            "x-api-key": api_key or "sk-placeholder",
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        system_prompt, anthropic_messages = self._convert_messages_for_anthropic(messages)
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": anthropic_messages,
+            "max_tokens": 4096,
+            "temperature": temperature,
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+        if tools:
+            payload["tools"] = self._convert_tools_for_anthropic(tools)
+            mapped_choice = self._map_anthropic_tool_choice(tool_choice)
+            if mapped_choice:
+                payload["tool_choice"] = mapped_choice
+
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                raise _ProtocolHTTPError(resp.status_code, resp.text)
+            data = resp.json()
+
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            inp = int(usage.get("input_tokens", 0) or 0)
+            out = int(usage.get("output_tokens", 0) or 0)
+            self._record_usage(model, {
+                "prompt_tokens": inp,
+                "completion_tokens": out,
+                "total_tokens": inp + out,
+            })
+
+        text_parts: list[str] = []
+        calls: list[ToolCallItem] = []
+        for idx, block in enumerate(data.get("content") or []):
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                text_parts.append(block.get("text", ""))
+            elif btype == "tool_use":
+                calls.append(ToolCallItem(
+                    id=block.get("id") or f"toolu_{idx}",
+                    function_name=block.get("name") or "",
+                    arguments=json.dumps(block.get("input", {}), ensure_ascii=False),
+                ))
+
+        return ToolCallResponse(
+            has_tool_calls=bool(calls),
+            tool_calls=calls,
+            content="".join(text_parts),
+        )
+
+    # ==================== 降级路由、错误判定与 Token 统计 ====================
 
     @staticmethod
     def _provider_prefix(model: str) -> str:
         """返回 litellm 风格的 provider 前缀（无前缀时为空串）。"""
         if "/" in model:
-            prefix = model.split("/", 1)[0]
-            if prefix in LLMGateway._KNOWN_PROVIDER_BASES or prefix in {
-                "deepseek", "openai", "ollama", "zhipu", "dashscope",
-                "azure", "anthropic", "cohere", "huggingface", "vertex_ai",
-                "gemini", "mistral", "groq", "together_ai", "replicate",
-            }:
+            prefix = model.split("/", 1)[0].lower()
+            if prefix in LLMGateway._KNOWN_PROVIDER_BASES or prefix in _KNOWN_PROVIDER_PREFIXES:
                 return prefix
         return ""
-
-    def _get_model_for_attempt(self, attempt: int, original_model: str) -> str:
-        """根据重试次数选择模型（支持降级）"""
-        if attempt == 0:
-            return original_model
-        if not self.fallback_models:
-            return original_model
-        idx = min(attempt - 1, len(self.fallback_models) - 1)
-        fallback = self.fallback_models[idx]
-        return self._strip_provider_prefix(fallback)
 
     def _get_fallback_model_for_attempt(self, attempt: int) -> str | None:
         """返回第 attempt 次重试使用的 fallback 模型原始值（含前缀）。"""
@@ -345,43 +1238,94 @@ class LLMGateway:
         idx = min(attempt - 1, len(self.fallback_models) - 1)
         return self.fallback_models[idx]
 
+    def _get_model_for_attempt(self, attempt: int, original_model: str) -> str:
+        """根据重试次数选择模型（支持降级）。"""
+        if attempt == 0 or not self.fallback_models:
+            return original_model
+        fallback = self._get_fallback_model_for_attempt(attempt) or original_model
+        prefix = self._provider_prefix(fallback)
+        target_base = self._ollama_base if prefix == "ollama" else self._api_base
+        return self._strip_provider_prefix(fallback, api_base=target_base)
+
     def _get_client_for_attempt(self, attempt: int) -> AsyncOpenAI:
         """降级到不同 provider 时同步切换客户端（base_url/api_key）。"""
         fallback = self._get_fallback_model_for_attempt(attempt)
         if fallback is None:
-            return self._client
+            return self._ensure_openai_client()
 
         prefix = self._provider_prefix(fallback)
         if not prefix or prefix == self._primary_prefix:
-            return self._client  # 同一 provider，继续用主客户端
+            return self._ensure_openai_client()
 
         if prefix not in self._fallback_clients:
             if prefix == "ollama":
                 self._fallback_clients[prefix] = AsyncOpenAI(
-                    api_key="ollama",  # 本地服务不校验 key，但 SDK 要求非空
+                    api_key="ollama",
                     base_url=self._ollama_base,
                     timeout=300.0,
                     max_retries=0,
                 )
             else:
-                # 未知 provider 无法猜端点/密钥，退回主客户端
-                return self._client
+                return self._ensure_openai_client()
         return self._fallback_clients[prefix]
 
+    def _get_attempt_route(
+        self, attempt: int, requested_model: str | None
+    ) -> tuple[str, str, AsyncOpenAI | None, str, str]:
+        """解析第 attempt 次尝试的 (protocol, model, openai_client, api_base, api_key)。"""
+        fallback = self._get_fallback_model_for_attempt(attempt)
+        if fallback is not None:
+            prefix = self._provider_prefix(fallback)
+            if prefix == "ollama" and prefix != self._primary_prefix:
+                ollama_client = self._get_client_for_attempt(attempt)
+                resolved_fb = self._strip_provider_prefix(fallback, api_base=self._ollama_base)
+                return ("openai", resolved_fb, ollama_client, self._ollama_base, "ollama")
+            resolved_fb = self._strip_provider_prefix(fallback, api_base=self._api_base)
+            return (self.protocol, resolved_fb, self._client, self._api_base, self._api_key)
+
+        model_name = (
+            self._strip_provider_prefix(requested_model, api_base=self._api_base)
+            if requested_model
+            else self._resolved_model
+        )
+        return (self.protocol, model_name, self._client, self._api_base, self._api_key)
+
     @staticmethod
-    def _is_response_format_error(error: Exception) -> bool:
-        """检查是否是 response_format 不支持的错误"""
+    def _is_temperature_error(error: Exception | str) -> bool:
+        """检查是否是推理模型不支持 temperature 参数的错误。"""
+        error_str = str(error).lower()
+        if "temperature" not in error_str:
+            return False
+        return any(
+            keyword in error_str
+            for keyword in (
+                "unsupported",
+                "not supported",
+                "does not support",
+                "invalid",
+                "only the default",
+                "cannot be set",
+                "not allowed",
+                "must be 1",
+                "400",
+            )
+        )
+
+    @staticmethod
+    def _is_response_format_error(error: Exception | str) -> bool:
+        """检查是否是 response_format / JSON 模式不支持的错误。"""
         error_str = str(error).lower()
         return any(
             keyword in error_str
-            for keyword in [
+            for keyword in (
                 "response_format",
+                "text.format",
                 "json_object",
                 "json mode",
                 "not supported",
                 "unsupported parameter",
                 "invalid_request_error",
-            ]
+            )
         )
 
     async def _stream_response(self, response) -> AsyncGenerator[str, None]:
@@ -393,19 +1337,28 @@ class LLMGateway:
     _MAX_USAGE_RECORDS = 1000
 
     def _record_usage(self, model: str, usage: Any):
-        if usage:
-            self._usage_totals["requests"] += 1
-            self._usage_totals["prompt_tokens"] += getattr(usage, "prompt_tokens", 0)
-            self._usage_totals["completion_tokens"] += getattr(usage, "completion_tokens", 0)
-            self._token_usage.append({
-                "model": model,
-                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
-                "completion_tokens": getattr(usage, "completion_tokens", 0),
-                "total_tokens": getattr(usage, "total_tokens", 0),
-            })
-            # 只保留最近 N 条明细；总数在 _usage_totals 中累计不丢失
-            if len(self._token_usage) > self._MAX_USAGE_RECORDS:
-                del self._token_usage[: len(self._token_usage) - self._MAX_USAGE_RECORDS]
+        if not usage:
+            return
+        if isinstance(usage, dict):
+            prompt = int(usage.get("prompt_tokens", 0) or 0)
+            completion = int(usage.get("completion_tokens", 0) or 0)
+            total = int(usage.get("total_tokens", prompt + completion) or (prompt + completion))
+        else:
+            prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion = int(getattr(usage, "completion_tokens", 0) or 0)
+            total = int(getattr(usage, "total_tokens", prompt + completion) or (prompt + completion))
+
+        self._usage_totals["requests"] += 1
+        self._usage_totals["prompt_tokens"] += prompt
+        self._usage_totals["completion_tokens"] += completion
+        self._token_usage.append({
+            "model": model,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+        })
+        if len(self._token_usage) > self._MAX_USAGE_RECORDS:
+            del self._token_usage[: len(self._token_usage) - self._MAX_USAGE_RECORDS]
 
     def get_token_summary(self) -> dict:
         total_prompt = self._usage_totals["prompt_tokens"]
@@ -416,58 +1369,3 @@ class LLMGateway:
             "total_completion_tokens": total_completion,
             "total_tokens": total_prompt + total_completion,
         }
-
-    async def chat_with_tools(
-        self,
-        messages: list[dict],
-        tools: list[dict] | None = None,
-        tool_choice: str = "auto",
-        model: str | None = None,
-        temperature: float = 0.3,
-    ) -> ToolCallResponse:
-        """支持 function calling 的聊天接口"""
-        model_name = model or self._resolved_model
-
-        kwargs: dict = {
-            "model": model_name,
-            "messages": messages,
-            "temperature": temperature,
-        }
-        if tools:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = tool_choice
-
-        last_error = None
-        for attempt in range(self.max_retries):
-            try:
-                current_model = self._get_model_for_attempt(attempt, model_name)
-                kwargs["model"] = current_model
-
-                client = self._get_client_for_attempt(attempt)
-                response = await client.chat.completions.create(**kwargs)
-                msg = response.choices[0].message
-                self._record_usage(current_model, response.usage)
-
-                if msg.tool_calls:
-                    calls = []
-                    for tc in msg.tool_calls:
-                        calls.append(ToolCallItem(
-                            id=tc.id,
-                            function_name=tc.function.name,
-                            arguments=tc.function.arguments,
-                        ))
-                    return ToolCallResponse(
-                        has_tool_calls=True,
-                        tool_calls=calls,
-                        content=msg.content or "",
-                    )
-                return ToolCallResponse(
-                    has_tool_calls=False,
-                    content=msg.content or "",
-                )
-            except Exception as e:
-                last_error = e
-                logger.error(f"[LLM.chat_with_tools] 失败 attempt={attempt+1}: {e}")
-                continue
-
-        raise LLMGatewayError(f"chat_with_tools 所有重试失败: {last_error}") from last_error

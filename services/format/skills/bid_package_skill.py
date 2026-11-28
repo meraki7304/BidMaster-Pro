@@ -1,7 +1,7 @@
 """投标文件打包技能。
 
-把项目的导出产物打包为一个 zip：Word 正文（排版后版本优先，若无则现场生成）
-+ 已存在的同名 PDF；include_pdf=True 时 PDF 不存在会尝试现场转换。
+把项目的导出产物打包为一个 zip：Word 正文（支持按当前所选模板实时重新生成或复用最新排版件）
++ 同名高保真 PDF（include_pdf=True 时自动转换）。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import time
 import zipfile
 from pathlib import Path
 
+from core.settings import get_settings
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
 logger = logging.getLogger(__name__)
@@ -18,9 +19,9 @@ logger = logging.getLogger(__name__)
 
 class BidPackageSkill(Skill):
     name = "bid_package"
-    description = "把项目的投标文件打包为 zip 压缩包（Word 正文，可含 PDF）"
+    description = "把项目的投标文件打包为 zip 压缩包（含排版后 Word 与高保真 PDF）"
     category = "output"
-    version = "1.0.0"
+    version = "1.1.0"
     triggers = ["打包投标文件", "文件打包", "打包下载", "打包导出"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -30,7 +31,8 @@ class BidPackageSkill(Skill):
 
         project_id = str(ctx.parameters.get("project_id") or ctx.project_id or "").strip()
         template = str(ctx.parameters.get("template", "default") or "default")
-        include_pdf = bool(ctx.parameters.get("include_pdf", False))
+        include_pdf = bool(ctx.parameters.get("include_pdf", True))
+        fresh_export = bool(ctx.parameters.get("fresh_export", False))
 
         if not ctx.db:
             return SkillResult(success=False, error="缺少数据库上下文，无法查询项目")
@@ -43,12 +45,15 @@ class BidPackageSkill(Skill):
             return SkillResult(success=False, error="项目不存在")
 
         safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
-        export_dir = Path("./exports")
+        export_dir = get_settings().get_exports_dir()
         export_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1) Word 正文：取本项目最新导出（_formatted 优先），没有则现场生成
-        docx_path = self._latest_export(export_dir, safe_name, "_formatted.docx") \
-            or self._latest_export(export_dir, safe_name, ".docx")
+        docx_path: Path | None = None
+        generated_chapters = ""
+        if not fresh_export:
+            docx_path = self._latest_export(export_dir, safe_name, "_formatted.docx") \
+                or self._latest_export(export_dir, safe_name, ".docx")
+
         if docx_path is None:
             from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
 
@@ -62,23 +67,23 @@ class BidPackageSkill(Skill):
             )
             if not gen.success:
                 return SkillResult(success=False, error=f"生成Word失败：{gen.error}")
-            docx_path = Path(gen.data["output_path"])
+            gen_data = gen.data or {}
+            docx_path = Path(gen_data["output_path"])
+            generated_chapters = str(gen_data.get("generated_chapters", ""))
 
         files: list[tuple[Path, str]] = [(docx_path, f"{safe_name}.docx")]
 
-        # 2) PDF：同名已存在则带上；include_pdf=True 且不存在时尝试现场转换
         warnings: list[str] = []
         pdf_path = docx_path.with_suffix(".pdf")
-        if not pdf_path.exists() and include_pdf:
-            pdf_result = await self._try_convert_pdf(str(docx_path), str(export_dir))
+        if include_pdf and (fresh_export or not pdf_path.exists()):
+            pdf_result = await self._try_convert_pdf(str(docx_path), str(export_dir), template=template)
             if pdf_result:
                 pdf_path = Path(pdf_result)
             else:
-                warnings.append("PDF 转换失败，打包中仅含 Word（可先调用 pdf_export 或安装 LibreOffice）")
-        if pdf_path.exists():
+                warnings.append("PDF 转换失败，打包中仅含 Word")
+        if include_pdf and pdf_path.exists():
             files.append((pdf_path, f"{safe_name}.pdf"))
 
-        # 3) 打包 zip
         zip_path = export_dir / f"{safe_name}_bundle_{time.strftime('%Y%m%d_%H%M%S')}.zip"
         try:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -92,6 +97,7 @@ class BidPackageSkill(Skill):
             data={
                 "output_path": str(zip_path),
                 "filename": f"{safe_name}.zip",
+                "generated_chapters": generated_chapters,
                 "files": [{"name": arc, "size": src.stat().st_size} for src, arc in files],
                 "total_size": zip_path.stat().st_size,
             },
@@ -107,7 +113,7 @@ class BidPackageSkill(Skill):
         return max(candidates, key=lambda p: (p.stem, p.stat().st_mtime))
 
     @staticmethod
-    async def _try_convert_pdf(docx_path: str, output_dir: str) -> str | None:
+    async def _try_convert_pdf(docx_path: str, output_dir: str, template: str = "default") -> str | None:
         try:
             from services.format.skills.pdf_export_skill import PdfExportSkill
 
@@ -116,7 +122,11 @@ class BidPackageSkill(Skill):
                     project_id="",
                     db=None,
                     llm=None,
-                    parameters={"input_path": docx_path, "output_dir": output_dir},
+                    parameters={
+                        "input_path": docx_path,
+                        "output_dir": output_dir,
+                        "template": template,
+                    },
                 )
             )
             if result.success:

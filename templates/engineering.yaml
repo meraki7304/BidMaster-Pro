@@ -1,0 +1,33 @@
+# 工程标书排版模板：宋体正文 + 黑体标题，行距较默认模板更紧凑。
+margin_top: 2.5
+margin_bottom: 2.5
+margin_left: 2.8
+margin_right: 2.6
+line_spacing: 24
+title_font: 黑体
+title_size: 22
+h1_font: 黑体
+h1_size: 16
+h2_font: 黑体
+h2_size: 15
+h3_font: 黑体
+h3_size: 14
+h4_font: 宋体
+h4_size: 12
+h4_bold: true
+h5_font: 宋体
+h5_size: 12
+h5_bold: true
+h6_font: 宋体
+h7_font: 宋体
+h8_font: 宋体
+body_font: 宋体
+body_size: 12
+page_number_font: 宋体
+page_number_size: 14
+table_caption_font: 宋体
+figure_caption_font: 宋体
+attachment_font: 黑体
+table_font: 宋体
+table_header_font: 宋体
+english_font: Times New Roman

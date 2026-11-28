@@ -17,7 +17,12 @@ GATE_DEFINITIONS: list[dict] = [
 
 class GateKeeper:
     def __init__(self, projects_root: Path | str | None = None):
-        self.projects_root = Path(projects_root or "./projects")
+        if projects_root is None:
+            from core.settings import get_settings
+
+            self.projects_root = get_settings().get_projects_dir()
+        else:
+            self.projects_root = Path(projects_root)
 
     def is_passed(self, project_id: str, stage: str) -> bool:
         gate_file = self.projects_root / project_id / ".stages" / stage / ".reviewed"

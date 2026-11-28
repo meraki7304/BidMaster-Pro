@@ -13,7 +13,7 @@ from core.llm_gateway.gateway import LLMGateway
 
 
 class AgentOrchestrator:
-    def __init__(self, llm_gateway: LLMGateway, skill_registry: SkillRegistry, projects_root: str = "./projects"):
+    def __init__(self, llm_gateway: LLMGateway, skill_registry: SkillRegistry, projects_root: str | None = None):
         self.llm = llm_gateway
         self.skills = skill_registry
         self.gate_keeper = GateKeeper(projects_root)

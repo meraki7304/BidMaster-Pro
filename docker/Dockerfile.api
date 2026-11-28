@@ -4,10 +4,16 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    curl \
+    libreoffice-writer-nogui \
+    fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml .
-RUN pip install --no-cache-dir -e ".[dev]"
+# editable 安装需要 README.md（pyproject 声明）与包源码，先复制最小集再安装
+COPY pyproject.toml README.md ./
+COPY core/ core/
+COPY services/ services/
+RUN pip install --no-cache-dir -e .
 
 COPY . .
 

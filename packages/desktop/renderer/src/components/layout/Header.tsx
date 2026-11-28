@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Bell, User, ChevronRight, LayoutDashboard, X, LogOut } from 'lucide-react';
+import { Bell, User, ChevronRight, LayoutDashboard, X, LogOut, Laptop, Server, Settings } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
-import { authApi } from '../../services/api';
+import { authApi, formatDbType, getApiBase } from '../../services/api';
 
 const pipelineMeta: Record<string, { label: string; step: number; color: string }> = {
   '/interpret': { label: '招标解读', step: 1, color: '#3b82f6' },
@@ -21,16 +21,18 @@ const allSteps = [
 export default function Header() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { currentProjectId, user, logout } = useAppStore();
+  const { currentProjectId, user, logout, authRequired, dbType } = useAppStore();
   const currentPath = location.pathname;
   const meta = pipelineMeta[currentPath];
   const [showNotif, setShowNotif] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const dbLabel = formatDbType(dbType);
 
   const handleLogout = () => {
     // 同时通知后端销毁 session（fire-and-forget，失败不阻塞本地登出）
     authApi.logout().catch(() => undefined);
     logout();
+    setShowUserMenu(false);
     navigate('/login');
   };
 
@@ -69,6 +71,12 @@ export default function Header() {
                 </span>
                 {meta.label}
               </span>
+            </>
+          )}
+          {currentPath === '/knowledge' && (
+            <>
+              <ChevronRight size={12} color="#cbd5e1" />
+              <span style={{ color: '#059669', fontWeight: 600 }}>企业知识库</span>
             </>
           )}
           {currentPath === '/news' && (
@@ -122,10 +130,51 @@ export default function Header() {
         )}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        <button
+          type="button"
+          onClick={() => {
+            setShowNotif(false);
+            setShowUserMenu(false);
+            navigate('/settings?tab=connection');
+          }}
+          title={
+            authRequired
+              ? `当前为团队服务端模式（${dbLabel} · ${getApiBase()}），点击管理服务连接`
+              : `当前为本地单机免登录模式（${dbLabel}），点击管理服务连接或切换远程团队服务器`
+          }
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '6px',
+            padding: '4px 10px',
+            borderRadius: '999px',
+            fontSize: '12px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            border: authRequired ? '1px solid #bfdbfe' : '1px solid #a7f3d0',
+            background: authRequired ? '#eff6ff' : '#ecfdf5',
+            color: authRequired ? '#1d4ed8' : '#047857',
+            whiteSpace: 'nowrap',
+            transition: 'all 0.15s ease',
+          }}
+        >
+          <span style={{
+            width: '6px',
+            height: '6px',
+            borderRadius: '50%',
+            background: authRequired ? '#2563eb' : '#10b981',
+          }} />
+          {authRequired ? <Server size={13} /> : <Laptop size={13} />}
+          <span>{authRequired ? '团队服务端' : `本地单机 · ${dbLabel}`}</span>
+        </button>
+
         <div style={{ position: 'relative' }}>
           <button
-            onClick={() => setShowNotif(!showNotif)}
+            onClick={() => {
+              setShowNotif(!showNotif);
+              setShowUserMenu(false);
+            }}
             style={{
               background: 'none', border: 'none', cursor: 'pointer',
               color: 'var(--color-text-secondary)', display: 'flex', alignItems: 'center', position: 'relative',
@@ -165,28 +214,72 @@ export default function Header() {
         <div style={{ position: 'relative' }}>
           <div
             style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
-            onClick={() => setShowUserMenu(!showUserMenu)}
+            onClick={() => {
+              setShowUserMenu(!showUserMenu);
+              setShowNotif(false);
+            }}
           >
             <div style={{
               width: '30px', height: '30px', borderRadius: '8px',
-              background: 'var(--color-primary-light)',
+              background: authRequired ? 'var(--color-primary-light)' : '#ecfdf5',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
             }}>
-              <User size={14} color="var(--color-primary)" />
+              {authRequired ? (
+                <User size={14} color="var(--color-primary)" />
+              ) : (
+                <Laptop size={14} color="#059669" />
+              )}
             </div>
             <span style={{ fontSize: '13px', color: 'var(--color-text)', fontWeight: 500 }}>
-              {user?.name || '未登录'}
+              {authRequired ? (user?.name || '未登录') : (user?.name || '本地单机')}
             </span>
           </div>
           {showUserMenu && (
             <div style={{
               position: 'absolute', top: '40px', right: '0',
-              width: '180px', background: 'var(--color-surface)',
+              width: '210px', background: 'var(--color-surface)',
               borderRadius: '10px', border: '1px solid var(--color-border)',
               boxShadow: '0 8px 24px rgba(0,0,0,0.12)', zIndex: 100,
               overflow: 'hidden',
             }}>
-              {user ? (
+              {!authRequired ? (
+                <>
+                  <div style={{
+                    padding: '10px 14px', borderBottom: '1px solid var(--color-border)',
+                    background: '#f8fafc',
+                  }}>
+                    <div style={{ fontSize: '12px', fontWeight: 600, color: '#047857' }}>
+                      本地单机模式（免登录）
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
+                      本地数据存储 · {dbLabel}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => { navigate('/settings'); setShowUserMenu(false); }}
+                    style={{
+                      width: '100%', padding: '10px 14px', background: 'none',
+                      border: 'none', cursor: 'pointer', fontSize: '13px',
+                      color: 'var(--color-text)', textAlign: 'left',
+                      display: 'flex', alignItems: 'center', gap: '8px',
+                    }}
+                  >
+                    <Settings size={14} /> 平台设置
+                  </button>
+                  <button
+                    onClick={() => { navigate('/login?switch=1'); setShowUserMenu(false); }}
+                    style={{
+                      width: '100%', padding: '10px 14px', background: 'none',
+                      border: 'none', cursor: 'pointer', fontSize: '13px',
+                      color: 'var(--color-primary)', textAlign: 'left',
+                      display: 'flex', alignItems: 'center', gap: '8px',
+                      borderTop: '1px solid var(--color-border)',
+                    }}
+                  >
+                    <Server size={14} /> 切换远程团队服务器
+                  </button>
+                </>
+              ) : user ? (
                 <>
                   <div style={{
                     padding: '10px 14px', borderBottom: '1px solid var(--color-border)',
@@ -204,6 +297,18 @@ export default function Header() {
                     }}
                   >
                     <User size={14} /> 个人设置
+                  </button>
+                  <button
+                    onClick={() => { navigate('/settings?tab=connection'); setShowUserMenu(false); }}
+                    style={{
+                      width: '100%', padding: '10px 14px', background: 'none',
+                      border: 'none', cursor: 'pointer', fontSize: '13px',
+                      color: 'var(--color-text)', textAlign: 'left',
+                      display: 'flex', alignItems: 'center', gap: '8px',
+                      borderTop: '1px solid var(--color-border)',
+                    }}
+                  >
+                    <Server size={14} /> 服务连接
                   </button>
                   <button
                     onClick={handleLogout}

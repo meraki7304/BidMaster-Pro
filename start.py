@@ -4,7 +4,7 @@ BidMaster Pro 开发端全栈启动脚本
 默认一次编排拉起：FastAPI 服务端后台 + Vite 前端开发服 + Electron 桌面客户端。
 默认直接使用本地 SQLite 单机模式（./data/bidmaster.db），零外部数据库探测、无需修改 .env；
 同时支持 --db auto（按环境变量/.env 自动识别并在 PostgreSQL 不可达时回退 SQLite）
-及 --db postgresql / --db mysql 服务端模式，并支持纯后端 / 纯 Web / 纯客户端模式。
+及 --db postgresql 服务端模式，并支持纯后端 / 纯 Web / 纯客户端模式。
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class LaunchMode:
 
 @dataclass
 class DatabaseResolution:
-    db_mode: str  # "sqlite" | "postgresql" | "mysql"
+    db_mode: str  # "sqlite" | "postgresql"
     env_overrides: dict[str, str] = field(default_factory=dict)
     fallback_triggered: bool = False
     pg_ready: bool = True
@@ -102,11 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--db",
-        choices=["sqlite", "auto", "postgresql", "mysql"],
+        choices=["sqlite", "auto", "postgresql"],
         default="sqlite",
         help=(
             "数据库模式（默认 sqlite：直接使用本地 ./data/bidmaster.db，不探测 PostgreSQL；"
-            "可选 auto 按环境变量/.env 自动识别并在 PG 不可达时回退，或显式指定 postgresql / mysql）"
+            "可选 auto 按环境变量/.env 自动识别并在 PG 不可达时回退，或显式指定 postgresql）"
         ),
     )
     parser.add_argument(
@@ -269,7 +269,7 @@ def get_config_value(key: str, env_values: dict[str, str], default: str = "") ->
 def resolve_db_mode(cli_db: str, env_values: dict[str, str]) -> str:
     """解析初始目标数据库模式。
 
-    - 默认或显式指定 --db sqlite / postgresql / mysql 时直接返回对应模式；
+    - 默认或显式指定 --db sqlite / postgresql 时直接返回对应模式；
     - --db auto 按 进程环境变量 > .env 自动推断，未配置任何数据库项时默认 sqlite。
     """
     if cli_db != "auto":
@@ -280,15 +280,11 @@ def resolve_db_mode(cli_db: str, env_values: dict[str, str]) -> str:
 
     if raw_type in ("sqlite", "sqlite3"):
         return "sqlite"
-    if raw_type == "mysql":
-        return "mysql"
     if raw_type in ("postgresql", "postgres"):
         return "postgresql"
 
     if raw_url.startswith("sqlite"):
         return "sqlite"
-    if raw_url.startswith("mysql"):
-        return "mysql"
     if raw_url:
         return "postgresql"
 
@@ -463,21 +459,6 @@ def resolve_database_runtime(
                 env_overrides["BMP_DATABASE_URL"] = ""
         return DatabaseResolution(
             db_mode="sqlite",
-            env_overrides=env_overrides,
-            fallback_triggered=False,
-            pg_ready=True,
-            sqlite_display_path=sqlite_display,
-        )
-
-    if initial_mode == "mysql":
-        raw_type = get_config_value("BMP_DB_TYPE", env_values).lower()
-        env_overrides = (
-            {"BMP_DB_TYPE": "mysql"}
-            if (cli_db == "mysql" or raw_type != "mysql")
-            else {}
-        )
-        return DatabaseResolution(
-            db_mode="mysql",
             env_overrides=env_overrides,
             fallback_triggered=False,
             pg_ready=True,
@@ -1219,13 +1200,6 @@ def main(argv: list[str] | None = None) -> int:
                     sys.exit(1)
             else:
                 check_redis_optional(env_values)
-        elif db_resolution.db_mode == "mysql":
-            mysql_host = get_config_value("BMP_MYSQL_HOST", env_values, "localhost")
-            mysql_port = get_config_value("BMP_MYSQL_PORT", env_values, "3306")
-            mysql_db = get_config_value("BMP_MYSQL_DATABASE", env_values, "bidmaster")
-            print(f"🗄️ 数据库模式: MySQL ({mysql_host}:{mysql_port}/{mysql_db})")
-            print()
-            check_redis_optional(env_values)
 
     if mode.start_vite or mode.start_electron:
         print()

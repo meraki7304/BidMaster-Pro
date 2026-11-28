@@ -3,9 +3,8 @@ from __future__ import annotations
 import enum
 import sqlalchemy as sql
 from sqlalchemy import Column, String, Integer, Float, Boolean, Text, DateTime, ForeignKey, Enum, JSON
-from sqlalchemy.dialects.mysql import MEDIUMTEXT
-# 跨数据库兼容的大文本类型：MySQL 用 MEDIUMTEXT，PostgreSQL/SQLite 退化为 Text
-LONGTEXT = Text().with_variant(MEDIUMTEXT(), "mysql")
+# PostgreSQL 与 SQLite 的 Text 均无长度上限，保留 LONGTEXT 别名便于统一引用
+LONGTEXT = Text()
 from sqlalchemy.orm import DeclarativeBase, relationship
 from datetime import datetime
 import uuid

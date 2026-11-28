@@ -355,7 +355,7 @@ npm run electron:build
 | `BMP_DEBUG` | 调试模式 | `true` |
 | `BMP_HOST` | 服务监听地址 | `0.0.0.0` |
 | `BMP_PORT` | 服务端口 | `8000` |
-| `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql` / `mysql`） | `.env.example` 默认 `sqlite`（Docker 固定 `postgresql`） |
+| `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql`） | `.env.example` 默认 `sqlite`（Docker 固定 `postgresql`） |
 | `BMP_SQLITE_PATH` | SQLite 数据库文件路径（`BMP_DB_TYPE=sqlite` 时生效） | `./data/bidmaster.db` |
 | `BMP_DATABASE_URL` | PostgreSQL 连接串（`BMP_DB_TYPE=postgresql` 时生效） | `postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster` |
 | `BMP_ENV_FILE` | 可选：自定义运行期 `.env` 文件路径（供单机打包态写入 `userData/.env`） | `.env` |

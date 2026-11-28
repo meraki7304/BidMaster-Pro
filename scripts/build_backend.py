@@ -50,17 +50,14 @@ HIDDEN_IMPORTS: list[str] = [
     # 应用入口、安全模块与路由
     "core.security",
     "services.main",
-    # 数据库驱动与 SQLAlchemy 异步支持（SQLite 单机默认 + PG/MySQL 兼容）
+    # 数据库驱动与 SQLAlchemy 异步支持（SQLite 单机默认 + PostgreSQL 团队服务端）
     "aiosqlite",
     "sqlite3",
     "asyncpg",
-    "aiomysql",
     "sqlalchemy.dialects.sqlite",
     "sqlalchemy.dialects.sqlite.aiosqlite",
     "sqlalchemy.dialects.postgresql",
     "sqlalchemy.dialects.postgresql.asyncpg",
-    "sqlalchemy.dialects.mysql",
-    "sqlalchemy.dialects.mysql.aiomysql",
     "sqlalchemy.ext.asyncio",
     # Uvicorn 运行时动态加载模块
     "uvicorn",

@@ -53,10 +53,6 @@ def get_engine():
                 "pool_size": 20,
                 "max_overflow": 10,
             }
-            if db_type == "mysql":
-                engine_kwargs["pool_recycle"] = 3600
-                engine_kwargs["pool_pre_ping"] = True
-                engine_kwargs["connect_args"] = {"charset": "utf8mb4"}
             _engine = create_async_engine(database_url, **engine_kwargs)
     return _engine
 

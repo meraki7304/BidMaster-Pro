@@ -64,11 +64,6 @@ class Settings(BaseSettings):
     auth_enabled: str = "auto"
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster"
     sqlite_path: str = "./data/bidmaster.db"
-    mysql_host: str = "localhost"
-    mysql_port: int = 3306
-    mysql_user: str = "root"
-    mysql_password: str = "root"
-    mysql_database: str = "bidmaster"
 
     redis_url: str = "redis://localhost:6379/0"
     chroma_dir: str = "./chroma_db"
@@ -150,8 +145,6 @@ class Settings(BaseSettings):
         raw_type = (self.db_type or "").strip().lower()
         if raw_type in ("postgresql", "postgres"):
             return "postgresql"
-        if raw_type == "mysql":
-            return "mysql"
         if raw_type in ("", "sqlite", "sqlite3"):
             return "sqlite"
         return "sqlite"
@@ -162,7 +155,7 @@ class Settings(BaseSettings):
         - BMP_AUTH_ENABLED 显式真值（true/1/yes/on）返回 True；
         - BMP_AUTH_ENABLED 显式假值（false/0/no/off）返回 False；
         - 默认 auto：SQLite 个人单机模式返回 False（免登录直通），
-          PostgreSQL / MySQL 团队服务端模式返回 True（强制登录鉴权）。
+          PostgreSQL 团队服务端模式返回 True（强制登录鉴权）。
         """
         raw = (self.auth_enabled or "auto").strip().lower()
         if raw in ("true", "1", "yes", "on"):
@@ -200,12 +193,6 @@ class Settings(BaseSettings):
             resolved_path = self._resolve_dir(self.sqlite_path, "./data/bidmaster.db")
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
             return f"sqlite+aiosqlite:///{resolved_path.as_posix()}"
-        if db_type == "mysql":
-            return (
-                f"mysql+aiomysql://{self.mysql_user}:{self.mysql_password}"
-                f"@{self.mysql_host}:{self.mysql_port}/{self.mysql_database}"
-                f"?charset=utf8mb4"
-            )
         return self.database_url
 
 

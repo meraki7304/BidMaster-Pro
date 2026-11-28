@@ -7,7 +7,7 @@ export interface HealthCheckResponse {
   app?: string;
   version?: string;
   db_ready: boolean;
-  db_type?: 'sqlite' | 'postgresql' | 'mysql' | string;
+  db_type?: 'sqlite' | 'postgresql' | string;
   auth_required?: boolean;
 }
 
@@ -106,7 +106,6 @@ export function formatDbType(dbType?: string): string {
   const normalized = dbType.toLowerCase();
   if (normalized === 'sqlite' || normalized === 'sqlite3') return 'SQLite';
   if (normalized === 'postgresql' || normalized === 'postgres') return 'PostgreSQL';
-  if (normalized === 'mysql') return 'MySQL';
   return dbType;
 }
 

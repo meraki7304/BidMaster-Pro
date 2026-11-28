@@ -29,6 +29,13 @@ function isChapterGenerated(ch: ChapterInfo): boolean {
   return ch.status === 'generated' || ch.status === 'done' || (ch.word_count || 0) > 0;
 }
 
+interface TemplateCardOption {
+  value: string;
+  title: string;
+  tag: string;
+  desc: string;
+}
+
 export default function ExportPage() {
   const navigate = useNavigate();
   const { currentProjectId, projects, setCurrentProject } = useAppStore();
@@ -164,513 +171,528 @@ export default function ExportPage() {
   const customTemplates = templates.filter(t => !BUILTIN_TEMPLATE_NAMES.includes(t.name));
   const exportDisabled = !!exportingType || !selectedProjectId || (chaptersLoaded && generatedCount === 0);
 
+  const templateOptions: TemplateCardOption[] = [
+    {
+      value: 'default',
+      title: '默认标书模板',
+      tag: '推荐',
+      desc: '通用商务与技术标规范，含自动目录、多级标题与页码',
+    },
+    {
+      value: 'government',
+      title: '政府采购标书',
+      tag: '政采',
+      desc: '贴合政府采购与公文版式标准，标题层级严谨规范',
+    },
+    {
+      value: 'engineering',
+      title: '工程标书',
+      tag: '工程',
+      desc: '适配施工组织与技术方案类大篇幅图文表格文档',
+    },
+    ...customTemplates.map((t) => ({
+      value: t.name,
+      title: t.description || t.name,
+      tag: '自定义',
+      desc: `自定义样式模板 · ${t.name}`,
+    })),
+    {
+      value: 'none',
+      title: '不排版（原始内容）',
+      tag: '原样组装',
+      desc: '保留原始章节结构直接合并，便于本地自由二次精调',
+    },
+  ];
+
   return (
-    <div className="page-fade-in">
-      <StepHeader
-        step={3}
-        title="标书导出"
-        subtitle="汇总当前项目章节完成情况，选择版式模板一键组装导出 Word / PDF / 压缩包"
-        color="#0f766e"
-      />
+    <div className="bm-page">
+      <div style={{ marginBottom: '-16px' }}>
+        <StepHeader
+          step={3}
+          title="标书导出"
+          subtitle="汇总当前项目章节完成情况，选择版式模板一键组装导出 Word / PDF / 压缩包"
+          color="#0f766e"
+        />
+      </div>
 
       {/* Section A: 章节完成度核对 */}
-      <div
-        style={{
-          background: 'var(--color-surface)',
-          borderRadius: '12px',
-          padding: '22px 24px',
-          border: '1px solid var(--color-border)',
-          marginBottom: '20px',
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '12px',
-            flexWrap: 'wrap',
-            marginBottom: '16px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <BookOpen size={17} color="#0f766e" />
-            <h3 style={{ fontSize: '16px', fontWeight: 600, margin: 0 }}>一、章节完成度核对</h3>
+      <section aria-label="章节完成度核对" className="bm-card bm-card-pad">
+        <div className="bm-card-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <h3 className="bm-section-title">
+              <BookOpen size={16} color="var(--color-primary)" />
+              <span>一、章节完成度核对</span>
+            </h3>
             {selectedProjectId && totalChapters > 0 && (
-              <span
-                style={{
-                  fontSize: '11px',
-                  padding: '2px 8px',
-                  borderRadius: '999px',
-                  background: completionPct === 100 ? '#ecfdf5' : '#f0fdfa',
-                  color: completionPct === 100 ? '#059669' : '#0f766e',
-                  fontWeight: 600,
-                }}
-              >
+              <span className={`bm-badge ${completionPct === 100 ? 'bm-badge-success' : 'bm-badge-primary'}`}>
                 完成度 {completionPct}%
               </span>
             )}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+
+          <div className="bm-filter-bar">
             {selectedProjectId && (
               <button
+                type="button"
                 onClick={() => void loadChapters(selectedProjectId)}
                 disabled={chaptersLoading}
-                style={{
-                  padding: '7px 12px',
-                  background: 'white',
-                  color: '#475569',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '8px',
-                  cursor: chaptersLoading ? 'not-allowed' : 'pointer',
-                  fontSize: '12px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                }}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <RefreshCw size={13} /> {chaptersLoading ? '刷新中...' : '刷新章节状态'}
+                <RefreshCw size={13} />
+                <span>{chaptersLoading ? '刷新中...' : '刷新章节状态'}</span>
               </button>
             )}
             <button
+              type="button"
               onClick={() => navigate('/generate')}
-              style={{
-                padding: '7px 14px',
-                background: '#ecfdf5',
-                color: '#059669',
-                border: '1px solid #a7f3d0',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                fontSize: '12px',
-                fontWeight: 600,
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
-              <PenTool size={13} /> 返回「投标生成」补充或修改正文
+              <PenTool size={13} />
+              <span>返回投标生成</span>
             </button>
           </div>
         </div>
 
         {!selectedProjectId ? (
           <div
+            className="bm-empty"
             style={{
-              padding: '32px 20px',
-              textAlign: 'center',
-              background: '#f8fafc',
+              background: 'var(--color-surface-subtle)',
               borderRadius: '10px',
-              border: '1px dashed var(--color-border)',
-              color: 'var(--color-text-secondary)',
-              fontSize: '13px',
+              border: '1px dashed var(--color-border-strong)',
             }}
           >
-            请先在最上方导航栏的「项目」下拉框中选择需要导出的投标项目，系统将自动汇总该项目已生成的标书章节进度。
+            <BookOpen size={28} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+            <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text-body)', marginBottom: '4px' }}>
+              尚未选择投标项目
+            </div>
+            <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+              请先在顶部导航栏的「项目」下拉框中选择需要导出的投标项目，系统将自动汇总该项目已生成的标书章节进度。
+            </div>
           </div>
         ) : chaptersLoading ? (
-          <div style={{ padding: '28px', textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
-            正在加载项目章节完成情况...
+          <div className="bm-empty" style={{ padding: '28px 20px' }}>
+            <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+              正在加载项目章节完成情况...
+            </div>
           </div>
         ) : chaptersError ? (
-          <div
-            style={{
-              padding: '12px 14px',
-              background: '#fef2f2',
-              border: '1px solid #fecaca',
-              borderRadius: '8px',
-              color: '#dc2626',
-              fontSize: '13px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-            }}
-          >
-            <AlertTriangle size={15} /> {chaptersError}
+          <div className="bm-callout bm-callout-danger">
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{chaptersError}</span>
           </div>
         ) : (
           <>
-            {/* 3 个汇总统计卡片 */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px', marginBottom: '16px' }}>
-              <div
-                style={{
-                  padding: '14px 16px',
-                  background: '#f0fdfa',
-                  border: '1px solid #ccfbf1',
-                  borderRadius: '10px',
-                }}
-              >
-                <div style={{ fontSize: '12px', color: '#0f766e', marginBottom: '6px' }}>已生成章节</div>
-                <div style={{ fontSize: '24px', fontWeight: 700, color: '#0f766e', lineHeight: 1.1 }}>
-                  {generatedCount} <span style={{ fontSize: '14px', fontWeight: 500, color: '#64748b' }}>/ {totalChapters}</span>
+            {/* 3 张纯白人因 KPI 指标卡 */}
+            <div className="bm-kpi-grid bm-kpi-grid-3" style={{ marginBottom: '16px' }}>
+              <div className={`bm-kpi-card ${completionPct === 100 ? 'bm-kpi-accent-success' : 'bm-kpi-accent-primary'}`}>
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">已生成章节</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{
+                      background: completionPct === 100 ? 'var(--color-success-light)' : 'var(--color-primary-light)',
+                      color: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
+                    }}
+                  >
+                    <CheckCircle2 size={15} />
+                  </span>
+                </div>
+                <div className="bm-kpi-value">
+                  {generatedCount}{' '}
+                  <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                    / {totalChapters} 章
+                  </span>
+                </div>
+                <div
+                  style={{
+                    height: '5px',
+                    background: 'var(--color-surface-muted)',
+                    borderRadius: '999px',
+                    overflow: 'hidden',
+                    marginTop: '2px',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${completionPct}%`,
+                      height: '100%',
+                      borderRadius: '999px',
+                      background: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
+                      transition: 'width 0.25s ease',
+                    }}
+                  />
                 </div>
               </div>
 
-              <div
-                style={{
-                  padding: '14px 16px',
-                  background: '#eff6ff',
-                  border: '1px solid #dbeafe',
-                  borderRadius: '10px',
-                }}
-              >
-                <div style={{ fontSize: '12px', color: '#1d4ed8', marginBottom: '6px' }}>累计正文字数</div>
-                <div style={{ fontSize: '24px', fontWeight: 700, color: '#1d4ed8', lineHeight: 1.1 }}>
-                  {totalWords.toLocaleString()} <span style={{ fontSize: '13px', fontWeight: 500, color: '#64748b' }}>字</span>
+              <div className="bm-kpi-card bm-kpi-accent-neutral">
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">累计正文字数</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-body)' }}
+                  >
+                    <FileText size={15} />
+                  </span>
+                </div>
+                <div className="bm-kpi-value">
+                  {totalWords.toLocaleString()}{' '}
+                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>字</span>
+                </div>
+                <div className="bm-kpi-meta">
+                  {generatedCount > 0
+                    ? `平均每章约 ${Math.round(totalWords / generatedCount).toLocaleString()} 字`
+                    : '暂无已生成正文'}
                 </div>
               </div>
 
-              <div
-                style={{
-                  padding: '14px 16px',
-                  background: pendingCount > 0 ? '#fffbeb' : '#ecfdf5',
-                  border: `1px solid ${pendingCount > 0 ? '#fde68a' : '#a7f3d0'}`,
-                  borderRadius: '10px',
-                }}
-              >
-                <div style={{ fontSize: '12px', color: pendingCount > 0 ? '#b45309' : '#059669', marginBottom: '6px' }}>
-                  待完成章节数
+              <div className={`bm-kpi-card ${pendingCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-success'}`}>
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">待完成章节</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{
+                      background: pendingCount > 0 ? 'var(--color-warning-light)' : 'var(--color-success-light)',
+                      color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)',
+                    }}
+                  >
+                    {pendingCount > 0 ? <Clock size={15} /> : <CheckCircle2 size={15} />}
+                  </span>
                 </div>
-                <div style={{ fontSize: '24px', fontWeight: 700, color: pendingCount > 0 ? '#d97706' : '#059669', lineHeight: 1.1 }}>
-                  {pendingCount} <span style={{ fontSize: '13px', fontWeight: 500, color: '#64748b' }}>章</span>
+                <div
+                  className="bm-kpi-value"
+                  style={{ color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)' }}
+                >
+                  {pendingCount}{' '}
+                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>章</span>
+                </div>
+                <div className="bm-kpi-meta">
+                  {pendingCount > 0 ? '导出时仅组装已生成正文的章节' : '全部章节正文已就绪'}
                 </div>
               </div>
             </div>
 
             {generatedCount === 0 ? (
               <div
-                style={{
-                  padding: '18px 20px',
-                  background: '#fffbeb',
-                  border: '1px solid #fde68a',
-                  borderRadius: '10px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '16px',
-                  flexWrap: 'wrap',
-                }}
+                className="bm-callout bm-callout-warning"
+                style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px' }}
               >
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1 }}>
-                  <AlertTriangle size={18} color="#d97706" style={{ flexShrink: 0, marginTop: '2px' }} />
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: '1 1 280px' }}>
+                  <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: '2px' }} />
                   <div>
-                    <div style={{ fontSize: '14px', fontWeight: 600, color: '#92400e', marginBottom: '3px' }}>
+                    <div style={{ fontSize: '13.5px', fontWeight: 600, marginBottom: '2px' }}>
                       {totalChapters === 0 ? '当前项目尚未创建大纲或章节' : '当前项目尚未生成任何章节正文'}
                     </div>
-                    <div style={{ fontSize: '12px', color: '#b45309', lineHeight: 1.6 }}>
-                      请先前往「Step 2 投标生成」编排大纲并生成至少 1 个章节的正文内容，完成后即可在此处套用模板一键组装导出 Word / PDF。
+                    <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                      请先前往「Step 2 投标生成」编排大纲并生成至少 1 个章节的正文内容，完成后即可在此套用模板一键组装导出 Word / PDF。
                     </div>
                   </div>
                 </div>
                 <button
+                  type="button"
                   onClick={() => navigate('/generate')}
-                  style={{
-                    padding: '8px 16px',
-                    background: '#059669',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: '8px',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    fontWeight: 600,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    flexShrink: 0,
-                  }}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                  style={{ flexShrink: 0 }}
                 >
-                  前往「投标生成」 <ArrowRight size={14} />
+                  <span>前往投标生成</span>
+                  <ArrowRight size={13} />
                 </button>
               </div>
             ) : (
               <>
                 {pendingCount > 0 && (
-                  <div
-                    style={{
-                      marginBottom: '12px',
-                      padding: '9px 12px',
-                      background: '#fffbeb',
-                      border: '1px solid #fde68a',
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                      color: '#92400e',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                    }}
-                  >
-                    <AlertTriangle size={14} color="#d97706" />
+                  <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
+                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
                     <span>
                       当前还有 {pendingCount} 个章节待生成，直接导出时仅组装已生成正文的 {generatedCount} 个章节；您也可以先返回「投标生成」补齐后再导出。
                     </span>
                   </div>
                 )}
 
-                <div
-                  style={{
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '10px',
-                    overflow: 'hidden',
-                    maxHeight: '280px',
-                    overflowY: 'auto',
-                  }}
-                >
-                  {chapters.map((ch, idx) => {
-                    const done = isChapterGenerated(ch);
-                    return (
-                      <div
-                        key={ch.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '12px',
-                          padding: '10px 14px',
-                          borderBottom: idx < chapters.length - 1 ? '1px solid #f1f5f9' : 'none',
-                          background: done ? '#ffffff' : '#fafafa',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-                          <span
-                            style={{
-                              width: '22px',
-                              height: '22px',
-                              borderRadius: '6px',
-                              background: done ? '#ecfdf5' : '#f1f5f9',
-                              color: done ? '#059669' : '#94a3b8',
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {idx + 1}
-                          </span>
-                          <span
-                            style={{
-                              fontSize: '13px',
-                              fontWeight: done ? 500 : 400,
-                              color: done ? '#0f172a' : '#64748b',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {ch.title}
-                          </span>
-                        </div>
-                        <span
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '5px',
-                            padding: '3px 10px',
-                            borderRadius: '999px',
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            flexShrink: 0,
-                            background: done ? '#ecfdf5' : '#f1f5f9',
-                            color: done ? '#059669' : '#64748b',
-                            border: `1px solid ${done ? '#a7f3d0' : '#e2e8f0'}`,
-                          }}
-                        >
-                          {done ? (
-                            <>
-                              <CheckCircle2 size={12} /> 已生成 · {(ch.word_count || 0).toLocaleString()} 字
-                            </>
-                          ) : (
-                            <>
-                              <Clock size={12} /> 待生成
-                            </>
-                          )}
-                        </span>
-                      </div>
-                    );
-                  })}
+                <div className="bm-table-wrap" style={{ maxHeight: '280px', overflowY: 'auto' }}>
+                  <table className="bm-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: '68px' }}>序号</th>
+                        <th>章节标题</th>
+                        <th style={{ width: '120px', textAlign: 'right' }}>正文字数</th>
+                        <th style={{ width: '112px', textAlign: 'right' }}>完成状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {chapters.map((ch, idx) => {
+                        const done = isChapterGenerated(ch);
+                        return (
+                          <tr key={ch.id}>
+                            <td style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
+                              {String(idx + 1).padStart(2, '0')}
+                            </td>
+                            <td style={{ fontWeight: done ? 500 : 400, color: done ? 'var(--color-text)' : 'var(--color-text-secondary)' }}>
+                              {ch.title}
+                            </td>
+                            <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: done ? 'var(--color-text-body)' : 'var(--color-text-muted)' }}>
+                              {done ? `${(ch.word_count || 0).toLocaleString()} 字` : '-'}
+                            </td>
+                            <td style={{ textAlign: 'right' }}>
+                              {done ? (
+                                <span className="bm-badge bm-badge-success">
+                                  <CheckCircle2 size={12} />
+                                  已生成
+                                </span>
+                              ) : (
+                                <span className="bm-badge bm-badge-neutral">
+                                  <Clock size={12} />
+                                  待生成
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </>
             )}
           </>
         )}
-      </div>
+      </section>
 
-      {/* Section B: 选择排版样式与一键导出 */}
-      <div
-        style={{
-          background: 'var(--color-surface)',
-          borderRadius: '12px',
-          padding: '22px 24px',
-          border: '1px solid var(--color-border)',
-          marginBottom: '20px',
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '12px',
-            flexWrap: 'wrap',
-            marginBottom: '8px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Download size={17} color="#0f766e" />
-            <h3 style={{ fontSize: '16px', fontWeight: 600, margin: 0 }}>二、选择排版样式与一键导出</h3>
-          </div>
+      {/* Section B: 版式模板选择与导出操作 */}
+      <section aria-label="版式模板选择与导出操作" className="bm-card bm-card-pad">
+        <div className="bm-card-header" style={{ marginBottom: '8px' }}>
+          <h3 className="bm-section-title">
+            <Download size={16} color="var(--color-primary)" />
+            <span>二、选择排版样式与一键导出</span>
+          </h3>
           <button
+            type="button"
             onClick={() => navigate('/format?tab=config')}
-            style={{
-              padding: '6px 12px',
-              background: '#f8fafc',
-              color: '#475569',
-              border: '1px solid var(--color-border)',
-              borderRadius: '7px',
-              cursor: 'pointer',
-              fontSize: '12px',
-              fontWeight: 500,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '5px',
-            }}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
           >
-            <Settings size={13} /> 管理或自定义排版样式模板 →
+            <Settings size={13} />
+            <span>管理或自定义排版样式模板</span>
+            <ArrowRight size={12} />
           </button>
         </div>
 
-        <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.7, marginBottom: '16px' }}>
-          将本项目已生成正文的章节按所选标书模板一键组装并正式排版：自动生成文档大标题、自动目录（TOC）、
-          多级标题层级（防倒置与孤行）、正文首行缩进、跨页重复表头表格、居中页脚页码（— 1 —），并自动嵌入章节已绑定的 AI 配图；
-          导出 PDF 时同步保留中文字体、版心边距与 PDF 大纲书签。
+        <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.65, marginBottom: '16px' }}>
+          按所选标书模板一键组装并正式排版：自动生成文档标题、目录（TOC）、多级标题层级、正文首行缩进、跨页重复表头、居中页脚页码并嵌入已绑定的 AI 配图；导出 PDF 同步保留中文字体、版心与大纲书签。
         </p>
 
-        <div style={{ marginBottom: '16px' }}>
-          <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>
+        {/* 版式模板卡片单选组 */}
+        <div style={{ marginBottom: '18px' }}>
+          <span className="bm-label" style={{ marginBottom: '8px' }}>
             排版样式模板
-          </label>
-          <select
-            value={exportTemplate}
-            onChange={(e) => { setExportTemplate(e.target.value); setExportMsg(null); }}
+          </span>
+          <div
+            role="radiogroup"
+            aria-label="排版样式模板"
             style={{
-              width: '100%',
-              maxWidth: '420px',
-              padding: '9px 12px',
-              border: '1px solid var(--color-border)',
-              borderRadius: '8px',
-              fontSize: '13px',
-              background: 'white',
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))',
+              gap: '10px',
             }}
-            title="导出时直接按此模板排版"
           >
-            <option value="default">排版：默认标书模板</option>
-            <option value="government">排版：政府采购标书</option>
-            <option value="engineering">排版：工程标书</option>
-            {customTemplates.map((t) => (
-              <option key={t.name} value={t.name}>
-                排版：{t.description || t.name}
-              </option>
-            ))}
-            <option value="none">不排版（原始内容）</option>
-          </select>
+            {templateOptions.map((opt) => {
+              const isSelected = exportTemplate === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  onClick={() => {
+                    setExportTemplate(opt.value);
+                    setExportMsg(null);
+                  }}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: isSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                    background: isSelected ? '#f8fbff' : 'var(--color-surface)',
+                    boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'var(--shadow-xs)',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    transition: 'all var(--transition-fast)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: '15px',
+                          height: '15px',
+                          borderRadius: '50%',
+                          border: isSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                          background: 'var(--color-surface)',
+                          flexShrink: 0,
+                          transition: 'all var(--transition-fast)',
+                        }}
+                      />
+                      <span
+                        style={{
+                          fontSize: '13.5px',
+                          fontWeight: 600,
+                          color: isSelected ? 'var(--color-primary)' : 'var(--color-text)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {opt.title}
+                      </span>
+                    </div>
+                    <span className={`bm-badge ${isSelected ? 'bm-badge-primary' : 'bm-badge-neutral'}`} style={{ height: '20px', fontSize: '11.5px' }}>
+                      {opt.tag}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5, paddingLeft: '23px' }}>
+                    {opt.desc}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
-          <button
-            onClick={() => handleExportProjectFile('docx')}
-            disabled={exportDisabled}
+        {/* 导出操作区：明确单一主次层级 */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+            gap: '12px',
+          }}
+        >
+          {/* 核心主导出：Word (.docx) */}
+          <div
             style={{
-              padding: '13px 16px',
-              background: exportDisabled ? '#94a3b8' : '#059669',
-              color: 'white',
-              border: 'none',
+              padding: '14px 16px',
               borderRadius: '10px',
-              cursor: exportDisabled ? 'not-allowed' : 'pointer',
-              fontSize: '14px',
-              fontWeight: 600,
+              border: '1px solid var(--color-primary-border)',
+              background: '#f8fbff',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '8px',
-              boxShadow: exportDisabled ? 'none' : '0 2px 8px rgba(5,150,105,0.25)',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: '12px',
             }}
           >
-            <Download size={16} /> {exportingType === 'docx' ? '导出 Word 中...' : '导出 Word (.docx)'}
-          </button>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>Word 正式标书</span>
+                <span className="bm-badge bm-badge-primary">主交付格式</span>
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                生成完整可编辑 .docx，支持后续签章与本地微调
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleExportProjectFile('docx')}
+              disabled={exportDisabled}
+              className="bm-btn bm-btn-primary bm-btn-lg"
+              style={{ width: '100%' }}
+            >
+              <Download size={16} />
+              <span>{exportingType === 'docx' ? '导出 Word 中...' : '导出 Word (.docx)'}</span>
+            </button>
+          </div>
 
-          <button
-            onClick={() => handleExportProjectFile('pdf')}
-            disabled={exportDisabled}
+          {/* 次级导出：PDF */}
+          <div
             style={{
-              padding: '13px 16px',
-              background: exportDisabled ? '#94a3b8' : '#2563eb',
-              color: 'white',
-              border: 'none',
+              padding: '14px 16px',
               borderRadius: '10px',
-              cursor: exportDisabled ? 'not-allowed' : 'pointer',
-              fontSize: '14px',
-              fontWeight: 600,
+              border: '1px solid var(--color-border)',
+              background: 'var(--color-surface)',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '8px',
-              boxShadow: exportDisabled ? 'none' : '0 2px 8px rgba(37,99,235,0.25)',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: '12px',
             }}
           >
-            <FileText size={16} /> {exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF (.pdf)'}
-          </button>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>定稿 PDF 文档</span>
+                <span className="bm-badge bm-badge-neutral">带大纲书签</span>
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                锁定版心与中文字体，适合电子招投标平台直接上传
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleExportProjectFile('pdf')}
+              disabled={exportDisabled}
+              className="bm-btn bm-btn-soft bm-btn-lg"
+              style={{ width: '100%' }}
+            >
+              <FileText size={16} />
+              <span>{exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF (.pdf)'}</span>
+            </button>
+          </div>
 
-          <button
-            onClick={() => handleExportProjectFile('zip')}
-            disabled={exportDisabled}
+          {/* 次级导出：ZIP 归档 */}
+          <div
             style={{
-              padding: '13px 16px',
-              background: exportDisabled ? '#94a3b8' : '#0f766e',
-              color: 'white',
-              border: 'none',
+              padding: '14px 16px',
               borderRadius: '10px',
-              cursor: exportDisabled ? 'not-allowed' : 'pointer',
-              fontSize: '14px',
-              fontWeight: 600,
+              border: '1px solid var(--color-border)',
+              background: 'var(--color-surface)',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '8px',
-              boxShadow: exportDisabled ? 'none' : '0 2px 8px rgba(15,118,110,0.25)',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: '12px',
             }}
           >
-            <Archive size={16} /> {exportingType === 'zip' ? '打包导出中...' : '打包导出 ZIP (Word + PDF)'}
-          </button>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>归档压缩包</span>
+                <span className="bm-badge bm-badge-neutral">Word + PDF</span>
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                一次性打包双格式交付件，便于内部审阅与归档留存
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleExportProjectFile('zip')}
+              disabled={exportDisabled}
+              className="bm-btn bm-btn-secondary bm-btn-lg"
+              style={{ width: '100%' }}
+            >
+              <Archive size={16} />
+              <span>{exportingType === 'zip' ? '打包导出中...' : '打包下载 ZIP'}</span>
+            </button>
+          </div>
         </div>
 
         {exportMsg && (
           <div
-            style={{
-              marginTop: '14px',
-              padding: '11px 14px',
-              borderRadius: '8px',
-              fontSize: '13px',
-              background: exportMsg.type === 'success' ? '#ecfdf5' : '#fef2f2',
-              border: `1px solid ${exportMsg.type === 'success' ? '#a7f3d0' : '#fecaca'}`,
-              color: exportMsg.type === 'success' ? '#059669' : '#dc2626',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-            }}
+            className={`bm-callout ${exportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+            style={{ marginTop: '14px' }}
           >
-            {exportMsg.type === 'success' ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+            {exportMsg.type === 'success' ? (
+              <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            ) : (
+              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            )}
             <span>{exportMsg.text}</span>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Section C: 可选交标前合规体检联动卡片 */}
-      <div
+      {/* Section C: 紧凑清爽的交标前合规体检关联卡片 */}
+      <section
+        aria-label="交标前合规体检"
+        className="bm-card bm-card-pad-sm"
         style={{
-          background: '#fffbeb',
-          borderRadius: '12px',
-          padding: '18px 22px',
-          border: '1px solid #fde68a',
+          position: 'relative',
+          overflow: 'hidden',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -678,44 +700,48 @@ export default function ExportPage() {
           flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: 1, minWidth: '260px' }}>
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: '3px',
+            background: 'var(--color-warning)',
+          }}
+        />
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 280px', minWidth: 0 }}>
           <div
             style={{
-              width: '38px',
-              height: '38px',
-              borderRadius: '10px',
-              background: '#fef3c7',
-              border: '1px solid #fcd34d',
+              width: '34px',
+              height: '34px',
+              borderRadius: '9px',
+              background: 'var(--color-warning-light)',
+              border: '1px solid var(--color-warning-border)',
+              color: 'var(--color-warning)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
             }}
           >
-            <ShieldCheck size={19} color="#d97706" />
+            <ShieldCheck size={17} />
           </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-              <span style={{ fontSize: '14px', fontWeight: 700, color: '#92400e' }}>交标前合规体检（可选）</span>
-              <span
-                style={{
-                  fontSize: '10px',
-                  padding: '1px 7px',
-                  borderRadius: '999px',
-                  background: '#fef3c7',
-                  color: '#b45309',
-                  fontWeight: 600,
-                }}
-              >
-                不阻塞直接导出
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '2px' }}>
+              <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+                交标前合规体检（可选）
               </span>
+              <span className="bm-badge bm-badge-neutral">不阻塞直接导出</span>
             </div>
-            <p style={{ fontSize: '12px', color: '#78350f', margin: 0, lineHeight: 1.65 }}>
-              如需在正式递交前对照招标文件核查 ★/▲ 强制参数响应、废标红线、报价逻辑或跨章节一致性，可对本项目已生成内容执行专项审查（不影响直接导出）。
+            <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.5 }}>
+              可在递交前对照招标文件核查 ★/▲ 强制参数响应、废标红线、报价逻辑与跨章节一致性。
             </p>
           </div>
         </div>
         <button
+          type="button"
           onClick={() => {
             if (selectedProjectId) {
               setCurrentProject(selectedProjectId);
@@ -724,25 +750,13 @@ export default function ExportPage() {
               navigate('/check?mode=project');
             }
           }}
-          style={{
-            padding: '9px 16px',
-            background: '#d97706',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            fontSize: '13px',
-            fontWeight: 600,
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            flexShrink: 0,
-            boxShadow: '0 2px 8px rgba(217,119,6,0.22)',
-          }}
+          className="bm-btn bm-btn-secondary bm-btn-sm"
+          style={{ flexShrink: 0 }}
         >
-          审查本项目已生成标书 <ArrowRight size={14} />
+          <span>审查本项目已生成标书</span>
+          <ArrowRight size={13} />
         </button>
-      </div>
+      </section>
     </div>
   );
 }

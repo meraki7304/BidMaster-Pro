@@ -198,30 +198,38 @@ function JsonCopyBox({ data, maxHeight = '420px' }: { data: unknown; maxHeight?:
   };
 
   return (
-    <div style={{ position: 'relative', marginTop: '8px' }}>
+    <div style={{ position: 'relative', marginTop: '10px' }}>
       <button
+        type="button"
         onClick={handleCopy}
+        className={`bm-btn bm-btn-sm ${copied ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
         style={{
           position: 'absolute',
           top: '8px',
           right: '8px',
           zIndex: 1,
-          padding: '4px 8px',
-          background: copied ? '#ecfdf5' : 'white',
-          border: `1px solid ${copied ? '#a7f3d0' : 'var(--color-border)'}`,
-          borderRadius: '4px',
-          cursor: 'pointer',
-          fontSize: '11px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '4px',
-          color: copied ? '#059669' : '#64748b',
+          height: '26px',
+          padding: '0 9px',
         }}
       >
         {copied ? <CheckCircle2 size={12} /> : <Copy size={12} />}
-        {copied ? '已复制' : '复制 JSON'}
+        <span>{copied ? '已复制' : '复制 JSON'}</span>
       </button>
-      <pre style={{ background: '#f8fafc', padding: '14px', borderRadius: '8px', fontSize: '11px', overflow: 'auto', maxHeight, paddingRight: '86px', border: '1px solid var(--color-border)' }}>
+      <pre
+        style={{
+          background: 'var(--color-surface-subtle)',
+          padding: '14px',
+          paddingRight: '96px',
+          borderRadius: '8px',
+          fontSize: '12px',
+          fontFamily: 'var(--font-mono)',
+          lineHeight: 1.55,
+          color: 'var(--color-text-body)',
+          overflow: 'auto',
+          maxHeight,
+          border: '1px solid var(--color-border)',
+        }}
+      >
         {jsonText}
       </pre>
     </div>
@@ -533,7 +541,12 @@ function StructuredCheckView({
     }
   }
 
-  const riskColor = riskLevel === 'high' || riskLevel === 'critical' ? '#dc2626' : riskLevel === 'medium' ? '#d97706' : '#059669';
+  const riskCalloutClass =
+    riskLevel === 'high' || riskLevel === 'critical'
+      ? 'bm-callout-danger'
+      : riskLevel === 'medium'
+        ? 'bm-callout-warning'
+        : 'bm-callout-success';
   const riskLabel = riskLevel === 'high' || riskLevel === 'critical' ? '高风险' : riskLevel === 'medium' ? '中风险' : '低风险';
 
   const q = searchQuery.trim().toLowerCase();
@@ -542,11 +555,12 @@ function StructuredCheckView({
   if (failed && errorMessage && Object.keys(payload).length === 0) {
     return (
       <div>
-        <div style={{ padding: '12px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', color: '#dc2626', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <XCircle size={16} /> 执行失败：{errorMessage}
+        <div className="bm-callout bm-callout-danger">
+          <XCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span>执行失败：{errorMessage}</span>
         </div>
         <details style={{ marginTop: '12px' }}>
-          <summary style={{ fontSize: '12px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>查看原始 JSON 数据</summary>
+          <summary style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>查看原始 JSON 数据</summary>
           <JsonCopyBox data={raw} />
         </details>
       </div>
@@ -556,69 +570,55 @@ function StructuredCheckView({
   return (
     <div>
       {failed && errorMessage && (
-        <div style={{ marginBottom: '12px', padding: '10px 12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', color: '#dc2626', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <XCircle size={15} /> 执行告警：{errorMessage}
+        <div className="bm-callout bm-callout-danger" style={{ marginBottom: '12px' }}>
+          <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span>执行告警：{errorMessage}</span>
         </div>
       )}
 
       {!compact && (
         <div
+          className={`bm-callout ${riskCalloutClass}`}
           style={{
-            display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: '8px',
-            padding: '10px 14px',
-            borderRadius: '8px',
             marginBottom: '14px',
-            background: `${riskColor}12`,
-            border: `1px solid ${riskColor}33`,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {riskLevel === 'high' || riskLevel === 'critical' ? (
-              <XCircle size={18} color="#dc2626" />
+              <XCircle size={17} />
             ) : riskLevel === 'medium' ? (
-              <AlertTriangle size={18} color="#d97706" />
+              <AlertTriangle size={17} />
             ) : (
-              <CheckCircle2 size={18} color="#059669" />
+              <CheckCircle2 size={17} />
             )}
-            <span style={{ fontWeight: 600, fontSize: '14px', color: riskColor }}>
+            <span style={{ fontWeight: 600, fontSize: '14px' }}>
               风险判定：{riskLabel}
             </span>
             {payload.has_critical_issues === true && (
-              <span style={{ fontSize: '11px', padding: '2px 7px', borderRadius: '999px', background: '#dc2626', color: 'white', fontWeight: 600 }}>
-                存在致命/废标隐患
+              <span className="bm-badge bm-badge-danger">
+                存在致命 / 废标隐患
               </span>
             )}
             {typeof payload.overall_quality === 'string' && payload.overall_quality && (
-              <span style={{ fontSize: '11px', padding: '2px 7px', borderRadius: '999px', background: 'white', color: '#475569', border: '1px solid var(--color-border)' }}>
+              <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
                 文本质量：{payload.overall_quality}
               </span>
             )}
           </div>
           {payload.can_submit !== undefined && (
-            <span
-              style={{
-                fontSize: '12px',
-                fontWeight: 600,
-                padding: '3px 10px',
-                borderRadius: '999px',
-                background: payload.can_submit ? '#ecfdf5' : '#fef2f2',
-                color: payload.can_submit ? '#059669' : '#dc2626',
-                border: `1px solid ${payload.can_submit ? '#a7f3d0' : '#fecaca'}`,
-              }}
-            >
-              {payload.can_submit ? '✓ 自查通过，可提交' : '✗ 存在未过项，暂不建议提交'}
+            <span className={`bm-badge ${payload.can_submit ? 'bm-badge-success' : 'bm-badge-danger'}`}>
+              {payload.can_submit ? '自查通过，可提交' : '存在未过项，暂不建议提交'}
             </span>
           )}
         </div>
       )}
 
       {warnings.length > 0 && (
-        <div style={{ marginBottom: '12px', padding: '8px 12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', fontSize: '12px', color: '#92400e', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-          <AlertTriangle size={14} color="#d97706" />
+        <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
+          <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
           <span>{warnings.join('；')}</span>
         </div>
       )}
@@ -643,63 +643,70 @@ function StructuredCheckView({
 
         return (
           <div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', marginBottom: '14px' }}>
-              <div style={{ padding: '10px 12px', background: '#f8fafc', border: '1px solid var(--color-border)', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#1e293b' }}>{rows.length}</div>
-                <div style={{ fontSize: '11px', color: '#64748b' }}>跨章节核查数</div>
+            <div className="bm-kpi-grid" style={{ marginBottom: '14px' }}>
+              <div className="bm-kpi-card bm-kpi-accent-neutral">
+                <span className="bm-kpi-label">跨章节核查数</span>
+                <div className="bm-kpi-value">{rows.length}</div>
               </div>
-              <div style={{ padding: '10px 12px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#059669' }}>{passCnt}</div>
-                <div style={{ fontSize: '11px', color: '#059669' }}>前后一致</div>
+              <div className="bm-kpi-card bm-kpi-accent-success">
+                <span className="bm-kpi-label">前后一致</span>
+                <div className="bm-kpi-value" style={{ color: passCnt > 0 ? 'var(--color-success)' : 'var(--color-text)' }}>
+                  {passCnt}
+                </div>
               </div>
-              <div style={{ padding: '10px 12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#d97706' }}>{warnCnt}</div>
-                <div style={{ fontSize: '11px', color: '#b45309' }}>警告/待核实</div>
+              <div className={`bm-kpi-card ${warnCnt > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">警告 / 待核实</span>
+                <div className="bm-kpi-value" style={{ color: warnCnt > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
+                  {warnCnt}
+                </div>
               </div>
-              <div style={{ padding: '10px 12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#dc2626' }}>{failCnt}</div>
-                <div style={{ fontSize: '11px', color: '#dc2626' }}>前后矛盾</div>
+              <div className={`bm-kpi-card ${failCnt > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">前后矛盾</span>
+                <div className="bm-kpi-value" style={{ color: failCnt > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>
+                  {failCnt}
+                </div>
               </div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '12px' }}>
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
+              <div className="bm-segmented" role="tablist" aria-label="一致性状态筛选">
                 {([
-                  { key: 'all' as const, label: `全部 (${rows.length})`, bg: '#1e293b' },
-                  { key: 'fail' as const, label: `不一致·矛盾 (${failCnt})`, bg: '#dc2626' },
-                  { key: 'partial' as const, label: `警告·待核实 (${warnCnt})`, bg: '#d97706' },
-                  { key: 'pass' as const, label: `一致 (${passCnt})`, bg: '#059669' },
+                  { key: 'all' as const, label: '全部', count: rows.length },
+                  { key: 'fail' as const, label: '不一致', count: failCnt },
+                  { key: 'partial' as const, label: '警告待核实', count: warnCnt },
+                  { key: 'pass' as const, label: '一致', count: passCnt },
                 ]).map((tab) => (
                   <button
                     key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={statusFilter === tab.key}
                     onClick={() => setStatusFilter(tab.key)}
-                    style={{
-                      padding: '4px 10px',
-                      borderRadius: '999px',
-                      fontSize: '12px',
-                      fontWeight: 500,
-                      cursor: 'pointer',
-                      border: statusFilter === tab.key ? `1px solid ${tab.bg}` : '1px solid var(--color-border)',
-                      background: statusFilter === tab.key ? tab.bg : 'white',
-                      color: statusFilter === tab.key ? 'white' : '#475569',
-                    }}
+                    className={`bm-segmented-item${statusFilter === tab.key ? ' is-active' : ''}`}
+                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                   >
-                    {tab.label}
+                    <span>{tab.label}</span>
+                    <span className="bm-tab-count">{tab.count}</span>
                   </button>
                 ))}
               </div>
-              <div style={{ position: 'relative', minWidth: '220px', flex: '0 1 280px' }}>
-                <Search size={13} color="#94a3b8" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+              <div className="bm-search-box" style={{ minWidth: '220px', flex: '0 1 280px' }}>
+                <span className="bm-search-icon">
+                  <Search size={13} />
+                </span>
                 <input
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索核查项、位置或提取值..."
-                  style={{ width: '100%', padding: '5px 28px 5px 28px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '12px', outline: 'none' }}
+                  className="bm-input bm-input-sm"
+                  style={{ paddingRight: searchQuery ? '28px' : '10px' }}
                 />
                 {searchQuery && (
                   <button
+                    type="button"
+                    aria-label="清空搜索"
                     onClick={() => setSearchQuery('')}
-                    style={{ position: 'absolute', right: '6px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8', padding: '2px' }}
+                    style={{ position: 'absolute', right: '6px', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-muted)', padding: '2px', display: 'inline-flex' }}
                   >
                     <X size={12} />
                   </button>
@@ -707,16 +714,16 @@ function StructuredCheckView({
               </div>
             </div>
 
-            <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+            <div className="bm-table-wrap">
+              <table className="bm-table">
                 <thead>
-                  <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: '#475569' }}>
-                    <th style={{ padding: '9px 10px', width: '150px', fontWeight: 600 }}>核查项</th>
-                    <th style={{ padding: '9px 10px', width: '22%', fontWeight: 600 }}>位置 A 及提取值</th>
-                    <th style={{ padding: '9px 6px', width: '36px', textAlign: 'center', fontWeight: 600 }}>↔</th>
-                    <th style={{ padding: '9px 10px', width: '22%', fontWeight: 600 }}>位置 B 及提取值</th>
-                    <th style={{ padding: '9px 10px', width: '105px', fontWeight: 600 }}>一致性结论</th>
-                    <th style={{ padding: '9px 10px', fontWeight: 600 }}>修正建议</th>
+                  <tr>
+                    <th style={{ width: '160px' }}>核查项</th>
+                    <th style={{ width: '22%' }}>位置 A 及提取值</th>
+                    <th style={{ width: '44px', textAlign: 'center' }}>对比</th>
+                    <th style={{ width: '22%' }}>位置 B 及提取值</th>
+                    <th style={{ width: '112px' }}>一致性结论</th>
+                    <th>修正建议</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -727,82 +734,80 @@ function StructuredCheckView({
                     const { severity, severityLabel } = classifySeverity(c);
                     const checkTypeKey = strVal(c, 'check_type');
                     const checkTypeZh = CHECK_TYPE_LABELS[checkTypeKey] || checkTypeKey;
+                    const badgeCls = b === 'pass' ? 'bm-badge-success' : b === 'fail' ? 'bm-badge-danger' : 'bm-badge-warning';
+                    const sevCls = severity === 'critical' ? 'bm-badge-danger' : severity === 'major' ? 'bm-badge-warning' : 'bm-badge-neutral';
 
                     return (
-                      <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9', background: sty.rowBg }}>
-                        <td style={{ padding: '10px', verticalAlign: 'top' }}>
+                      <tr key={idx} style={{ background: sty.rowBg }}>
+                        <td style={{ verticalAlign: 'top' }}>
                           <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                             {strVal(c, 'check_name') || checkTypeZh || `核查项 ${idx + 1}`}
                           </div>
                           {checkTypeZh && (
-                            <span style={{ display: 'inline-block', marginTop: '4px', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', background: '#f1f5f9', color: '#475569' }}>
+                            <span className="bm-badge bm-badge-neutral" style={{ marginTop: '6px', height: '20px', fontSize: '11.5px' }}>
                               {checkTypeZh}
                             </span>
                           )}
                         </td>
-                        <td style={{ padding: '10px', verticalAlign: 'top', lineHeight: 1.5 }}>
-                          <div style={{ fontWeight: 600, color: '#0f172a' }}>{strVal(c, 'value_a') || <span style={{ color: '#94a3b8' }}>-</span>}</div>
+                        <td style={{ verticalAlign: 'top', lineHeight: 1.55 }}>
+                          <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                            {strVal(c, 'value_a') || <span style={{ color: 'var(--color-text-muted)' }}>-</span>}
+                          </div>
                           {strVal(c, 'location_a') && (
-                            <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>位置：{strVal(c, 'location_a')}</div>
+                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
+                              位置：{strVal(c, 'location_a')}
+                            </div>
                           )}
                         </td>
-                        <td style={{ padding: '10px 6px', textAlign: 'center', verticalAlign: 'middle' }}>
+                        <td style={{ textAlign: 'center', verticalAlign: 'middle', padding: '10px 6px' }}>
                           <span
                             style={{
                               display: 'inline-flex',
                               alignItems: 'center',
                               justifyContent: 'center',
-                              width: '24px',
-                              height: '24px',
+                              width: '26px',
+                              height: '26px',
                               borderRadius: '50%',
                               background: sty.bg,
                               color: sty.color,
                               border: `1px solid ${sty.border}`,
                               fontWeight: 700,
-                              fontSize: '12px',
+                              fontSize: '12.5px',
                             }}
                           >
                             {b === 'pass' ? '=' : b === 'fail' ? '≠' : <ArrowLeftRight size={12} />}
                           </span>
                         </td>
-                        <td style={{ padding: '10px', verticalAlign: 'top', lineHeight: 1.5 }}>
-                          <div style={{ fontWeight: 600, color: b === 'fail' ? '#dc2626' : '#0f172a' }}>
-                            {strVal(c, 'value_b') || <span style={{ color: '#94a3b8' }}>-</span>}
+                        <td style={{ verticalAlign: 'top', lineHeight: 1.55 }}>
+                          <div style={{ fontWeight: 600, color: b === 'fail' ? 'var(--color-danger)' : 'var(--color-text)' }}>
+                            {strVal(c, 'value_b') || <span style={{ color: 'var(--color-text-muted)' }}>-</span>}
                           </div>
                           {strVal(c, 'location_b') && (
-                            <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>位置：{strVal(c, 'location_b')}</div>
+                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
+                              位置：{strVal(c, 'location_b')}
+                            </div>
                           )}
                         </td>
-                        <td style={{ padding: '10px', verticalAlign: 'top' }}>
-                          <span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: '999px', fontSize: '11px', fontWeight: 600, background: sty.bg, color: sty.color, border: `1px solid ${sty.border}`, whiteSpace: 'nowrap' }}>
+                        <td style={{ verticalAlign: 'top' }}>
+                          <span className={`bm-badge ${badgeCls}`}>
                             {b === 'pass' ? '前后一致' : b === 'fail' ? '存在矛盾' : '待核实'}
                           </span>
                           {severityLabel && (
-                            <div style={{ marginTop: '4px' }}>
-                              <span
-                                style={{
-                                  display: 'inline-block',
-                                  padding: '1px 6px',
-                                  borderRadius: '4px',
-                                  fontSize: '10px',
-                                  fontWeight: 600,
-                                  background: severity === 'critical' ? '#fee2e2' : severity === 'major' ? '#fef3c7' : '#f1f5f9',
-                                  color: severity === 'critical' ? '#b91c1c' : severity === 'major' ? '#b45309' : '#64748b',
-                                }}
-                              >
+                            <div style={{ marginTop: '6px' }}>
+                              <span className={`bm-badge ${sevCls}`} style={{ height: '20px', fontSize: '11.5px' }}>
                                 {severityLabel}
                               </span>
                             </div>
                           )}
                         </td>
-                        <td style={{ padding: '10px', color: '#334155', lineHeight: 1.55, verticalAlign: 'top' }}>
-                          {strVal(c, 'suggestion') || <span style={{ color: '#94a3b8' }}>-</span>}
+                        <td style={{ color: 'var(--color-text-body)', lineHeight: 1.6, verticalAlign: 'top' }}>
+                          {strVal(c, 'suggestion') || <span style={{ color: 'var(--color-text-muted)' }}>-</span>}
                         </td>
                       </tr>
                     );
                   }) : (
                     <tr>
-                      <td colSpan={6} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>
+                      <td colSpan={6} style={{ padding: '28px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
                         当前筛选条件下无匹配记录
                       </td>
                     </tr>
@@ -859,57 +864,75 @@ function StructuredCheckView({
 
         return (
           <div>
-            {/* 顶部 4 格汇总指标卡 */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', marginBottom: '12px' }}>
-              <div style={{ padding: '10px 12px', background: '#f8fafc', border: '1px solid var(--color-border)', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#1e293b' }}>{allRows.length}</div>
-                <div style={{ fontSize: '11px', color: '#64748b' }}>总核查点数</div>
+            {/* 顶部 4 格纯白人因汇总指标卡 */}
+            <div className="bm-kpi-grid" style={{ marginBottom: '14px' }}>
+              <div className="bm-kpi-card bm-kpi-accent-neutral">
+                <span className="bm-kpi-label">总核查点数</span>
+                <div className="bm-kpi-value">{allRows.length}</div>
               </div>
-              <div style={{ padding: '10px 12px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#059669' }}>{passCnt}</div>
-                <div style={{ fontSize: '11px', color: '#059669' }}>满足 / 已响应</div>
+              <div className="bm-kpi-card bm-kpi-accent-success">
+                <span className="bm-kpi-label">满足 / 已响应</span>
+                <div className="bm-kpi-value" style={{ color: passCnt > 0 ? 'var(--color-success)' : 'var(--color-text)' }}>
+                  {passCnt}
+                </div>
               </div>
-              <div style={{ padding: '10px 12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#d97706' }}>{partialCnt}</div>
-                <div style={{ fontSize: '11px', color: '#b45309' }}>部分响应 / 模糊 / 警告</div>
+              <div className={`bm-kpi-card ${partialCnt > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">部分响应 / 模糊 / 警告</span>
+                <div className="bm-kpi-value" style={{ color: partialCnt > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
+                  {partialCnt}
+                </div>
               </div>
-              <div style={{ padding: '10px 12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 700, color: '#dc2626' }}>{failCnt}</div>
-                <div style={{ fontSize: '11px', color: '#dc2626' }}>不满足 / 未响应 / 负偏离</div>
+              <div className={`bm-kpi-card ${failCnt > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">不满足 / 未响应 / 负偏离</span>
+                <div className="bm-kpi-value" style={{ color: failCnt > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>
+                  {failCnt}
+                </div>
               </div>
             </div>
 
-            {/* 交叉比对预计失分风险 & 覆盖率高亮区 */}
+            {/* 交叉比对预计失分风险 & 覆盖率汇总条 */}
             {(riskAssessment || coverageRate) && (
-              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '12px', padding: '10px 14px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '8px', alignItems: 'center' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                  marginBottom: '12px',
+                  padding: '10px 14px',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: '10px',
+                  alignItems: 'center',
+                }}
+              >
                 {coverageRate && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '4px 10px', background: 'white', borderRadius: '6px', border: '1px solid #bae6fd' }}>
-                    <span style={{ fontSize: '11px', color: '#0369a1' }}>评分项响应覆盖率</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#1d4ed8' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-border)' }}>
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>评分项响应覆盖率</span>
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-primary)', fontVariantNumeric: 'tabular-nums' }}>
                       {coverageRate.includes('%') ? coverageRate : `${coverageRate}%`}
                     </span>
                   </div>
                 )}
                 {riskAssessment && riskAssessment.missing_score !== undefined && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '4px 10px', background: '#fef2f2', borderRadius: '6px', border: '1px solid #fecaca' }}>
-                    <span style={{ fontSize: '11px', color: '#991b1b' }}>缺失项预计失分</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#dc2626' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-danger-border)' }}>
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>缺失项预计失分</span>
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-danger)', fontVariantNumeric: 'tabular-nums' }}>
                       -{String(riskAssessment.missing_score)} 分
                     </span>
                   </div>
                 )}
                 {riskAssessment && riskAssessment.partial_score !== undefined && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '4px 10px', background: '#fffbeb', borderRadius: '6px', border: '1px solid #fde68a' }}>
-                    <span style={{ fontSize: '11px', color: '#92400e' }}>不完整项扣分风险</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#d97706' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-warning-border)' }}>
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>不完整项扣分风险</span>
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-warning)', fontVariantNumeric: 'tabular-nums' }}>
                       -{String(riskAssessment.partial_score)} 分
                     </span>
                   </div>
                 )}
                 {riskAssessment && riskAssessment.max_obtainable_score !== undefined && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '4px 10px', background: '#ecfdf5', borderRadius: '6px', border: '1px solid #a7f3d0' }}>
-                    <span style={{ fontSize: '11px', color: '#065f46' }}>最高预估可得</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#059669' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-success-border)' }}>
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>最高预估可得</span>
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-success)', fontVariantNumeric: 'tabular-nums' }}>
                       {String(riskAssessment.max_obtainable_score)} 分
                     </span>
                   </div>
@@ -917,7 +940,7 @@ function StructuredCheckView({
               </div>
             )}
 
-            {/* 专项附加摘要胶囊条 */}
+            {/* 专项附加摘要条 */}
             {extraSummaryEntries.length > 0 && (
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
                 {extraSummaryEntries.map((entry, idx) => (
@@ -925,60 +948,61 @@ function StructuredCheckView({
                     key={idx}
                     style={{
                       padding: '4px 10px',
-                      background: '#f8fafc',
+                      background: 'var(--color-surface-subtle)',
                       border: '1px solid var(--color-border)',
                       borderRadius: '6px',
-                      fontSize: '11px',
-                      color: '#334155',
+                      fontSize: '12px',
+                      color: 'var(--color-text-body)',
                     }}
                   >
-                    <span style={{ color: '#64748b' }}>{entry.label}：</span>
+                    <span style={{ color: 'var(--color-text-secondary)' }}>{entry.label}：</span>
                     <span style={{ fontWeight: 600 }}>{entry.value}</span>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* 筛选胶囊 + 关键词搜索栏 */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '12px' }}>
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            {/* 筛选分段 + 关键词搜索栏 */}
+            <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
+              <div className="bm-segmented" role="tablist" aria-label="对比状态筛选">
                 {([
-                  { key: 'all' as const, label: `全部 (${allRows.length})`, bg: '#1e293b' },
-                  { key: 'fail' as const, label: `不满足·未响应·负偏离 (${failCnt})`, bg: '#dc2626' },
-                  { key: 'partial' as const, label: `部分响应·模糊·待核实 (${partialCnt})`, bg: '#d97706' },
-                  { key: 'pass' as const, label: `已满足·合规 (${passCnt})`, bg: '#059669' },
+                  { key: 'all' as const, label: '全部', count: allRows.length },
+                  { key: 'fail' as const, label: '不满足 / 负偏离', count: failCnt },
+                  { key: 'partial' as const, label: '部分 / 待核实', count: partialCnt },
+                  { key: 'pass' as const, label: '已满足', count: passCnt },
                 ]).map((tab) => (
                   <button
                     key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={statusFilter === tab.key}
                     onClick={() => setStatusFilter(tab.key)}
-                    style={{
-                      padding: '4px 10px',
-                      borderRadius: '999px',
-                      fontSize: '12px',
-                      fontWeight: 500,
-                      cursor: 'pointer',
-                      border: statusFilter === tab.key ? `1px solid ${tab.bg}` : '1px solid var(--color-border)',
-                      background: statusFilter === tab.key ? tab.bg : 'white',
-                      color: statusFilter === tab.key ? 'white' : '#475569',
-                    }}
+                    className={`bm-segmented-item${statusFilter === tab.key ? ' is-active' : ''}`}
+                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                   >
-                    {tab.label}
+                    <span>{tab.label}</span>
+                    <span className="bm-tab-count">{tab.count}</span>
                   </button>
                 ))}
               </div>
 
-              <div style={{ position: 'relative', minWidth: '220px', flex: '0 1 300px' }}>
-                <Search size={13} color="#94a3b8" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+              <div className="bm-search-box" style={{ minWidth: '220px', flex: '0 1 300px' }}>
+                <span className="bm-search-icon">
+                  <Search size={13} />
+                </span>
                 <input
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索要求、响应内容、位置或建议..."
-                  style={{ width: '100%', padding: '5px 28px 5px 28px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '12px', outline: 'none' }}
+                  className="bm-input bm-input-sm"
+                  style={{ paddingRight: searchQuery ? '28px' : '10px' }}
                 />
                 {searchQuery && (
                   <button
+                    type="button"
+                    aria-label="清空搜索"
                     onClick={() => setSearchQuery('')}
-                    style={{ position: 'absolute', right: '6px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8', padding: '2px' }}
+                    style={{ position: 'absolute', right: '6px', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-muted)', padding: '2px', display: 'inline-flex' }}
                   >
                     <X size={12} />
                   </button>
@@ -987,45 +1011,48 @@ function StructuredCheckView({
             </div>
 
             {/* 5 列招投标逐点对比明细表 */}
-            <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', tableLayout: 'fixed', minWidth: '780px' }}>
+            <div className="bm-table-wrap">
+              <table className="bm-table" style={{ tableLayout: 'fixed', minWidth: '820px' }}>
                 <thead>
-                  <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: '#475569' }}>
-                    <th style={{ padding: '9px 10px', width: '115px', fontWeight: 600 }}>序号/标识</th>
-                    <th style={{ padding: '9px 10px', width: '27%', fontWeight: 600 }}>招标文件具体要求</th>
-                    <th style={{ padding: '9px 10px', width: '24%', fontWeight: 600 }}>投标文件响应内容</th>
-                    <th style={{ padding: '9px 10px', width: '112px', fontWeight: 600 }}>对比判定</th>
-                    <th style={{ padding: '9px 10px', fontWeight: 600 }}>偏离差距与修改建议</th>
+                  <tr>
+                    <th style={{ width: '126px' }}>序号 / 标识</th>
+                    <th style={{ width: '27%' }}>招标文件具体要求</th>
+                    <th style={{ width: '24%' }}>投标文件响应内容</th>
+                    <th style={{ width: '116px' }}>对比判定</th>
+                    <th>偏离差距与修改建议</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredRows.length > 0 ? filteredRows.map((row) => {
                     const sty = getBucketStyle(row.bucket);
+                    const badgeCls = row.bucket === 'pass' ? 'bm-badge-success' : row.bucket === 'fail' ? 'bm-badge-danger' : 'bm-badge-warning';
+                    const sevCls = row.severity === 'critical' ? 'bm-badge-danger' : row.severity === 'major' ? 'bm-badge-warning' : 'bm-badge-neutral';
+
                     return (
-                      <tr key={row.rowKey} style={{ borderBottom: '1px solid #f1f5f9', background: sty.rowBg }}>
+                      <tr key={row.rowKey} style={{ background: sty.rowBg }}>
                         {/* 列1：序号/标识 */}
-                        <td style={{ padding: '10px', verticalAlign: 'top', wordBreak: 'break-word' }}>
-                          <div style={{ fontFamily: 'monospace', fontWeight: 600, color: '#334155', fontSize: '12px' }}>
+                        <td style={{ verticalAlign: 'top', wordBreak: 'break-word' }}>
+                          <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--color-text-body)', fontSize: '12.5px' }}>
                             {row.idLabel}
                           </div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '5px' }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
                             {row.marker === '★' && (
-                              <span style={{ padding: '1px 6px', borderRadius: '999px', fontSize: '10px', fontWeight: 700, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
+                              <span className="bm-badge bm-badge-danger" style={{ height: '20px', fontSize: '11.5px' }}>
                                 ★ 强制
                               </span>
                             )}
                             {row.marker === '▲' && (
-                              <span style={{ padding: '1px 6px', borderRadius: '999px', fontSize: '10px', fontWeight: 700, background: '#fffbeb', color: '#d97706', border: '1px solid #fde68a' }}>
+                              <span className="bm-badge bm-badge-warning" style={{ height: '20px', fontSize: '11.5px' }}>
                                 ▲ 重要
                               </span>
                             )}
                             {row.category && (
-                              <span style={{ padding: '1px 6px', borderRadius: '4px', fontSize: '10px', background: '#f1f5f9', color: '#475569' }}>
+                              <span className="bm-badge bm-badge-neutral" style={{ height: '20px', fontSize: '11.5px' }}>
                                 {row.category}
                               </span>
                             )}
                             {row.scoreLabel && (
-                              <span style={{ padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700, background: '#eff6ff', color: '#1d4ed8' }}>
+                              <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11.5px' }}>
                                 {row.scoreLabel}
                               </span>
                             )}
@@ -1033,65 +1060,44 @@ function StructuredCheckView({
                         </td>
 
                         {/* 列2：招标文件具体要求 */}
-                        <td style={{ padding: '10px', verticalAlign: 'top', lineHeight: 1.55, wordBreak: 'break-word' }}>
-                          <div style={{ fontWeight: 600, color: '#0f172a' }}>{row.requirement}</div>
+                        <td style={{ verticalAlign: 'top', lineHeight: 1.6, wordBreak: 'break-word' }}>
+                          <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{row.requirement}</div>
                           {row.requirementSub && (
-                            <div style={{ marginTop: '5px', padding: '5px 8px', background: '#f8fafc', borderRadius: '5px', border: '1px solid #e2e8f0', fontSize: '11px', color: '#475569', lineHeight: 1.5 }}>
+                            <div style={{ marginTop: '6px', padding: '6px 9px', background: 'var(--color-surface-subtle)', borderRadius: '6px', border: '1px solid var(--color-border)', fontSize: '12px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
                               {row.requirementSub}
                             </div>
                           )}
                           {row.sourceLocation && (
-                            <div style={{ marginTop: '5px', fontSize: '11px', color: '#64748b' }}>
+                            <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                               来源位置：{row.sourceLocation}
                             </div>
                           )}
                         </td>
 
                         {/* 列3：投标文件响应内容 */}
-                        <td style={{ padding: '10px', verticalAlign: 'top', lineHeight: 1.55, wordBreak: 'break-word' }}>
+                        <td style={{ verticalAlign: 'top', lineHeight: 1.6, wordBreak: 'break-word' }}>
                           {row.response ? (
-                            <div style={{ color: '#1e293b' }}>{row.response}</div>
+                            <div style={{ color: 'var(--color-text-body)' }}>{row.response}</div>
                           ) : row.isSelfcheckPending ? (
-                            <div style={{ color: '#d97706', fontStyle: 'italic' }}>待核查（需运行对应专项检查）</div>
+                            <div style={{ color: 'var(--color-warning-hover)', fontStyle: 'italic' }}>待核查（需运行对应专项检查）</div>
                           ) : (
-                            <div style={{ color: '#dc2626', fontStyle: 'italic', fontWeight: 500 }}>未找到明确响应内容</div>
+                            <div style={{ color: 'var(--color-danger)', fontStyle: 'italic', fontWeight: 500 }}>未找到明确响应内容</div>
                           )}
                           {row.responseLocation && (
-                            <div style={{ marginTop: '5px', fontSize: '11px', color: '#64748b' }}>
+                            <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                               响应位置：{row.responseLocation}
                             </div>
                           )}
                         </td>
 
                         {/* 列4：对比判定 */}
-                        <td style={{ padding: '10px', verticalAlign: 'top' }}>
-                          <span
-                            style={{
-                              display: 'inline-block',
-                              padding: '2px 8px',
-                              borderRadius: '999px',
-                              fontSize: '11px',
-                              fontWeight: 600,
-                              background: sty.bg,
-                              color: sty.color,
-                              border: `1px solid ${sty.border}`,
-                            }}
-                          >
+                        <td style={{ verticalAlign: 'top' }}>
+                          <span className={`bm-badge ${badgeCls}`}>
                             {row.statusLabel}
                           </span>
                           {row.severityLabel && (
-                            <div style={{ marginTop: '5px' }}>
-                              <span
-                                style={{
-                                  display: 'inline-block',
-                                  padding: '1px 6px',
-                                  borderRadius: '4px',
-                                  fontSize: '10px',
-                                  fontWeight: 600,
-                                  background: row.severity === 'critical' ? '#fee2e2' : row.severity === 'major' ? '#fef3c7' : '#f1f5f9',
-                                  color: row.severity === 'critical' ? '#b91c1c' : row.severity === 'major' ? '#b45309' : '#64748b',
-                                }}
-                              >
+                            <div style={{ marginTop: '6px' }}>
+                              <span className={`bm-badge ${sevCls}`} style={{ height: '20px', fontSize: '11.5px' }}>
                                 严重度：{row.severityLabel}
                               </span>
                             </div>
@@ -1099,28 +1105,28 @@ function StructuredCheckView({
                         </td>
 
                         {/* 列5：偏离差距与修改建议 */}
-                        <td style={{ padding: '10px', verticalAlign: 'top', lineHeight: 1.55, wordBreak: 'break-word' }}>
+                        <td style={{ verticalAlign: 'top', lineHeight: 1.6, wordBreak: 'break-word' }}>
                           {row.gapAnalysis && (
-                            <div style={{ color: '#475569', marginBottom: row.suggestion ? '6px' : 0 }}>
-                              <span style={{ fontWeight: 600, color: '#334155' }}>差距分析：</span>
+                            <div style={{ color: 'var(--color-text-body)', marginBottom: row.suggestion ? '8px' : 0 }}>
+                              <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>差距分析：</span>
                               {row.gapAnalysis}
                             </div>
                           )}
                           {row.suggestion && (
-                            <div style={{ color: '#1e40af', background: '#eff6ff', padding: '5px 8px', borderRadius: '5px', border: '1px solid #dbeafe' }}>
+                            <div style={{ color: '#1e40af', background: 'var(--color-primary-light)', padding: '6px 9px', borderRadius: '6px', border: '1px solid var(--color-primary-border)', fontSize: '12.5px', lineHeight: 1.55 }}>
                               <span style={{ fontWeight: 600 }}>修改建议：</span>
                               {row.suggestion}
                             </div>
                           )}
                           {!row.gapAnalysis && !row.suggestion && (
-                            <span style={{ color: '#94a3b8' }}>-</span>
+                            <span style={{ color: 'var(--color-text-muted)' }}>-</span>
                           )}
                         </td>
                       </tr>
                     );
                   }) : (
                     <tr>
-                      <td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>
+                      <td colSpan={5} style={{ padding: '28px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
                         {allRows.length === 0 ? '未检出明细条目' : '当前筛选或搜索条件下无匹配项'}
                       </td>
                     </tr>
@@ -1232,37 +1238,61 @@ function StructuredCheckView({
         const isRiskScoreType = checkType === 'riskScore' || payload.composite_score !== undefined;
 
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            {/* 综合得分大卡片 */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* 综合得分纯白人因卡片 */}
             {scoreNum !== null && !Number.isNaN(scoreNum) && (() => {
               const sColor = getScoreColor(scoreNum, higherIsBetter);
+              const badgeCls = sColor === '#dc2626' ? 'bm-badge-danger' : sColor === '#d97706' ? 'bm-badge-warning' : 'bm-badge-success';
               return (
-                <div style={{ padding: '18px 20px', background: '#f8fafc', borderRadius: '10px', border: `1px solid ${sColor}33`, display: 'flex', alignItems: 'center', gap: '20px', flexWrap: 'wrap' }}>
-                  <div style={{ minWidth: '104px', textAlign: 'center', padding: '10px 14px', background: 'white', borderRadius: '10px', border: `2px solid ${sColor}` }}>
-                    <div style={{ fontSize: '30px', fontWeight: 800, color: sColor, lineHeight: 1.1 }}>
-                      {scoreNum}<span style={{ fontSize: '13px', fontWeight: 600, marginLeft: '2px' }}>{scoreSuffix}</span>
+                <div
+                  className="bm-card"
+                  style={{
+                    position: 'relative',
+                    overflow: 'hidden',
+                    padding: '18px 20px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '20px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div
+                    aria-hidden="true"
+                    style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: '3px', background: sColor }}
+                  />
+                  <div
+                    style={{
+                      minWidth: '108px',
+                      textAlign: 'center',
+                      padding: '10px 14px',
+                      background: 'var(--color-surface-subtle)',
+                      borderRadius: '10px',
+                      border: '1px solid var(--color-border)',
+                    }}
+                  >
+                    <div style={{ fontSize: '28px', fontWeight: 700, color: sColor, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums' }}>
+                      {scoreNum}
+                      <span style={{ fontSize: '13px', fontWeight: 600, marginLeft: '2px' }}>{scoreSuffix}</span>
                     </div>
-                    <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>{higherIsBetter ? '满分 100' : '越低越安全'}</div>
+                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
+                      {higherIsBetter ? '满分 100' : '越低越安全'}
+                    </div>
                   </div>
                   <div style={{ flex: 1, minWidth: '200px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text)' }}>{scoreTitle}</span>
-                      <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: `${sColor}18`, color: sColor, fontWeight: 600 }}>
-                        {riskLabel}
-                      </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)' }}>{scoreTitle}</span>
+                      <span className={`bm-badge ${badgeCls}`}>{riskLabel}</span>
                       {typeof payload.method === 'string' && (
-                        <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#e2e8f0', color: '#475569' }}>
-                          检测模式：{payload.method}
-                        </span>
+                        <span className="bm-badge bm-badge-neutral">检测模式：{payload.method}</span>
                       )}
                     </div>
-                    <div style={{ height: '10px', background: '#e2e8f0', borderRadius: '999px', overflow: 'hidden' }}>
+                    <div style={{ height: '8px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden' }}>
                       <div style={{ width: `${Math.min(100, Math.max(0, scoreNum))}%`, height: '100%', background: sColor, transition: 'width 0.3s' }} />
                     </div>
                     {algoScores && Object.keys(algoScores).length > 0 && (
-                      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '8px', fontSize: '11px', color: '#475569' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px', fontSize: '12px', color: 'var(--color-text-body)' }}>
                         {Object.entries(algoScores).map(([ak, av]) => (
-                          <span key={ak} style={{ background: 'white', padding: '2px 8px', borderRadius: '4px', border: '1px solid var(--color-border)' }}>
+                          <span key={ak} style={{ background: 'var(--color-surface-subtle)', padding: '3px 9px', borderRadius: '6px', border: '1px solid var(--color-border)' }}>
                             {FIELD_ZH_LABELS[ak] || ak}：<strong>{typeof av === 'number' ? `${Math.round(av * 100)}%` : String(av)}</strong>
                           </span>
                         ))}
@@ -1276,7 +1306,7 @@ function StructuredCheckView({
             {/* 分维度进度条明细 */}
             {dimensions && Object.keys(dimensions).length > 0 && (
               <div>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px' }}>分维度评分明细</div>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '10px' }}>分维度评分明细</div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px' }}>
                   {Object.entries(dimensions).map(([dimKey, dimVal]) => {
                     const obj = (dimVal && typeof dimVal === 'object' && !Array.isArray(dimVal))
@@ -1289,19 +1319,19 @@ function StructuredCheckView({
                     const dimDetail = strVal(obj, 'detail', 'description');
 
                     return (
-                      <div key={dimKey} style={{ padding: '12px', background: 'white', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                      <div key={dimKey} className="bm-card" style={{ padding: '12px 14px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                           <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
                             {dimTitle}
-                            {dimWeight && <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 400, marginLeft: '6px' }}>权重 {dimWeight}</span>}
+                            {dimWeight && <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: 400, marginLeft: '6px' }}>权重 {dimWeight}</span>}
                           </span>
-                          <span style={{ fontSize: '14px', fontWeight: 700, color: dimColor }}>{dimScore} 分</span>
+                          <span style={{ fontSize: '14px', fontWeight: 700, color: dimColor, fontVariantNumeric: 'tabular-nums' }}>{dimScore} 分</span>
                         </div>
-                        <div style={{ height: '6px', background: '#f1f5f9', borderRadius: '999px', overflow: 'hidden', marginBottom: '6px' }}>
+                        <div style={{ height: '6px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: dimDetail ? '8px' : 0 }}>
                           <div style={{ width: `${Math.min(100, Math.max(0, dimScore))}%`, height: '100%', background: dimColor }} />
                         </div>
                         {dimDetail && (
-                          <div style={{ fontSize: '11px', color: '#64748b', lineHeight: 1.5 }}>{dimDetail}</div>
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{dimDetail}</div>
                         )}
                       </div>
                     );
@@ -1312,8 +1342,8 @@ function StructuredCheckView({
 
             {/* 命中通用套话标签 */}
             {genericPhrases.length > 0 && (
-              <div style={{ padding: '12px 14px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px' }}>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: '#92400e', marginBottom: '8px' }}>
+              <div className="bm-callout bm-callout-warning" style={{ flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600 }}>
                   命中通用套话警告（{genericPhrases.length} 处，建议替换为项目定制表述）
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
@@ -1321,12 +1351,12 @@ function StructuredCheckView({
                     <span
                       key={idx}
                       style={{
-                        padding: '3px 9px',
+                        padding: '3px 10px',
                         borderRadius: '999px',
                         fontSize: '12px',
-                        background: 'white',
-                        color: '#b45309',
-                        border: '1px solid #fcd34d',
+                        background: 'var(--color-surface)',
+                        color: 'var(--color-warning-hover)',
+                        border: '1px solid var(--color-warning-border)',
                       }}
                     >
                       “{phrase}”
@@ -1339,17 +1369,17 @@ function StructuredCheckView({
             {/* 内部重复片段列表 */}
             {internalSections.length > 0 && (
               <div>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: '#dc2626', marginBottom: '8px' }}>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-danger)', marginBottom: '8px' }}>
                   内部重复片段（{internalSections.length} 处）
                 </div>
-                <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                <div className="bm-table-wrap">
+                  <table className="bm-table">
                     <thead>
-                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: '#475569' }}>
-                        <th style={{ padding: '8px 10px', width: '120px' }}>位置 A</th>
-                        <th style={{ padding: '8px 10px', width: '120px' }}>位置 B</th>
-                        <th style={{ padding: '8px 10px', width: '80px' }}>相似度</th>
-                        <th style={{ padding: '8px 10px' }}>重复内容预览</th>
+                      <tr>
+                        <th style={{ width: '130px' }}>位置 A</th>
+                        <th style={{ width: '130px' }}>位置 B</th>
+                        <th style={{ width: '88px' }}>相似度</th>
+                        <th>重复内容预览</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1357,15 +1387,15 @@ function StructuredCheckView({
                         const sim = Number(sec.similarity ?? 0);
                         const pct = sim <= 1 ? Math.round(sim * 100) : Math.round(sim);
                         return (
-                          <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9', background: pct >= 70 ? '#fffafa' : 'white' }}>
-                            <td style={{ padding: '8px 10px', fontWeight: 600 }}>{strVal(sec, 'section_a') || '-'}</td>
-                            <td style={{ padding: '8px 10px', fontWeight: 600 }}>{strVal(sec, 'section_b') || '-'}</td>
-                            <td style={{ padding: '8px 10px' }}>
-                              <span style={{ padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: pct >= 70 ? '#fef2f2' : '#fffbeb', color: pct >= 70 ? '#dc2626' : '#d97706' }}>
+                          <tr key={idx} style={{ background: pct >= 70 ? '#fffafa' : undefined }}>
+                            <td style={{ fontWeight: 600 }}>{strVal(sec, 'section_a') || '-'}</td>
+                            <td style={{ fontWeight: 600 }}>{strVal(sec, 'section_b') || '-'}</td>
+                            <td>
+                              <span className={`bm-badge ${pct >= 70 ? 'bm-badge-danger' : 'bm-badge-warning'}`}>
                                 {pct}%
                               </span>
                             </td>
-                            <td style={{ padding: '8px 10px', color: '#475569', lineHeight: 1.5 }}>{strVal(sec, 'content_preview', 'preview') || '-'}</td>
+                            <td style={{ color: 'var(--color-text-body)', lineHeight: 1.55 }}>{strVal(sec, 'content_preview', 'preview') || '-'}</td>
                           </tr>
                         );
                       })}
@@ -1378,16 +1408,16 @@ function StructuredCheckView({
             {/* 外部相似片段列表 */}
             {externalSections.length > 0 && (
               <div>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: '#b45309', marginBottom: '8px' }}>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-warning-hover)', marginBottom: '8px' }}>
                   外部参考相似片段（{externalSections.length} 处）
                 </div>
-                <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                <div className="bm-table-wrap">
+                  <table className="bm-table">
                     <thead>
-                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: '#475569' }}>
-                        <th style={{ padding: '8px 10px', width: '150px' }}>投标文件位置</th>
-                        <th style={{ padding: '8px 10px', width: '90px' }}>相似度</th>
-                        <th style={{ padding: '8px 10px' }}>相似内容预览</th>
+                      <tr>
+                        <th style={{ width: '160px' }}>投标文件位置</th>
+                        <th style={{ width: '92px' }}>相似度</th>
+                        <th>相似内容预览</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1395,14 +1425,14 @@ function StructuredCheckView({
                         const sim = Number(sec.similarity ?? 0);
                         const pct = sim <= 1 ? Math.round(sim * 100) : Math.round(sim);
                         return (
-                          <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                            <td style={{ padding: '8px 10px', fontWeight: 600 }}>{strVal(sec, 'bid_section') || '-'}</td>
-                            <td style={{ padding: '8px 10px' }}>
-                              <span style={{ padding: '2px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: pct >= 70 ? '#fef2f2' : '#fffbeb', color: pct >= 70 ? '#dc2626' : '#d97706' }}>
+                          <tr key={idx}>
+                            <td style={{ fontWeight: 600 }}>{strVal(sec, 'bid_section') || '-'}</td>
+                            <td>
+                              <span className={`bm-badge ${pct >= 70 ? 'bm-badge-danger' : 'bm-badge-warning'}`}>
                                 {pct}%
                               </span>
                             </td>
-                            <td style={{ padding: '8px 10px', color: '#475569', lineHeight: 1.5 }}>{strVal(sec, 'content_preview', 'preview') || '-'}</td>
+                            <td style={{ color: 'var(--color-text-body)', lineHeight: 1.55 }}>{strVal(sec, 'content_preview', 'preview') || '-'}</td>
                           </tr>
                         );
                       })}
@@ -1415,14 +1445,24 @@ function StructuredCheckView({
             {/* 模板痕迹 & 改写检测 */}
             {templateItems.length > 0 && (
               <div>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: '#b45309', marginBottom: '8px' }}>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-warning-hover)', marginBottom: '8px' }}>
                   模板痕迹检测（{templateItems.length} 处）
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {templateItems.map((it, idx) => (
-                    <div key={idx} style={{ padding: '10px 12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', fontSize: '12px' }}>
-                      <div style={{ fontWeight: 600, color: '#78350f' }}>{strVal(it, 'content') || '-'}</div>
-                      <div style={{ marginTop: '4px', fontSize: '11px', color: '#92400e', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '10px 14px',
+                        background: 'var(--color-surface)',
+                        border: '1px solid var(--color-border)',
+                        borderLeft: '3px solid var(--color-warning)',
+                        borderRadius: '8px',
+                        fontSize: '13px',
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{strVal(it, 'content') || '-'}</div>
+                      <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--color-text-secondary)', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
                         {strVal(it, 'location') && <span>位置：{strVal(it, 'location')}</span>}
                         {strVal(it, 'suggestion') && <span>建议：{strVal(it, 'suggestion')}</span>}
                       </div>
@@ -1434,15 +1474,26 @@ function StructuredCheckView({
 
             {paraphraseItems.length > 0 && (
               <div>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: '#dc2626', marginBottom: '8px' }}>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-danger)', marginBottom: '8px' }}>
                   改写抄袭嫌疑（{paraphraseItems.length} 处）
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {paraphraseItems.map((it, idx) => (
-                    <div key={idx} style={{ padding: '10px 12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', fontSize: '12px', lineHeight: 1.55 }}>
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '10px 14px',
+                        background: 'var(--color-surface)',
+                        border: '1px solid var(--color-border)',
+                        borderLeft: '3px solid var(--color-danger)',
+                        borderRadius: '8px',
+                        fontSize: '13px',
+                        lineHeight: 1.6,
+                      }}
+                    >
                       <div><strong>原文：</strong>{strVal(it, 'original') || '-'}</div>
-                      <div style={{ marginTop: '3px', color: '#b91c1c' }}><strong>改写：</strong>{strVal(it, 'paraphrased') || '-'}</div>
-                      {strVal(it, 'location') && <div style={{ marginTop: '3px', fontSize: '11px', color: '#64748b' }}>位置：{strVal(it, 'location')}</div>}
+                      <div style={{ marginTop: '4px', color: 'var(--color-danger)' }}><strong>改写：</strong>{strVal(it, 'paraphrased') || '-'}</div>
+                      {strVal(it, 'location') && <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>位置：{strVal(it, 'location')}</div>}
                     </div>
                   ))}
                 </div>
@@ -1451,21 +1502,37 @@ function StructuredCheckView({
 
             {/* 无重复时的清晰正面反馈 */}
             {internalDup && internalSections.length === 0 && externalSections.length === 0 && templateItems.length === 0 && paraphraseItems.length === 0 && (
-              <div style={{ padding: '12px 14px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', fontSize: '12px', color: '#065f46', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <CheckCircle2 size={15} color="#059669" /> 未检出高相似度的内部大段重复或明显模板抄袭痕迹。
+              <div className="bm-callout bm-callout-success">
+                <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span>未检出高相似度的内部大段重复或明显模板抄袭痕迹。</span>
               </div>
             )}
 
             {/* 改进建议清单 */}
             {suggestions.length > 0 && (
-              <div style={{ padding: '12px 14px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '8px' }}>
-                <div style={{ fontSize: '13px', fontWeight: 600, color: '#0369a1', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Info size={14} color="#0284c7" /> 改进建议清单（{suggestions.length} 条）
+              <div className="bm-callout bm-callout-info" style={{ flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Info size={14} /> 改进建议清单（{suggestions.length} 条）
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   {suggestions.map((sug, idx) => (
-                    <div key={idx} style={{ display: 'flex', gap: '8px', fontSize: '12px', color: '#1e293b', lineHeight: 1.55 }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '18px', height: '18px', borderRadius: '50%', background: '#0284c7', color: 'white', fontSize: '10px', fontWeight: 700, flexShrink: 0, marginTop: '2px' }}>
+                    <div key={idx} style={{ display: 'flex', gap: '8px', fontSize: '13px', color: 'var(--color-text-body)', lineHeight: 1.6 }}>
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: '20px',
+                          height: '20px',
+                          borderRadius: '50%',
+                          background: 'var(--color-primary)',
+                          color: '#ffffff',
+                          fontSize: '11.5px',
+                          fontWeight: 700,
+                          flexShrink: 0,
+                          marginTop: '1px',
+                        }}
+                      >
                         {idx + 1}
                       </span>
                       <span>{sug}</span>
@@ -1477,21 +1544,21 @@ function StructuredCheckView({
 
             {/* 其余未知键值美化表 */}
             {remainingEntries.length > 0 && (
-              <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <div className="bm-table-wrap">
+                <table className="bm-table">
                   <thead>
-                    <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: '#475569' }}>
-                      <th style={{ padding: '8px 12px', width: '200px', fontWeight: 600 }}>核查指标</th>
-                      <th style={{ padding: '8px 12px', fontWeight: 600 }}>结果详情</th>
+                    <tr>
+                      <th style={{ width: '210px' }}>核查指标</th>
+                      <th>结果详情</th>
                     </tr>
                   </thead>
                   <tbody>
                     {remainingEntries.map(([k, v]) => (
-                      <tr key={k} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                        <td style={{ padding: '8px 12px', fontWeight: 600, color: '#334155', verticalAlign: 'top' }}>
+                      <tr key={k}>
+                        <td style={{ fontWeight: 600, color: 'var(--color-text)', verticalAlign: 'top' }}>
                           {FIELD_ZH_LABELS[k] || DIMENSION_LABELS[k] || CHECK_TYPE_LABELS[k] || k}
                         </td>
-                        <td style={{ padding: '8px 12px', color: '#475569', lineHeight: 1.55, wordBreak: 'break-word' }}>
+                        <td style={{ color: 'var(--color-text-body)', lineHeight: 1.6, wordBreak: 'break-word' }}>
                           {renderScalarValue(v)}
                         </td>
                       </tr>
@@ -1506,7 +1573,7 @@ function StructuredCheckView({
 
       {/* 统一折叠原始 JSON */}
       <details style={{ marginTop: '14px' }}>
-        <summary style={{ fontSize: '12px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+        <summary style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
           查看原始 JSON 数据
         </summary>
         <JsonCopyBox data={raw} />
@@ -1681,12 +1748,12 @@ export default function CheckPage() {
     }
   };
 
-  const getRiskColor = (level: string) => {
+  const getRiskBadgeClass = (level: string) => {
     switch (level) {
-      case 'high': return '#dc2626';
-      case 'medium': return '#d97706';
-      case 'low': return '#059669';
-      default: return '#6b7280';
+      case 'high': return 'bm-badge-danger';
+      case 'medium': return 'bm-badge-warning';
+      case 'low': return 'bm-badge-success';
+      default: return 'bm-badge-neutral';
     }
   };
 
@@ -1729,6 +1796,30 @@ export default function CheckPage() {
     }
   }, [selectedProjectId, checkMode]);
 
+  const checkGroups: Array<{ key: string; title: string; subtitle: string; keys: CheckType[] }> = [
+    {
+      key: 'core',
+      title: '核心合规与招投标对照',
+      subtitle: '对照招标文件逐条核查硬性响应、废标红线与评分覆盖',
+      keys: ['fullCheck', 'compliance', 'disqualification', 'mandatoryReq', 'crossCheck', 'fitScore'],
+    },
+    {
+      key: 'qualification',
+      title: '资质、商务与程序合规',
+      subtitle: '证书有效期、保证金、签章、联合体与电子标规范校验',
+      keys: ['qualification', 'deposit', 'signature', 'validity', 'sampleReport', 'jointBid', 'ebidSubmit'],
+    },
+    {
+      key: 'quality',
+      title: '报价与内容质量风控',
+      subtitle: '限价算术逻辑、跨章一致性、查重与文本质量综合评估',
+      keys: ['pricing', 'pricingLogic', 'consistency', 'duplicate', 'docIntegrity', 'aiTextCheck', 'selfcheck', 'riskScore'],
+    },
+  ];
+
+  const needsTenderCheck = (key: CheckType): boolean =>
+    ['compliance', 'disqualification', 'mandatoryReq', 'crossCheck', 'fitScore'].includes(key);
+
   const renderUploadZone = (
     label: string,
     file: File | null,
@@ -1738,35 +1829,40 @@ export default function CheckPage() {
     required: boolean,
   ) => (
     <div>
-      <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>
-        {label} {required && <span style={{ color: '#dc2626' }}>*</span>}
-      </label>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+        <label className="bm-label" style={{ marginBottom: 0 }}>
+          {label} {required && <span style={{ color: 'var(--color-danger)' }}>*</span>}
+        </label>
+        {file && (
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); setFileFn(null); }}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
+            style={{ height: '24px', padding: '0 6px', color: 'var(--color-danger)' }}
+          >
+            移除文件
+          </button>
+        )}
+      </div>
       <div
         onClick={() => ref.current?.click()}
         style={{
-          border: `2px dashed ${file ? '#059669' : 'var(--color-border)'}`,
+          border: file ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
           borderRadius: '10px',
-          padding: '20px',
+          padding: '20px 16px',
           textAlign: 'center',
           cursor: 'pointer',
-          background: file ? '#ecfdf5' : '#f8fafc',
-          transition: 'all 0.2s',
+          background: file ? '#f7fdf9' : 'var(--color-surface-subtle)',
+          transition: 'all var(--transition-fast)',
         }}
       >
-        <Upload size={24} color={file ? '#059669' : '#94a3b8'} style={{ margin: '0 auto 8px' }} />
-        <div style={{ fontSize: '13px', fontWeight: 500 }}>
+        <Upload size={22} color={file ? 'var(--color-success)' : 'var(--color-text-muted)'} style={{ margin: '0 auto 8px' }} />
+        <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text)' }}>
           {file ? file.name : '点击上传文件'}
         </div>
-        {file && (
-          <div style={{ fontSize: '11px', color: '#059669', marginTop: '4px' }}>
-            {(file.size / 1024).toFixed(1)} KB
-          </div>
-        )}
-        {!file && (
-          <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-            支持 .docx .pdf .txt .md 格式
-          </div>
-        )}
+        <div style={{ fontSize: '12px', color: file ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '4px' }}>
+          {file ? `${(file.size / 1024).toFixed(1)} KB · 点击可替换` : '支持 .docx .pdf .txt .md 格式'}
+        </div>
       </div>
       <input
         ref={ref}
@@ -1779,14 +1875,6 @@ export default function CheckPage() {
         }}
         style={{ display: 'none' }}
       />
-      {file && (
-        <button
-          onClick={(e) => { e.stopPropagation(); setFileFn(null); }}
-          style={{ marginTop: '4px', background: 'none', border: 'none', cursor: 'pointer', fontSize: '12px', color: '#dc2626' }}
-        >
-          移除文件
-        </button>
-      )}
     </div>
   );
 
@@ -1874,73 +1962,111 @@ export default function CheckPage() {
 
     return (
       <div>
-        {/* 汇总指标卡 */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', marginBottom: '14px' }}>
-          <div style={{ padding: '12px', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', textAlign: 'center' }}>
-            <div style={{ fontSize: '24px', fontWeight: 700, color: '#059669' }}>{passCount}</div>
-            <div style={{ fontSize: '11px', color: '#059669', fontWeight: 500 }}>通过</div>
+        {/* 纯白人因汇总 KPI 卡（仅风险数字 > 0 时语义着色） */}
+        <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
+          <div className="bm-kpi-card bm-kpi-accent-success">
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">通过项</span>
+              <span className="bm-kpi-icon" style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}>
+                <CheckCircle2 size={15} />
+              </span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: passCount > 0 ? 'var(--color-success)' : 'var(--color-text)' }}>
+              {passCount}
+            </div>
+            <span className="bm-kpi-meta">符合合规要求</span>
           </div>
-          <div style={{ padding: '12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', textAlign: 'center' }}>
-            <div style={{ fontSize: '24px', fontWeight: 700, color: '#d97706' }}>{mediumCount}</div>
-            <div style={{ fontSize: '11px', color: '#b45309', fontWeight: 500 }}>中风险 / 警告</div>
+          <div className={`bm-kpi-card ${mediumCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">中风险 / 警告</span>
+              <span
+                className="bm-kpi-icon"
+                style={{
+                  background: mediumCount > 0 ? 'var(--color-warning-light)' : 'var(--color-surface-muted)',
+                  color: mediumCount > 0 ? 'var(--color-warning)' : 'var(--color-text-muted)',
+                }}
+              >
+                <AlertTriangle size={15} />
+              </span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: mediumCount > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
+              {mediumCount}
+            </div>
+            <span className="bm-kpi-meta">{mediumCount > 0 ? '建议人工复核完善' : '无警告项'}</span>
           </div>
-          <div style={{ padding: '12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', textAlign: 'center' }}>
-            <div style={{ fontSize: '24px', fontWeight: 700, color: '#dc2626' }}>{failCount}</div>
-            <div style={{ fontSize: '11px', color: '#dc2626', fontWeight: 500 }}>高风险 / 存在问题</div>
+          <div className={`bm-kpi-card ${failCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">高风险 / 存在问题</span>
+              <span
+                className="bm-kpi-icon"
+                style={{
+                  background: failCount > 0 ? 'var(--color-danger-light)' : 'var(--color-surface-muted)',
+                  color: failCount > 0 ? 'var(--color-danger)' : 'var(--color-text-muted)',
+                }}
+              >
+                <XCircle size={15} />
+              </span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: failCount > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>
+              {failCount}
+            </div>
+            <span className="bm-kpi-meta">{failCount > 0 ? '需重点排查整改' : '未检出高风险'}</span>
           </div>
-          <div style={{ padding: '12px', background: '#f8fafc', border: '1px solid var(--color-border)', borderRadius: '8px', textAlign: 'center' }}>
-            <div style={{ fontSize: '24px', fontWeight: 700, color: '#64748b' }}>{errorCount}</div>
-            <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 500 }}>执行异常</div>
+          <div className="bm-kpi-card bm-kpi-accent-neutral">
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">执行异常</span>
+              <span className="bm-kpi-icon" style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-secondary)' }}>
+                <Info size={15} />
+              </span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: errorCount > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
+              {errorCount}
+            </div>
+            <span className="bm-kpi-meta">{errorCount > 0 ? '部分子项未能完成' : '全部正常执行'}</span>
           </div>
         </div>
 
         {/* 顶部筛选与展开控制栏 */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
-          <div style={{ display: 'flex', gap: '6px' }}>
+        <div className="bm-toolbar" style={{ marginBottom: '10px' }}>
+          <div className="bm-segmented" role="tablist" aria-label="审查项风险筛选">
             <button
+              type="button"
+              role="tab"
+              aria-selected={fullCheckFilter === 'all'}
               onClick={() => setFullCheckFilter('all')}
-              style={{
-                padding: '5px 12px',
-                borderRadius: '999px',
-                fontSize: '12px',
-                fontWeight: 500,
-                cursor: 'pointer',
-                border: fullCheckFilter === 'all' ? '1px solid #1e293b' : '1px solid var(--color-border)',
-                background: fullCheckFilter === 'all' ? '#1e293b' : 'white',
-                color: fullCheckFilter === 'all' ? 'white' : '#475569',
-              }}
+              className={`bm-segmented-item${fullCheckFilter === 'all' ? ' is-active' : ''}`}
+              style={{ height: '28px', fontSize: '12.5px' }}
             >
-              全部检查项 ({checkItems.length})
+              <span>全部检查项</span>
+              <span className="bm-tab-count">{checkItems.length}</span>
             </button>
             <button
+              type="button"
+              role="tab"
+              aria-selected={fullCheckFilter === 'risk'}
               onClick={() => setFullCheckFilter('risk')}
-              style={{
-                padding: '5px 12px',
-                borderRadius: '999px',
-                fontSize: '12px',
-                fontWeight: 500,
-                cursor: 'pointer',
-                border: fullCheckFilter === 'risk' ? '1px solid #dc2626' : '1px solid var(--color-border)',
-                background: fullCheckFilter === 'risk' ? '#dc2626' : 'white',
-                color: fullCheckFilter === 'risk' ? 'white' : '#dc2626',
-              }}
+              className={`bm-segmented-item${fullCheckFilter === 'risk' ? ' is-active' : ''}`}
+              style={{ height: '28px', fontSize: '12.5px' }}
             >
-              仅看高风险/异常项 ({abnormalItems.length})
+              <span>仅看风险 / 异常项</span>
+              <span className="bm-tab-count">{abnormalItems.length}</span>
             </button>
           </div>
-          <div style={{ display: 'flex', gap: '6px' }}>
+          <div className="bm-filter-bar">
             {abnormalItems.length > 0 && (
               <button
+                type="button"
                 onClick={expandAllAbnormal}
-                style={{ padding: '4px 10px', borderRadius: '6px', border: '1px solid var(--color-border)', background: 'white', color: '#334155', fontSize: '11px', cursor: 'pointer' }}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 展开全部异常项
               </button>
             )}
             {Object.values(expandedChecks).some(Boolean) && (
               <button
+                type="button"
                 onClick={collapseAll}
-                style={{ padding: '4px 10px', borderRadius: '6px', border: '1px solid var(--color-border)', background: 'white', color: '#64748b', fontSize: '11px', cursor: 'pointer' }}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
               >
                 全部收起
               </button>
@@ -1948,82 +2074,88 @@ export default function CheckPage() {
           </div>
         </div>
 
-        <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginBottom: '8px' }}>
+        <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', marginBottom: '12px' }}>
           点击任意检查项即可内联展开逐点对比明细表，无需切换重跑单项。
         </div>
 
-        {/* 可展开的检查项列表 */}
+        {/* 可展开的检查项列表（左侧 3px 严重度色条） */}
         {visibleItems.length > 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {visibleItems.map((item) => {
               const isExpanded = Boolean(expandedChecks[item.key]);
-              const accentColor = !item.success ? '#d97706' : item.isHigh ? '#dc2626' : item.isMedium ? '#d97706' : '#059669';
-              const badgeBg = !item.success ? '#fffbeb' : item.isHigh ? '#fef2f2' : item.isMedium ? '#fffbeb' : '#ecfdf5';
-              const badgeText = !item.success ? '执行异常' : item.isHigh ? '高风险' : item.isMedium ? '中风险/警告' : '通过';
+              const accentColor = !item.success
+                ? 'var(--color-warning)'
+                : item.isHigh
+                  ? 'var(--color-danger)'
+                  : item.isMedium
+                    ? 'var(--color-warning)'
+                    : 'var(--color-success)';
+              const badgeCls = !item.success
+                ? 'bm-badge-warning'
+                : item.isHigh
+                  ? 'bm-badge-danger'
+                  : item.isMedium
+                    ? 'bm-badge-warning'
+                    : 'bm-badge-success';
+              const badgeText = !item.success ? '执行异常' : item.isHigh ? '高风险' : item.isMedium ? '中风险 / 警告' : '通过';
 
               return (
                 <div
                   key={item.key}
                   style={{
                     border: '1px solid var(--color-border)',
-                    borderRadius: '8px',
-                    borderLeft: `4px solid ${accentColor}`,
+                    borderRadius: '10px',
+                    borderLeft: `3px solid ${accentColor}`,
                     overflow: 'hidden',
-                    background: 'white',
+                    background: 'var(--color-surface)',
+                    boxShadow: 'var(--shadow-xs)',
                   }}
                 >
                   <div
                     onClick={() => toggleExpand(item.key)}
                     style={{
-                      padding: '11px 14px',
+                      padding: '13px 16px',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
                       gap: '12px',
                       cursor: 'pointer',
-                      background: isExpanded ? '#f8fafc' : 'white',
-                      transition: 'background 0.15s',
+                      background: isExpanded ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
+                      transition: 'background-color var(--transition-fast)',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
-                      {isExpanded ? <ChevronDown size={16} color="#64748b" /> : <ChevronRight size={16} color="#64748b" />}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                      {isExpanded ? <ChevronDown size={16} color="var(--color-text-secondary)" /> : <ChevronRight size={16} color="var(--color-text-secondary)" />}
                       {!item.success ? (
-                        <AlertTriangle size={16} color="#d97706" style={{ flexShrink: 0 }} />
+                        <AlertTriangle size={16} color="var(--color-warning)" style={{ flexShrink: 0 }} />
                       ) : item.isHigh ? (
-                        <XCircle size={16} color="#dc2626" style={{ flexShrink: 0 }} />
+                        <XCircle size={16} color="var(--color-danger)" style={{ flexShrink: 0 }} />
                       ) : item.isMedium ? (
-                        <AlertTriangle size={16} color="#d97706" style={{ flexShrink: 0 }} />
+                        <AlertTriangle size={16} color="var(--color-warning)" style={{ flexShrink: 0 }} />
                       ) : (
-                        <CheckCircle2 size={16} color="#059669" style={{ flexShrink: 0 }} />
+                        <CheckCircle2 size={16} color="var(--color-success)" style={{ flexShrink: 0 }} />
                       )}
-                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>{item.label}</span>
+                      <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', flexShrink: 0 }}>
+                        {item.label}
+                      </span>
                       {item.brief && (
-                        <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {item.brief}
                         </span>
                       )}
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                      <span
-                        style={{
-                          fontSize: '11px',
-                          fontWeight: 600,
-                          padding: '2px 9px',
-                          borderRadius: '999px',
-                          background: badgeBg,
-                          color: accentColor,
-                        }}
-                      >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                      <span className={`bm-badge ${badgeCls}`}>
                         {badgeText}
                       </span>
-                      <span style={{ fontSize: '11px', color: '#2563eb' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-primary)' }}>
                         {isExpanded ? '收起' : '查看明细'}
                       </span>
                     </div>
                   </div>
 
                   {isExpanded && (
-                    <div style={{ padding: '14px 16px', borderTop: '1px solid var(--color-border)', background: '#fcfcfd' }}>
+                    <div style={{ padding: '16px 18px', borderTop: '1px solid var(--color-border)', background: '#fcfcfd' }}>
                       <StructuredCheckView raw={item.rawEntry} checkType={item.key} compact />
                     </div>
                   )}
@@ -2032,13 +2164,14 @@ export default function CheckPage() {
             })}
           </div>
         ) : (
-          <div style={{ padding: '28px', textAlign: 'center', color: '#059669', fontSize: '13px', background: '#ecfdf5', borderRadius: '8px', border: '1px solid #a7f3d0' }}>
-            当前没有高风险或异常检查项，全部检查均已通过！
+          <div className="bm-callout bm-callout-success">
+            <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>当前没有高风险或异常检查项，全部检查均已通过！</span>
           </div>
         )}
 
         <details style={{ marginTop: '14px' }}>
-          <summary style={{ fontSize: '12px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+          <summary style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
             查看全面检查完整原始 JSON 数据
           </summary>
           <JsonCopyBox data={fullRaw} />
@@ -2051,254 +2184,136 @@ export default function CheckPage() {
     <StructuredCheckView key={checkType} raw={raw} checkType={checkType} />
   );
 
+  const activeCheckOption = checkOptions.find((o) => o.key === activeCheck);
+  const runDisabled =
+    loading ||
+    (checkMode === 'project' && !selectedProjectId) ||
+    (checkMode === 'upload' && !bidFile) ||
+    (checkMode === 'upload' && needsTenderCheck(activeCheck) && !tenderFile);
+
+  const quickPresets: Array<{ key: CheckType; label: string }> = [
+    { key: 'fullCheck', label: '全面检查' },
+    { key: 'disqualification', label: '废标红线' },
+    { key: 'mandatoryReq', label: '★▲强制参数' },
+    { key: 'pricing', label: '报价核查' },
+    { key: 'duplicate', label: '标书查重' },
+  ];
+
   return (
-    <div className="page-fade-in">
-      {/* 独立工具头部卡片 */}
-      <div
-        className="step-slide-in"
-        style={{
-          background: 'var(--color-surface)',
-          borderRadius: '14px',
-          padding: '20px 24px',
-          border: '1px solid var(--color-border)',
-          marginBottom: '20px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '16px',
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flex: 1 }}>
-          <div
-            style={{
-              width: '44px',
-              height: '44px',
-              borderRadius: '12px',
-              background: 'linear-gradient(135deg, #d97706, #b45309)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-              boxShadow: '0 4px 12px rgba(217,119,6,0.25)',
-            }}
-          >
-            <ShieldCheck size={22} color="white" />
+    <div className="bm-page">
+      {/* 统一独立工具页头 */}
+      <div className="bm-page-header">
+        <div className="bm-page-header-main">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <h2 className="bm-page-title">标书合规审查</h2>
+            <span className="bm-badge bm-badge-neutral">独立工具</span>
           </div>
-          <div style={{ flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-              <h2 style={{ fontSize: '17px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>标书合规审查</h2>
-              <span
-                style={{
-                  fontSize: '11px',
-                  padding: '2px 8px',
-                  borderRadius: '6px',
-                  background: '#fffbeb',
-                  color: '#d97706',
-                  border: '1px solid #fde68a',
-                  fontWeight: 600,
-                }}
-              >
-                独立工具
-              </span>
-            </div>
-            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
-              面向外部已有标书或站内生成项目，提供 21 项合规性、废标红线、★▲ 参数偏离与交叉比对审查
-            </p>
-          </div>
+          <p className="bm-page-subtitle">
+            面向外部已有标书或站内生成项目，提供 21 项合规性、废标红线、★▲ 参数偏离与交叉比对审查
+          </p>
         </div>
         {checkMode === 'project' && (
-          <button
-            onClick={() => {
-              if (selectedProjectId) setCurrentProject(selectedProjectId);
-              navigate('/export');
-            }}
-            style={{
-              padding: '8px 14px',
-              background: '#f0fdfa',
-              color: '#0f766e',
-              border: '1px solid #99f6e4',
-              borderRadius: '8px',
-              cursor: 'pointer',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              flexShrink: 0,
-            }}
-          >
-            检查无误？前往「标书导出」 <ArrowRight size={13} />
-          </button>
+          <div className="bm-page-header-actions">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedProjectId) setCurrentProject(selectedProjectId);
+                navigate('/export');
+              }}
+              className="bm-btn bm-btn-secondary"
+            >
+              <span>前往标书导出</span>
+              <ArrowRight size={14} />
+            </button>
+          </div>
         )}
       </div>
 
-      {/* 两个自解释场景模式卡片 */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '20px' }}>
-        <div
-          onClick={() => handleSelectMode('upload')}
-          style={{
-            padding: '16px 18px',
-            borderRadius: '12px',
-            border: `2px solid ${checkMode === 'upload' ? '#d97706' : 'var(--color-border)'}`,
-            background: checkMode === 'upload' ? '#fffbeb' : 'var(--color-surface)',
-            cursor: 'pointer',
-            transition: 'all 0.15s ease',
-            boxShadow: checkMode === 'upload' ? '0 2px 10px rgba(217,119,6,0.12)' : 'none',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <div
-                style={{
-                  width: '30px',
-                  height: '30px',
-                  borderRadius: '8px',
-                  background: checkMode === 'upload' ? '#d97706' : '#f1f5f9',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Upload size={15} color={checkMode === 'upload' ? 'white' : '#64748b'} />
-              </div>
-              <span style={{ fontSize: '14px', fontWeight: 700, color: checkMode === 'upload' ? '#92400e' : 'var(--color-text)' }}>
-                模式一：外部标书招投标对比
-              </span>
-            </div>
-            {checkMode === 'upload' && (
-              <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#d97706', color: 'white', fontWeight: 600 }}>
-                当前模式
-              </span>
-            )}
-          </div>
-          <p style={{ fontSize: '12px', color: checkMode === 'upload' ? '#78350f' : 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
-            适合审查您自己在线下编写好的标书。上传『投标文件 + 招标文件』逐条核查合规性、废标红线与 ★▲ 参数偏离；仅上传投标文件可做查重、报价核验与 AI 文本检查。
-          </p>
+      {/* 统一分段模式切换栏 */}
+      <div className="bm-toolbar">
+        <div className="bm-segmented" role="tablist" aria-label="标书审查模式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={checkMode === 'upload'}
+            onClick={() => handleSelectMode('upload')}
+            className={`bm-segmented-item${checkMode === 'upload' ? ' is-active' : ''}`}
+          >
+            <Upload size={14} />
+            <span>外部标书对比</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={checkMode === 'project'}
+            onClick={() => handleSelectMode('project')}
+            className={`bm-segmented-item${checkMode === 'project' ? ' is-active' : ''}`}
+          >
+            <FolderOpen size={14} />
+            <span>站内项目体检</span>
+          </button>
         </div>
-
-        <div
-          onClick={() => handleSelectMode('project')}
-          style={{
-            padding: '16px 18px',
-            borderRadius: '12px',
-            border: `2px solid ${checkMode === 'project' ? '#059669' : 'var(--color-border)'}`,
-            background: checkMode === 'project' ? '#ecfdf5' : 'var(--color-surface)',
-            cursor: 'pointer',
-            transition: 'all 0.15s ease',
-            boxShadow: checkMode === 'project' ? '0 2px 10px rgba(5,150,105,0.12)' : 'none',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <div
-                style={{
-                  width: '30px',
-                  height: '30px',
-                  borderRadius: '8px',
-                  background: checkMode === 'project' ? '#059669' : '#f1f5f9',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <FolderOpen size={15} color={checkMode === 'project' ? 'white' : '#64748b'} />
-              </div>
-              <span style={{ fontSize: '14px', fontWeight: 700, color: checkMode === 'project' ? '#065f46' : 'var(--color-text)' }}>
-                模式二：站内项目生成标书自检
-              </span>
-            </div>
-            {checkMode === 'project' && (
-              <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#059669', color: 'white', fontWeight: 600 }}>
-                当前模式
-              </span>
-            )}
-          </div>
-          <p style={{ fontSize: '12px', color: checkMode === 'project' ? '#065f46' : 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
-            适合检查站内『Step 1 招标解读 + Step 2 投标生成』产出的标书。系统自动读取已解析的招标要求与已生成的各章正文进行对比审核（无需重复上传文件）。
-          </p>
-        </div>
+        <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+          {checkMode === 'upload'
+            ? '上传线下投标与招标文件执行对照审查；仅上传投标文件可做查重、报价与文本质检'
+            : '自动读取顶部所选项目的招标解读结果与已生成标书章节正文，无需重复上传'}
+        </span>
       </div>
 
+      {/* 审查对象上下文 / 文件上传区 */}
       {checkMode === 'upload' && (
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)', marginBottom: '20px' }}>
-          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>上传标书文件</h3>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
+        <section aria-label="上传待审查标书文件" className="bm-card bm-card-pad">
+          <div className="bm-card-header">
+            <h3 className="bm-section-title">
+              <Upload size={16} color="var(--color-primary)" />
+              <span>上传标书文件</span>
+            </h3>
+            <span className="bm-section-meta">
+              {bidFile && tenderFile ? '双文件就绪（支持全部 21 项审查）' : bidFile ? '已上传投标文件' : '请上传投标文件开始审查'}
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
             {renderUploadZone('投标文件（必填）', bidFile, setBidFile, bidFileRef, '.docx,.pdf,.txt,.md', true)}
             {renderUploadZone('招标文件（可选）', tenderFile, setTenderFile, tenderFileRef, '.docx,.pdf,.txt,.md', false)}
           </div>
-          <div style={{ marginTop: '12px', padding: '10px', background: '#f0f9ff', borderRadius: '6px', fontSize: '12px', color: '#1e40af' }}>
-            💡 上传招标文件后可进行合规性检查、废标项检查、★▲参数对照等需要对照招标文件的检查项。仅上传投标文件时，可进行标书查重、AI文本检查、报价核查等。
+          <div className="bm-callout bm-callout-info" style={{ marginTop: '14px' }}>
+            <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>
+              上传招标文件后可解锁合规性检查、废标项检查、★▲ 参数对照、交叉比对与贴合度评分；仅上传投标文件时可执行标书查重、AI 文本检查与报价核查等专项体检。
+            </span>
           </div>
-        </div>
+        </section>
       )}
 
       {checkMode === 'project' && (
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '20px 24px', border: '1px solid var(--color-border)', marginBottom: '20px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h3 style={{ fontSize: '14px', fontWeight: 600, margin: 0 }}>站内项目自检上下文</h3>
-                {selectedProject ? (
-                  <span
-                    style={{
-                      fontSize: '12px',
-                      padding: '2px 10px',
-                      borderRadius: '999px',
-                      background: '#ecfdf5',
-                      color: '#047857',
-                      border: '1px solid #a7f3d0',
-                      fontWeight: 600,
-                    }}
-                  >
-                    当前项目：{selectedProject.name}
-                  </span>
-                ) : (
-                  <span
-                    style={{
-                      fontSize: '12px',
-                      padding: '2px 10px',
-                      borderRadius: '999px',
-                      background: '#fffbeb',
-                      color: '#b45309',
-                      border: '1px solid #fde68a',
-                      fontWeight: 600,
-                    }}
-                  >
-                    未选择项目（请在顶部导航栏选择）
-                  </span>
-                )}
-              </div>
-              <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '5px 0 0' }}>
-                直接跟随顶部导航栏所选项目，自动关联该项目已解析的招标文件与「投标生成」已产出的正文内容，无需重复上传。
-              </p>
+        <section aria-label="站内项目体检上下文" className="bm-card bm-card-pad">
+          <div className="bm-card-header" style={{ marginBottom: '6px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">
+                <FolderOpen size={16} color="var(--color-primary)" />
+                <span>站内项目体检上下文</span>
+              </h3>
+              {selectedProject ? (
+                <span className="bm-badge bm-badge-success">
+                  当前项目：{selectedProject.name}
+                </span>
+              ) : (
+                <span className="bm-badge bm-badge-warning">
+                  未选择项目（请在顶部导航栏选择）
+                </span>
+              )}
             </div>
-            <button
-              onClick={() => navigate('/export')}
-              style={{
-                padding: '6px 12px',
-                background: 'white',
-                color: '#0f766e',
-                border: '1px solid #99f6e4',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontSize: '12px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-              }}
-            >
-              检查无误？前往「标书导出」 →
-            </button>
           </div>
+          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.55 }}>
+            直接关联当前项目已解析的招标要求与「Step 2 投标生成」产出的各章节正文，免上传一键核查。
+          </p>
 
           <details style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px dashed var(--color-border)' }}>
-            <summary style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+            <summary style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
               上传外部成稿覆盖项目正文（高级可选）
             </summary>
             <div style={{ marginTop: '12px' }}>
-              <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <div className="bm-filter-bar">
                 <input
                   ref={projectBidFileRef}
                   type="file"
@@ -2309,34 +2324,25 @@ export default function CheckPage() {
                   }}
                 />
                 <button
+                  type="button"
                   onClick={() => projectBidFileRef.current?.click()}
                   disabled={!selectedProjectId || bidUploading}
-                  style={{
-                    padding: '6px 14px',
-                    background: selectedProjectId ? '#2563eb' : '#94a3b8',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: '6px',
-                    cursor: selectedProjectId && !bidUploading ? 'pointer' : 'not-allowed',
-                    fontSize: '13px',
-                  }}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
-                  {bidUploading ? '上传中...' : '选择投标文件'}
+                  <Upload size={13} />
+                  <span>{bidUploading ? '上传中...' : '选择投标文件'}</span>
                 </button>
-                {projectBidFile && <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{projectBidFile.name}</span>}
+                {projectBidFile && (
+                  <span style={{ fontSize: '12.5px', color: 'var(--color-text-body)', fontWeight: 500 }}>
+                    {projectBidFile.name}
+                  </span>
+                )}
                 {projectBidFile && (
                   <button
-                    onClick={handleUploadBid}
+                    type="button"
+                    onClick={() => void handleUploadBid()}
                     disabled={bidUploading}
-                    style={{
-                      padding: '6px 14px',
-                      background: '#059669',
-                      color: 'white',
-                      border: 'none',
-                      borderRadius: '6px',
-                      cursor: bidUploading ? 'not-allowed' : 'pointer',
-                      fontSize: '13px',
-                    }}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
                   >
                     上传到项目
                   </button>
@@ -2344,122 +2350,265 @@ export default function CheckPage() {
               </div>
               <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                 {bidUploadMsg ? (
-                  <span style={{ color: bidUploadMsg.type === 'success' ? '#059669' : '#dc2626' }}>{bidUploadMsg.text}</span>
+                  <span style={{ color: bidUploadMsg.type === 'success' ? 'var(--color-success)' : 'var(--color-danger)', fontWeight: 500 }}>
+                    {bidUploadMsg.text}
+                  </span>
                 ) : (
                   '仅在您已线下修改定稿并希望以该文件替代站内章节正文参与本项目审查时使用；一般场景请直接跳过。'
                 )}
               </div>
             </div>
           </details>
+        </section>
+      )}
+
+      {/* 21 项分类审查选择器 + 全页唯一主行动点 */}
+      <section aria-label="21 项审查选择器" className="bm-card bm-card-pad">
+        <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <h3 className="bm-section-title">
+              <ShieldCheck size={16} color="var(--color-primary)" />
+              <span>选择审查范围</span>
+            </h3>
+            <span className="bm-badge bm-badge-neutral">21 项专项能力</span>
+          </div>
+          <div className="bm-filter-bar">
+            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>快捷预设：</span>
+            {quickPresets.map((preset) => {
+              const presetDisabled = checkMode === 'upload' && needsTenderCheck(preset.key) && !tenderFile;
+              const isCurrent = activeCheck === preset.key;
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  disabled={presetDisabled}
+                  onClick={() => setActiveCheck(preset.key)}
+                  className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-secondary' : 'bm-btn-ghost'}`}
+                  style={isCurrent ? { borderColor: 'var(--color-primary)', color: 'var(--color-primary)' } : undefined}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+          {checkGroups.map((group) => {
+            const groupOptions = group.keys
+              .map((k) => checkOptions.find((o) => o.key === k))
+              .filter((o): o is CheckOption => Boolean(o));
+
+            return (
+              <div key={group.key}>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                  <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    {group.title}
+                  </span>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {group.subtitle}（{groupOptions.length} 项）
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(212px, 1fr))',
+                    gap: '10px',
+                  }}
+                >
+                  {groupOptions.map((opt) => {
+                    const disabled = checkMode === 'upload' && needsTenderCheck(opt.key) && !tenderFile;
+                    const isSelected = activeCheck === opt.key;
+
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => { if (!disabled) setActiveCheck(opt.key); }}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'flex-start',
+                          gap: '4px',
+                          padding: '11px 13px',
+                          borderRadius: '9px',
+                          border: isSelected
+                            ? '1.5px solid var(--color-primary)'
+                            : '1px solid var(--color-border)',
+                          background: isSelected
+                            ? '#f8fbff'
+                            : disabled
+                              ? 'var(--color-surface-subtle)'
+                              : 'var(--color-surface)',
+                          boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
+                          cursor: disabled ? 'not-allowed' : 'pointer',
+                          textAlign: 'left',
+                          opacity: disabled ? 0.58 : 1,
+                          transition: 'all var(--transition-fast)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                          <span
+                            style={{
+                              fontSize: '13px',
+                              fontWeight: 600,
+                              color: isSelected
+                                ? 'var(--color-primary)'
+                                : disabled
+                                  ? 'var(--color-text-muted)'
+                                  : 'var(--color-text)',
+                            }}
+                          >
+                            {opt.label}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: '13px',
+                              height: '13px',
+                              borderRadius: '50%',
+                              border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                              background: 'var(--color-surface)',
+                              flexShrink: 0,
+                            }}
+                          />
+                        </div>
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                          {opt.description}
+                        </div>
+                        {disabled && (
+                          <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
+                            需先上传招标文件
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 底部统一主行动栏（全页唯一 .bm-btn-primary） */}
+        <div
+          className="bm-toolbar"
+          style={{
+            marginTop: '18px',
+            paddingTop: '16px',
+            borderTop: '1px solid var(--color-border)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+            <span>已选审查项：</span>
+            <span className="bm-badge bm-badge-primary">{activeCheckOption?.label || activeCheck}</span>
+            {activeCheckOption?.description && (
+              <span style={{ fontSize: '12.5px' }}>{activeCheckOption.description}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleCheck}
+            disabled={runDisabled}
+            className="bm-btn bm-btn-primary bm-btn-lg"
+          >
+            <ShieldCheck size={16} />
+            <span>
+              {loading
+                ? '审查执行中...'
+                : activeCheck === 'fullCheck'
+                  ? '开始全面合规审查'
+                  : `执行单项审查 · ${activeCheckOption?.label || '检查'}`}
+            </span>
+          </button>
+        </div>
+      </section>
+
+      {error && (
+        <div className="bm-callout bm-callout-danger">
+          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span>{error}</span>
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px', marginBottom: '20px' }}>
-        {checkOptions.map(opt => {
-          const needsTender = ['compliance', 'disqualification', 'mandatoryReq', 'crossCheck', 'fitScore'].includes(opt.key);
-          const disabled = checkMode === 'upload' && needsTender && !tenderFile;
-
-          return (
-            <div
-              key={opt.key}
-              onClick={() => { if (!disabled) setActiveCheck(opt.key); }}
-              style={{
-                padding: '12px',
-                borderRadius: '8px',
-                border: `2px solid ${activeCheck === opt.key ? opt.color : 'var(--color-border)'}`,
-                background: activeCheck === opt.key ? `${opt.color}10` : disabled ? '#f9fafb' : 'var(--color-surface)',
-                cursor: disabled ? 'not-allowed' : 'pointer',
-                transition: 'all 0.15s',
-                opacity: disabled ? 0.5 : 1,
-              }}
-            >
-              <div style={{ fontSize: '13px', fontWeight: 600, color: activeCheck === opt.key ? opt.color : disabled ? '#9ca3af' : 'var(--color-text)' }}>
-                {opt.label}
-              </div>
-              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                {opt.description}
-              </div>
-              {disabled && (
-                <div style={{ fontSize: '10px', color: '#d97706', marginTop: '2px' }}>需上传招标文件</div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      <button
-        onClick={handleCheck}
-        disabled={loading || (checkMode === 'project' && !selectedProjectId) || (checkMode === 'upload' && !bidFile)}
-        style={{
-          width: '100%',
-          padding: '12px',
-          background: checkOptions.find(o => o.key === activeCheck)?.color || 'var(--color-primary)',
-          color: 'white',
-          border: 'none',
-          borderRadius: '8px',
-          cursor: loading || (checkMode === 'project' && !selectedProjectId) || (checkMode === 'upload' && !bidFile) ? 'not-allowed' : 'pointer',
-          fontSize: '14px',
-          fontWeight: 600,
-          opacity: (checkMode === 'project' && !selectedProjectId) || (checkMode === 'upload' && !bidFile) ? 0.5 : 1,
-          marginBottom: '20px',
-        }}
-      >
-        {loading ? '检查中...' : `运行${checkOptions.find(o => o.key === activeCheck)?.label || '检查'}`}
-      </button>
-
       {results && (
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '8px' }}>
-            <h3 style={{ fontSize: '16px', fontWeight: 600 }}>
-              检查结果 · {checkOptions.find(o => o.key === resultCheckType)?.label || resultCheckType}
+        <section aria-label="审查结果详情" className="bm-card bm-card-pad">
+          <div className="bm-card-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">
+                <span>检查结果 · {checkOptions.find(o => o.key === resultCheckType)?.label || resultCheckType}</span>
+              </h3>
               {(results as Record<string, unknown>).source === 'upload' && (
-                <span style={{ fontSize: '12px', fontWeight: 400, color: 'var(--color-text-secondary)', marginLeft: '8px' }}>
-                  来源：上传文件
-                  {typeof (results as Record<string, unknown>).bid_filename === 'string' && `（${String((results as Record<string, unknown>).bid_filename)}）`}
+                <span className="bm-badge bm-badge-neutral">
+                  上传文件
+                  {typeof (results as Record<string, unknown>).bid_filename === 'string' && ` · ${String((results as Record<string, unknown>).bid_filename)}`}
                 </span>
               )}
-            </h3>
+            </div>
           </div>
 
           {resultCheckType === 'fullCheck' && typeof results === 'object' && results !== null && 'data' in results && results.data && typeof results.data === 'object' && !Array.isArray(results.data)
             ? renderFullCheckSummary(results.data as Record<string, unknown>, results as Record<string, unknown>)
             : renderSingleCheckResult(results as Record<string, unknown>, resultCheckType)}
-        </div>
-      )}
-
-      {error && (
-        <div style={{ marginTop: '16px', padding: '12px', background: '#fef2f2', borderRadius: '8px', color: '#dc2626', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <AlertTriangle size={16} /> {error}
-        </div>
+        </section>
       )}
 
       {checkMode === 'project' && reports.length > 0 && (
-        <div style={{ marginTop: '20px', background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '12px' }}>检查报告</h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {reports.map(report => (
-              <div key={report.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
-                <div>
-                  <span style={{ fontSize: '13px', fontWeight: 500 }}>{report.type}</span>
-                  <span style={{ fontSize: '12px', color: getRiskColor(report.risk_level), marginLeft: '8px' }}>
-                    {report.risk_level === 'high' ? '高风险' : report.risk_level === 'medium' ? '中风险' : '低风险'}
-                  </span>
-                  <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginLeft: '8px' }}>
-                    {report.created_at ? new Date(report.created_at).toLocaleString() : ''}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  <button onClick={() => handleExportReport(report.id, 'markdown')} style={{ padding: '4px 10px', background: '#059669', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <Download size={10} /> Markdown
-                  </button>
-                  <button onClick={() => handleExportReport(report.id, 'html')} style={{ padding: '4px 10px', background: '#2563eb', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <Download size={10} /> HTML
-                  </button>
-                </div>
-              </div>
-            ))}
+        <section aria-label="历史检查报告" className="bm-card bm-card-pad">
+          <div className="bm-card-header">
+            <h3 className="bm-section-title">历史检查报告</h3>
+            <span className="bm-badge bm-badge-neutral">{reports.length} 份</span>
           </div>
-        </div>
+          <div className="bm-table-wrap">
+            <table className="bm-table">
+              <thead>
+                <tr>
+                  <th>检查类型</th>
+                  <th style={{ width: '110px' }}>风险等级</th>
+                  <th style={{ width: '200px' }}>生成时间</th>
+                  <th style={{ width: '210px', textAlign: 'right' }}>导出报告</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reports.map(report => (
+                  <tr key={report.id}>
+                    <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{report.type}</td>
+                    <td>
+                      <span className={`bm-badge ${getRiskBadgeClass(report.risk_level)}`}>
+                        {report.risk_level === 'high' ? '高风险' : report.risk_level === 'medium' ? '中风险' : '低风险'}
+                      </span>
+                    </td>
+                    <td style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                      {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <div style={{ display: 'inline-flex', gap: '6px' }}>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportReport(report.id, 'markdown')}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <Download size={12} />
+                          <span>Markdown</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportReport(report.id, 'html')}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <Download size={12} />
+                          <span>HTML</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
     </div>
   );

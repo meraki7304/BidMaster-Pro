@@ -1,7 +1,7 @@
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, CheckCircle2 } from 'lucide-react';
+import { ArrowRight, Check, ChevronRight } from 'lucide-react';
 
-interface StepHeaderProps {
+export interface StepHeaderProps {
   step: number;
   title: string;
   subtitle: string;
@@ -11,148 +11,198 @@ interface StepHeaderProps {
 }
 
 const pipelineSteps = [
-  { path: '/interpret', label: '招标解读', color: '#3b82f6' },
-  { path: '/generate', label: '投标生成', color: '#059669' },
-  { path: '/export', label: '标书导出', color: '#0f766e' },
+  { path: '/interpret', label: '解读', fullLabel: '招标解读', color: '#2563eb' },
+  { path: '/generate', label: '生成', fullLabel: '投标生成', color: '#059669' },
+  { path: '/export', label: '导出', fullLabel: '标书导出', color: '#0f766e' },
 ];
 
 export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel }: StepHeaderProps) {
   const navigate = useNavigate();
 
   return (
-    <div className="step-slide-in" style={{
-      background: 'var(--color-surface)',
-      borderRadius: '14px',
-      padding: '20px 24px',
-      border: '1px solid var(--color-border)',
-      marginBottom: '20px',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: '20px',
-    }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flex: 1 }}>
-        <div style={{
-          width: '44px',
-          height: '44px',
-          borderRadius: '12px',
-          background: `linear-gradient(135deg, ${color}, ${color}cc)`,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          flexShrink: 0,
-          boxShadow: `0 4px 12px ${color}30`,
-        }}>
-          <span style={{ color: 'white', fontSize: '18px', fontWeight: 800 }}>{step}</span>
-        </div>
+    <div
+      className="bm-card step-slide-in"
+      style={{
+        position: 'relative',
+        overflow: 'hidden',
+        padding: '14px 20px',
+        marginBottom: '16px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '16px',
+        flexWrap: 'wrap',
+      }}
+    >
+      {/* Left 3px Semantic Accent Bar */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          bottom: 0,
+          width: '3px',
+          background: color,
+        }}
+      />
 
-        <div style={{ flex: 1 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-            <h2 style={{ fontSize: '17px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>{title}</h2>
-            <span style={{
-              fontSize: '11px',
-              padding: '2px 8px',
-              borderRadius: '6px',
-              background: `${color}12`,
-              color: color,
-              fontWeight: 500,
-            }}>
-              Step {step}/3
-            </span>
-          </div>
-          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>{subtitle}</p>
-        </div>
-      </div>
-
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-        {pipelineSteps.map((s, idx) => {
-          const isCurrent = idx + 1 === step;
-          const isPast = idx + 1 < step;
-          return (
-            <div key={s.path} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <div
-                onClick={() => navigate(s.path)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: isCurrent ? '28px' : '22px',
-                  height: isCurrent ? '28px' : '22px',
-                  borderRadius: '50%',
-                  background: isCurrent
-                    ? `linear-gradient(135deg, ${s.color}, ${s.color}cc)`
-                    : isPast
-                    ? s.color
-                    : '#f1f5f9',
-                  border: isCurrent
-                    ? `2px solid ${s.color}`
-                    : isPast
-                    ? '2px solid transparent'
-                    : '2px solid #e2e8f0',
-                  cursor: 'pointer',
-                  transition: 'all 0.2s ease',
-                  boxShadow: isCurrent ? `0 0 0 3px ${s.color}25` : 'none',
-                }}
-                title={s.label}
-              >
-                {isPast ? (
-                  <CheckCircle2 size={12} color="white" />
-                ) : (
-                  <span style={{
-                    fontSize: isCurrent ? '11px' : '10px',
-                    fontWeight: 600,
-                    color: isCurrent ? 'white' : '#94a3b8',
-                  }}>
-                    {idx + 1}
-                  </span>
-                )}
-              </div>
-              {idx < pipelineSteps.length - 1 && (
-                <div style={{
-                  width: '16px',
-                  height: '2px',
-                  background: isPast
-                    ? `linear-gradient(90deg, ${s.color}, ${pipelineSteps[idx + 1].color})`
-                    : '#e2e8f0',
-                  borderRadius: '1px',
-                }} />
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {nextPath && nextLabel && (
-        <button
-          onClick={() => navigate(nextPath)}
+      {/* Left Title & Concise Subtitle */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 320px', minWidth: 0 }}>
+        <div
           style={{
-            padding: '8px 16px',
-            background: `linear-gradient(135deg, ${color}, ${color}cc)`,
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            fontSize: '13px',
-            fontWeight: 500,
+            width: '34px',
+            height: '34px',
+            borderRadius: '9px',
+            background: `${color}14`,
+            border: `1px solid ${color}33`,
+            color,
             display: 'flex',
             alignItems: 'center',
-            gap: '6px',
+            justifyContent: 'center',
+            fontSize: '15px',
+            fontWeight: 700,
             flexShrink: 0,
-            boxShadow: `0 2px 8px ${color}30`,
-            transition: 'all 0.15s ease',
-          }}
-          onMouseEnter={(e) => {
-            (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(-1px)';
-            (e.currentTarget as HTMLButtonElement).style.boxShadow = `0 4px 12px ${color}40`;
-          }}
-          onMouseLeave={(e) => {
-            (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(0)';
-            (e.currentTarget as HTMLButtonElement).style.boxShadow = `0 2px 8px ${color}30`;
+            fontVariantNumeric: 'tabular-nums',
           }}
         >
-          {nextLabel} <ArrowRight size={14} />
-        </button>
-      )}
+          {step}
+        </div>
+
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <h2
+              style={{
+                fontSize: '17px',
+                fontWeight: 700,
+                lineHeight: 1.3,
+                color: 'var(--color-text)',
+                margin: 0,
+              }}
+            >
+              {title}
+            </h2>
+            <span
+              style={{
+                fontSize: '11px',
+                lineHeight: 1,
+                padding: '3px 7px',
+                borderRadius: '999px',
+                background: 'var(--color-surface-muted)',
+                color: 'var(--color-text-secondary)',
+                fontWeight: 600,
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              步骤 {step}/3
+            </span>
+          </div>
+          <p
+            title={subtitle}
+            style={{
+              fontSize: '13px',
+              lineHeight: 1.45,
+              color: 'var(--color-text-secondary)',
+              margin: '2px 0 0',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {subtitle}
+          </p>
+        </div>
+      </div>
+
+      {/* Right Clickable Stepper Capsule + Primary Next CTA */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0, flexWrap: 'wrap' }}>
+        <nav
+          aria-label="投标流程步骤"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '2px',
+            padding: '3px',
+            background: 'var(--color-surface-subtle)',
+            border: '1px solid var(--color-border)',
+            borderRadius: '999px',
+          }}
+        >
+          {pipelineSteps.map((s, idx) => {
+            const isCurrent = idx + 1 === step;
+            const isPast = idx + 1 < step;
+
+            return (
+              <div key={s.path} style={{ display: 'inline-flex', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  onClick={() => navigate(s.path)}
+                  title={`前往第 ${idx + 1} 步：${s.fullLabel}`}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    height: '26px',
+                    padding: '0 10px',
+                    borderRadius: '999px',
+                    border: 'none',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                    fontWeight: isCurrent ? 600 : 500,
+                    background: isCurrent ? 'var(--color-surface)' : 'transparent',
+                    color: isCurrent
+                      ? 'var(--color-text)'
+                      : isPast
+                        ? 'var(--color-text-body)'
+                        : 'var(--color-text-secondary)',
+                    boxShadow: isCurrent ? 'var(--shadow-xs)' : 'none',
+                    transition: 'all var(--transition-fast)',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '16px',
+                      height: '16px',
+                      borderRadius: '50%',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      background: isCurrent ? s.color : isPast ? `${s.color}18` : 'var(--color-surface-muted)',
+                      color: isCurrent ? '#ffffff' : isPast ? s.color : 'var(--color-text-muted)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {isPast ? <Check size={10} strokeWidth={2.8} /> : idx + 1}
+                  </span>
+                  <span>{s.label}</span>
+                </button>
+                {idx < pipelineSteps.length - 1 && (
+                  <ChevronRight
+                    size={12}
+                    color="var(--color-border-strong)"
+                    style={{ flexShrink: 0, margin: '0 1px' }}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </nav>
+
+        {nextPath && nextLabel && (
+          <button
+            type="button"
+            onClick={() => navigate(nextPath)}
+            className="bm-btn bm-btn-primary bm-btn-sm"
+            style={{ height: '32px', padding: '0 13px', fontSize: '12.5px' }}
+          >
+            <span>{nextLabel}</span>
+            <ArrowRight size={13} />
+          </button>
+        )}
+      </div>
     </div>
   );
 }

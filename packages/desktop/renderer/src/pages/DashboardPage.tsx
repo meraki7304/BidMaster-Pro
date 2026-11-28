@@ -1,63 +1,140 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  FileSearch, PenTool, Download, Wand2, Plus, ArrowRight,
-  CheckCircle2, Clock, Newspaper, FolderOpen,
-  Zap, Activity, ChevronDown, Lightbulb, AlertCircle, ShieldAlert,
+  FileSearch,
+  PenTool,
+  Download,
+  Wand2,
+  Plus,
+  ArrowRight,
+  CheckCircle2,
+  Check,
+  Clock,
+  Newspaper,
+  FolderOpen,
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  Lightbulb,
+  AlertCircle,
+  ShieldAlert,
+  Search,
+  X,
 } from 'lucide-react';
-import { projectApi } from '../services/api';
+import { getApiErrorMessage, projectApi } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 
+type StatusFilter = 'all' | 'in_progress' | 'pending' | 'completed';
+
 const pipelineSteps = [
-  { path: '/interpret', icon: FileSearch, label: '招标解读', color: '#3b82f6', bg: '#eff6ff',
+  {
+    path: '/interpret',
+    icon: FileSearch,
+    label: '招标解读',
+    shortLabel: '解读',
+    color: '#2563eb',
+    bg: '#eff6ff',
     desc: '上传招标文件，提取实质要求与评分点',
     input: '招标文件 (PDF/DOCX/TXT)',
     output: '15维度解读报告、★▲实质性要求清单、评分矩阵、风险预警',
-    rules: ['支持自动解析表格与章节结构', '自动提取 ★/▲ 实质性条款与废标红线', '评分细则结构化映射，驱动后续大纲与撰写'] },
-  { path: '/generate', icon: PenTool, label: '投标生成', color: '#059669', bg: '#ecfdf5',
+    rules: [
+      '支持自动解析表格与章节结构',
+      '自动提取 ★/▲ 实质性条款与废标红线',
+      '评分细则结构化映射，驱动后续大纲与撰写',
+    ],
+  },
+  {
+    path: '/generate',
+    icon: PenTool,
+    label: '投标生成',
+    shortLabel: '生成',
+    color: '#059669',
+    bg: '#ecfdf5',
     desc: '大纲编排覆盖诊断，AI撰写与改写正文',
     input: '解读结果 + 章节补充素材 + 企业知识库',
     output: '结构化标书大纲、各章节投标正文、AI配图',
-    rules: ['大纲支持拖拽编排、结构模板套用与评分覆盖诊断', '各章节支持补充素材、在线精修与按修改建议重写', '支持单章流式撰写与批量一键生成'] },
-  { path: '/export', icon: Download, label: '标书导出', color: '#0f766e', bg: '#f0fdfa',
+    rules: [
+      '大纲支持拖拽编排、结构模板套用与评分覆盖诊断',
+      '各章节支持补充素材、在线精修与按修改建议重写',
+      '支持单章流式撰写与批量一键生成',
+    ],
+  },
+  {
+    path: '/export',
+    icon: Download,
+    label: '标书导出',
+    shortLabel: '导出',
+    color: '#0f766e',
+    bg: '#f0fdfa',
     desc: '章节进度汇总，套用模板导出Word/PDF',
     input: '已生成的项目章节正文 + 排版样式模板',
     output: '规范排版 Word (.docx)、带书签 PDF、ZIP 打包文件',
-    rules: ['自动汇总章节完成度与累计正文字数', '自动生成标题目录、跨页表头、页码与嵌入配图', '正式导出前可随时联动「标书合规审查」执行体检'] },
+    rules: [
+      '自动汇总章节完成度与累计正文字数',
+      '自动生成标题目录、跨页表头、页码与嵌入配图',
+      '正式导出前可随时联动「标书合规审查」执行体检',
+    ],
+  },
 ];
 
 const quickActions = [
-  { path: '/interpret', icon: FileSearch, label: '开始招标解读', desc: '上传招标文件', color: '#3b82f6', bg: '#eff6ff' },
-  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书审查', desc: '独立合规对比', color: '#d97706', bg: '#fffbeb' },
-  { path: '/format?tab=format', icon: Wand2, label: '外部Word排版', desc: '一键规范排版', color: '#475569', bg: '#f8fafc' },
-  { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '热点资讯', color: '#059669', bg: '#ecfdf5' },
+  { path: '/interpret', icon: FileSearch, label: '开始招标解读', desc: '上传招标文件并解析要点', color: '#2563eb', bg: '#eff6ff' },
+  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书审查', desc: '独立上传文件执行合规对比', color: '#d97706', bg: '#fffbeb' },
+  { path: '/format?tab=format', icon: Wand2, label: '外部Word排版', desc: '一键套用规范标书版式', color: '#475569', bg: '#f1f5f9' },
+  { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '查看最新招投标热点资讯', color: '#059669', bg: '#ecfdf5' },
 ];
 
 const statusToStep: Record<string, number> = {
-  created: 0, interpreting: 0, analyzing: 0,
-  outlining: 1, generating: 1,
-  checking: 2, formatting: 2,
-  completed: 3, archived: 3,
+  created: 0,
+  interpreting: 0,
+  analyzing: 0,
+  outlining: 1,
+  generating: 1,
+  checking: 2,
+  formatting: 2,
+  completed: 3,
+  archived: 3,
 };
 
-const statusMap: Record<string, { label: string; color: string }> = {
-  created: { label: '已创建', color: '#6b7280' },
-  interpreting: { label: '解读中', color: '#3b82f6' },
-  analyzing: { label: '分析中', color: '#3b82f6' },
-  outlining: { label: '大纲中', color: '#059669' },
-  generating: { label: '生成中', color: '#059669' },
-  checking: { label: '检查中', color: '#d97706' },
-  formatting: { label: '导出排版中', color: '#0f766e' },
-  completed: { label: '已完成', color: '#059669' },
-  archived: { label: '已归档', color: '#6b7280' },
+type BadgeTone = 'neutral' | 'primary' | 'success' | 'warning';
+
+const statusMap: Record<string, { label: string; tone: BadgeTone; dotColor: string }> = {
+  created: { label: '待启动', tone: 'neutral', dotColor: '#64748b' },
+  interpreting: { label: '解读中', tone: 'primary', dotColor: '#2563eb' },
+  analyzing: { label: '分析中', tone: 'primary', dotColor: '#2563eb' },
+  outlining: { label: '大纲中', tone: 'success', dotColor: '#059669' },
+  generating: { label: '生成中', tone: 'success', dotColor: '#059669' },
+  checking: { label: '检查中', tone: 'warning', dotColor: '#d97706' },
+  formatting: { label: '导出排版中', tone: 'success', dotColor: '#0f766e' },
+  completed: { label: '已完成', tone: 'success', dotColor: '#059669' },
+  archived: { label: '已归档', tone: 'neutral', dotColor: '#64748b' },
 };
+
+function matchesStatusFilter(status: string, filter: StatusFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'pending') return status === 'created';
+  if (filter === 'completed') return status === 'completed' || status === 'archived';
+  return !['completed', 'archived', 'created'].includes(status);
+}
+
+function formatCreatedDate(value?: string): string {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
 
 export default function DashboardPage() {
   const { projects, refreshProjects, setCurrentProject, currentProjectId } = useAppStore();
   const [loading, setLoading] = useState(() => useAppStore.getState().projects.length === 0);
   const [showCreate, setShowCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
-  const [expandedFlow, setExpandedFlow] = useState<number | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [showFlowGuide, setShowFlowGuide] = useState(false);
+  const [activeGuideStep, setActiveGuideStep] = useState(0);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -75,9 +152,12 @@ export default function DashboardPage() {
   };
 
   const handleCreateProject = async () => {
-    if (!newProjectName.trim()) return;
+    const trimmed = newProjectName.trim();
+    if (!trimmed || creating) return;
+    setCreating(true);
+    setCreateError('');
     try {
-      const res = await projectApi.create(newProjectName.trim());
+      const res = await projectApi.create(trimmed);
       setNewProjectName('');
       setShowCreate(false);
       await loadProjects();
@@ -85,437 +165,864 @@ export default function DashboardPage() {
       if (newId) setCurrentProject(newId);
     } catch (e) {
       console.error('创建项目失败', e);
+      setCreateError(getApiErrorMessage(e, '创建项目失败，请检查服务连接'));
+    } finally {
+      setCreating(false);
     }
   };
 
-  const currentProject = projects.find(p => p.id === currentProjectId);
+  const currentProject = projects.find((p) => p.id === currentProjectId);
   const currentStep = currentProject ? (statusToStep[currentProject.status] ?? 0) : 0;
+  const activeStepMeta = pipelineSteps[Math.min(currentStep, 2)];
 
   const totalProjects = projects.length;
-  const completedProjects = projects.filter(p => p.status === 'completed' || p.status === 'archived').length;
-  const inProgressProjects = projects.filter(p => !['completed', 'archived', 'created'].includes(p.status)).length;
-  const pendingProjects = projects.filter(p => p.status === 'created').length;
+  const completedProjects = projects.filter((p) => p.status === 'completed' || p.status === 'archived').length;
+  const inProgressProjects = projects.filter((p) => !['completed', 'archived', 'created'].includes(p.status)).length;
+  const pendingProjects = projects.filter((p) => p.status === 'created').length;
+
+  const filteredProjects = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return projects.filter((p) => {
+      if (!matchesStatusFilter(p.status, statusFilter)) return false;
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [projects, statusFilter, searchQuery]);
+
+  const kpiCards: Array<{
+    key: StatusFilter;
+    icon: typeof FolderOpen;
+    label: string;
+    value: number;
+    accentClass: string;
+    iconColor: string;
+    iconBg: string;
+    hint: string;
+  }> = [
+    {
+      key: 'all',
+      icon: FolderOpen,
+      label: '全部项目',
+      value: totalProjects,
+      accentClass: 'bm-kpi-accent-primary',
+      iconColor: '#2563eb',
+      iconBg: '#eff6ff',
+      hint: '查看全部投标项目',
+    },
+    {
+      key: 'in_progress',
+      icon: Activity,
+      label: '进行中',
+      value: inProgressProjects,
+      accentClass: 'bm-kpi-accent-success',
+      iconColor: '#059669',
+      iconBg: '#ecfdf5',
+      hint: '解读 / 生成 / 导出阶段',
+    },
+    {
+      key: 'pending',
+      icon: Clock,
+      label: '待启动',
+      value: pendingProjects,
+      accentClass: 'bm-kpi-accent-warning',
+      iconColor: '#d97706',
+      iconBg: '#fffbeb',
+      hint: '尚未上传招标文件',
+    },
+    {
+      key: 'completed',
+      icon: CheckCircle2,
+      label: '已完成',
+      value: completedProjects,
+      accentClass: 'bm-kpi-accent-neutral',
+      iconColor: '#475569',
+      iconBg: '#f1f5f9',
+      hint: '已完结或已归档',
+    },
+  ];
+
+  const statusTabs: Array<{ key: StatusFilter; label: string; count: number }> = [
+    { key: 'all', label: '全部', count: totalProjects },
+    { key: 'in_progress', label: '进行中', count: inProgressProjects },
+    { key: 'pending', label: '待启动', count: pendingProjects },
+    { key: 'completed', label: '已完成', count: completedProjects },
+  ];
+
+  const activeGuide = pipelineSteps[activeGuideStep];
 
   return (
-    <div className="page-fade-in">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-        <div>
-          <h2 style={{ fontSize: '22px', fontWeight: 700, color: '#0f172a' }}>工作台</h2>
-          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-            全流程智能招投标，按步骤推进
+    <div className="bm-page">
+      {/* 1. Compact Page Header */}
+      <div className="bm-page-header">
+        <div className="bm-page-header-main">
+          <h2 className="bm-page-title">工作台</h2>
+          <p className="bm-page-subtitle">
+            统一管理投标项目，按「招标解读 → 投标生成 → 标书导出」三步推进
           </p>
         </div>
-        <button
-          onClick={() => { setShowCreate(true); setNewProjectName(''); }}
-          style={{
-            padding: '8px 18px', background: 'var(--color-primary)', color: 'white',
-            border: 'none', borderRadius: '8px', cursor: 'pointer', fontSize: '13px', fontWeight: 600,
-            display: 'flex', alignItems: 'center', gap: '6px',
-            boxShadow: '0 2px 8px rgba(26,86,219,0.25)',
-          }}
-        >
-          <Plus size={15} /> 新建项目
-        </button>
+        <div className="bm-page-header-actions">
+          <button
+            type="button"
+            onClick={() => {
+              setShowCreate(true);
+              setNewProjectName('');
+              setCreateError('');
+            }}
+            className="bm-btn bm-btn-primary"
+          >
+            <Plus size={15} />
+            <span>新建项目</span>
+          </button>
+        </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '18px' }}>
-        {[
-          { icon: FolderOpen, label: '总项目', value: totalProjects, color: '#1a56db', bg: '#eff6ff' },
-          { icon: Activity, label: '进行中', value: inProgressProjects, color: '#059669', bg: '#ecfdf5' },
-          { icon: Clock, label: '待启动', value: pendingProjects, color: '#d97706', bg: '#fffbeb' },
-          { icon: CheckCircle2, label: '已完成', value: completedProjects, color: '#475569', bg: '#f8fafc' },
-        ].map(stat => (
-          <div key={stat.label} style={{
-            background: 'var(--color-surface)', borderRadius: '12px', padding: '14px 16px',
-            border: '1px solid var(--color-border)',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-              <div style={{
-                width: '30px', height: '30px', borderRadius: '8px', background: stat.bg,
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-              }}>
-                <stat.icon size={15} color={stat.color} />
-              </div>
-              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{stat.label}</span>
-            </div>
-            <div style={{ fontSize: '22px', fontWeight: 700, color: '#0f172a', lineHeight: 1 }}>{stat.value}</div>
-          </div>
-        ))}
-      </div>
-
+      {/* 2. Top-Pinned Focused Current Project Card */}
       {currentProject && (
-        <div style={{
-          background: 'var(--color-surface)', borderRadius: '14px', padding: '18px 24px',
-          border: '1px solid var(--color-border)', marginBottom: '18px',
-        }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{
-                width: '34px', height: '34px', borderRadius: '10px',
-                background: `linear-gradient(135deg, ${pipelineSteps[Math.min(currentStep, 2)].color}, ${pipelineSteps[Math.min(currentStep, 2)].color}cc)`,
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-              }}>
-                {(() => { const I = pipelineSteps[Math.min(currentStep, 2)].icon; return <I size={15} color="white" />; })()}
+        <section
+          aria-label="当前进行中项目"
+          className="bm-card"
+          style={{ position: 'relative', overflow: 'hidden', padding: '18px 22px' }}
+        >
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: '3px',
+              background: activeStepMeta.color,
+            }}
+          />
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '16px',
+              flexWrap: 'wrap',
+              marginBottom: '16px',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: '1 1 280px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  fontSize: '12px',
+                  color: 'var(--color-text-secondary)',
+                  marginBottom: '4px',
+                }}
+              >
+                <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>当前进行中项目</span>
+                {formatCreatedDate(currentProject.created_at) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>创建于 {formatCreatedDate(currentProject.created_at)}</span>
+                  </>
+                )}
               </div>
-              <div>
-                <div style={{ fontSize: '14px', fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <h3
+                  style={{
+                    fontSize: '16px',
+                    fontWeight: 700,
+                    color: 'var(--color-text)',
+                    margin: 0,
+                    lineHeight: 1.35,
+                  }}
+                >
                   {currentProject.name}
-                  <span style={{
-                    fontSize: '10px', padding: '1px 7px', borderRadius: '5px', fontWeight: 500,
-                    background: `${(statusMap[currentProject.status] || statusMap.created).color}12`,
-                    color: (statusMap[currentProject.status] || statusMap.created).color,
-                  }}>
-                    {(statusMap[currentProject.status] || statusMap.created).label}
-                  </span>
-                </div>
-                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '1px' }}>当前项目进度</div>
+                </h3>
+                {(() => {
+                  const st = statusMap[currentProject.status] || statusMap.created;
+                  return (
+                    <span className={`bm-badge bm-badge-${st.tone}`}>
+                      <span
+                        style={{
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '50%',
+                          background: st.dotColor,
+                        }}
+                      />
+                      {st.label}
+                    </span>
+                  );
+                })()}
               </div>
             </div>
+
             <button
-              onClick={() => navigate(pipelineSteps[Math.min(currentStep, 2)].path)}
-              style={{
-                padding: '6px 14px', background: pipelineSteps[Math.min(currentStep, 2)].color,
-                color: 'white', border: 'none', borderRadius: '7px', cursor: 'pointer',
-                fontSize: '12px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '4px',
-              }}
+              type="button"
+              onClick={() => navigate(activeStepMeta.path)}
+              className="bm-btn bm-btn-primary"
             >
-              继续工作 <ArrowRight size={13} />
+              <span>继续推进（{activeStepMeta.label}）</span>
+              <ArrowRight size={14} />
             </button>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center' }}>
+
+          {/* 3-Step Clean Horizontal Progress Strip */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+              gap: '10px',
+            }}
+          >
             {pipelineSteps.map((step, idx) => {
               const isCompleted = currentStep > idx;
               const isActive = currentStep === idx;
+
               return (
-                <div key={step.path} style={{ flex: 1, display: 'flex', alignItems: 'center' }}>
-                  <div
-                    onClick={() => { if (isCompleted || isActive) navigate(step.path); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: isCompleted || isActive ? 'pointer' : 'default', flex: 1 }}
+                <button
+                  key={step.path}
+                  type="button"
+                  onClick={() => navigate(step.path)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    padding: '10px 12px',
+                    borderRadius: '9px',
+                    border: isActive
+                      ? `1px solid ${step.color}55`
+                      : '1px solid var(--color-border)',
+                    background: isActive ? step.bg : 'var(--color-surface-subtle)',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    transition: 'all var(--transition-fast)',
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '26px',
+                      height: '26px',
+                      borderRadius: '50%',
+                      flexShrink: 0,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      background: isCompleted
+                        ? step.color
+                        : isActive
+                          ? step.color
+                          : 'var(--color-surface)',
+                      border: isCompleted || isActive
+                        ? `1.5px solid ${step.color}`
+                        : '1.5px solid var(--color-border-strong)',
+                      color: isCompleted || isActive ? '#ffffff' : 'var(--color-text-secondary)',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                    }}
                   >
-                    <div style={{
-                      width: '26px', height: '26px', borderRadius: '50%', flexShrink: 0,
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                      background: isCompleted ? step.color : isActive ? `linear-gradient(135deg, ${step.color}, ${step.color}cc)` : '#f1f5f9',
-                      border: isActive ? `2px solid ${step.color}` : isCompleted ? `2px solid ${step.color}` : '2px solid #e2e8f0',
-                      boxShadow: isActive ? `0 0 0 3px ${step.color}20` : 'none',
-                    }}>
-                      {isCompleted ? <CheckCircle2 size={12} color="white" /> : isActive ? <step.icon size={12} color="white" /> : <step.icon size={11} color="#94a3b8" />}
+                    {isCompleted ? <Check size={13} strokeWidth={2.6} /> : idx + 1}
+                  </span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: '13px',
+                        fontWeight: isActive || isCompleted ? 600 : 500,
+                        color: isActive ? 'var(--color-text)' : 'var(--color-text-body)',
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      {step.label}
                     </div>
-                    <div>
-                      <div style={{ fontSize: '11px', fontWeight: isActive || isCompleted ? 600 : 400, color: isActive ? step.color : isCompleted ? step.color : '#94a3b8' }}>
-                        {step.label}
-                      </div>
-                      <div style={{ fontSize: '9px', color: isCompleted || isActive ? 'var(--color-text-secondary)' : '#cbd5e1' }}>
-                        {isCompleted ? '已完成' : isActive ? '进行中' : '待处理'}
-                      </div>
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        color: isActive
+                          ? step.color
+                          : isCompleted
+                            ? 'var(--color-success)'
+                            : 'var(--color-text-muted)',
+                        marginTop: '1px',
+                      }}
+                    >
+                      {isCompleted ? '已完成' : isActive ? '当前阶段' : '待推进'}
                     </div>
                   </div>
-                  {idx < pipelineSteps.length - 1 && (
-                    <div style={{
-                      width: '20px', height: '2px', flexShrink: 0,
-                      background: isCompleted ? `linear-gradient(90deg, ${step.color}, ${pipelineSteps[idx + 1].color})` : '#e2e8f0',
-                      borderRadius: '1px', margin: '0 2px',
-                    }} />
-                  )}
-                </div>
+                  <ArrowRight
+                    size={13}
+                    color={isActive ? step.color : 'var(--color-border-strong)'}
+                    style={{ flexShrink: 0 }}
+                  />
+                </button>
               );
             })}
           </div>
-        </div>
+        </section>
       )}
 
-      <div style={{
-        background: 'var(--color-surface)', borderRadius: '14px', padding: '20px',
-        border: '1px solid var(--color-border)', marginBottom: '18px',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
-          <Lightbulb size={16} color="#1a56db" />
-          <h3 style={{ fontSize: '14px', fontWeight: 600, color: '#0f172a' }}>投标工作流程</h3>
-          <span style={{ fontSize: '10px', color: 'var(--color-text-secondary)', background: '#f1f5f9', padding: '1px 6px', borderRadius: '4px' }}>点击节点查看详情</span>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0', position: 'relative' }}>
-          {pipelineSteps.map((step, idx) => {
-            const isExpanded = expandedFlow === idx;
-            const isLast = idx === pipelineSteps.length - 1;
-            return (
-              <div key={step.path} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-                <div
-                  onClick={() => setExpandedFlow(isExpanded ? null : idx)}
-                  style={{
-                    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px',
-                    cursor: 'pointer', width: '100%', padding: '8px 4px',
-                    borderRadius: '10px', transition: 'background 0.15s',
-                    background: isExpanded ? step.bg : 'transparent',
-                  }}
-                >
-                  <div style={{
-                    width: '44px', height: '44px', borderRadius: '50%',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    background: isExpanded ? `linear-gradient(135deg, ${step.color}, ${step.color}cc)` : step.bg,
-                    border: `2px solid ${isExpanded ? step.color : `${step.color}40`}`,
-                    boxShadow: isExpanded ? `0 4px 12px ${step.color}30` : 'none',
-                    transition: 'all 0.2s ease',
-                    position: 'relative',
-                    zIndex: 1,
-                  }}>
-                    <step.icon size={20} color={isExpanded ? 'white' : step.color} />
-                  </div>
-                  <div style={{ textAlign: 'center' }}>
-                    <div style={{ fontSize: '12px', fontWeight: 600, color: isExpanded ? step.color : '#0f172a' }}>
-                      {step.label}
-                    </div>
-                    <div style={{ fontSize: '10px', color: 'var(--color-text-secondary)', marginTop: '1px' }}>
-                      Step {idx + 1}
-                    </div>
-                  </div>
-                  <ChevronDown size={14} color={isExpanded ? step.color : '#cbd5e1'} style={{
-                    transform: isExpanded ? 'rotate(180deg)' : 'rotate(0)',
-                    transition: 'transform 0.2s',
-                  }} />
-                </div>
-
-                {!isLast && (
-                  <div style={{
-                    position: 'absolute',
-                    top: '30px',
-                    left: `calc(${(idx + 0.5) * (100 / 3)}% + 16px)`,
-                    width: `calc(${100 / 3}% - 64px)`,
-                    height: '2px',
-                    background: `linear-gradient(90deg, ${step.color}60, ${pipelineSteps[idx + 1].color}60)`,
-                    borderRadius: '1px',
-                    pointerEvents: 'none',
-                  }} />
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {expandedFlow !== null && (
-          <div style={{
-            marginTop: '12px', padding: '16px 20px',
-            background: pipelineSteps[expandedFlow].bg,
-            borderRadius: '10px', border: `1px solid ${pipelineSteps[expandedFlow].color}20`,
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-              <div style={{
-                width: '28px', height: '28px', borderRadius: '7px',
-                background: pipelineSteps[expandedFlow].color,
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-              }}>
-                {(() => { const I = pipelineSteps[expandedFlow].icon; return <I size={14} color="white" />; })()}
-              </div>
-              <span style={{ fontSize: '14px', fontWeight: 600, color: '#0f172a' }}>
-                {pipelineSteps[expandedFlow].label}
-              </span>
-              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
-                {pipelineSteps[expandedFlow].desc}
-              </span>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '12px' }}>
-              <div style={{ background: 'rgba(255,255,255,0.7)', borderRadius: '8px', padding: '10px 14px' }}>
-                <div style={{ fontSize: '10px', fontWeight: 600, color: pipelineSteps[expandedFlow].color, marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  输入
-                </div>
-                <div style={{ fontSize: '12px', color: '#334155' }}>{pipelineSteps[expandedFlow].input}</div>
-              </div>
-              <div style={{ background: 'rgba(255,255,255,0.7)', borderRadius: '8px', padding: '10px 14px' }}>
-                <div style={{ fontSize: '10px', fontWeight: 600, color: pipelineSteps[expandedFlow].color, marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  输出
-                </div>
-                <div style={{ fontSize: '12px', color: '#334155' }}>{pipelineSteps[expandedFlow].output}</div>
-              </div>
-            </div>
-            <div style={{ background: 'rgba(255,255,255,0.7)', borderRadius: '8px', padding: '10px 14px', marginBottom: '12px' }}>
-              <div style={{ fontSize: '10px', fontWeight: 600, color: pipelineSteps[expandedFlow].color, marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                规则与说明
-              </div>
-              {pipelineSteps[expandedFlow].rules.map((rule, ri) => (
-                <div key={ri} style={{ display: 'flex', alignItems: 'flex-start', gap: '6px', marginBottom: '3px' }}>
-                  <AlertCircle size={11} color={pipelineSteps[expandedFlow].color} style={{ flexShrink: 0, marginTop: '2px' }} />
-                  <span style={{ fontSize: '11px', color: '#475569' }}>{rule}</span>
-                </div>
-              ))}
-            </div>
+      {/* 3. Pure-White Interactive KPI Metric Cards (Click to Filter List) */}
+      <section aria-label="项目统计筛选" className="bm-kpi-grid">
+        {kpiCards.map((stat) => {
+          const isSelected = statusFilter === stat.key;
+          return (
             <button
-              onClick={() => navigate(pipelineSteps[expandedFlow].path)}
+              key={stat.key}
+              type="button"
+              onClick={() =>
+                setStatusFilter((prev) =>
+                  prev === stat.key && stat.key !== 'all' ? 'all' : stat.key
+                )
+              }
+              className={`bm-kpi-card is-interactive ${stat.accentClass}${isSelected ? ' is-active' : ''}`}
+            >
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">{stat.label}</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{ background: stat.iconBg, color: stat.iconColor }}
+                >
+                  <stat.icon size={15} />
+                </span>
+              </div>
+              <div className="bm-kpi-value">{stat.value}</div>
+              <div className="bm-kpi-meta">
+                {isSelected && stat.key !== 'all' ? '已筛选此类项目（再次点击取消）' : stat.hint}
+              </div>
+            </button>
+          );
+        })}
+      </section>
+
+      {/* 4. Compact Quick Entry Strip + Progressive Disclosure Workflow Guide */}
+      <section aria-label="快捷入口与流程说明" className="bm-card bm-card-pad-sm">
+        <div className="bm-toolbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span
               style={{
-                padding: '6px 16px', background: pipelineSteps[expandedFlow].color, color: 'white',
-                border: 'none', borderRadius: '6px', cursor: 'pointer',
-                fontSize: '12px', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '4px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: 'var(--color-text-secondary)',
+                marginRight: '4px',
               }}
             >
-              进入{pipelineSteps[expandedFlow].label} <ArrowRight size={12} />
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '18px' }}>
-        <div style={{
-          background: 'var(--color-surface)', borderRadius: '14px', padding: '18px',
-          border: '1px solid var(--color-border)',
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-            <Zap size={15} color="#1a56db" />
-            <h3 style={{ fontSize: '13px', fontWeight: 600, color: '#0f172a' }}>快捷入口</h3>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-            {quickActions.map(action => (
-              <div
+              快捷入口
+            </span>
+            {quickActions.map((action) => (
+              <button
                 key={action.path}
+                type="button"
+                title={action.desc}
                 onClick={() => navigate(action.path)}
-                style={{
-                  padding: '10px', borderRadius: '8px', background: action.bg,
-                  cursor: 'pointer', transition: 'all 0.15s', border: '1px solid transparent',
-                }}
-                onMouseEnter={(e) => { (e.currentTarget as HTMLDivElement).style.borderColor = action.color; }}
-                onMouseLeave={(e) => { (e.currentTarget as HTMLDivElement).style.borderColor = 'transparent'; }}
+                className="bm-quick-chip"
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '2px' }}>
-                  <action.icon size={14} color={action.color} />
-                  <span style={{ fontSize: '12px', fontWeight: 600, color: '#0f172a' }}>{action.label}</span>
-                </div>
-                <span style={{ fontSize: '10px', color: 'var(--color-text-secondary)' }}>{action.desc}</span>
-              </div>
+                <span
+                  style={{
+                    width: '22px',
+                    height: '22px',
+                    borderRadius: '6px',
+                    background: action.bg,
+                    color: action.color,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <action.icon size={13} />
+                </span>
+                <span>{action.label}</span>
+              </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowFlowGuide((prev) => !prev)}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
+            aria-expanded={showFlowGuide}
+          >
+            <Lightbulb size={14} color="var(--color-primary)" />
+            <span>三步流程说明</span>
+            {showFlowGuide ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
         </div>
 
-        <div style={{
-          background: 'var(--color-surface)', borderRadius: '14px', padding: '18px',
-          border: '1px solid var(--color-border)',
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-            <FolderOpen size={15} color="#1a56db" />
-            <h3 style={{ fontSize: '13px', fontWeight: 600, color: '#0f172a' }}>项目列表</h3>
-            <span style={{ fontSize: '10px', color: 'var(--color-text-secondary)', background: '#f1f5f9', padding: '1px 6px', borderRadius: '8px' }}>
-              {totalProjects} 个
+        {showFlowGuide && (
+          <div
+            style={{
+              marginTop: '14px',
+              paddingTop: '14px',
+              borderTop: '1px solid var(--color-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+            }}
+          >
+            <div className="bm-toolbar">
+              <div className="bm-segmented" role="tablist" aria-label="投标三步流程说明">
+                {pipelineSteps.map((step, idx) => (
+                  <button
+                    key={step.path}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeGuideStep === idx}
+                    onClick={() => setActiveGuideStep(idx)}
+                    className={`bm-segmented-item${activeGuideStep === idx ? ' is-active' : ''}`}
+                  >
+                    <span>
+                      {idx + 1}. {step.label}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => navigate(activeGuide.path)}
+                className="bm-btn bm-btn-soft bm-btn-sm"
+              >
+                <span>进入{activeGuide.label}</span>
+                <ArrowRight size={13} />
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                gap: '12px',
+              }}
+            >
+              <div
+                style={{
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: '8px',
+                  padding: '12px 14px',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    color: activeGuide.color,
+                    marginBottom: '6px',
+                  }}
+                >
+                  步骤输入
+                </div>
+                <div style={{ fontSize: '13px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
+                  {activeGuide.input}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: '8px',
+                  padding: '12px 14px',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    color: activeGuide.color,
+                    marginBottom: '6px',
+                  }}
+                >
+                  步骤产出
+                </div>
+                <div style={{ fontSize: '13px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
+                  {activeGuide.output}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: '8px',
+                  padding: '12px 14px',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    color: activeGuide.color,
+                    marginBottom: '6px',
+                  }}
+                >
+                  核心能力与规则
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  {activeGuide.rules.map((rule, ri) => (
+                    <div
+                      key={ri}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '6px',
+                        fontSize: '12.5px',
+                        color: 'var(--color-text-body)',
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      <AlertCircle
+                        size={13}
+                        color={activeGuide.color}
+                        style={{ flexShrink: 0, marginTop: '3px' }}
+                      />
+                      <span>{rule}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 5. Core Project List Centerpiece */}
+      <section aria-label="项目列表" className="bm-card bm-card-pad">
+        <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <h3 className="bm-section-title">
+              <FolderOpen size={16} color="var(--color-primary)" />
+              <span>项目列表</span>
+            </h3>
+            <span className="bm-badge bm-badge-neutral">
+              {filteredProjects.length === totalProjects
+                ? `${totalProjects} 个项目`
+                : `显示 ${filteredProjects.length} / ${totalProjects}`}
             </span>
           </div>
 
-          {showCreate && (
-            <div style={{
-              display: 'flex', gap: '6px', alignItems: 'center',
-              padding: '8px 10px', marginBottom: '8px',
-              background: '#f0f7ff', borderRadius: '8px', border: '1px dashed #3b82f6',
-            }}>
-              <Plus size={14} color="#3b82f6" style={{ flexShrink: 0 }} />
+          <div className="bm-filter-bar">
+            <div className="bm-search-box" style={{ width: '230px' }}>
+              <span className="bm-search-icon">
+                <Search size={14} />
+              </span>
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="搜索项目名称..."
+                className="bm-input bm-input-sm"
+                style={{ paddingRight: searchQuery ? '28px' : '10px' }}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={() => setSearchQuery('')}
+                  style={{
+                    position: 'absolute',
+                    right: '6px',
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--color-text-muted)',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    padding: '2px',
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+
+            <div className="bm-segmented" role="tablist" aria-label="按项目状态筛选">
+              {statusTabs.map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === tab.key}
+                  onClick={() => setStatusFilter(tab.key)}
+                  className={`bm-segmented-item${statusFilter === tab.key ? ' is-active' : ''}`}
+                  style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                >
+                  <span>{tab.label}</span>
+                  <span className="bm-tab-count">{tab.count}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Inline Project Creation Bar */}
+        {showCreate && (
+          <div
+            style={{
+              padding: '12px 14px',
+              marginBottom: '14px',
+              borderRadius: '10px',
+              background: 'var(--color-primary-light)',
+              border: '1px solid var(--color-primary-border)',
+            }}
+          >
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
               <input
                 type="text"
                 value={newProjectName}
                 onChange={(e) => setNewProjectName(e.target.value)}
-                placeholder="输入项目名称"
-                style={{ flex: 1, padding: '5px 10px', border: '1px solid #bfdbfe', borderRadius: '5px', fontSize: '12px', background: 'white' }}
-                onKeyDown={(e) => e.key === 'Enter' && handleCreateProject()}
+                placeholder="输入新投标项目名称，按回车确认..."
+                className="bm-input bm-input-sm"
+                style={{ flex: '1 1 240px', background: 'var(--color-surface)' }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCreateProject();
+                  } else if (e.key === 'Escape') {
+                    setShowCreate(false);
+                    setNewProjectName('');
+                    setCreateError('');
+                  }
+                }}
                 autoFocus
               />
-              <button onClick={handleCreateProject} style={{
-                padding: '5px 12px', background: '#059669', color: 'white', border: 'none',
-                borderRadius: '5px', cursor: 'pointer', fontSize: '11px', fontWeight: 500,
-              }}>确认</button>
-              <button onClick={() => { setShowCreate(false); setNewProjectName(''); }} style={{
-                padding: '5px 10px', background: 'white', color: 'var(--color-text)',
-                border: '1px solid var(--color-border)', borderRadius: '5px', cursor: 'pointer', fontSize: '11px',
-              }}>取消</button>
-            </div>
-          )}
-
-          {loading ? (
-            <p style={{ color: 'var(--color-text-secondary)', textAlign: 'center', padding: '20px', fontSize: '12px' }}>加载中...</p>
-          ) : projects.length === 0 && !showCreate ? (
-            <div style={{ textAlign: 'center', padding: '24px' }}>
-              <div style={{
-                width: '40px', height: '40px', borderRadius: '10px', background: '#eff6ff',
-                display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 8px',
-              }}>
-                <Zap size={18} color="#1a56db" />
-              </div>
-              <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginBottom: '10px' }}>
-                暂无项目，点击新建
-              </p>
               <button
-                onClick={() => { setShowCreate(true); setNewProjectName(''); }}
-                style={{ padding: '5px 14px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                type="button"
+                onClick={() => void handleCreateProject()}
+                disabled={!newProjectName.trim() || creating}
+                className="bm-btn bm-btn-primary bm-btn-sm"
               >
-                <Plus size={12} /> 创建项目
+                {creating ? '创建中...' : '确认创建'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreate(false);
+                  setNewProjectName('');
+                  setCreateError('');
+                }}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                取消
               </button>
             </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '240px', overflowY: 'auto' }}>
-              {projects.map((project) => {
-                const st = statusMap[project.status] || { label: project.status, color: '#6b7280' };
-                const pStep = statusToStep[project.status] ?? 0;
-                const isActive = project.id === currentProjectId;
-                const stepIdx = Math.min(pStep, 2);
-                const StepIcon = pipelineSteps[stepIdx].icon;
-                const stepColor = pipelineSteps[stepIdx].color;
+            {createError && (
+              <div style={{ fontSize: '12px', color: 'var(--color-danger)', marginTop: '6px' }}>
+                {createError}
+              </div>
+            )}
+          </div>
+        )}
 
-                return (
-                  <div
-                    key={project.id}
-                    style={{
-                      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                      padding: '8px 10px',
-                      border: `1px solid ${isActive ? 'var(--color-primary)' : 'var(--color-border)'}`,
-                      borderRadius: '8px', cursor: 'pointer',
-                      background: isActive ? '#eff6ff' : 'transparent',
-                      transition: 'all 0.15s',
-                    }}
-                    onClick={() => setCurrentProject(project.id)}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1, minWidth: 0 }}>
-                      <div style={{
-                        width: '28px', height: '28px', borderRadius: '6px',
+        {/* List Body */}
+        {loading ? (
+          <div className="bm-empty" style={{ padding: '44px 20px' }}>
+            <p style={{ fontSize: '13px', margin: 0 }}>正在加载项目列表...</p>
+          </div>
+        ) : projects.length === 0 && !showCreate ? (
+          <div className="bm-empty">
+            <div
+              style={{
+                width: '44px',
+                height: '44px',
+                borderRadius: '12px',
+                background: 'var(--color-primary-light)',
+                color: 'var(--color-primary)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginBottom: '12px',
+              }}
+            >
+              <FolderOpen size={20} />
+            </div>
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '4px' }}>
+              还没有投标项目
+            </div>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
+              创建一个项目后，即可开始上传招标文件并启动 AI 解读与标书撰写
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setShowCreate(true);
+                setNewProjectName('');
+                setCreateError('');
+              }}
+              className="bm-btn bm-btn-primary"
+            >
+              <Plus size={15} />
+              <span>创建第一个项目</span>
+            </button>
+          </div>
+        ) : filteredProjects.length === 0 ? (
+          <div className="bm-empty" style={{ padding: '36px 20px' }}>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '12px' }}>
+              未找到符合当前筛选条件的项目
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              重置搜索与筛选
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {filteredProjects.map((project) => {
+              const st = statusMap[project.status] || {
+                label: project.status,
+                tone: 'neutral' as BadgeTone,
+                dotColor: '#64748b',
+              };
+              const pStep = statusToStep[project.status] ?? 0;
+              const isActive = project.id === currentProjectId;
+              const stepIdx = Math.min(pStep, 2);
+              const StepIcon = pipelineSteps[stepIdx].icon;
+              const stepColor = pipelineSteps[stepIdx].color;
+              const createdDate = formatCreatedDate(project.created_at);
+
+              return (
+                <div
+                  key={project.id}
+                  onClick={() => setCurrentProject(project.id)}
+                  className={`bm-project-row${isActive ? ' is-active' : ''}`}
+                >
+                  {/* Left: Project Identity */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 260px', minWidth: 0 }}>
+                    <div
+                      style={{
+                        width: '36px',
+                        height: '36px',
+                        borderRadius: '9px',
                         background: isActive ? 'var(--color-primary)' : pipelineSteps[stepIdx].bg,
-                        display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
-                      }}>
-                        {isActive ? <FolderOpen size={12} color="white" /> : <StepIcon size={12} color={stepColor} />}
-                      </div>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: '12px', fontWeight: 500, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{project.name}</span>
-                          {isActive && (
-                            <span style={{ fontSize: '8px', padding: '0px 4px', borderRadius: '3px', background: 'var(--color-primary)', color: 'white', fontWeight: 600, flexShrink: 0 }}>
-                              当前
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginTop: '1px' }}>
-                          {pipelineSteps.map((s, i) => (
-                            <div key={i} title={s.label} style={{
-                              width: pStep > i ? '7px' : pStep === i ? '7px' : '4px',
-                              height: '4px', borderRadius: '2px',
-                              background: pStep >= i ? s.color : '#e2e8f0',
-                              opacity: pStep >= i ? 1 : 0.4,
-                            }} />
-                          ))}
-                        </div>
-                      </div>
+                        color: isActive ? '#ffffff' : stepColor,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isActive ? <FolderOpen size={16} /> : <StepIcon size={16} />}
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                      <span style={{ fontSize: '9px', padding: '1px 5px', borderRadius: '4px', fontWeight: 500, background: `${st.color}10`, color: st.color }}>
-                        {st.label}
-                      </span>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setCurrentProject(project.id); navigate(pipelineSteps[stepIdx].path); }}
+
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                        <span
+                          style={{
+                            fontSize: '14px',
+                            fontWeight: 600,
+                            color: 'var(--color-text)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {project.name}
+                        </span>
+                        {isActive && (
+                          <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>
+                            当前项目
+                          </span>
+                        )}
+                      </div>
+                      <div
                         style={{
-                          padding: '3px 8px', background: stepColor, color: 'white',
-                          border: 'none', borderRadius: '4px', cursor: 'pointer',
-                          fontSize: '10px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '2px',
+                          fontSize: '12px',
+                          color: 'var(--color-text-muted)',
+                          marginTop: '2px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
                         }}
                       >
-                        进入 <ArrowRight size={9} />
-                      </button>
+                        <span>
+                          {pStep >= 3 ? '三步流程已完结' : `第 ${stepIdx + 1}/3 步 · ${pipelineSteps[stepIdx].label}`}
+                        </span>
+                        {createdDate && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{createdDate}</span>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
+
+                  {/* Middle: Clean 3-Step Mini Progress Indicator */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '10px',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {pipelineSteps.map((s, i) => {
+                      const done = pStep > i;
+                      const current = pStep === i;
+                      return (
+                        <div
+                          key={s.path}
+                          title={`${s.label}：${done ? '已完成' : current ? '进行中' : '待开始'}`}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            fontSize: '12px',
+                            color: done || current ? 'var(--color-text-body)' : 'var(--color-text-muted)',
+                            fontWeight: current ? 600 : 400,
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: '7px',
+                              height: '7px',
+                              borderRadius: '50%',
+                              background: done || current ? s.color : 'var(--color-border-strong)',
+                              opacity: done || current ? 1 : 0.65,
+                            }}
+                          />
+                          <span>{s.shortLabel}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Right: Status Badge + Clear Action */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                    <span className={`bm-badge bm-badge-${st.tone}`}>
+                      <span
+                        style={{
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '50%',
+                          background: st.dotColor,
+                        }}
+                      />
+                      {st.label}
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setCurrentProject(project.id);
+                        navigate(pipelineSteps[stepIdx].path);
+                      }}
+                      className={`bm-btn bm-btn-sm ${isActive ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                    >
+                      <span>{isActive ? '继续' : '进入'}</span>
+                      <ArrowRight size={13} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

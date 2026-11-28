@@ -12,6 +12,7 @@ import {
   Server,
   Settings2,
 } from 'lucide-react';
+import logoImg from '../assets/logo.png';
 import {
   authApi,
   checkHealth,
@@ -463,150 +464,167 @@ export default function LoginPage() {
 
   const statusIndicator = (() => {
     if (isLocalStarting) {
-      return { color: '#d97706', bg: '#fef3c7', text: '本地服务启动中...' };
+      return { badgeClass: 'bm-badge-warning', dotColor: '#d97706', text: '本地服务启动中...' };
     }
     if (healthChecking && !health) {
-      return { color: '#64748b', bg: '#f1f5f9', text: '检测连接中...' };
+      return { badgeClass: 'bm-badge-neutral', dotColor: '#64748b', text: '检测连接中...' };
     }
     if (health) {
       const dbLabel = formatDbType(health.db_type);
       if (health.db_ready) {
-        return { color: '#15803d', bg: '#dcfce7', text: `已连接 · ${dbLabel}` };
+        return { badgeClass: 'bm-badge-success', dotColor: '#059669', text: `已连接 · ${dbLabel}` };
       }
-      return { color: '#b45309', bg: '#fef3c7', text: `数据库未就绪 · ${dbLabel}` };
+      return { badgeClass: 'bm-badge-warning', dotColor: '#d97706', text: `数据库未就绪 · ${dbLabel}` };
     }
-    return { color: '#dc2626', bg: '#fee2e2', text: '未连接' };
+    return { badgeClass: 'bm-badge-danger', dotColor: '#dc2626', text: '未连接' };
   })();
 
   const normalizedRemotePreview =
     draftMode === 'remote' && draftRemoteUrl.trim() ? normalizeApiBase(draftRemoteUrl) : '';
 
   return (
-    <div style={{
-      minHeight: '100vh',
-      position: 'relative',
-      overflowY: 'auto',
-      overflowX: 'hidden',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '24px 16px',
-      boxSizing: 'border-box',
-    }}>
-      {/* SVG Background */}
+    <div
+      style={{
+        minHeight: '100vh',
+        position: 'relative',
+        overflowY: 'auto',
+        overflowX: 'hidden',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '28px 16px',
+        background: 'var(--color-bg)',
+      }}
+    >
+      {/* Subtle SVG Background */}
       <img
         src="/login-bg.svg"
         alt=""
         style={{ position: 'fixed', inset: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 0 }}
       />
 
-      {/* Animated floating glow overlays */}
+      {/* Restrained ambient glow */}
       <div style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 1 }}>
-        <div style={{
-          position: 'absolute', top: '12%', right: '10%',
-          width: '220px', height: '220px', borderRadius: '50%',
-          background: 'radial-gradient(circle, rgba(59,130,246,0.1) 0%, transparent 70%)',
-          animation: 'loginFloat1 8s ease-in-out infinite',
-        }} />
-        <div style={{
-          position: 'absolute', bottom: '18%', right: '28%',
-          width: '160px', height: '160px', borderRadius: '50%',
-          background: 'radial-gradient(circle, rgba(26,86,219,0.07) 0%, transparent 70%)',
-          animation: 'loginFloat2 10s ease-in-out infinite',
-        }} />
-        <div style={{
-          position: 'absolute', top: '55%', left: '4%',
-          width: '120px', height: '120px', borderRadius: '50%',
-          background: 'radial-gradient(circle, rgba(147,197,253,0.06) 0%, transparent 70%)',
-          animation: 'loginFloat3 12s ease-in-out infinite',
-        }} />
+        <div
+          style={{
+            position: 'absolute',
+            top: '12%',
+            right: '10%',
+            width: '220px',
+            height: '220px',
+            borderRadius: '50%',
+            background: 'radial-gradient(circle, rgba(37,99,235,0.08) 0%, transparent 70%)',
+            animation: 'loginFloat1 9s ease-in-out infinite',
+          }}
+        />
+        <div
+          style={{
+            position: 'absolute',
+            bottom: '16%',
+            left: '8%',
+            width: '180px',
+            height: '180px',
+            borderRadius: '50%',
+            background: 'radial-gradient(circle, rgba(37,99,235,0.06) 0%, transparent 70%)',
+            animation: 'loginFloat2 11s ease-in-out infinite',
+          }}
+        />
       </div>
 
       {/* Login Card */}
-      <div style={{
-        width: '440px',
-        maxWidth: '100%',
-        background: 'rgba(255,255,255,0.97)',
-        borderRadius: '16px',
-        padding: '34px 36px',
-        boxShadow: '0 20px 60px rgba(0,0,0,0.3), 0 0 0 1px rgba(255,255,255,0.1)',
-        position: 'relative',
-        zIndex: 10,
-        backdropFilter: 'blur(20px)',
-      }}>
-        <div style={{ textAlign: 'center', marginBottom: '22px' }}>
-          <div style={{
-            width: '52px', height: '52px', borderRadius: '14px',
-            background: 'linear-gradient(135deg, #3b82f6, #1d4ed8)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            margin: '0 auto 14px', fontSize: '23px', color: 'white', fontWeight: 700,
-            boxShadow: '0 4px 16px rgba(59,130,246,0.4)',
-          }}>
-            B
+      <div
+        className="page-fade-in"
+        style={{
+          width: '448px',
+          maxWidth: '100%',
+          background: 'rgba(255, 255, 255, 0.98)',
+          borderRadius: '16px',
+          padding: '32px 34px',
+          border: '1px solid rgba(226, 232, 240, 0.9)',
+          boxShadow: '0 20px 50px rgba(15, 23, 42, 0.22), 0 4px 12px rgba(15, 23, 42, 0.08)',
+          position: 'relative',
+          zIndex: 10,
+          backdropFilter: 'blur(16px)',
+        }}
+      >
+        {/* Brand Identity */}
+        <div style={{ textAlign: 'center', marginBottom: '24px' }}>
+          <div
+            style={{
+              width: '50px',
+              height: '50px',
+              borderRadius: '12px',
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              boxShadow: 'var(--shadow-sm)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: '12px',
+              padding: '6px',
+            }}
+          >
+            <img
+              src={logoImg}
+              alt="BidMaster Pro"
+              style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+            />
           </div>
-          <h1 style={{ fontSize: '23px', fontWeight: 700, color: '#0f172a', margin: 0 }}>
+          <h1
+            style={{
+              fontSize: '22px',
+              fontWeight: 700,
+              letterSpacing: '-0.02em',
+              color: 'var(--color-text)',
+              margin: 0,
+            }}
+          >
             BidMaster Pro
           </h1>
-          <p style={{ fontSize: '13px', color: '#64748b', marginTop: '6px', marginBottom: 0 }}>
+          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '4px', marginBottom: 0 }}>
             全流程智能招投标平台
           </p>
         </div>
 
-        {/* 服务连接模式状态条与可展开配置面板 */}
-        <div style={{
-          marginBottom: '20px',
-          border: '1px solid #e2e8f0',
-          borderRadius: '10px',
-          background: '#f8fafc',
-          overflow: 'hidden',
-        }}>
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '8px',
-            padding: '10px 12px',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-              <span style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '3px 8px',
-                borderRadius: '999px',
-                fontSize: '12px',
-                fontWeight: 600,
-                background: activeMode === 'local' ? '#dbeafe' : '#ede9fe',
-                color: activeMode === 'local' ? '#1d4ed8' : '#6d28d9',
-                whiteSpace: 'nowrap',
-              }}>
-                {activeMode === 'local' ? <Laptop size={13} /> : <Server size={13} />}
-                {activeMode === 'local' ? '本地单机模式' : '远程团队服务器'}
+        {/* Service Connection Status & Expandable Config */}
+        <div
+          style={{
+            marginBottom: '20px',
+            border: '1px solid var(--color-border)',
+            borderRadius: '10px',
+            background: 'var(--color-surface-subtle)',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              padding: '10px 12px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 }}>
+              <span className={`bm-badge ${activeMode === 'local' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
+                {activeMode === 'local' ? <Laptop size={12} /> : <Server size={12} />}
+                <span>{activeMode === 'local' ? '本地单机模式' : '远程团队服务器'}</span>
               </span>
 
-              <span style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '3px 8px',
-                borderRadius: '999px',
-                fontSize: '11px',
-                fontWeight: 500,
-                background: statusIndicator.bg,
-                color: statusIndicator.color,
-                whiteSpace: 'nowrap',
-              }}>
+              <span className={`bm-badge ${statusIndicator.badgeClass}`}>
                 {isLocalStarting || (healthChecking && !health) ? (
-                  <Loader2 size={11} style={{ animation: 'loginSpin 1s linear infinite' }} />
+                  <Loader2 size={11} style={{ animation: 'spin 1s linear infinite' }} />
                 ) : (
-                  <span style={{
-                    width: '6px',
-                    height: '6px',
-                    borderRadius: '50%',
-                    background: statusIndicator.color,
-                  }} />
+                  <span
+                    style={{
+                      width: '6px',
+                      height: '6px',
+                      borderRadius: '50%',
+                      background: statusIndicator.dotColor,
+                    }}
+                  />
                 )}
-                {statusIndicator.text}
+                <span>{statusIndicator.text}</span>
               </span>
             </div>
 
@@ -617,53 +635,52 @@ export default function LoginPage() {
                 setTestResult(null);
                 setSaveFeedback(null);
               }}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-                padding: '4px 8px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '6px',
-                background: 'white',
-                color: '#334155',
-                fontSize: '12px',
-                fontWeight: 500,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+              style={{ height: '28px', padding: '0 9px' }}
             >
               <Settings2 size={12} />
-              连接设置
+              <span>连接设置</span>
               {configOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
             </button>
           </div>
 
-          {/* 当前连接异常或本地服务错误提示 */}
+          {/* Connection Error Callout */}
           {(localBackendError || (!health && !isLocalStarting && !healthChecking && healthError)) && (
-            <div style={{
-              padding: '7px 12px',
-              borderTop: '1px solid #e2e8f0',
-              background: '#fffbeb',
-              color: '#92400e',
-              fontSize: '12px',
-              lineHeight: 1.5,
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: '6px',
-            }}>
+            <div
+              style={{
+                padding: '9px 12px',
+                borderTop: '1px solid var(--color-warning-border)',
+                background: 'var(--color-warning-light)',
+                color: '#92400e',
+                fontSize: '12px',
+                lineHeight: 1.5,
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '7px',
+              }}
+            >
               <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
               <span>{localBackendError || healthError}</span>
             </div>
           )}
 
-          {/* 可展开的“服务连接模式”配置区 */}
+          {/* Expandable Connection Config Panel */}
           {configOpen && (
-            <div style={{
-              padding: '12px',
-              borderTop: '1px solid #e2e8f0',
-              background: 'white',
-            }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: '#334155', marginBottom: '8px' }}>
+            <div
+              style={{
+                padding: '14px 12px 12px',
+                borderTop: '1px solid var(--color-border)',
+                background: 'var(--color-surface)',
+              }}
+            >
+              <div
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: 'var(--color-text-body)',
+                  marginBottom: '8px',
+                }}
+              >
                 服务连接模式
               </div>
 
@@ -677,18 +694,35 @@ export default function LoginPage() {
                   }}
                   style={{
                     textAlign: 'left',
-                    padding: '9px 10px',
+                    padding: '10px 11px',
                     borderRadius: '8px',
-                    border: draftMode === 'local' ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                    background: draftMode === 'local' ? '#eff6ff' : '#f8fafc',
+                    border:
+                      draftMode === 'local'
+                        ? '1.5px solid var(--color-primary)'
+                        : '1px solid var(--color-border)',
+                    background:
+                      draftMode === 'local' ? 'var(--color-primary-light)' : 'var(--color-surface-subtle)',
                     cursor: 'pointer',
+                    transition: 'all var(--transition-fast)',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12px', fontWeight: 600, color: '#0f172a' }}>
-                    <Laptop size={13} color={draftMode === 'local' ? '#2563eb' : '#64748b'} />
-                    本地单机
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      color: 'var(--color-text)',
+                    }}
+                  >
+                    <Laptop
+                      size={14}
+                      color={draftMode === 'local' ? 'var(--color-primary)' : 'var(--color-text-secondary)'}
+                    />
+                    <span>本地单机</span>
                   </div>
-                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>
+                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
                     SQLite 免配置
                   </div>
                 </button>
@@ -702,26 +736,43 @@ export default function LoginPage() {
                   }}
                   style={{
                     textAlign: 'left',
-                    padding: '9px 10px',
+                    padding: '10px 11px',
                     borderRadius: '8px',
-                    border: draftMode === 'remote' ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                    background: draftMode === 'remote' ? '#eff6ff' : '#f8fafc',
+                    border:
+                      draftMode === 'remote'
+                        ? '1.5px solid var(--color-primary)'
+                        : '1px solid var(--color-border)',
+                    background:
+                      draftMode === 'remote' ? 'var(--color-primary-light)' : 'var(--color-surface-subtle)',
                     cursor: 'pointer',
+                    transition: 'all var(--transition-fast)',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12px', fontWeight: 600, color: '#0f172a' }}>
-                    <Server size={13} color={draftMode === 'remote' ? '#2563eb' : '#64748b'} />
-                    远程服务器
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      color: 'var(--color-text)',
+                    }}
+                  >
+                    <Server
+                      size={14}
+                      color={draftMode === 'remote' ? 'var(--color-primary)' : 'var(--color-text-secondary)'}
+                    />
+                    <span>远程服务器</span>
                   </div>
-                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>
+                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
                     连接团队服务端
                   </div>
                 </button>
               </div>
 
               {draftMode === 'local' ? (
-                <div style={{ marginBottom: '10px' }}>
-                  <label style={{ display: 'block', fontSize: '12px', color: '#475569', marginBottom: '4px' }}>
+                <div style={{ marginBottom: '12px' }}>
+                  <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
                     本地服务端口
                   </label>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -731,23 +782,24 @@ export default function LoginPage() {
                       max={65535}
                       value={draftLocalPort}
                       onChange={(e) => setDraftLocalPort(e.target.value)}
-                      style={{
-                        width: '110px',
-                        padding: '7px 10px',
-                        border: '1px solid #cbd5e1',
-                        borderRadius: '6px',
-                        fontSize: '13px',
-                        outline: 'none',
-                      }}
+                      className="bm-input bm-input-sm"
+                      style={{ width: '112px' }}
                     />
-                    <span style={{ fontSize: '11px', color: '#64748b', wordBreak: 'break-all' }}>
+                    <span
+                      style={{
+                        fontSize: '12px',
+                        color: 'var(--color-text-secondary)',
+                        fontFamily: 'var(--font-mono)',
+                        wordBreak: 'break-all',
+                      }}
+                    >
                       http://127.0.0.1:{draftLocalPort || '8000'}/api
                     </span>
                   </div>
                 </div>
               ) : (
-                <div style={{ marginBottom: '10px' }}>
-                  <label style={{ display: 'block', fontSize: '12px', color: '#475569', marginBottom: '4px' }}>
+                <div style={{ marginBottom: '12px' }}>
+                  <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
                     远程服务器地址
                   </label>
                   <input
@@ -755,17 +807,16 @@ export default function LoginPage() {
                     value={draftRemoteUrl}
                     onChange={(e) => setDraftRemoteUrl(e.target.value)}
                     placeholder="http://192.168.1.100:8000"
-                    style={{
-                      width: '100%',
-                      padding: '7px 10px',
-                      border: '1px solid #cbd5e1',
-                      borderRadius: '6px',
-                      fontSize: '13px',
-                      boxSizing: 'border-box',
-                      outline: 'none',
-                    }}
+                    className="bm-input bm-input-sm"
                   />
-                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px', wordBreak: 'break-all' }}>
+                  <div
+                    style={{
+                      fontSize: '11.5px',
+                      color: 'var(--color-text-secondary)',
+                      marginTop: '5px',
+                      wordBreak: 'break-all',
+                    }}
+                  >
                     {normalizedRemotePreview
                       ? `实际请求地址: ${normalizedRemotePreview}`
                       : '可输入 http://IP:端口，保存时自动补全 /api 后缀'}
@@ -774,22 +825,20 @@ export default function LoginPage() {
               )}
 
               {testResult && (
-                <div style={{
-                  marginBottom: '10px',
-                  padding: '8px 10px',
-                  borderRadius: '6px',
-                  fontSize: '12px',
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  gap: '6px',
-                  background: testResult.ok ? '#f0fdf4' : testResult.degraded ? '#fffbeb' : '#fef2f2',
-                  border: `1px solid ${testResult.ok ? '#bbf7d0' : testResult.degraded ? '#fde68a' : '#fecaca'}`,
-                  color: testResult.ok ? '#166534' : testResult.degraded ? '#92400e' : '#b91c1c',
-                }}>
+                <div
+                  className={`bm-callout ${
+                    testResult.ok
+                      ? 'bm-callout-success'
+                      : testResult.degraded
+                        ? 'bm-callout-warning'
+                        : 'bm-callout-danger'
+                  }`}
+                  style={{ marginBottom: '10px', padding: '8px 10px', fontSize: '12px' }}
+                >
                   {testResult.ok ? (
-                    <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                    <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
                   ) : (
-                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
                   )}
                   <span>
                     {testResult.message}
@@ -803,16 +852,13 @@ export default function LoginPage() {
               )}
 
               {saveFeedback && (
-                <div style={{
-                  marginBottom: '10px',
-                  padding: '7px 10px',
-                  borderRadius: '6px',
-                  fontSize: '12px',
-                  background: saveFeedback.type === 'success' ? '#eff6ff' : '#fef2f2',
-                  border: `1px solid ${saveFeedback.type === 'success' ? '#bfdbfe' : '#fecaca'}`,
-                  color: saveFeedback.type === 'success' ? '#1e40af' : '#b91c1c',
-                }}>
-                  {saveFeedback.text}
+                <div
+                  className={`bm-callout ${
+                    saveFeedback.type === 'success' ? 'bm-callout-info' : 'bm-callout-danger'
+                  }`}
+                  style={{ marginBottom: '10px', padding: '8px 10px', fontSize: '12px' }}
+                >
+                  <span>{saveFeedback.text}</span>
                 </div>
               )}
 
@@ -821,48 +867,22 @@ export default function LoginPage() {
                   type="button"
                   onClick={handleTestConnection}
                   disabled={testing || savingConfig}
-                  style={{
-                    flex: 1,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '5px',
-                    padding: '7px 10px',
-                    borderRadius: '6px',
-                    border: '1px solid #cbd5e1',
-                    background: 'white',
-                    color: '#334155',
-                    fontSize: '12px',
-                    fontWeight: 500,
-                    cursor: testing ? 'not-allowed' : 'pointer',
-                  }}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ flex: 1 }}
                 >
-                  {testing && <Loader2 size={12} style={{ animation: 'loginSpin 1s linear infinite' }} />}
-                  测试连接
+                  {testing && <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />}
+                  <span>测试连接</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handleSaveConfig}
                   disabled={savingConfig || testing}
-                  style={{
-                    flex: 1,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '5px',
-                    padding: '7px 10px',
-                    borderRadius: '6px',
-                    border: 'none',
-                    background: savingConfig ? '#94a3b8' : '#2563eb',
-                    color: 'white',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    cursor: savingConfig ? 'not-allowed' : 'pointer',
-                  }}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                  style={{ flex: 1 }}
                 >
-                  {savingConfig && <Loader2 size={12} style={{ animation: 'loginSpin 1s linear infinite' }} />}
-                  保存并应用
+                  {savingConfig && <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />}
+                  <span>保存并应用</span>
                 </button>
 
                 {isElectron && activeMode === 'local' && (
@@ -871,67 +891,54 @@ export default function LoginPage() {
                     onClick={handleRestartBackend}
                     disabled={restartingBackend}
                     title="重启本地内置后端"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '4px',
-                      padding: '7px 9px',
-                      borderRadius: '6px',
-                      border: '1px solid #cbd5e1',
-                      background: '#f8fafc',
-                      color: '#475569',
-                      fontSize: '12px',
-                      cursor: restartingBackend ? 'not-allowed' : 'pointer',
-                    }}
+                    className="bm-btn bm-btn-secondary bm-btn-sm bm-btn-icon"
                   >
                     <RefreshCw
-                      size={12}
-                      style={restartingBackend ? { animation: 'loginSpin 1s linear infinite' } : undefined}
+                      size={13}
+                      style={restartingBackend ? { animation: 'spin 1s linear infinite' } : undefined}
                     />
                   </button>
                 )}
               </div>
 
-              <div style={{
-                marginTop: '8px',
-                fontSize: '11px',
-                color: '#94a3b8',
-                wordBreak: 'break-all',
-              }}>
+              <div
+                style={{
+                  marginTop: '9px',
+                  fontSize: '11.5px',
+                  color: 'var(--color-text-muted)',
+                  fontFamily: 'var(--font-mono)',
+                  wordBreak: 'break-all',
+                }}
+              >
                 当前生效接口: {activeApiBase}
               </div>
             </div>
           )}
         </div>
 
+        {/* Auth Body: Local Mode Entry vs Team Login Form */}
         {!effectiveAuthRequired ? (
           <div>
-            <div style={{
-              padding: '16px',
-              borderRadius: '10px',
-              background: '#f0fdf4',
-              border: '1px solid #bbf7d0',
-              marginBottom: '16px',
-            }}>
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                fontSize: '14px',
-                fontWeight: 600,
-                color: '#166534',
-                marginBottom: '6px',
-              }}>
-                <CheckCircle2 size={16} color="#16a34a" />
-                {activeMode === 'local' ? '本地单机免登录已启用' : '当前服务端已启用免登录模式'}
+            <div
+              className="bm-callout bm-callout-success"
+              style={{ flexDirection: 'column', gap: '6px', marginBottom: '18px', padding: '14px 16px' }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  fontSize: '14px',
+                  fontWeight: 600,
+                  color: '#065f46',
+                }}
+              >
+                <CheckCircle2 size={16} color="var(--color-success)" />
+                <span>
+                  {activeMode === 'local' ? '本地单机免登录已启用' : '当前服务端已启用免登录模式'}
+                </span>
               </div>
-              <p style={{
-                fontSize: '12px',
-                color: '#15803d',
-                lineHeight: 1.6,
-                margin: 0,
-              }}>
+              <p style={{ fontSize: '12.5px', color: '#047857', lineHeight: 1.6, margin: 0 }}>
                 {draftMode === 'remote' && activeMode === 'local'
                   ? '点击上方「保存并应用」切换到远程团队服务器后，将自动展示团队账号密码登录表单。'
                   : '单机个人模式数据存储在本机 SQLite，无需输入账号密码即可直接使用全部功能；如需多人协作，可在上方切换远程团队服务器。'}
@@ -941,22 +948,8 @@ export default function LoginPage() {
             <button
               type="button"
               onClick={handleEnterWorkspace}
-              style={{
-                width: '100%',
-                padding: '12px',
-                background: 'linear-gradient(135deg, #10b981, #059669)',
-                color: 'white',
-                border: 'none',
-                borderRadius: '8px',
-                fontSize: '15px',
-                fontWeight: 600,
-                cursor: 'pointer',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px',
-                boxShadow: '0 4px 16px rgba(16,185,129,0.35)',
-              }}
+              className="bm-btn bm-btn-primary bm-btn-lg"
+              style={{ width: '100%' }}
             >
               <span>{isSwitchMode ? '返回工作台' : '进入工作台'}</span>
               <ArrowRight size={16} />
@@ -971,102 +964,62 @@ export default function LoginPage() {
                   setTestResult(null);
                   setSaveFeedback(null);
                 }}
-                style={{
-                  width: '100%',
-                  marginTop: '10px',
-                  padding: '9px 12px',
-                  background: 'white',
-                  color: '#2563eb',
-                  border: '1px solid #bfdbfe',
-                  borderRadius: '8px',
-                  fontSize: '13px',
-                  fontWeight: 500,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                }}
+                className="bm-btn bm-btn-secondary"
+                style={{ width: '100%', marginTop: '10px', height: '38px' }}
               >
                 <Server size={14} />
-                切换到远程团队服务器
+                <span>切换到远程团队服务器</span>
               </button>
             )}
           </div>
         ) : (
           <>
             <form onSubmit={handleLogin}>
-              <div style={{ marginBottom: '18px' }}>
-                <label style={{
-                  fontSize: '13px', fontWeight: 500, color: '#374151',
-                  display: 'block', marginBottom: '6px',
-                }}>
+              <div style={{ marginBottom: '16px' }}>
+                <label className="bm-label" htmlFor="login-email">
                   邮箱
                 </label>
                 <input
+                  id="login-email"
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="请输入邮箱"
+                  placeholder="请输入团队账号邮箱"
                   required
-                  style={{
-                    width: '100%', padding: '10px 14px',
-                    border: '1px solid #d1d5db', borderRadius: '8px',
-                    fontSize: '14px', boxSizing: 'border-box',
-                    outline: 'none', transition: 'border-color 0.2s',
-                  }}
-                  onFocus={(e) => e.target.style.borderColor = '#3b82f6'}
-                  onBlur={(e) => e.target.style.borderColor = '#d1d5db'}
+                  className="bm-input bm-input-lg"
                 />
               </div>
 
-              <div style={{ marginBottom: '22px' }}>
-                <label style={{
-                  fontSize: '13px', fontWeight: 500, color: '#374151',
-                  display: 'block', marginBottom: '6px',
-                }}>
+              <div style={{ marginBottom: '20px' }}>
+                <label className="bm-label" htmlFor="login-password">
                   密码
                 </label>
                 <input
+                  id="login-password"
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="请输入密码"
+                  placeholder="请输入登录密码"
                   required
-                  style={{
-                    width: '100%', padding: '10px 14px',
-                    border: '1px solid #d1d5db', borderRadius: '8px',
-                    fontSize: '14px', boxSizing: 'border-box',
-                    outline: 'none', transition: 'border-color 0.2s',
-                  }}
-                  onFocus={(e) => e.target.style.borderColor = '#3b82f6'}
-                  onBlur={(e) => e.target.style.borderColor = '#d1d5db'}
+                  className="bm-input bm-input-lg"
                 />
               </div>
 
               {error && (
-                <div style={{
-                  marginBottom: '16px', padding: '10px 14px',
-                  background: '#fef2f2', border: '1px solid #fecaca',
-                  borderRadius: '8px', fontSize: '13px', color: '#dc2626',
-                }}>
-                  {error}
+                <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <span>{error}</span>
                 </div>
               )}
 
               <button
                 type="submit"
                 disabled={loading}
-                style={{
-                  width: '100%', padding: '12px',
-                  background: loading ? '#94a3b8' : 'linear-gradient(135deg, #3b82f6, #1d4ed8)',
-                  color: 'white', border: 'none', borderRadius: '8px',
-                  fontSize: '15px', fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer',
-                  transition: 'opacity 0.2s',
-                  boxShadow: loading ? 'none' : '0 4px 16px rgba(59,130,246,0.4)',
-                }}
+                className="bm-btn bm-btn-primary bm-btn-lg"
+                style={{ width: '100%' }}
               >
-                {loading ? '登录中...' : '登 录'}
+                {loading && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
+                <span>{loading ? '登录中...' : '登 录'}</span>
               </button>
             </form>
 
@@ -1074,50 +1027,36 @@ export default function LoginPage() {
               <button
                 type="button"
                 onClick={() => navigate('/dashboard', { replace: true })}
-                style={{
-                  width: '100%',
-                  marginTop: '10px',
-                  padding: '9px 12px',
-                  background: '#f8fafc',
-                  color: '#475569',
-                  border: '1px solid #e2e8f0',
-                  borderRadius: '8px',
-                  fontSize: '13px',
-                  fontWeight: 500,
-                  cursor: 'pointer',
-                }}
+                className="bm-btn bm-btn-secondary"
+                style={{ width: '100%', marginTop: '10px', height: '38px' }}
               >
                 返回工作台
               </button>
             )}
 
-            <div style={{
-              marginTop: '20px', textAlign: 'center',
-              fontSize: '12px', color: '#94a3b8',
-            }}>
+            <div
+              style={{
+                marginTop: '18px',
+                textAlign: 'center',
+                fontSize: '12px',
+                color: 'var(--color-text-muted)',
+              }}
+            >
               默认管理员: admin@bidmaster.pro / admin123（首次启动自动创建）
             </div>
           </>
         )}
       </div>
 
-      {/* CSS Animations */}
+      {/* Subtle ambient background float keyframes */}
       <style>{`
         @keyframes loginFloat1 {
           0%, 100% { transform: translateY(0px) scale(1); }
-          50% { transform: translateY(-20px) scale(1.05); }
+          50% { transform: translateY(-16px) scale(1.04); }
         }
         @keyframes loginFloat2 {
           0%, 100% { transform: translateY(0px) scale(1); }
-          50% { transform: translateY(15px) scale(1.08); }
-        }
-        @keyframes loginFloat3 {
-          0%, 100% { transform: translateX(0px); }
-          50% { transform: translateX(20px); }
-        }
-        @keyframes loginSpin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
+          50% { transform: translateY(14px) scale(1.06); }
         }
       `}</style>
     </div>

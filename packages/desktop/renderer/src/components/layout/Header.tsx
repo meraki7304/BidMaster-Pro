@@ -27,29 +27,23 @@ import {
 } from '../../services/api';
 
 const pipelineMeta: Record<string, { label: string; step: number; color: string }> = {
-  '/interpret': { label: '招标解读', step: 1, color: '#3b82f6' },
+  '/interpret': { label: '招标解读', step: 1, color: '#2563eb' },
   '/generate': { label: '投标生成', step: 2, color: '#059669' },
   '/export': { label: '标书导出', step: 3, color: '#0f766e' },
 };
-
-const allSteps = [
-  { path: '/interpret', label: '招标解读', color: '#3b82f6' },
-  { path: '/generate', label: '投标生成', color: '#059669' },
-  { path: '/export', label: '标书导出', color: '#0f766e' },
-];
 
 const otherPageMeta: Record<string, { label: string; color: string }> = {
   '/check': { label: '标书合规审查', color: '#d97706' },
   '/format': { label: 'Word排版与模板', color: '#475569' },
   '/knowledge': { label: '企业知识库', color: '#059669' },
-  '/news': { label: '资讯中心', color: '#3b82f6' },
+  '/news': { label: '资讯中心', color: '#2563eb' },
   '/settings': { label: '平台设置', color: '#475569' },
 };
 
 const projectStatusMap: Record<string, { label: string; color: string }> = {
-  created: { label: '已创建', color: '#64748b' },
-  interpreting: { label: '解读中', color: '#3b82f6' },
-  analyzing: { label: '分析中', color: '#3b82f6' },
+  created: { label: '待启动', color: '#64748b' },
+  interpreting: { label: '解读中', color: '#2563eb' },
+  analyzing: { label: '分析中', color: '#2563eb' },
   outlining: { label: '大纲中', color: '#059669' },
   generating: { label: '生成中', color: '#059669' },
   checking: { label: '检查中', color: '#d97706' },
@@ -222,6 +216,7 @@ export default function Header() {
       ref={headerRef}
       style={{
         height: 'var(--header-height)',
+        minHeight: 'var(--header-height)',
         background: 'var(--color-surface)',
         borderBottom: '1px solid var(--color-border)',
         display: 'flex',
@@ -230,27 +225,43 @@ export default function Header() {
         padding: '0 24px',
         position: 'relative',
         gap: '16px',
+        flexShrink: 0,
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0, flex: 1 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', flexShrink: 0 }}>
-          <span
+      {/* Left: Clean Breadcrumb + Project Context Capsule */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '16px', minWidth: 0, flex: 1 }}>
+        <nav
+          aria-label="页面位置"
+          style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', flexShrink: 0 }}
+        >
+          <button
+            type="button"
             onClick={() => navigate('/dashboard')}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
             style={{
-              color: 'var(--color-text-secondary)',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px',
+              height: '28px',
+              padding: '0 8px',
+              fontSize: '13px',
+              fontWeight: !meta && !subMeta ? 600 : 500,
+              color: !meta && !subMeta ? 'var(--color-text)' : 'var(--color-text-secondary)',
             }}
           >
             <LayoutDashboard size={14} />
-            工作台
-          </span>
+            <span>工作台</span>
+          </button>
+
           {meta && (
             <>
-              <ChevronRight size={12} color="#cbd5e1" />
-              <span style={{ color: meta.color, fontWeight: 600, display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <ChevronRight size={13} color="var(--color-border-strong)" />
+              <span
+                style={{
+                  color: 'var(--color-text)',
+                  fontWeight: 600,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+              >
                 <span
                   style={{
                     display: 'inline-flex',
@@ -259,9 +270,9 @@ export default function Header() {
                     width: '18px',
                     height: '18px',
                     borderRadius: '50%',
-                    background: meta.color,
-                    color: 'white',
-                    fontSize: '10px',
+                    background: `${meta.color}18`,
+                    color: meta.color,
+                    fontSize: '11px',
                     fontWeight: 700,
                   }}
                 >
@@ -271,401 +282,367 @@ export default function Header() {
               </span>
             </>
           )}
+
           {subMeta && (
             <>
-              <ChevronRight size={12} color="#cbd5e1" />
-              <span style={{ color: subMeta.color, fontWeight: 600 }}>{subMeta.label}</span>
+              <ChevronRight size={13} color="var(--color-border-strong)" />
+              <span style={{ color: 'var(--color-text)', fontWeight: 600 }}>{subMeta.label}</span>
             </>
           )}
-        </div>
-
-        {meta && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '3px', marginLeft: '4px', flexShrink: 0 }}>
-            {allSteps.map((s, idx) => {
-              const isCurrent = s.path === currentPath;
-              const isPast = meta.step > idx + 1;
-              return (
-                <div key={s.path} style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
-                  <div
-                    onClick={() => navigate(s.path)}
-                    style={{
-                      width: isCurrent ? '24px' : '8px',
-                      height: '8px',
-                      borderRadius: '4px',
-                      background: isCurrent ? s.color : isPast ? s.color : '#e2e8f0',
-                      opacity: isCurrent ? 1 : isPast ? 0.7 : 0.5,
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease',
-                    }}
-                    title={s.label}
-                  />
-                </div>
-              );
-            })}
-          </div>
-        )}
+        </nav>
 
         {showProjectSelector && (
-          <div style={{ position: 'relative', minWidth: 0 }}>
-            <button
-              type="button"
-              onClick={handleToggleProjectMenu}
-              title={currentProject ? `当前项目：${currentProject.name}（点击切换或新建）` : '点击选择或新建投标项目'}
+          <>
+            <span
+              aria-hidden="true"
               style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '7px',
-                padding: '5px 11px',
-                borderRadius: '9px',
-                fontSize: '12px',
-                cursor: 'pointer',
-                maxWidth: '340px',
-                background: needsProjectAttention
-                  ? '#fffbeb'
-                  : showProjectMenu
-                    ? '#eff6ff'
-                    : '#f8fafc',
-                border: needsProjectAttention
-                  ? '1px solid #fbbf24'
-                  : showProjectMenu
-                    ? '1px solid #93c5fd'
-                    : '1px solid #e2e8f0',
-                color: needsProjectAttention ? '#b45309' : 'var(--color-text)',
-                transition: 'all 0.15s ease',
+                width: '1px',
+                height: '18px',
+                background: 'var(--color-border)',
+                flexShrink: 0,
               }}
-            >
-              <FolderOpen
-                size={13}
-                color={needsProjectAttention ? '#d97706' : currentProject ? '#1a56db' : '#64748b'}
-                style={{ flexShrink: 0 }}
-              />
-              <span style={{ color: needsProjectAttention ? '#b45309' : '#64748b', flexShrink: 0 }}>
-                项目:
-              </span>
-              {currentProject ? (
-                <>
-                  <span
-                    style={{
-                      fontWeight: 600,
-                      color: '#0f172a',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      maxWidth: '185px',
-                    }}
-                  >
-                    {currentProject.name}
-                  </span>
-                  {currentStatus && (
-                    <span
-                      style={{
-                        fontSize: '10px',
-                        padding: '1px 6px',
-                        borderRadius: '999px',
-                        background: `${currentStatus.color}15`,
-                        color: currentStatus.color,
-                        fontWeight: 600,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {currentStatus.label}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <span style={{ fontWeight: 600, color: needsProjectAttention ? '#b45309' : '#475569' }}>
-                  {projects.length === 0 ? '点击新建项目' : '请选择项目'}
-                </span>
-              )}
-              <ChevronDown
-                size={13}
-                color={needsProjectAttention ? '#d97706' : '#64748b'}
-                style={{
-                  flexShrink: 0,
-                  transform: showProjectMenu ? 'rotate(180deg)' : 'rotate(0)',
-                  transition: 'transform 0.15s ease',
-                }}
-              />
-            </button>
+            />
 
-            {showProjectMenu && (
-              <div
+            <div style={{ position: 'relative', minWidth: 0 }}>
+              <button
+                type="button"
+                onClick={handleToggleProjectMenu}
+                title={currentProject ? `当前项目：${currentProject.name}（点击切换或新建）` : '点击选择或新建投标项目'}
                 style={{
-                  position: 'absolute',
-                  top: 'calc(100% + 6px)',
-                  left: 0,
-                  width: '340px',
-                  background: 'var(--color-surface)',
-                  borderRadius: '12px',
-                  border: '1px solid var(--color-border)',
-                  boxShadow: '0 10px 28px rgba(15, 23, 42, 0.14)',
-                  zIndex: 120,
-                  overflow: 'hidden',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  height: '32px',
+                  padding: '0 12px',
+                  borderRadius: 'var(--radius-pill)',
+                  fontSize: '12.5px',
+                  cursor: 'pointer',
+                  maxWidth: '380px',
+                  background: needsProjectAttention
+                    ? 'var(--color-warning-light)'
+                    : showProjectMenu
+                      ? 'var(--color-primary-light)'
+                      : currentProject
+                        ? 'var(--color-surface)'
+                        : 'var(--color-surface-subtle)',
+                  border: needsProjectAttention
+                    ? '1px solid #fcd34d'
+                    : showProjectMenu
+                      ? '1px solid var(--color-primary-border)'
+                      : currentProject
+                        ? '1px solid var(--color-border-strong)'
+                        : '1px solid var(--color-border)',
+                  boxShadow: currentProject && !showProjectMenu ? 'var(--shadow-xs)' : 'none',
+                  color: needsProjectAttention ? '#92400e' : 'var(--color-text)',
+                  transition: 'all var(--transition-fast)',
                 }}
               >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 12px',
-                    borderBottom: '1px solid var(--color-border)',
-                    background: '#f8fafc',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 600, color: '#0f172a' }}>切换投标项目</span>
+                <FolderOpen
+                  size={14}
+                  color={
+                    needsProjectAttention
+                      ? 'var(--color-warning)'
+                      : currentProject
+                        ? 'var(--color-primary)'
+                        : 'var(--color-text-secondary)'
+                  }
+                  style={{ flexShrink: 0 }}
+                />
+
+                {currentProject ? (
+                  <>
                     <span
                       style={{
-                        fontSize: '10px',
-                        padding: '1px 6px',
-                        borderRadius: '999px',
-                        background: '#e2e8f0',
-                        color: '#475569',
                         fontWeight: 600,
+                        color: 'var(--color-text)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        maxWidth: '200px',
                       }}
                     >
-                      {projects.length}
+                      {currentProject.name}
                     </span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <button
-                      type="button"
-                      onClick={handleManualRefreshProjects}
-                      disabled={projectsLoading}
-                      title="刷新项目列表"
-                      style={{
-                        padding: '4px',
-                        background: 'white',
-                        border: '1px solid var(--color-border)',
-                        borderRadius: '6px',
-                        cursor: projectsLoading ? 'not-allowed' : 'pointer',
-                        color: '#64748b',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                      }}
-                    >
-                      <RefreshCw size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowQuickCreate((v) => !v);
-                        setCreateError('');
-                      }}
-                      style={{
-                        padding: '4px 8px',
-                        background: showQuickCreate ? '#eff6ff' : 'var(--color-primary)',
-                        color: showQuickCreate ? '#1d4ed8' : 'white',
-                        border: showQuickCreate ? '1px solid #bfdbfe' : 'none',
-                        borderRadius: '6px',
-                        cursor: 'pointer',
-                        fontSize: '11px',
-                        fontWeight: 600,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '3px',
-                      }}
-                    >
-                      <Plus size={12} /> 新建项目
-                    </button>
-                  </div>
-                </div>
-
-                {showQuickCreate && (
-                  <div
-                    style={{
-                      padding: '10px 12px',
-                      background: '#f0f7ff',
-                      borderBottom: '1px solid #dbeafe',
-                    }}
-                  >
-                    <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                      <input
-                        type="text"
-                        value={newProjectName}
-                        onChange={(e) => setNewProjectName(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void handleQuickCreateProject();
-                          }
-                        }}
-                        placeholder="输入新投标项目名称..."
-                        autoFocus
+                    {currentStatus && (
+                      <span
                         style={{
-                          flex: 1,
-                          padding: '6px 9px',
-                          border: '1px solid #93c5fd',
-                          borderRadius: '6px',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          paddingLeft: '8px',
+                          borderLeft: '1px solid var(--color-border)',
                           fontSize: '12px',
-                          background: 'white',
-                          outline: 'none',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleQuickCreateProject()}
-                        disabled={!newProjectName.trim() || creatingProject}
-                        style={{
-                          padding: '6px 11px',
-                          background: !newProjectName.trim() || creatingProject ? '#94a3b8' : '#059669',
-                          color: 'white',
-                          border: 'none',
-                          borderRadius: '6px',
-                          cursor: !newProjectName.trim() || creatingProject ? 'not-allowed' : 'pointer',
-                          fontSize: '12px',
-                          fontWeight: 600,
-                          whiteSpace: 'nowrap',
+                          color: 'var(--color-text-secondary)',
+                          fontWeight: 500,
+                          flexShrink: 0,
                         }}
                       >
-                        {creatingProject ? '创建中...' : '创建'}
-                      </button>
-                    </div>
-                    {createError && (
-                      <div style={{ fontSize: '11px', color: '#dc2626', marginTop: '5px' }}>{createError}</div>
+                        <span
+                          style={{
+                            width: '6px',
+                            height: '6px',
+                            borderRadius: '50%',
+                            background: currentStatus.color,
+                            flexShrink: 0,
+                          }}
+                        />
+                        {currentStatus.label}
+                      </span>
                     )}
-                  </div>
+                  </>
+                ) : (
+                  <span
+                    style={{
+                      fontWeight: 500,
+                      color: needsProjectAttention ? '#92400e' : 'var(--color-text-secondary)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {projects.length === 0 ? '新建投标项目' : '选择当前投标项目'}
+                  </span>
                 )}
 
-                <div style={{ maxHeight: '280px', overflowY: 'auto', padding: '6px' }}>
-                  {projectsLoading && projects.length === 0 ? (
-                    <div style={{ padding: '20px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
-                      正在加载项目列表...
-                    </div>
-                  ) : projects.length === 0 ? (
-                    <div style={{ padding: '20px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
-                      暂无投标项目，请在上方输入名称直接创建
-                    </div>
-                  ) : (
-                    projects.map((p) => {
-                      const isSelected = p.id === currentProjectId;
-                      const st = projectStatusMap[p.status] || { label: p.status, color: '#64748b' };
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => {
-                            setCurrentProject(p.id);
-                            setShowProjectMenu(false);
-                          }}
-                          style={{
-                            width: '100%',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '8px',
-                            padding: '8px 10px',
-                            borderRadius: '8px',
-                            border: 'none',
-                            background: isSelected ? '#eff6ff' : 'transparent',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            transition: 'background 0.12s ease',
-                          }}
-                          onMouseEnter={(e) => {
-                            if (!isSelected) e.currentTarget.style.background = '#f8fafc';
-                          }}
-                          onMouseLeave={(e) => {
-                            if (!isSelected) e.currentTarget.style.background = 'transparent';
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
-                            <Check
-                              size={13}
-                              color={isSelected ? '#1a56db' : 'transparent'}
-                              style={{ flexShrink: 0 }}
-                            />
-                            <span
-                              style={{
-                                fontSize: '12px',
-                                fontWeight: isSelected ? 600 : 400,
-                                color: isSelected ? '#1e40af' : '#0f172a',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {p.name}
-                            </span>
-                          </div>
-                          <span
-                            style={{
-                              fontSize: '10px',
-                              padding: '1px 6px',
-                              borderRadius: '999px',
-                              background: `${st.color}14`,
-                              color: st.color,
-                              fontWeight: 500,
-                              flexShrink: 0,
-                            }}
-                          >
-                            {st.label}
-                          </span>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
+                <ChevronDown
+                  size={13}
+                  color={needsProjectAttention ? 'var(--color-warning)' : 'var(--color-text-muted)'}
+                  style={{
+                    flexShrink: 0,
+                    transform: showProjectMenu ? 'rotate(180deg)' : 'rotate(0)',
+                    transition: 'transform var(--transition-fast)',
+                  }}
+                />
+              </button>
 
-                {currentProjectId && (
+              {showProjectMenu && (
+                <div
+                  className="bm-popover"
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 8px)',
+                    left: 0,
+                    width: '360px',
+                    zIndex: 120,
+                  }}
+                >
                   <div
                     style={{
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      padding: '8px 12px',
-                      borderTop: '1px solid var(--color-border)',
-                      background: '#fafafa',
-                      fontSize: '11px',
+                      padding: '10px 14px',
+                      borderBottom: '1px solid var(--color-border)',
+                      background: 'var(--color-surface-subtle)',
                     }}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCurrentProject(null);
-                        setShowProjectMenu(false);
-                      }}
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: 0,
-                        color: '#64748b',
-                        cursor: 'pointer',
-                        fontSize: '11px',
-                      }}
-                    >
-                      清除当前选择
-                    </button>
-                    {currentPath !== '/dashboard' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        切换投标项目
+                      </span>
+                      <span className="bm-tab-count">{projects.length}</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <button
+                        type="button"
+                        onClick={handleManualRefreshProjects}
+                        disabled={projectsLoading}
+                        title="刷新项目列表"
+                        className="bm-btn bm-btn-secondary bm-btn-sm bm-btn-icon"
+                      >
+                        <RefreshCw
+                          size={13}
+                          style={projectsLoading ? { animation: 'spin 1s linear infinite' } : undefined}
+                        />
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
-                          setShowProjectMenu(false);
-                          navigate('/dashboard');
+                          setShowQuickCreate((v) => !v);
+                          setCreateError('');
                         }}
+                        className={`bm-btn bm-btn-sm ${showQuickCreate ? 'bm-btn-soft' : 'bm-btn-primary'}`}
+                      >
+                        <Plus size={13} />
+                        <span>新建项目</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {showQuickCreate && (
+                    <div
+                      style={{
+                        padding: '10px 14px',
+                        background: 'var(--color-primary-light)',
+                        borderBottom: '1px solid var(--color-primary-border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        <input
+                          type="text"
+                          value={newProjectName}
+                          onChange={(e) => setNewProjectName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleQuickCreateProject();
+                            }
+                          }}
+                          placeholder="输入新投标项目名称..."
+                          autoFocus
+                          className="bm-input bm-input-sm"
+                          style={{ flex: 1 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickCreateProject()}
+                          disabled={!newProjectName.trim() || creatingProject}
+                          className="bm-btn bm-btn-primary bm-btn-sm"
+                        >
+                          {creatingProject ? '创建中...' : '创建'}
+                        </button>
+                      </div>
+                      {createError && (
+                        <div style={{ fontSize: '12px', color: 'var(--color-danger)', marginTop: '6px' }}>
+                          {createError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ maxHeight: '280px', overflowY: 'auto', padding: '6px' }}>
+                    {projectsLoading && projects.length === 0 ? (
+                      <div
                         style={{
-                          background: 'none',
-                          border: 'none',
-                          padding: 0,
-                          color: '#1a56db',
-                          cursor: 'pointer',
-                          fontSize: '11px',
-                          fontWeight: 500,
+                          padding: '22px 12px',
+                          textAlign: 'center',
+                          fontSize: '12.5px',
+                          color: 'var(--color-text-secondary)',
                         }}
                       >
-                        去工作台查看全部 →
-                      </button>
+                        正在加载项目列表...
+                      </div>
+                    ) : projects.length === 0 ? (
+                      <div
+                        style={{
+                          padding: '22px 12px',
+                          textAlign: 'center',
+                          fontSize: '12.5px',
+                          color: 'var(--color-text-secondary)',
+                        }}
+                      >
+                        暂无投标项目，请在上方输入名称直接创建
+                      </div>
+                    ) : (
+                      projects.map((p) => {
+                        const isSelected = p.id === currentProjectId;
+                        const st = projectStatusMap[p.status] || { label: p.status, color: '#64748b' };
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              setCurrentProject(p.id);
+                              setShowProjectMenu(false);
+                            }}
+                            className={`bm-menu-item${isSelected ? ' is-selected' : ''}`}
+                            style={{ justifyContent: 'space-between', padding: '8px 10px' }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                              <Check
+                                size={14}
+                                color={isSelected ? 'var(--color-primary)' : 'transparent'}
+                                style={{ flexShrink: 0 }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: '13px',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {p.name}
+                              </span>
+                            </div>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                fontSize: '11.5px',
+                                color: 'var(--color-text-secondary)',
+                                fontWeight: 500,
+                                flexShrink: 0,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  width: '6px',
+                                  height: '6px',
+                                  borderRadius: '50%',
+                                  background: st.color,
+                                }}
+                              />
+                              {st.label}
+                            </span>
+                          </button>
+                        );
+                      })
                     )}
                   </div>
-                )}
-              </div>
-            )}
-          </div>
+
+                  {currentProjectId && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '8px 14px',
+                        borderTop: '1px solid var(--color-border)',
+                        background: 'var(--color-surface-subtle)',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCurrentProject(null);
+                          setShowProjectMenu(false);
+                        }}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ height: '26px', padding: '0 6px', fontSize: '12px' }}
+                      >
+                        清除当前选择
+                      </button>
+                      {currentPath !== '/dashboard' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProjectMenu(false);
+                            navigate('/dashboard');
+                          }}
+                          className="bm-btn bm-btn-ghost bm-btn-sm"
+                          style={{
+                            height: '26px',
+                            padding: '0 6px',
+                            fontSize: '12px',
+                            color: 'var(--color-primary)',
+                            fontWeight: 500,
+                          }}
+                        >
+                          查看全部项目 →
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </>
         )}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 0 }}>
+      {/* Right: Connection Status, Notifications & User Menu */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
         <button
           type="button"
           onClick={() => {
@@ -683,16 +660,19 @@ export default function Header() {
             display: 'inline-flex',
             alignItems: 'center',
             gap: '6px',
-            padding: '4px 10px',
-            borderRadius: '999px',
+            height: '32px',
+            padding: '0 11px',
+            borderRadius: 'var(--radius-pill)',
             fontSize: '12px',
             fontWeight: 600,
             cursor: 'pointer',
-            border: authRequired ? '1px solid #bfdbfe' : '1px solid #a7f3d0',
-            background: authRequired ? '#eff6ff' : '#ecfdf5',
-            color: authRequired ? '#1d4ed8' : '#047857',
+            border: authRequired
+              ? '1px solid var(--color-primary-border)'
+              : '1px solid var(--color-success-border)',
+            background: authRequired ? 'var(--color-primary-light)' : 'var(--color-success-light)',
+            color: authRequired ? 'var(--color-primary-hover)' : 'var(--color-success-hover)',
             whiteSpace: 'nowrap',
-            transition: 'all 0.15s ease',
+            transition: 'all var(--transition-fast)',
           }}
         >
           <span
@@ -700,57 +680,61 @@ export default function Header() {
               width: '6px',
               height: '6px',
               borderRadius: '50%',
-              background: authRequired ? '#2563eb' : '#10b981',
+              background: authRequired ? 'var(--color-primary)' : 'var(--color-success)',
             }}
           />
           {authRequired ? <Server size={13} /> : <Laptop size={13} />}
           <span>{authRequired ? '团队服务端' : `本地单机 · ${dbLabel}`}</span>
         </button>
 
+        <span
+          aria-hidden="true"
+          style={{ width: '1px', height: '18px', background: 'var(--color-border)' }}
+        />
+
+        {/* Notifications */}
         <div style={{ position: 'relative' }}>
           <button
+            type="button"
+            aria-label="通知"
             onClick={() => {
               setShowNotif(!showNotif);
               setShowUserMenu(false);
               setShowProjectMenu(false);
             }}
+            className="bm-btn bm-btn-ghost bm-btn-icon"
             style={{
-              background: 'none',
-              border: 'none',
-              cursor: 'pointer',
-              color: 'var(--color-text-secondary)',
-              display: 'flex',
-              alignItems: 'center',
+              width: '32px',
+              height: '32px',
               position: 'relative',
+              background: showNotif ? 'var(--color-surface-muted)' : undefined,
+              color: showNotif ? 'var(--color-text)' : 'var(--color-text-secondary)',
             }}
           >
-            <Bell size={18} />
-            <div
+            <Bell size={16} />
+            <span
               style={{
                 position: 'absolute',
-                top: '-2px',
-                right: '-2px',
-                width: '7px',
-                height: '7px',
+                top: '6px',
+                right: '7px',
+                width: '6px',
+                height: '6px',
                 borderRadius: '50%',
-                background: '#ef4444',
-                border: '1.5px solid white',
+                background: 'var(--color-danger)',
+                border: '1.5px solid var(--color-surface)',
               }}
             />
           </button>
+
           {showNotif && (
             <div
+              className="bm-popover"
               style={{
                 position: 'absolute',
-                top: '32px',
-                right: '0',
-                width: '280px',
-                background: 'var(--color-surface)',
-                borderRadius: '10px',
-                border: '1px solid var(--color-border)',
-                boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
-                zIndex: 100,
-                overflow: 'hidden',
+                top: 'calc(100% + 8px)',
+                right: 0,
+                width: '288px',
+                zIndex: 110,
               }}
             >
               <div
@@ -760,217 +744,201 @@ export default function Header() {
                   alignItems: 'center',
                   padding: '10px 14px',
                   borderBottom: '1px solid var(--color-border)',
+                  background: 'var(--color-surface-subtle)',
                 }}
               >
-                <span style={{ fontSize: '13px', fontWeight: 600 }}>通知</span>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>通知</span>
                 <button
+                  type="button"
+                  aria-label="关闭通知"
                   onClick={() => setShowNotif(false)}
-                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8' }}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  style={{ width: '24px', height: '24px' }}
                 >
                   <X size={14} />
                 </button>
               </div>
-              <div style={{ padding: '16px 14px', textAlign: 'center' }}>
-                <Bell size={24} color="#cbd5e1" style={{ margin: '0 auto 8px' }} />
-                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>暂无新通知</p>
+              <div style={{ padding: '24px 16px', textAlign: 'center' }}>
+                <Bell size={22} color="var(--color-border-strong)" style={{ margin: '0 auto 8px' }} />
+                <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0 }}>
+                  暂无新通知
+                </p>
               </div>
             </div>
           )}
         </div>
+
+        {/* User Menu */}
         <div style={{ position: 'relative' }}>
-          <div
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
+          <button
+            type="button"
             onClick={() => {
               setShowUserMenu(!showUserMenu);
               setShowNotif(false);
               setShowProjectMenu(false);
             }}
+            className="bm-btn bm-btn-ghost"
+            style={{
+              height: '32px',
+              padding: '0 8px 0 4px',
+              gap: '8px',
+              background: showUserMenu ? 'var(--color-surface-muted)' : undefined,
+            }}
           >
-            <div
+            <span
               style={{
-                width: '30px',
-                height: '30px',
-                borderRadius: '8px',
-                background: authRequired ? 'var(--color-primary-light)' : '#ecfdf5',
-                display: 'flex',
+                width: '26px',
+                height: '26px',
+                borderRadius: '7px',
+                background: authRequired ? 'var(--color-primary-light)' : 'var(--color-success-light)',
+                border: authRequired
+                  ? '1px solid var(--color-primary-border)'
+                  : '1px solid var(--color-success-border)',
+                display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                flexShrink: 0,
               }}
             >
-              {authRequired ? <User size={14} color="var(--color-primary)" /> : <Laptop size={14} color="#059669" />}
-            </div>
+              {authRequired ? (
+                <User size={13} color="var(--color-primary)" />
+              ) : (
+                <Laptop size={13} color="var(--color-success)" />
+              )}
+            </span>
             <span style={{ fontSize: '13px', color: 'var(--color-text)', fontWeight: 500 }}>
               {authRequired ? user?.name || '未登录' : user?.name || '本地单机'}
             </span>
-          </div>
+            <ChevronDown size={13} color="var(--color-text-muted)" />
+          </button>
+
           {showUserMenu && (
             <div
+              className="bm-popover"
               style={{
                 position: 'absolute',
-                top: '40px',
-                right: '0',
-                width: '210px',
-                background: 'var(--color-surface)',
-                borderRadius: '10px',
-                border: '1px solid var(--color-border)',
-                boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
-                zIndex: 100,
-                overflow: 'hidden',
+                top: 'calc(100% + 8px)',
+                right: 0,
+                width: '224px',
+                zIndex: 110,
               }}
             >
               {!authRequired ? (
                 <>
                   <div
                     style={{
-                      padding: '10px 14px',
+                      padding: '11px 14px',
                       borderBottom: '1px solid var(--color-border)',
-                      background: '#f8fafc',
+                      background: 'var(--color-surface-subtle)',
                     }}
                   >
-                    <div style={{ fontSize: '12px', fontWeight: 600, color: '#047857' }}>本地单机模式（免登录）</div>
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
+                    <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-success-hover)' }}>
+                      本地单机模式（免登录）
+                    </div>
+                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
                       本地数据存储 · {dbLabel}
                     </div>
                   </div>
-                  <button
-                    onClick={() => {
-                      navigate('/settings');
-                      setShowUserMenu(false);
-                    }}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      color: 'var(--color-text)',
-                      textAlign: 'left',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                    }}
-                  >
-                    <Settings size={14} /> 平台设置
-                  </button>
-                  <button
-                    onClick={() => {
-                      navigate('/login?switch=1');
-                      setShowUserMenu(false);
-                    }}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      color: 'var(--color-primary)',
-                      textAlign: 'left',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      borderTop: '1px solid var(--color-border)',
-                    }}
-                  >
-                    <Server size={14} /> 切换远程团队服务器
-                  </button>
+                  <div style={{ padding: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigate('/settings');
+                        setShowUserMenu(false);
+                      }}
+                      className="bm-menu-item"
+                    >
+                      <Settings size={14} />
+                      <span>平台设置</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigate('/login?switch=1');
+                        setShowUserMenu(false);
+                      }}
+                      className="bm-menu-item"
+                      style={{ color: 'var(--color-primary)' }}
+                    >
+                      <Server size={14} />
+                      <span>切换远程团队服务器</span>
+                    </button>
+                  </div>
                 </>
               ) : user ? (
                 <>
                   <div
                     style={{
-                      padding: '10px 14px',
+                      padding: '11px 14px',
                       borderBottom: '1px solid var(--color-border)',
-                      fontSize: '12px',
-                      color: 'var(--color-text-secondary)',
+                      background: 'var(--color-surface-subtle)',
                     }}
                   >
-                    {user.email}
+                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                      {user.name}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        color: 'var(--color-text-secondary)',
+                        marginTop: '2px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {user.email}
+                    </div>
                   </div>
-                  <button
-                    onClick={() => {
-                      navigate('/settings');
-                      setShowUserMenu(false);
-                    }}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      color: 'var(--color-text)',
-                      textAlign: 'left',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                    }}
-                  >
-                    <User size={14} /> 个人设置
-                  </button>
-                  <button
-                    onClick={() => {
-                      navigate('/settings?tab=connection');
-                      setShowUserMenu(false);
-                    }}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      color: 'var(--color-text)',
-                      textAlign: 'left',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      borderTop: '1px solid var(--color-border)',
-                    }}
-                  >
-                    <Server size={14} /> 服务连接
-                  </button>
-                  <button
-                    onClick={handleLogout}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      color: '#dc2626',
-                      textAlign: 'left',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      borderTop: '1px solid var(--color-border)',
-                    }}
-                  >
-                    <LogOut size={14} /> 退出登录
-                  </button>
+                  <div style={{ padding: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigate('/settings');
+                        setShowUserMenu(false);
+                      }}
+                      className="bm-menu-item"
+                    >
+                      <User size={14} />
+                      <span>个人设置</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigate('/settings?tab=connection');
+                        setShowUserMenu(false);
+                      }}
+                      className="bm-menu-item"
+                    >
+                      <Server size={14} />
+                      <span>服务连接</span>
+                    </button>
+                  </div>
+                  <div style={{ padding: '6px', borderTop: '1px solid var(--color-border)' }}>
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="bm-menu-item is-danger"
+                    >
+                      <LogOut size={14} />
+                      <span>退出登录</span>
+                    </button>
+                  </div>
                 </>
               ) : (
-                <button
-                  onClick={() => {
-                    navigate('/login');
-                    setShowUserMenu(false);
-                  }}
-                  style={{
-                    width: '100%',
-                    padding: '12px 14px',
-                    background: 'none',
-                    border: 'none',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    color: 'var(--color-primary)',
-                    textAlign: 'center',
-                    fontWeight: 500,
-                  }}
-                >
-                  前往登录
-                </button>
+                <div style={{ padding: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigate('/login');
+                      setShowUserMenu(false);
+                    }}
+                    className="bm-menu-item"
+                    style={{ justifyContent: 'center', color: 'var(--color-primary)', fontWeight: 600 }}
+                  >
+                    前往登录
+                  </button>
+                </div>
               )}
             </div>
           )}

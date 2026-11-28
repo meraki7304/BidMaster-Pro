@@ -104,12 +104,52 @@ type KpSectionKey = (typeof KP_SECTIONS)[number]['key'];
 
 const SEVERITY_META: Record<
   string,
-  { label: string; color: string; bg: string; border: string; badgeBg: string }
+  {
+    label: string;
+    color: string;
+    bg: string;
+    border: string;
+    badgeBg: string;
+    badgeClass: string;
+    accentClass: string;
+  }
 > = {
-  critical: { label: '致命风险', color: '#b91c1c', bg: '#fef2f2', border: '#fecaca', badgeBg: '#fee2e2' },
-  high: { label: '高风险', color: '#c2410c', bg: '#fff7ed', border: '#fed7aa', badgeBg: '#ffedd5' },
-  medium: { label: '中风险', color: '#b45309', bg: '#fffbeb', border: '#fde68a', badgeBg: '#fef3c7' },
-  low: { label: '低风险', color: '#047857', bg: '#ecfdf5', border: '#a7f3d0', badgeBg: '#d1fae5' },
+  critical: {
+    label: '致命风险',
+    color: '#dc2626',
+    bg: '#fef2f2',
+    border: '#fecaca',
+    badgeBg: '#fee2e2',
+    badgeClass: 'bm-badge bm-badge-danger',
+    accentClass: 'bm-kpi-accent-danger',
+  },
+  high: {
+    label: '高风险',
+    color: '#d97706',
+    bg: '#fffbeb',
+    border: '#fde68a',
+    badgeBg: '#fef3c7',
+    badgeClass: 'bm-badge bm-badge-warning',
+    accentClass: 'bm-kpi-accent-warning',
+  },
+  medium: {
+    label: '中风险',
+    color: '#b45309',
+    bg: '#fffbeb',
+    border: '#fde68a',
+    badgeBg: '#fef3c7',
+    badgeClass: 'bm-badge bm-badge-warning',
+    accentClass: 'bm-kpi-accent-warning',
+  },
+  low: {
+    label: '低风险',
+    color: '#059669',
+    bg: '#ecfdf5',
+    border: '#a7f3d0',
+    badgeBg: '#d1fae5',
+    badgeClass: 'bm-badge bm-badge-success',
+    accentClass: 'bm-kpi-accent-success',
+  },
 };
 
 const RISK_CATEGORY_LABELS: Record<string, string> = {
@@ -874,39 +914,42 @@ function CopyableJson({ data, maxheight = '200px' }: { data: unknown; maxheight?
     }
   };
   return (
-    <div style={{ position: 'relative' }}>
+    <div style={{ position: 'relative', marginTop: '8px' }}>
       <button
+        type="button"
         onClick={handleCopy}
+        className="bm-btn bm-btn-secondary bm-btn-sm"
         style={{
           position: 'absolute',
           top: '8px',
           right: '8px',
           zIndex: 1,
-          padding: '4px 8px',
-          background: copied ? '#ecfdf5' : 'white',
-          border: `1px solid ${copied ? '#a7f3d0' : 'var(--color-border)'}`,
-          borderRadius: '4px',
-          cursor: 'pointer',
-          fontSize: '11px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '4px',
-          color: copied ? '#059669' : '#64748b',
+          ...(copied
+            ? {
+                background: 'var(--color-success-light)',
+                borderColor: 'var(--color-success-border)',
+                color: 'var(--color-success)',
+              }
+            : {}),
         }}
       >
-        {copied ? <CheckCircle2 size={12} /> : <Copy size={12} />}
-        {copied ? '已复制' : '复制'}
+        {copied ? <CheckCircle2 size={13} /> : <Copy size={13} />}
+        <span>{copied ? '已复制' : '复制 JSON'}</span>
       </button>
       <pre
         style={{
-          background: '#f8fafc',
-          padding: '16px',
-          borderRadius: '8px',
+          background: 'var(--color-surface-subtle)',
+          padding: '14px 16px',
+          paddingRight: '96px',
+          borderRadius: 'var(--radius-md)',
           fontSize: '12px',
+          lineHeight: 1.6,
+          fontFamily: 'var(--font-mono)',
+          color: 'var(--color-text-body)',
           overflow: 'auto',
           maxHeight: maxheight,
           border: '1px solid var(--color-border)',
-          paddingRight: '60px',
+          margin: 0,
         }}
       >
         {jsonStr}
@@ -1998,24 +2041,24 @@ export default function InterpretPage() {
 
   const renderValue = (value: unknown): React.ReactNode => {
     if (value === null || value === undefined) {
-      return <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>未提及</span>;
+      return <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>未提及</span>;
     }
     if (typeof value === 'string') {
       return <span>{value}</span>;
     }
     if (typeof value === 'number') {
-      return <span>{value}</span>;
+      return <span style={{ fontVariantNumeric: 'tabular-nums' }}>{value}</span>;
     }
     if (typeof value === 'boolean') {
       return <span>{value ? '是' : '否'}</span>;
     }
     if (Array.isArray(value)) {
       if (value.length === 0) {
-        return <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>无</span>;
+        return <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>无</span>;
       }
       if (typeof value[0] === 'string') {
         return (
-          <ul style={{ margin: 0, paddingLeft: '16px', lineHeight: 1.8 }}>
+          <ul style={{ margin: 0, paddingLeft: '18px', lineHeight: 1.65 }}>
             {value.map((item, i) => (
               <li key={i}>{String(item)}</li>
             ))}
@@ -2028,20 +2071,23 @@ export default function InterpretPage() {
             <div
               key={i}
               style={{
-                background: '#f8fafc',
-                padding: '8px 10px',
-                borderRadius: '6px',
-                border: '1px solid #e2e8f0',
-                fontSize: '12px',
+                background: 'var(--color-surface-subtle)',
+                padding: '8px 11px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--color-border)',
+                fontSize: '12.5px',
+                lineHeight: 1.55,
               }}
             >
               {typeof item === 'object' && item !== null ? (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }}>
                   {Object.entries(item as Record<string, unknown>).map(([k, v]) => (
                     <span key={k}>
-                      <strong style={{ color: '#475569' }}>{FIELD_LABELS[k] || k}:</strong>{' '}
+                      <strong style={{ color: 'var(--color-text-secondary)', fontWeight: 600 }}>
+                        {FIELD_LABELS[k] || k}：
+                      </strong>
                       {v === null || v === undefined ? (
-                        <span style={{ color: '#94a3b8' }}>-</span>
+                        <span style={{ color: 'var(--color-text-muted)' }}>-</span>
                       ) : typeof v === 'object' ? (
                         renderValue(v)
                       ) : typeof v === 'boolean' ? (
@@ -2067,25 +2113,27 @@ export default function InterpretPage() {
   };
 
   const renderDimensionFields = (fields: Record<string, unknown>) => (
-    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px', lineHeight: 1.6 }}>
       <tbody>
         {Object.entries(fields)
           .filter(([k]) => !k.startsWith('_'))
           .map(([key, value]) => (
-            <tr key={key} style={{ borderBottom: '1px solid #f1f5f9' }}>
+            <tr key={key} style={{ borderBottom: '1px solid var(--color-surface-muted)' }}>
               <td
                 style={{
-                  padding: '8px 12px',
-                  color: '#64748b',
+                  padding: '9px 14px',
+                  color: 'var(--color-text-secondary)',
                   fontWeight: 500,
                   whiteSpace: 'nowrap',
                   verticalAlign: 'top',
-                  width: '140px',
+                  width: '136px',
                 }}
               >
                 {FIELD_LABELS[key] || key}
               </td>
-              <td style={{ padding: '8px 12px', color: '#1e293b' }}>{renderValue(value)}</td>
+              <td style={{ padding: '9px 14px', color: 'var(--color-text)', verticalAlign: 'top' }}>
+                {renderValue(value)}
+              </td>
             </tr>
           ))}
       </tbody>
@@ -2094,14 +2142,15 @@ export default function InterpretPage() {
 
   const renderDimensionsTab = () => {
     const rawJsonSection = (
-      <details style={{ marginTop: '20px' }}>
+      <details style={{ marginTop: '18px' }}>
         <summary
           style={{
             cursor: 'pointer',
             fontSize: '13px',
             color: 'var(--color-text-secondary)',
-            padding: '8px 0',
+            padding: '6px 0',
             fontWeight: 500,
+            userSelect: 'none',
           }}
         >
           查看完整原始 JSON 数据
@@ -2123,19 +2172,18 @@ export default function InterpretPage() {
       return (
         <div>
           <div
+            className="bm-empty"
             style={{
-              padding: '40px 24px',
-              textAlign: 'center',
-              background: '#f8fafc',
-              borderRadius: '10px',
-              border: '1px dashed var(--color-border)',
+              background: 'var(--color-surface-subtle)',
+              borderRadius: 'var(--radius-md)',
+              border: '1px dashed var(--color-border-strong)',
             }}
           >
-            <BookOpen size={32} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
-            <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+            <BookOpen size={30} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
               暂无 15 维度全景数据
             </div>
-            <p style={{ fontSize: '13px', color: '#64748b', marginBottom: '16px' }}>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
               点击上方「重新全量解读」即可同步生成 15 维度结构化信息与 6 大类重点提炼。
             </p>
           </div>
@@ -2155,7 +2203,7 @@ export default function InterpretPage() {
           style={{
             display: 'grid',
             gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))',
-            gap: '16px',
+            gap: '14px',
           }}
         >
           {orderedKeys.map((key) => {
@@ -2179,41 +2227,48 @@ export default function InterpretPage() {
             return (
               <div
                 key={key}
+                className="bm-card"
                 style={{
-                  borderRadius: '10px',
-                  border: `1px solid ${hasError ? '#fecaca' : hasData ? '#e2e8f0' : '#f1f5f9'}`,
-                  background: hasError ? '#fef2f2' : 'white',
                   overflow: 'hidden',
+                  borderColor: hasError ? 'var(--color-danger-border)' : 'var(--color-border)',
                 }}
               >
                 <div
                   style={{
-                    padding: '10px 14px',
+                    padding: '11px 14px',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '8px',
-                    background: hasError ? '#fef2f2' : `${meta.color}0a`,
-                    borderBottom: `1px solid ${hasError ? '#fecaca' : '#e2e8f0'}`,
+                    background: 'var(--color-surface)',
+                    borderLeft: `3px solid ${hasError ? 'var(--color-danger)' : meta.color}`,
+                    borderBottom: '1px solid var(--color-border)',
                   }}
                 >
-                  <Icon size={15} color={meta.color} />
-                  <span style={{ fontWeight: 600, fontSize: '14px', color: '#1e293b' }}>
+                  <Icon size={15} color={hasError ? 'var(--color-danger)' : meta.color} />
+                  <span style={{ fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
                     {meta.label}
                   </span>
                   {!hasData && !hasError && (
-                    <span style={{ fontSize: '11px', color: '#94a3b8', marginLeft: 'auto' }}>
+                    <span className="bm-badge bm-badge-neutral" style={{ marginLeft: 'auto' }}>
                       暂无数据
                     </span>
                   )}
                   {hasError && (
-                    <span style={{ fontSize: '11px', color: '#dc2626', marginLeft: 'auto' }}>
+                    <span className="bm-badge bm-badge-danger" style={{ marginLeft: 'auto' }}>
                       解读失败
                     </span>
                   )}
                 </div>
                 <div style={{ padding: '4px 0' }}>
                   {hasError ? (
-                    <div style={{ padding: '10px 14px', fontSize: '13px', color: '#dc2626' }}>
+                    <div
+                      style={{
+                        padding: '12px 14px',
+                        fontSize: '13px',
+                        lineHeight: 1.6,
+                        color: 'var(--color-danger)',
+                      }}
+                    >
                       {String((value as Record<string, unknown>).error)}
                     </div>
                   ) : hasData ? (
@@ -2221,10 +2276,10 @@ export default function InterpretPage() {
                   ) : (
                     <div
                       style={{
-                        padding: '16px',
+                        padding: '18px 16px',
                         textAlign: 'center',
                         fontSize: '13px',
-                        color: '#94a3b8',
+                        color: 'var(--color-text-muted)',
                       }}
                     >
                       文件中未提取到相关信息
@@ -2247,6 +2302,7 @@ export default function InterpretPage() {
     subtitle: string,
     count: number,
     accentColor: string,
+    badgeClass: string,
     icon: React.ReactNode,
     body: React.ReactNode,
     extraHeader?: React.ReactNode,
@@ -2258,25 +2314,31 @@ export default function InterpretPage() {
     }
 
     return (
-      <div
+      <section
         id={`kp-sec-${key}`}
         key={key}
+        className="bm-card"
         style={{
-          borderRadius: '10px',
-          border: '1px solid var(--color-border)',
-          background: 'white',
           overflow: 'hidden',
-          marginBottom: '16px',
-          boxShadow: '0 1px 2px rgba(15, 23, 42, 0.03)',
+          marginBottom: '14px',
         }}
       >
         <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={!isCollapsed}
           onClick={() => toggleSection(key)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleSection(key);
+            }
+          }}
           style={{
             padding: '12px 16px',
-            background: `${accentColor}09`,
-            borderBottom: isCollapsed ? 'none' : '1px solid #e2e8f0',
-            borderLeft: `4px solid ${accentColor}`,
+            background: 'var(--color-surface)',
+            borderBottom: isCollapsed ? 'none' : '1px solid var(--color-border)',
+            borderLeft: `3px solid ${accentColor}`,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
@@ -2288,25 +2350,16 @@ export default function InterpretPage() {
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {isCollapsed ? (
-              <ChevronRight size={16} color="#64748b" />
+              <ChevronRight size={15} color="var(--color-text-secondary)" />
             ) : (
-              <ChevronDown size={16} color="#64748b" />
+              <ChevronDown size={15} color="var(--color-text-secondary)" />
             )}
             {icon}
-            <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>{title}</span>
-            <span
-              style={{
-                fontSize: '12px',
-                fontWeight: 600,
-                padding: '1px 8px',
-                borderRadius: '999px',
-                background: `${accentColor}1a`,
-                color: accentColor,
-              }}
-            >
+            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>{title}</span>
+            <span className={badgeClass} style={{ fontVariantNumeric: 'tabular-nums' }}>
               {count} 条
             </span>
-            <span style={{ fontSize: '12px', color: '#64748b' }}>{subtitle}</span>
+            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{subtitle}</span>
           </div>
           {extraHeader && (
             <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
@@ -2317,7 +2370,14 @@ export default function InterpretPage() {
         {!isCollapsed && (
           <div>
             {count === 0 ? (
-              <div style={{ padding: '20px', textAlign: 'center', fontSize: '13px', color: '#94a3b8' }}>
+              <div
+                style={{
+                  padding: '22px 16px',
+                  textAlign: 'center',
+                  fontSize: '13px',
+                  color: 'var(--color-text-muted)',
+                }}
+              >
                 招标文件中未识别到此类具体条款
               </div>
             ) : (
@@ -2325,7 +2385,7 @@ export default function InterpretPage() {
             )}
           </div>
         )}
-      </div>
+      </section>
     );
   };
 
@@ -2333,72 +2393,61 @@ export default function InterpretPage() {
     if (!keyPoints) {
       return (
         <div
+          className="bm-empty"
           style={{
-            padding: '44px 28px',
-            borderRadius: '12px',
-            border: '1px solid #bfdbfe',
-            background: 'linear-gradient(135deg, #eff6ff 0%, #f8fafc 100%)',
-            textAlign: 'center',
+            padding: '44px 24px',
+            borderRadius: 'var(--radius-lg)',
+            border: '1px dashed var(--color-border-strong)',
+            background: 'var(--color-surface-subtle)',
           }}
         >
           <div
             style={{
-              width: '54px',
-              height: '54px',
-              borderRadius: '14px',
-              background: '#dbeafe',
+              width: '48px',
+              height: '48px',
+              borderRadius: '12px',
+              background: 'var(--color-primary-light)',
+              border: '1px solid var(--color-primary-border)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              margin: '0 auto 14px',
+              marginBottom: '14px',
             }}
           >
-            <Sparkles size={26} color="var(--color-primary)" />
+            <Sparkles size={22} color="var(--color-primary)" />
           </div>
-          <h3 style={{ fontSize: '16px', fontWeight: 700, color: '#0f172a', marginBottom: '8px' }}>
+          <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', marginBottom: '8px' }}>
             尚未生成「6 大类招标重点提炼」
           </h3>
           <p
             style={{
               fontSize: '13px',
-              color: '#475569',
-              maxWidth: '580px',
+              color: 'var(--color-text-secondary)',
+              maxWidth: '560px',
               margin: '0 auto 20px',
-              lineHeight: 1.7,
+              lineHeight: 1.65,
             }}
           >
             系统将对全书招标文本执行确定性扫描与主题深挖，不漏提任何一条{' '}
-            <strong style={{ color: '#dc2626' }}>★ 实质性废标参数</strong>、
-            <strong style={{ color: '#b45309' }}>▲ 重要参数</strong>、资格红线、评分细则、商务合同硬指标、签署递交要求与排他风险点。
+            <strong style={{ color: 'var(--color-danger)' }}>★ 实质性废标参数</strong>、
+            <strong style={{ color: 'var(--color-warning-hover)' }}>▲ 重要参数</strong>
+            、资格红线、评分细则、商务合同硬指标、签署递交要求与排他风险点。
           </p>
           <button
+            type="button"
             onClick={handleExtractKeyPoints}
             disabled={kpLoading || loading}
-            style={{
-              padding: '11px 26px',
-              background: 'var(--color-primary)',
-              color: 'white',
-              border: 'none',
-              borderRadius: '8px',
-              cursor: kpLoading || loading ? 'not-allowed' : 'pointer',
-              fontSize: '14px',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              boxShadow: '0 4px 12px rgba(26, 86, 219, 0.25)',
-              opacity: kpLoading || loading ? 0.7 : 1,
-            }}
+            className="bm-btn bm-btn-primary bm-btn-lg"
           >
             {kpLoading ? (
               <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
             ) : (
               <Sparkles size={16} />
             )}
-            {kpLoading ? '正在全书提炼 6 大类具体要点（约需 30-90 秒）...' : '立即提炼 6 大类具体要点'}
+            <span>{kpLoading ? '正在全书提炼 6 大类具体要点（约需 30-90 秒）...' : '立即提炼 6 大类具体要点'}</span>
           </button>
           {dimensions && (
-            <div style={{ marginTop: '14px', fontSize: '12px', color: '#64748b' }}>
+            <div style={{ marginTop: '14px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
               您也可以先切换至「15维度全景」查看历史已解读的基础维度信息
             </div>
           )}
@@ -2409,34 +2458,13 @@ export default function InterpretPage() {
     const quickFilterOptions: Array<{
       key: QuickFilter;
       label: string;
-      activeColor: string;
-      activeBg: string;
+      count?: number;
     }> = [
-      { key: 'all', label: `全部 (${keyPoints.summary.total_points})`, activeColor: '#1d4ed8', activeBg: '#dbeafe' },
-      {
-        key: 'star',
-        label: `仅看 ★ 实质性废标 (${keyPoints.summary.star_mandatory_count})`,
-        activeColor: '#dc2626',
-        activeBg: '#fee2e2',
-      },
-      {
-        key: 'triangle',
-        label: `仅看 ▲ 重要参数 (${keyPoints.summary.triangle_important_count})`,
-        activeColor: '#b45309',
-        activeBg: '#fef3c7',
-      },
-      {
-        key: 'redline',
-        label: '仅看红线/高风险',
-        activeColor: '#be123c',
-        activeBg: '#ffe4e6',
-      },
-      {
-        key: 'evidence',
-        label: '需提供佐证材料',
-        activeColor: '#4338ca',
-        activeBg: '#e0e7ff',
-      },
+      { key: 'all', label: '全部', count: keyPoints.summary.total_points },
+      { key: 'star', label: '★ 实质性废标', count: keyPoints.summary.star_mandatory_count },
+      { key: 'triangle', label: '▲ 重要参数', count: keyPoints.summary.triangle_important_count },
+      { key: 'redline', label: '红线/高风险' },
+      { key: 'evidence', label: '需提供佐证材料' },
     ];
 
     const isFiltered = searchQuery.trim() !== '' || quickFilter !== 'all';
@@ -2446,86 +2474,67 @@ export default function InterpretPage() {
         {/* 搜索 + 快捷筛选 + 锚点跳转工具条 */}
         <div
           style={{
-            background: '#f8fafc',
+            background: 'var(--color-surface-subtle)',
             border: '1px solid var(--color-border)',
             borderRadius: '10px',
-            padding: '14px 16px',
-            marginBottom: '18px',
+            padding: '12px 14px',
+            marginBottom: '16px',
           }}
         >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              flexWrap: 'wrap',
-              marginBottom: '10px',
-            }}
-          >
-            <div style={{ position: 'relative', flex: '1 1 280px', minWidth: '220px' }}>
-              <Search
-                size={15}
-                color="#94a3b8"
-                style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)' }}
-              />
+          <div className="bm-filter-bar" style={{ justifyContent: 'space-between', marginBottom: '10px' }}>
+            <div className="bm-search-box" style={{ flex: '1 1 280px', minWidth: '220px' }}>
+              <span className="bm-search-icon">
+                <Search size={14} />
+              </span>
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="按条款号、设备模块、参数指标、证明材料或风险内容实时过滤..."
+                className="bm-input bm-input-sm"
                 style={{
-                  width: '100%',
-                  padding: '8px 32px 8px 34px',
-                  borderRadius: '7px',
-                  border: '1px solid #cbd5e1',
-                  background: 'white',
-                  fontSize: '13px',
-                  color: '#0f172a',
-                  outline: 'none',
+                  background: 'var(--color-surface)',
+                  paddingRight: searchQuery ? '30px' : '12px',
                 }}
               />
               {searchQuery && (
                 <button
+                  type="button"
                   onClick={() => setSearchQuery('')}
                   title="清空搜索"
+                  aria-label="清空搜索"
                   style={{
                     position: 'absolute',
-                    right: '8px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    background: 'none',
+                    right: '7px',
+                    background: 'transparent',
                     border: 'none',
                     cursor: 'pointer',
-                    color: '#94a3b8',
-                    display: 'flex',
+                    color: 'var(--color-text-muted)',
+                    display: 'inline-flex',
                     alignItems: 'center',
+                    padding: '2px',
                   }}
                 >
-                  <X size={14} />
+                  <X size={13} />
                 </button>
               )}
             </div>
 
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            <div className="bm-segmented" role="tablist" aria-label="快捷筛选">
               {quickFilterOptions.map((opt) => {
                 const active = quickFilter === opt.key;
                 return (
                   <button
                     key={opt.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
                     onClick={() => setQuickFilter(opt.key)}
-                    style={{
-                      padding: '6px 11px',
-                      borderRadius: '999px',
-                      fontSize: '12px',
-                      fontWeight: active ? 600 : 500,
-                      cursor: 'pointer',
-                      border: `1px solid ${active ? opt.activeColor : '#cbd5e1'}`,
-                      background: active ? opt.activeBg : 'white',
-                      color: active ? opt.activeColor : '#475569',
-                      transition: 'all 0.15s',
-                    }}
+                    className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                   >
-                    {opt.label}
+                    <span>{opt.label}</span>
+                    {opt.count !== undefined && <span className="bm-tab-count">{opt.count}</span>}
                   </button>
                 );
               })}
@@ -2533,37 +2542,34 @@ export default function InterpretPage() {
           </div>
 
           <div
+            className="bm-toolbar"
             style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              flexWrap: 'wrap',
               paddingTop: '10px',
-              borderTop: '1px dashed #e2e8f0',
+              borderTop: '1px solid var(--color-border)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '12px', color: '#64748b', marginRight: '2px' }}>分类跳转:</span>
+            <div className="bm-filter-bar" style={{ gap: '6px' }}>
+              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
+                分类跳转：
+              </span>
               {KP_SECTIONS.map((sec) => {
                 const cnt = kpSectionCounts[sec.key];
                 const disabled = isFiltered && cnt === 0;
                 return (
                   <button
                     key={sec.key}
+                    type="button"
                     onClick={() => !disabled && jumpToKpSection(sec.key)}
                     disabled={disabled}
+                    className="bm-quick-chip"
                     style={{
-                      padding: '3px 9px',
-                      borderRadius: '6px',
+                      height: '26px',
+                      padding: '0 9px',
                       fontSize: '12px',
+                      gap: '6px',
+                      borderRadius: 'var(--radius-sm)',
+                      opacity: disabled ? 0.5 : 1,
                       cursor: disabled ? 'default' : 'pointer',
-                      border: '1px solid #e2e8f0',
-                      background: disabled ? '#f1f5f9' : 'white',
-                      color: disabled ? '#94a3b8' : '#334155',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
                     }}
                   >
                     <span
@@ -2571,11 +2577,19 @@ export default function InterpretPage() {
                         width: '6px',
                         height: '6px',
                         borderRadius: '50%',
-                        background: disabled ? '#cbd5e1' : sec.color,
+                        background: disabled ? 'var(--color-border-strong)' : sec.color,
+                        flexShrink: 0,
                       }}
                     />
-                    {sec.shortLabel}
-                    <span style={{ fontSize: '11px', color: disabled ? '#94a3b8' : sec.color, fontWeight: 600 }}>
+                    <span>{sec.shortLabel}</span>
+                    <span
+                      style={{
+                        fontSize: '12px',
+                        color: disabled ? 'var(--color-text-muted)' : 'var(--color-text-secondary)',
+                        fontWeight: 600,
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
                       {cnt}
                     </span>
                   </button>
@@ -2583,37 +2597,23 @@ export default function InterpretPage() {
               })}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               {isFiltered && (
-                <span style={{ fontSize: '12px', color: '#475569' }}>
-                  命中 <strong>{filteredKeyPoints.totalMatches}</strong> 条
+                <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginRight: '4px' }}>
+                  命中 <strong style={{ color: 'var(--color-text)' }}>{filteredKeyPoints.totalMatches}</strong> 条
                 </span>
               )}
               <button
+                type="button"
                 onClick={() => setAllSectionsCollapsed(false)}
-                style={{
-                  padding: '3px 8px',
-                  fontSize: '12px',
-                  background: 'white',
-                  border: '1px solid #cbd5e1',
-                  borderRadius: '5px',
-                  cursor: 'pointer',
-                  color: '#475569',
-                }}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
               >
                 全部展开
               </button>
               <button
+                type="button"
                 onClick={() => setAllSectionsCollapsed(true)}
-                style={{
-                  padding: '3px 8px',
-                  fontSize: '12px',
-                  background: 'white',
-                  border: '1px solid #cbd5e1',
-                  borderRadius: '5px',
-                  cursor: 'pointer',
-                  color: '#475569',
-                }}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
               >
                 全部折叠
               </button>
@@ -2624,37 +2624,29 @@ export default function InterpretPage() {
         {/* 搜索/筛选零命中提示 */}
         {isFiltered && filteredKeyPoints.totalMatches === 0 && (
           <div
+            className="bm-empty"
             style={{
-              padding: '36px 20px',
-              textAlign: 'center',
-              background: '#f8fafc',
-              borderRadius: '10px',
-              border: '1px dashed #cbd5e1',
+              background: 'var(--color-surface-subtle)',
+              borderRadius: 'var(--radius-md)',
+              border: '1px dashed var(--color-border-strong)',
               marginBottom: '16px',
             }}
           >
-            <Search size={28} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
-            <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+            <Search size={26} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
               未匹配到符合条件的要点条目
             </div>
-            <p style={{ fontSize: '12px', color: '#64748b', marginBottom: '14px' }}>
-              当前关键词「{searchQuery || '无'}」或筛选标签下无记录，可重置筛选查看全部 {keyPoints.summary.total_points} 条要点。
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
+              当前关键词「{searchQuery || '无'}」或筛选标签下无记录，可重置筛选查看全部 {keyPoints.summary.total_points}{' '}
+              条要点。
             </p>
             <button
+              type="button"
               onClick={() => {
                 setSearchQuery('');
                 setQuickFilter('all');
               }}
-              style={{
-                padding: '6px 16px',
-                background: 'white',
-                border: '1px solid var(--color-primary)',
-                color: 'var(--color-primary)',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontSize: '12px',
-                fontWeight: 500,
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               重置筛选条件
             </button>
@@ -2667,64 +2659,50 @@ export default function InterpretPage() {
           '一、★/▲ 技术与服务具体参数',
           '带 ★ 实质性要求负偏离将直接废标，▲ 重要指标需重点应答并备齐佐证',
           filteredKeyPoints.mandatory_technical.length,
-          '#dc2626',
-          <Star size={16} color="#dc2626" />,
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          'var(--color-danger)',
+          'bm-badge bm-badge-danger',
+          <Star size={15} color="var(--color-danger)" />,
+          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="bm-table">
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '140px' }}>
-                    条款号 / 级别
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '150px' }}>
-                    所属模块
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                    具体参数与指标要求
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '210px' }}>
-                    所需检测报告 / 佐证材料
-                  </th>
+                <tr>
+                  <th style={{ width: '150px' }}>条款号 / 级别</th>
+                  <th style={{ width: '150px' }}>所属模块</th>
+                  <th>具体参数与指标要求</th>
+                  <th style={{ width: '220px' }}>所需检测报告 / 佐证材料</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredKeyPoints.mandatory_technical.map((item, idx) => {
                   const isStar = item.level === 'star' || item.marker?.includes('★');
                   const isTriangle = !isStar && (item.level === 'triangle' || item.marker?.includes('▲'));
-                  const rowBg = isStar ? '#fff7f7' : isTriangle ? '#fffdf5' : idx % 2 === 1 ? '#fafbfc' : 'white';
+                  const leftAccent = isStar
+                    ? 'var(--color-danger)'
+                    : isTriangle
+                      ? 'var(--color-warning)'
+                      : 'transparent';
                   return (
-                    <tr
-                      key={item.id || idx}
-                      style={{
-                        background: rowBg,
-                        borderBottom: '1px solid #f1f5f9',
-                        verticalAlign: 'top',
-                      }}
-                    >
-                      <td style={{ padding: '11px 12px' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', alignItems: 'flex-start' }}>
+                    <tr key={item.id || idx}>
+                      <td
+                        style={{
+                          verticalAlign: 'top',
+                          borderLeft: `3px solid ${leftAccent}`,
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
                           <span
-                            style={{
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              padding: '2px 8px',
-                              borderRadius: '4px',
-                              background: isStar ? '#fee2e2' : isTriangle ? '#fef3c7' : '#f1f5f9',
-                              color: isStar ? '#dc2626' : isTriangle ? '#b45309' : '#475569',
-                              border: `1px solid ${isStar ? '#fca5a5' : isTriangle ? '#fcd34d' : '#e2e8f0'}`,
-                            }}
+                            className={`bm-badge ${
+                              isStar ? 'bm-badge-danger' : isTriangle ? 'bm-badge-warning' : 'bm-badge-neutral'
+                            }`}
                           >
                             {isStar ? '★ 实质性废标' : isTriangle ? '▲ 重要参数' : '一般参数'}
                           </span>
                           {item.clause_no && (
                             <span
                               style={{
-                                fontSize: '11px',
-                                padding: '1px 6px',
-                                borderRadius: '4px',
-                                background: '#f1f5f9',
-                                color: '#334155',
-                                fontFamily: 'monospace',
+                                fontSize: '12px',
+                                color: 'var(--color-text-secondary)',
+                                fontFamily: 'var(--font-mono)',
                               }}
                             >
                               {item.clause_no}
@@ -2732,60 +2710,75 @@ export default function InterpretPage() {
                           )}
                         </div>
                       </td>
-                      <td style={{ padding: '11px 12px' }}>
+                      <td style={{ verticalAlign: 'top' }}>
                         <span
+                          className="bm-badge bm-badge-neutral"
                           style={{
-                            display: 'inline-block',
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            color: '#1e293b',
-                            background: '#f1f5f9',
+                            height: 'auto',
                             padding: '3px 8px',
-                            borderRadius: '5px',
+                            borderRadius: 'var(--radius-sm)',
+                            whiteSpace: 'normal',
+                            lineHeight: 1.4,
+                            color: 'var(--color-text-body)',
                           }}
                         >
                           {item.module || '通用技术要求'}
                         </span>
                       </td>
-                      <td style={{ padding: '11px 12px', color: '#0f172a', lineHeight: 1.65 }}>
+                      <td
+                        style={{
+                          verticalAlign: 'top',
+                          color: 'var(--color-text)',
+                          fontSize: '13px',
+                          lineHeight: 1.6,
+                        }}
+                      >
                         <div>{item.requirement}</div>
-                        {item.source_quote && item.source_quote.trim() && item.source_quote.trim() !== item.requirement.trim() && (
-                          <div
-                            style={{
-                              marginTop: '6px',
-                              padding: '5px 9px',
-                              borderLeft: '3px solid #cbd5e1',
-                              background: 'rgba(241, 245, 249, 0.7)',
-                              fontSize: '12px',
-                              color: '#475569',
-                              borderRadius: '0 4px 4px 0',
-                            }}
-                          >
-                            原文摘录：{item.source_quote}
-                          </div>
-                        )}
+                        {item.source_quote &&
+                          item.source_quote.trim() &&
+                          item.source_quote.trim() !== item.requirement.trim() && (
+                            <div
+                              style={{
+                                marginTop: '8px',
+                                padding: '6px 10px',
+                                borderLeft: '3px solid var(--color-border-strong)',
+                                background: 'var(--color-surface-subtle)',
+                                fontSize: '12px',
+                                lineHeight: 1.55,
+                                color: 'var(--color-text-secondary)',
+                                borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
+                              }}
+                            >
+                              原文摘录：{item.source_quote}
+                            </div>
+                          )}
                       </td>
-                      <td style={{ padding: '11px 12px' }}>
+                      <td style={{ verticalAlign: 'top' }}>
                         {item.evidence_required && item.evidence_required.trim() ? (
                           <div
                             style={{
                               display: 'inline-flex',
                               alignItems: 'flex-start',
                               gap: '6px',
-                              padding: '6px 9px',
-                              borderRadius: '6px',
-                              background: '#eef2ff',
-                              border: '1px solid #c7d2fe',
-                              color: '#3730a3',
+                              padding: '6px 10px',
+                              borderRadius: 'var(--radius-sm)',
+                              background: 'var(--color-surface-subtle)',
+                              border: '1px solid var(--color-border)',
+                              borderLeft: '2.5px solid var(--color-primary)',
+                              color: 'var(--color-text-body)',
                               fontSize: '12px',
-                              lineHeight: 1.5,
+                              lineHeight: 1.55,
                             }}
                           >
-                            <FileCheck size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                            <FileCheck
+                              size={14}
+                              color="var(--color-primary)"
+                              style={{ flexShrink: 0, marginTop: '2px' }}
+                            />
                             <span>{item.evidence_required}</span>
                           </div>
                         ) : (
-                          <span style={{ fontSize: '12px', color: '#94a3b8' }}>无特殊证明要求</span>
+                          <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>无特殊证明要求</span>
                         )}
                       </td>
                     </tr>
@@ -2802,107 +2795,106 @@ export default function InterpretPage() {
           '二、废标红线与资格门槛',
           '资格预审/符合性审查硬性条件，缺失或无效将直接导致资格不通过/废标',
           filteredKeyPoints.qualification_redlines.length,
-          '#be123c',
-          <ShieldAlert size={16} color="#be123c" />,
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          'var(--color-danger)',
+          'bm-badge bm-badge-danger',
+          <ShieldAlert size={15} color="var(--color-danger)" />,
+          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="bm-table">
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '165px' }}>
-                    类别 / 红线标识
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                    资格门槛与红线要求
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '215px' }}>
-                    须提供证书 / 业绩 / 佐证
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '160px' }}>
-                    不满足后果
-                  </th>
+                <tr>
+                  <th style={{ width: '170px' }}>类别 / 红线标识</th>
+                  <th>资格门槛与红线要求</th>
+                  <th style={{ width: '220px' }}>须提供证书 / 业绩 / 佐证</th>
+                  <th style={{ width: '165px' }}>不满足后果</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredKeyPoints.qualification_redlines.map((item, idx) => (
-                  <tr
-                    key={item.id || idx}
-                    style={{
-                      background: item.is_disqualification ? '#fff5f7' : idx % 2 === 1 ? '#fafbfc' : 'white',
-                      borderBottom: '1px solid #f1f5f9',
-                      verticalAlign: 'top',
-                    }}
-                  >
-                    <td style={{ padding: '11px 12px' }}>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', alignItems: 'flex-start' }}>
+                  <tr key={item.id || idx}>
+                    <td
+                      style={{
+                        verticalAlign: 'top',
+                        borderLeft: `3px solid ${item.is_disqualification ? 'var(--color-danger)' : 'transparent'}`,
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
                         <span
+                          className="bm-badge bm-badge-neutral"
                           style={{
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            padding: '2px 8px',
-                            borderRadius: '5px',
-                            background: '#f1f5f9',
-                            color: '#1e293b',
+                            height: 'auto',
+                            padding: '3px 8px',
+                            borderRadius: 'var(--radius-sm)',
+                            whiteSpace: 'normal',
+                            lineHeight: 1.4,
+                            color: 'var(--color-text-body)',
                           }}
                         >
                           {item.category || '资格要求'}
                         </span>
                         {item.is_disqualification && (
-                          <span
-                            style={{
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              padding: '2px 7px',
-                              borderRadius: '4px',
-                              background: '#ffe4e6',
-                              color: '#be123c',
-                              border: '1px solid #fda4af',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '3px',
-                            }}
-                          >
-                            <AlertCircle size={11} /> 废标红线
+                          <span className="bm-badge bm-badge-danger">
+                            <AlertCircle size={12} />
+                            <span>废标红线</span>
                           </span>
                         )}
                         {item.clause_no && (
-                          <span style={{ fontSize: '11px', color: '#64748b', fontFamily: 'monospace' }}>
+                          <span
+                            style={{
+                              fontSize: '12px',
+                              color: 'var(--color-text-secondary)',
+                              fontFamily: 'var(--font-mono)',
+                            }}
+                          >
                             {item.clause_no}
                           </span>
                         )}
                       </div>
                     </td>
-                    <td style={{ padding: '11px 12px', color: '#0f172a', lineHeight: 1.65 }}>
+                    <td
+                      style={{
+                        verticalAlign: 'top',
+                        color: 'var(--color-text)',
+                        fontSize: '13px',
+                        lineHeight: 1.6,
+                      }}
+                    >
                       {item.requirement}
                     </td>
-                    <td style={{ padding: '11px 12px' }}>
+                    <td style={{ verticalAlign: 'top' }}>
                       {item.evidence_required && item.evidence_required.trim() ? (
                         <div
                           style={{
                             display: 'inline-flex',
                             alignItems: 'flex-start',
                             gap: '6px',
-                            padding: '6px 9px',
-                            borderRadius: '6px',
-                            background: '#fffbeb',
-                            border: '1px solid #fde68a',
-                            color: '#92400e',
+                            padding: '6px 10px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--color-surface-subtle)',
+                            border: '1px solid var(--color-border)',
+                            borderLeft: '2.5px solid var(--color-warning)',
+                            color: 'var(--color-text-body)',
                             fontSize: '12px',
-                            lineHeight: 1.5,
+                            lineHeight: 1.55,
                           }}
                         >
-                          <FileCheck size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <FileCheck
+                            size={14}
+                            color="var(--color-warning)"
+                            style={{ flexShrink: 0, marginTop: '2px' }}
+                          />
                           <span>{item.evidence_required}</span>
                         </div>
                       ) : (
-                        <span style={{ fontSize: '12px', color: '#94a3b8' }}>-</span>
+                        <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>-</span>
                       )}
                     </td>
-                    <td style={{ padding: '11px 12px' }}>
+                    <td style={{ verticalAlign: 'top' }}>
                       <span
                         style={{
-                          fontSize: '12px',
-                          fontWeight: item.is_disqualification ? 600 : 500,
-                          color: item.is_disqualification ? '#be123c' : '#475569',
+                          fontSize: '12.5px',
+                          lineHeight: 1.55,
+                          fontWeight: item.is_disqualification ? 600 : 400,
+                          color: item.is_disqualification ? 'var(--color-danger)' : 'var(--color-text-secondary)',
                         }}
                       >
                         {item.consequence || (item.is_disqualification ? '资格审查不通过 / 废标' : '影响评审')}
@@ -2921,118 +2913,114 @@ export default function InterpretPage() {
           '三、评分细则得分点拆解',
           '逐项明确拿满分档位、得分抓手与建议应答章节',
           filteredKeyPoints.scoring_points.length,
-          '#059669',
-          <Award size={16} color="#059669" />,
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          'var(--color-success)',
+          'bm-badge bm-badge-success',
+          <Award size={15} color="var(--color-success)" />,
+          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="bm-table">
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '120px' }}>
-                    类别 / 条款
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '165px' }}>
-                    评分项名称
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '80px', textAlign: 'center' }}>
-                    分值
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                    拿满分具体评判标准
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '240px' }}>
-                    得分抓手 / 佐证与建议章节
-                  </th>
+                <tr>
+                  <th style={{ width: '130px' }}>类别 / 条款</th>
+                  <th style={{ width: '170px' }}>评分项名称</th>
+                  <th style={{ width: '86px', textAlign: 'center' }}>分值</th>
+                  <th>拿满分具体评判标准</th>
+                  <th style={{ width: '250px' }}>得分抓手 / 佐证与建议章节</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredKeyPoints.scoring_points.map((item, idx) => {
                   const catColor = getScoreCategoryColor(item.category, idx);
                   return (
-                    <tr
-                      key={item.id || idx}
-                      style={{
-                        background: idx % 2 === 1 ? '#fafbfc' : 'white',
-                        borderBottom: '1px solid #f1f5f9',
-                        verticalAlign: 'top',
-                      }}
-                    >
-                      <td style={{ padding: '11px 12px' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
-                          <span
-                            style={{
-                              fontSize: '11px',
-                              fontWeight: 600,
-                              padding: '2px 8px',
-                              borderRadius: '4px',
-                              background: `${catColor}15`,
-                              color: catColor,
-                            }}
-                          >
-                            {item.category || '评分项'}
+                    <tr key={item.id || idx}>
+                      <td style={{ verticalAlign: 'top' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', alignItems: 'flex-start' }}>
+                          <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
+                            <span
+                              style={{
+                                width: '6px',
+                                height: '6px',
+                                borderRadius: '50%',
+                                background: catColor,
+                                flexShrink: 0,
+                              }}
+                            />
+                            <span>{item.category || '评分项'}</span>
                           </span>
                           {item.clause_no && (
-                            <span style={{ fontSize: '11px', color: '#64748b', fontFamily: 'monospace' }}>
+                            <span
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-text-secondary)',
+                                fontFamily: 'var(--font-mono)',
+                              }}
+                            >
                               {item.clause_no}
                             </span>
                           )}
                         </div>
                       </td>
-                      <td style={{ padding: '11px 12px', fontWeight: 600, color: '#0f172a' }}>
+                      <td
+                        style={{
+                          verticalAlign: 'top',
+                          fontWeight: 600,
+                          color: 'var(--color-text)',
+                          fontSize: '13px',
+                          lineHeight: 1.55,
+                        }}
+                      >
                         {item.item}
                       </td>
-                      <td style={{ padding: '11px 12px', textAlign: 'center' }}>
+                      <td style={{ verticalAlign: 'top', textAlign: 'center' }}>
                         <span
-                          style={{
-                            display: 'inline-block',
-                            padding: '3px 9px',
-                            borderRadius: '999px',
-                            background: '#ecfdf5',
-                            border: '1px solid #a7f3d0',
-                            color: '#047857',
-                            fontWeight: 700,
-                            fontSize: '12px',
-                            whiteSpace: 'nowrap',
-                          }}
+                          className="bm-badge bm-badge-success"
+                          style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}
                         >
                           {formatScore(Number(item.score) || 0)} 分
                         </span>
                       </td>
-                      <td style={{ padding: '11px 12px', color: '#1e293b', lineHeight: 1.65 }}>
+                      <td
+                        style={{
+                          verticalAlign: 'top',
+                          color: 'var(--color-text-body)',
+                          fontSize: '13px',
+                          lineHeight: 1.6,
+                        }}
+                      >
                         {item.full_score_criteria || '-'}
                       </td>
-                      <td style={{ padding: '11px 12px' }}>
+                      <td style={{ verticalAlign: 'top' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                           {item.evidence_or_focus && item.evidence_or_focus.trim() && (
                             <div
                               style={{
-                                padding: '5px 8px',
-                                borderRadius: '6px',
-                                background: '#f0fdf4',
-                                border: '1px solid #bbf7d0',
-                                color: '#166534',
+                                padding: '6px 9px',
+                                borderRadius: 'var(--radius-sm)',
+                                background: 'var(--color-surface-subtle)',
+                                border: '1px solid var(--color-border)',
+                                borderLeft: '2.5px solid var(--color-success)',
+                                color: 'var(--color-text-body)',
                                 fontSize: '12px',
-                                lineHeight: 1.5,
+                                lineHeight: 1.55,
                               }}
                             >
                               {item.evidence_or_focus}
                             </div>
                           )}
                           {item.suggested_section && item.suggested_section.trim() && (
-                            <div
+                            <span
+                              className="bm-badge bm-badge-primary"
                               style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                fontSize: '11px',
-                                color: '#1d4ed8',
-                                background: '#eff6ff',
-                                padding: '2px 7px',
-                                borderRadius: '4px',
                                 alignSelf: 'flex-start',
+                                height: 'auto',
+                                padding: '3px 8px',
+                                borderRadius: 'var(--radius-sm)',
+                                whiteSpace: 'normal',
+                                lineHeight: 1.4,
                               }}
                             >
-                              <BookOpen size={11} /> 建议章节：{item.suggested_section}
-                            </div>
+                              <BookOpen size={12} style={{ flexShrink: 0 }} />
+                              <span>建议章节：{item.suggested_section}</span>
+                            </span>
                           )}
                         </div>
                       </td>
@@ -3047,28 +3035,26 @@ export default function InterpretPage() {
               {scoringCategoryTotals.map(([cat, total], idx) => (
                 <span
                   key={cat}
-                  style={{
-                    fontSize: '11px',
-                    fontWeight: 600,
-                    padding: '2px 8px',
-                    borderRadius: '999px',
-                    background: 'white',
-                    border: `1px solid ${getScoreCategoryColor(cat, idx)}40`,
-                    color: getScoreCategoryColor(cat, idx),
-                  }}
+                  className="bm-badge bm-badge-neutral"
+                  style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-body)' }}
                 >
-                  {cat}: {formatScore(total)}分
+                  <span
+                    style={{
+                      width: '6px',
+                      height: '6px',
+                      borderRadius: '50%',
+                      background: getScoreCategoryColor(cat, idx),
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span>
+                    {cat} {formatScore(total)}分
+                  </span>
                 </span>
               ))}
               <span
-                style={{
-                  fontSize: '11px',
-                  fontWeight: 700,
-                  padding: '2px 8px',
-                  borderRadius: '999px',
-                  background: '#059669',
-                  color: 'white',
-                }}
+                className="bm-badge bm-badge-success"
+                style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}
               >
                 合计 {formatScore(keyPoints.summary.total_score)} 分
               </span>
@@ -3082,75 +3068,64 @@ export default function InterpretPage() {
           '四、商务报价与合同硬指标',
           '最高限价、保证金、有效期、工期、质保期、付款与违约等商务底线',
           filteredKeyPoints.commercial_contract.length,
-          '#d97706',
-          <Briefcase size={16} color="#d97706" />,
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          'var(--color-warning)',
+          'bm-badge bm-badge-warning',
+          <Briefcase size={15} color="var(--color-warning)" />,
+          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="bm-table">
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '110px' }}>
-                    条款号
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '185px' }}>
-                    商务 / 合同指标
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '220px' }}>
-                    核心数值 / 结论
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                    具体规则说明
-                  </th>
+                <tr>
+                  <th style={{ width: '116px' }}>条款号</th>
+                  <th style={{ width: '195px' }}>商务 / 合同指标</th>
+                  <th style={{ width: '220px' }}>核心数值 / 结论</th>
+                  <th>具体规则说明</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredKeyPoints.commercial_contract.map((item, idx) => (
-                  <tr
-                    key={item.id || idx}
-                    style={{
-                      background: item.is_redline ? '#fff7f7' : idx % 2 === 1 ? '#fafbfc' : 'white',
-                      borderBottom: '1px solid #f1f5f9',
-                      verticalAlign: 'top',
-                    }}
-                  >
-                    <td style={{ padding: '11px 12px', fontSize: '12px', color: '#64748b', fontFamily: 'monospace' }}>
+                  <tr key={item.id || idx}>
+                    <td
+                      style={{
+                        verticalAlign: 'top',
+                        fontSize: '12px',
+                        color: 'var(--color-text-secondary)',
+                        fontFamily: 'var(--font-mono)',
+                        borderLeft: `3px solid ${item.is_redline ? 'var(--color-danger)' : 'transparent'}`,
+                      }}
+                    >
                       {item.clause_no || '-'}
                     </td>
-                    <td style={{ padding: '11px 12px' }}>
+                    <td style={{ verticalAlign: 'top' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                        <span style={{ fontWeight: 600, color: '#0f172a' }}>{item.topic}</span>
-                        {item.is_redline && (
-                          <span
-                            style={{
-                              fontSize: '10px',
-                              fontWeight: 700,
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                              background: '#fee2e2',
-                              color: '#dc2626',
-                              border: '1px solid #fca5a5',
-                            }}
-                          >
-                            红线硬指标
-                          </span>
-                        )}
+                        <span style={{ fontWeight: 600, color: 'var(--color-text)', fontSize: '13px' }}>
+                          {item.topic}
+                        </span>
+                        {item.is_redline && <span className="bm-badge bm-badge-danger">红线硬指标</span>}
                       </div>
                     </td>
-                    <td style={{ padding: '11px 12px' }}>
+                    <td style={{ verticalAlign: 'top' }}>
                       <span
+                        className={`bm-badge ${item.is_redline ? 'bm-badge-danger' : 'bm-badge-primary'}`}
                         style={{
-                          fontWeight: 700,
-                          color: item.is_redline ? '#b91c1c' : '#1d4ed8',
-                          background: item.is_redline ? '#fee2e2' : '#eff6ff',
-                          padding: '3px 8px',
-                          borderRadius: '5px',
-                          display: 'inline-block',
-                          lineHeight: 1.5,
+                          height: 'auto',
+                          padding: '3px 9px',
+                          borderRadius: 'var(--radius-sm)',
+                          whiteSpace: 'normal',
+                          lineHeight: 1.45,
+                          fontWeight: 600,
                         }}
                       >
                         {item.value || '-'}
                       </span>
                     </td>
-                    <td style={{ padding: '11px 12px', color: '#334155', lineHeight: 1.65 }}>
+                    <td
+                      style={{
+                        verticalAlign: 'top',
+                        color: 'var(--color-text-body)',
+                        fontSize: '13px',
+                        lineHeight: 1.6,
+                      }}
+                    >
                       {item.detail || '-'}
                     </td>
                   </tr>
@@ -3166,78 +3141,78 @@ export default function InterpretPage() {
           '五、签署封装与递交硬性点',
           '正副本、签章骑缝章、密封包装、CA电子标格式、答疑与开标截止',
           filteredKeyPoints.submission_format.length,
-          '#0284c7',
-          <Send size={16} color="#0284c7" />,
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          'var(--color-primary)',
+          'bm-badge bm-badge-primary',
+          <Send size={15} color="var(--color-primary)" />,
+          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="bm-table">
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '110px' }}>
-                    条款号
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '175px' }}>
-                    硬性事项
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                    具体操作要求
-                  </th>
-                  <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '220px' }}>
-                    时间节点 / 地点
-                  </th>
+                <tr>
+                  <th style={{ width: '116px' }}>条款号</th>
+                  <th style={{ width: '180px' }}>硬性事项</th>
+                  <th>具体操作要求</th>
+                  <th style={{ width: '230px' }}>时间节点 / 地点</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredKeyPoints.submission_format.map((item, idx) => (
-                  <tr
-                    key={item.id || idx}
-                    style={{
-                      background: idx % 2 === 1 ? '#fafbfc' : 'white',
-                      borderBottom: '1px solid #f1f5f9',
-                      verticalAlign: 'top',
-                    }}
-                  >
-                    <td style={{ padding: '11px 12px', fontSize: '12px', color: '#64748b', fontFamily: 'monospace' }}>
+                  <tr key={item.id || idx}>
+                    <td
+                      style={{
+                        verticalAlign: 'top',
+                        fontSize: '12px',
+                        color: 'var(--color-text-secondary)',
+                        fontFamily: 'var(--font-mono)',
+                      }}
+                    >
                       {item.clause_no || '-'}
                     </td>
-                    <td style={{ padding: '11px 12px' }}>
+                    <td style={{ verticalAlign: 'top' }}>
                       <span
+                        className="bm-badge bm-badge-primary"
                         style={{
-                          fontWeight: 600,
-                          color: '#0369a1',
-                          background: '#e0f2fe',
-                          padding: '3px 8px',
-                          borderRadius: '5px',
-                          fontSize: '12px',
-                          display: 'inline-block',
+                          height: 'auto',
+                          padding: '3px 9px',
+                          borderRadius: 'var(--radius-sm)',
+                          whiteSpace: 'normal',
+                          lineHeight: 1.4,
                         }}
                       >
                         {item.topic}
                       </span>
                     </td>
-                    <td style={{ padding: '11px 12px', color: '#0f172a', lineHeight: 1.65 }}>
+                    <td
+                      style={{
+                        verticalAlign: 'top',
+                        color: 'var(--color-text)',
+                        fontSize: '13px',
+                        lineHeight: 1.6,
+                      }}
+                    >
                       {item.requirement}
                     </td>
-                    <td style={{ padding: '11px 12px' }}>
+                    <td style={{ verticalAlign: 'top' }}>
                       {item.deadline_or_location && item.deadline_or_location.trim() ? (
                         <div
                           style={{
                             display: 'inline-flex',
                             alignItems: 'flex-start',
-                            gap: '5px',
-                            padding: '5px 8px',
-                            borderRadius: '6px',
-                            background: '#f0f9ff',
-                            border: '1px solid #bae6fd',
-                            color: '#0369a1',
+                            gap: '6px',
+                            padding: '6px 9px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--color-surface-subtle)',
+                            border: '1px solid var(--color-border)',
+                            borderLeft: '2.5px solid var(--color-primary)',
+                            color: 'var(--color-text-body)',
                             fontSize: '12px',
-                            lineHeight: 1.5,
+                            lineHeight: 1.55,
                           }}
                         >
-                          <Clock size={13} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <Clock size={13} color="var(--color-primary)" style={{ flexShrink: 0, marginTop: '2px' }} />
                           <span>{item.deadline_or_location}</span>
                         </div>
                       ) : (
-                        <span style={{ fontSize: '12px', color: '#94a3b8' }}>-</span>
+                        <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>-</span>
                       )}
                     </td>
                   </tr>
@@ -3253,20 +3228,21 @@ export default function InterpretPage() {
           '六、排他倾向风险与质疑澄清点',
           '控标参数、倾向性评分、苛刻商务条款与前后矛盾的应对建议',
           filteredKeyPoints.risk_clarification.length,
-          '#ea580c',
-          <Flag size={16} color="#ea580c" />,
-          <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          'var(--color-warning)',
+          'bm-badge bm-badge-warning',
+          <Flag size={15} color="var(--color-warning)" />,
+          <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
             {filteredKeyPoints.risk_clarification.map((item, idx) => {
               const sev = SEVERITY_META[item.severity] || SEVERITY_META.medium;
               return (
                 <div
                   key={item.id || idx}
                   style={{
-                    borderRadius: '8px',
-                    border: `1px solid ${sev.border}`,
-                    borderLeft: `4px solid ${sev.color}`,
-                    background: 'white',
-                    padding: '12px 14px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-border)',
+                    borderLeft: `3px solid ${sev.color}`,
+                    background: 'var(--color-surface)',
+                    padding: '13px 16px',
                   }}
                 >
                   <div
@@ -3278,37 +3254,30 @@ export default function InterpretPage() {
                       marginBottom: '8px',
                     }}
                   >
-                    <span
-                      style={{
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        padding: '2px 8px',
-                        borderRadius: '4px',
-                        background: sev.badgeBg,
-                        color: sev.color,
-                      }}
-                    >
-                      {sev.label}
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        color: '#0f172a',
-                        background: '#f1f5f9',
-                        padding: '2px 8px',
-                        borderRadius: '4px',
-                      }}
-                    >
+                    <span className={sev.badgeClass}>{sev.label}</span>
+                    <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
                       {item.category || '风险条款'}
                     </span>
                     {item.clause_no && (
-                      <span style={{ fontSize: '11px', color: '#64748b', fontFamily: 'monospace' }}>
+                      <span
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--color-text-secondary)',
+                          fontFamily: 'var(--font-mono)',
+                        }}
+                      >
                         条款：{item.clause_no}
                       </span>
                     )}
                     {item.id && (
-                      <span style={{ fontSize: '11px', color: '#94a3b8', marginLeft: 'auto' }}>
+                      <span
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--color-text-muted)',
+                          marginLeft: 'auto',
+                          fontFamily: 'var(--font-mono)',
+                        }}
+                      >
                         {item.id}
                       </span>
                     )}
@@ -3317,42 +3286,44 @@ export default function InterpretPage() {
                   {item.clause_content && (
                     <div
                       style={{
-                        padding: '7px 10px',
-                        background: '#f8fafc',
-                        borderLeft: '3px solid #cbd5e1',
-                        borderRadius: '0 6px 6px 0',
-                        fontSize: '12px',
-                        color: '#334155',
+                        padding: '8px 11px',
+                        background: 'var(--color-surface-subtle)',
+                        borderLeft: '3px solid var(--color-border-strong)',
+                        borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
+                        fontSize: '12.5px',
+                        color: 'var(--color-text-body)',
                         marginBottom: '8px',
                         lineHeight: 1.6,
                       }}
                     >
-                      <strong style={{ color: '#475569' }}>问题条款原文：</strong>
+                      <strong style={{ color: 'var(--color-text-secondary)' }}>问题条款原文：</strong>
                       {item.clause_content}
                     </div>
                   )}
 
                   {item.analysis && (
-                    <div style={{ fontSize: '13px', color: '#1e293b', lineHeight: 1.65, marginBottom: '8px' }}>
-                      <strong style={{ color: '#475569' }}>倾向性与风险分析：</strong>
+                    <div
+                      style={{
+                        fontSize: '13px',
+                        color: 'var(--color-text)',
+                        lineHeight: 1.6,
+                        marginBottom: item.action_suggestion ? '8px' : 0,
+                      }}
+                    >
+                      <strong style={{ color: 'var(--color-text-secondary)' }}>倾向性与风险分析：</strong>
                       {item.analysis}
                     </div>
                   )}
 
                   {item.action_suggestion && (
                     <div
-                      style={{
-                        padding: '7px 10px',
-                        background: '#ecfdf5',
-                        border: '1px solid #a7f3d0',
-                        borderRadius: '6px',
-                        fontSize: '12px',
-                        color: '#065f46',
-                        lineHeight: 1.6,
-                      }}
+                      className="bm-callout bm-callout-success"
+                      style={{ padding: '8px 12px', fontSize: '12.5px', lineHeight: 1.6 }}
                     >
-                      <strong>建议澄清 / 应对动作：</strong>
-                      {item.action_suggestion}
+                      <div>
+                        <strong>建议澄清 / 应对动作：</strong>
+                        {item.action_suggestion}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -3390,64 +3361,61 @@ export default function InterpretPage() {
 
     return (
       <div>
-        {/* 下游衔接说明横幅 */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            gap: '10px',
-            padding: '12px 16px',
-            borderRadius: '10px',
-            background: 'linear-gradient(135deg, #fffbeb 0%, #eff6ff 100%)',
-            border: '1px solid #fde68a',
-            marginBottom: '16px',
-            fontSize: '13px',
-            color: '#78350f',
-            lineHeight: 1.65,
-          }}
+        {/* 下游衔接说明（渐进式披露） */}
+        <details
+          className="bm-callout bm-callout-info"
+          style={{ display: 'block', marginBottom: '14px', padding: '9px 14px' }}
         >
-          <ShieldAlert size={18} color="#d97706" style={{ flexShrink: 0, marginTop: '2px' }} />
-          <div>
+          <summary
+            style={{
+              cursor: 'pointer',
+              fontWeight: 600,
+              fontSize: '13px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              userSelect: 'none',
+            }}
+          >
+            <ShieldAlert size={15} style={{ flexShrink: 0 }} />
+            <span>与下游联动：本页汇总的 ★/▲ 参数与废标红线将自动推送至「Step 2 投标生成」</span>
+            <span style={{ marginLeft: 'auto', fontSize: '12px', fontWeight: 500, opacity: 0.85 }}>展开说明</span>
+          </summary>
+          <p
+            style={{
+              marginTop: '6px',
+              paddingLeft: '23px',
+              fontSize: '12.5px',
+              lineHeight: 1.6,
+              color: 'var(--color-text-body)',
+            }}
+          >
             集中汇总本招标文件中所有不可偏离的 ★/▲ 技术参数、废标红线条款、硬性资格门槛与商务合同限额。进入下一步『投标生成』撰写各章正文时，系统会自动匹配并推送本章关联的实质性要求，辅助逐条正面响应。
-          </div>
-        </div>
+          </p>
+        </details>
 
         {/* 顶部操作栏 */}
         <div
+          className="bm-toolbar"
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '12px',
             marginBottom: '16px',
-            padding: '12px 16px',
-            background: '#f8fafc',
+            padding: '12px 14px',
+            background: 'var(--color-surface-subtle)',
             borderRadius: '10px',
             border: '1px solid var(--color-border)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <Shield size={17} color="#d97706" />
-              <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>实质性要求与红线总览</span>
-            </div>
+            <span className="bm-section-title" style={{ fontSize: '14px' }}>
+              <Shield size={16} color="var(--color-warning)" />
+              <span>实质性要求与红线总览</span>
+            </span>
             {view && (
               <>
-                <span
-                  style={{
-                    fontSize: '12px',
-                    fontWeight: 700,
-                    padding: '2px 10px',
-                    borderRadius: '999px',
-                    background: isDeepScanned ? '#ecfdf5' : '#eff6ff',
-                    color: isDeepScanned ? '#047857' : '#1d4ed8',
-                    border: `1px solid ${isDeepScanned ? '#a7f3d0' : '#bfdbfe'}`,
-                  }}
-                >
+                <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-primary'}`}>
                   {isDeepScanned ? '已完成全书 ★/▲ 深度扫描核验（已持久化）' : '已从重点提炼自动汇总'}
                 </span>
-                <span style={{ fontSize: '12px', color: '#64748b' }}>
+                <span className="bm-section-meta">
                   共 {view.totalCount} 项实质性条目
                   {!isDeepScanned ? '（建议运行全书深度扫描核验，防遗漏行级 ★/▲ 参数）' : ''}
                 </span>
@@ -3456,224 +3424,216 @@ export default function InterpretPage() {
           </div>
 
           <button
+            type="button"
             onClick={handleExtractMandatory}
             disabled={mandatoryLoading || loading}
-            style={{
-              padding: '8px 16px',
-              background: '#d97706',
-              color: 'white',
-              border: 'none',
-              borderRadius: '7px',
-              cursor: mandatoryLoading || loading ? 'not-allowed' : 'pointer',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              boxShadow: '0 2px 6px rgba(217, 119, 6, 0.25)',
-              opacity: mandatoryLoading || loading ? 0.7 : 1,
-            }}
+            className={`bm-btn bm-btn-sm ${
+              !view ? 'bm-btn-secondary' : isDeepScanned ? 'bm-btn-soft' : 'bm-btn-primary'
+            }`}
           >
             {mandatoryLoading ? (
               <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
             ) : (
               <Shield size={14} />
             )}
-            {mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}
+            <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}</span>
           </button>
         </div>
 
         {!view ? (
           <div
+            className="bm-empty"
             style={{
               padding: '44px 24px',
-              textAlign: 'center',
-              background: '#f8fafc',
-              borderRadius: '10px',
-              border: '1px dashed var(--color-border)',
+              background: 'var(--color-surface-subtle)',
+              borderRadius: 'var(--radius-lg)',
+              border: '1px dashed var(--color-border-strong)',
             }}
           >
-            <Shield size={34} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
-            <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+            <Shield size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
               暂未提取到实质性要求与红线数据
             </div>
             <p
               style={{
                 fontSize: '13px',
-                color: '#64748b',
+                color: 'var(--color-text-secondary)',
                 maxWidth: '520px',
-                margin: '0 auto 16px',
+                margin: '0 auto 18px',
                 lineHeight: 1.65,
               }}
             >
               点击下方按钮即可执行全书确定性 ★/▲ 行级扫描 + AI 深度提取，完整识别强制技术参数、废标红线、硬性资格门槛与商务合同限额。
             </p>
             <button
+              type="button"
               onClick={handleExtractMandatory}
               disabled={mandatoryLoading || loading}
-              style={{
-                padding: '9px 22px',
-                background: '#d97706',
-                color: 'white',
-                border: 'none',
-                borderRadius: '7px',
-                cursor: mandatoryLoading || loading ? 'not-allowed' : 'pointer',
-                fontSize: '13px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                opacity: mandatoryLoading || loading ? 0.7 : 1,
-              }}
+              className="bm-btn bm-btn-primary"
             >
               {mandatoryLoading ? (
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
               ) : (
                 <Sparkles size={14} />
               )}
-              {mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}
+              <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}</span>
             </button>
           </div>
         ) : (
           <>
-            {/* 4 张核心汇总统计卡片 */}
+            {/* 4 张核心汇总纯白指标卡 */}
             <div
+              className="bm-kpi-grid"
               style={{
-                display: 'grid',
                 gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-                gap: '12px',
                 marginBottom: '16px',
               }}
             >
               {/* 1. ★/▲ 强制与重要参数 */}
-              <div
+              <button
+                type="button"
                 onClick={() =>
                   setMandatorySectionFilter((prev) => (prev === 'params' ? 'all' : 'params'))
                 }
-                style={{
-                  padding: '14px 16px',
-                  borderRadius: '10px',
-                  background: '#fffbeb',
-                  border:
-                    mandatorySectionFilter === 'params' ? '2px solid #d97706' : '1px solid #fde68a',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s',
-                }}
+                className={`bm-kpi-card is-interactive bm-kpi-accent-warning${
+                  mandatorySectionFilter === 'params' ? ' is-active' : ''
+                }`}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#92400e' }}>
-                    ★/▲ 强制与重要参数
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">★/▲ 强制与重要参数</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
+                  >
+                    <Star size={14} />
                   </span>
-                  <Star size={15} color="#d97706" />
-                </div>
-                <div style={{ fontSize: '24px', fontWeight: 800, color: '#b45309', lineHeight: 1.2 }}>
-                  {view.mandatory_params.length}
                 </div>
                 <div
+                  className="bm-kpi-value"
                   style={{
-                    fontSize: '11px',
-                    color: '#78350f',
-                    marginTop: '6px',
-                    display: 'flex',
-                    gap: '10px',
-                    flexWrap: 'wrap',
+                    color:
+                      view.mandatory_params.length > 0
+                        ? 'var(--color-warning-hover)'
+                        : 'var(--color-text-muted)',
                   }}
                 >
-                  <span style={{ color: '#dc2626', fontWeight: 700 }}>★ 强制 {view.starCount}</span>
-                  <span style={{ color: '#d97706', fontWeight: 700 }}>▲ 重要 {view.triangleCount}</span>
-                  {view.otherParamCount > 0 && (
-                    <span style={{ color: '#64748b' }}>其他 {view.otherParamCount}</span>
-                  )}
+                  {view.mandatory_params.length}
                 </div>
-              </div>
+                <div className="bm-kpi-meta" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <span
+                    style={{
+                      color: view.starCount > 0 ? 'var(--color-danger)' : 'var(--color-text-secondary)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    ★ 强制 {view.starCount}
+                  </span>
+                  <span
+                    style={{
+                      color: view.triangleCount > 0 ? 'var(--color-warning-hover)' : 'var(--color-text-secondary)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    ▲ 重要 {view.triangleCount}
+                  </span>
+                  {view.otherParamCount > 0 && <span>其他 {view.otherParamCount}</span>}
+                </div>
+              </button>
 
               {/* 2. 废标红线条款 */}
-              <div
+              <button
+                type="button"
                 onClick={() =>
                   setMandatorySectionFilter((prev) =>
                     prev === 'disqualification' ? 'all' : 'disqualification',
                   )
                 }
-                style={{
-                  padding: '14px 16px',
-                  borderRadius: '10px',
-                  background: '#fef2f2',
-                  border:
-                    mandatorySectionFilter === 'disqualification'
-                      ? '2px solid #dc2626'
-                      : '1px solid #fecaca',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s',
-                }}
+                className={`bm-kpi-card is-interactive bm-kpi-accent-danger${
+                  mandatorySectionFilter === 'disqualification' ? ' is-active' : ''
+                }`}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#991b1b' }}>废标红线条款</span>
-                  <ShieldAlert size={15} color="#dc2626" />
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">废标红线条款</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
+                  >
+                    <ShieldAlert size={14} />
+                  </span>
                 </div>
-                <div style={{ fontSize: '24px', fontWeight: 800, color: '#dc2626', lineHeight: 1.2 }}>
+                <div
+                  className="bm-kpi-value"
+                  style={{
+                    color:
+                      view.disqualification_clauses.length > 0
+                        ? 'var(--color-danger)'
+                        : 'var(--color-text-muted)',
+                  }}
+                >
                   {view.disqualification_clauses.length}
                 </div>
-                <div style={{ fontSize: '11px', color: '#b91c1c', marginTop: '6px' }}>
+                <div className="bm-kpi-meta">
                   {view.disqualification_clauses.length > 0
                     ? '不满足将直接废标，须逐条回应'
                     : '未识别到显式废标条款'}
                 </div>
-              </div>
+              </button>
 
               {/* 3. 硬性资格门槛 */}
-              <div
+              <button
+                type="button"
                 onClick={() =>
                   setMandatorySectionFilter((prev) =>
                     prev === 'qualifications' ? 'all' : 'qualifications',
                   )
                 }
-                style={{
-                  padding: '14px 16px',
-                  borderRadius: '10px',
-                  background: '#eff6ff',
-                  border:
-                    mandatorySectionFilter === 'qualifications'
-                      ? '2px solid #2563eb'
-                      : '1px solid #bfdbfe',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s',
-                }}
+                className={`bm-kpi-card is-interactive bm-kpi-accent-primary${
+                  mandatorySectionFilter === 'qualifications' ? ' is-active' : ''
+                }`}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#1e40af' }}>硬性资格门槛</span>
-                  <FileCheck size={15} color="#2563eb" />
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">硬性资格门槛</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
+                  >
+                    <FileCheck size={14} />
+                  </span>
                 </div>
-                <div style={{ fontSize: '24px', fontWeight: 800, color: '#1d4ed8', lineHeight: 1.2 }}>
+                <div
+                  className="bm-kpi-value"
+                  style={{
+                    color:
+                      view.hard_qualifications.length > 0
+                        ? 'var(--color-text)'
+                        : 'var(--color-text-muted)',
+                  }}
+                >
                   {view.hard_qualifications.length}
                 </div>
-                <div style={{ fontSize: '11px', color: '#3b82f6', marginTop: '6px' }}>
-                  资质 / 业绩 / 人员 / 财务门槛
-                </div>
-              </div>
+                <div className="bm-kpi-meta">资质 / 业绩 / 人员 / 财务门槛</div>
+              </button>
 
               {/* 4. 评分权重分布 */}
-              <div
-                style={{
-                  padding: '14px 16px',
-                  borderRadius: '10px',
-                  background: '#f8fafc',
-                  border: '1px solid var(--color-border)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#334155' }}>评分权重分布</span>
-                  <BarChart3 size={15} color="#059669" />
+              <div className="bm-kpi-card bm-kpi-accent-success">
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">评分权重分布</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
+                  >
+                    <BarChart3 size={14} />
+                  </span>
                 </div>
                 {view.scoring_weights.length > 0 ? (
-                  <>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '2px' }}>
                     <div
                       style={{
                         display: 'flex',
                         height: '7px',
                         borderRadius: '999px',
                         overflow: 'hidden',
-                        background: '#e2e8f0',
-                        marginBottom: '8px',
+                        background: 'var(--color-surface-muted)',
                       }}
                     >
                       {view.scoring_weights.map((w) => (
@@ -3692,23 +3652,30 @@ export default function InterpretPage() {
                         <span
                           key={w.key}
                           title={w.scoreDetail ? `${w.label} ${w.scoreDetail}` : undefined}
+                          className="bm-badge bm-badge-neutral"
                           style={{
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            padding: '2px 7px',
-                            borderRadius: '6px',
-                            background: 'white',
-                            border: `1px solid ${w.color}33`,
-                            color: w.color,
+                            fontVariantNumeric: 'tabular-nums',
+                            color: 'var(--color-text-body)',
                           }}
                         >
-                          {w.label} {w.value}
+                          <span
+                            style={{
+                              width: '6px',
+                              height: '6px',
+                              borderRadius: '50%',
+                              background: w.color,
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span>
+                            {w.label} {w.value}
+                          </span>
                         </span>
                       ))}
                     </div>
-                  </>
+                  </div>
                 ) : (
-                  <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
+                  <div className="bm-kpi-meta" style={{ marginTop: '4px' }}>
                     暂未提取到商务/技术/价格权重占比
                   </div>
                 )}
@@ -3718,114 +3685,76 @@ export default function InterpretPage() {
             {/* 搜索与快捷筛选工具条 */}
             <div
               style={{
-                background: '#f8fafc',
+                background: 'var(--color-surface-subtle)',
                 border: '1px solid var(--color-border)',
                 borderRadius: '10px',
-                padding: '12px 16px',
-                marginBottom: '18px',
+                padding: '12px 14px',
+                marginBottom: '16px',
               }}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '10px',
-                  flexWrap: 'wrap',
-                  marginBottom: '10px',
-                }}
-              >
-                <div style={{ position: 'relative', flex: '1 1 280px', minWidth: '220px' }}>
-                  <Search
-                    size={15}
-                    color="#94a3b8"
-                    style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)' }}
-                  />
+              <div className="bm-filter-bar" style={{ justifyContent: 'space-between' }}>
+                <div className="bm-search-box" style={{ flex: '1 1 280px', minWidth: '220px' }}>
+                  <span className="bm-search-icon">
+                    <Search size={14} />
+                  </span>
                   <input
                     type="text"
                     value={mandatorySearch}
                     onChange={(e) => setMandatorySearch(e.target.value)}
                     placeholder="按编号、条款号、模块分类、★/▲ 参数要求、废标条款、资格门槛或商务限额实时搜索..."
+                    className="bm-input bm-input-sm"
                     style={{
-                      width: '100%',
-                      padding: '8px 32px 8px 34px',
-                      borderRadius: '7px',
-                      border: '1px solid #cbd5e1',
-                      background: 'white',
-                      fontSize: '13px',
-                      color: '#0f172a',
-                      outline: 'none',
+                      background: 'var(--color-surface)',
+                      paddingRight: mandatorySearch ? '30px' : '12px',
                     }}
                   />
                   {mandatorySearch && (
                     <button
+                      type="button"
                       onClick={() => setMandatorySearch('')}
                       title="清空搜索"
+                      aria-label="清空搜索"
                       style={{
                         position: 'absolute',
-                        right: '8px',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        background: 'none',
+                        right: '7px',
+                        background: 'transparent',
                         border: 'none',
                         cursor: 'pointer',
-                        color: '#94a3b8',
-                        display: 'flex',
+                        color: 'var(--color-text-muted)',
+                        display: 'inline-flex',
                         alignItems: 'center',
+                        padding: '2px',
                       }}
                     >
-                      <X size={14} />
+                      <X size={13} />
                     </button>
                   )}
                 </div>
 
                 {/* 板块筛选 */}
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <div className="bm-segmented" role="tablist" aria-label="按板块筛选">
                   {(
                     [
-                      { key: 'all', label: `全部模块 (${view.totalCount})`, color: '#1d4ed8', bg: '#dbeafe' },
-                      {
-                        key: 'params',
-                        label: `★/▲ 参数 (${view.mandatory_params.length})`,
-                        color: '#b45309',
-                        bg: '#fef3c7',
-                      },
-                      {
-                        key: 'disqualification',
-                        label: `废标红线 (${view.disqualification_clauses.length})`,
-                        color: '#dc2626',
-                        bg: '#fee2e2',
-                      },
-                      {
-                        key: 'qualifications',
-                        label: `硬性资格 (${view.hard_qualifications.length})`,
-                        color: '#1d4ed8',
-                        bg: '#dbeafe',
-                      },
-                      {
-                        key: 'commercial',
-                        label: `商务红线 (${view.commercial_redlines.length})`,
-                        color: '#c2410c',
-                        bg: '#ffedd5',
-                      },
-                    ] as Array<{ key: MandatorySectionFilter; label: string; color: string; bg: string }>
+                      { key: 'all', label: '全部模块', count: view.totalCount },
+                      { key: 'params', label: '★/▲ 参数', count: view.mandatory_params.length },
+                      { key: 'disqualification', label: '废标红线', count: view.disqualification_clauses.length },
+                      { key: 'qualifications', label: '硬性资格', count: view.hard_qualifications.length },
+                      { key: 'commercial', label: '商务红线', count: view.commercial_redlines.length },
+                    ] as Array<{ key: MandatorySectionFilter; label: string; count: number }>
                   ).map((opt) => {
                     const active = mandatorySectionFilter === opt.key;
                     return (
                       <button
                         key={opt.key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
                         onClick={() => setMandatorySectionFilter(opt.key)}
-                        style={{
-                          padding: '5px 11px',
-                          borderRadius: '999px',
-                          fontSize: '12px',
-                          fontWeight: active ? 600 : 500,
-                          cursor: 'pointer',
-                          border: `1px solid ${active ? opt.color : '#cbd5e1'}`,
-                          background: active ? opt.bg : 'white',
-                          color: active ? opt.color : '#475569',
-                        }}
+                        className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                        style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                       >
-                        {opt.label}
+                        <span>{opt.label}</span>
+                        <span className="bm-tab-count">{opt.count}</span>
                       </button>
                     );
                   })}
@@ -3837,82 +3766,73 @@ export default function InterpretPage() {
                 view.mandatory_params.length > 0) ||
                 isFiltered) && (
                 <div
+                  className="bm-toolbar"
                   style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    flexWrap: 'wrap',
+                    marginTop: '10px',
                     paddingTop: '10px',
-                    borderTop: '1px dashed #e2e8f0',
+                    borderTop: '1px solid var(--color-border)',
                   }}
                 >
                   {(mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params') &&
                   view.mandatory_params.length > 0 ? (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '12px', color: '#64748b' }}>参数级别筛选：</span>
-                      {(
-                        [
-                          { key: 'all', label: `全部参数 (${view.mandatory_params.length})`, color: '#334155', bg: '#e2e8f0' },
-                          { key: 'star', label: `★ 强制参数 (${view.starCount})`, color: '#dc2626', bg: '#fee2e2' },
-                          { key: 'triangle', label: `▲ 重要参数 (${view.triangleCount})`, color: '#b45309', bg: '#fef3c7' },
-                          ...(view.otherParamCount > 0
-                            ? [
-                                {
-                                  key: 'other' as MandatoryMarkerFilter,
-                                  label: `其他实质性 (${view.otherParamCount})`,
-                                  color: '#475569',
-                                  bg: '#f1f5f9',
-                                },
-                              ]
-                            : []),
-                        ] as Array<{ key: MandatoryMarkerFilter; label: string; color: string; bg: string }>
-                      ).map((opt) => {
-                        const active = mandatoryMarkerFilter === opt.key;
-                        return (
-                          <button
-                            key={opt.key}
-                            onClick={() => setMandatoryMarkerFilter(opt.key)}
-                            style={{
-                              padding: '3px 10px',
-                              borderRadius: '6px',
-                              fontSize: '12px',
-                              fontWeight: active ? 600 : 500,
-                              cursor: 'pointer',
-                              border: `1px solid ${active ? opt.color : '#e2e8f0'}`,
-                              background: active ? opt.bg : 'white',
-                              color: active ? opt.color : '#475569',
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
+                    <div className="bm-filter-bar" style={{ gap: '8px' }}>
+                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
+                        参数级别：
+                      </span>
+                      <div className="bm-segmented" role="tablist" aria-label="按参数级别筛选">
+                        {(
+                          [
+                            { key: 'all', label: '全部参数', count: view.mandatory_params.length },
+                            { key: 'star', label: '★ 强制参数', count: view.starCount },
+                            { key: 'triangle', label: '▲ 重要参数', count: view.triangleCount },
+                            ...(view.otherParamCount > 0
+                              ? [
+                                  {
+                                    key: 'other' as MandatoryMarkerFilter,
+                                    label: '其他实质性',
+                                    count: view.otherParamCount,
+                                  },
+                                ]
+                              : []),
+                          ] as Array<{ key: MandatoryMarkerFilter; label: string; count: number }>
+                        ).map((opt) => {
+                          const active = mandatoryMarkerFilter === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              onClick={() => setMandatoryMarkerFilter(opt.key)}
+                              className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                              style={{ height: '24px', padding: '0 9px', fontSize: '12px' }}
+                            >
+                              <span>{opt.label}</span>
+                              <span className="bm-tab-count">{opt.count}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   ) : (
-                    <span style={{ fontSize: '12px', color: '#64748b' }}>已启用板块 / 关键词过滤</span>
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                      已启用板块 / 关键词过滤
+                    </span>
                   )}
 
                   {isFiltered && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginLeft: 'auto' }}>
-                      <span style={{ fontSize: '12px', color: '#475569' }}>
-                        当前命中 <strong>{filteredMandatory.totalMatches}</strong> 项
+                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                        当前命中 <strong style={{ color: 'var(--color-text)' }}>{filteredMandatory.totalMatches}</strong> 项
                       </span>
                       <button
+                        type="button"
                         onClick={() => {
                           setMandatorySearch('');
                           setMandatoryMarkerFilter('all');
                           setMandatorySectionFilter('all');
                         }}
-                        style={{
-                          padding: '3px 9px',
-                          fontSize: '12px',
-                          background: 'white',
-                          border: '1px solid #cbd5e1',
-                          borderRadius: '5px',
-                          cursor: 'pointer',
-                          color: '#475569',
-                        }}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
                       >
                         重置筛选
                       </button>
@@ -3925,38 +3845,29 @@ export default function InterpretPage() {
             {/* 筛选零命中提示 */}
             {isFiltered && filteredMandatory.totalMatches === 0 && (
               <div
+                className="bm-empty"
                 style={{
-                  padding: '36px 20px',
-                  textAlign: 'center',
-                  background: '#f8fafc',
-                  borderRadius: '10px',
-                  border: '1px dashed #cbd5e1',
+                  background: 'var(--color-surface-subtle)',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px dashed var(--color-border-strong)',
                   marginBottom: '16px',
                 }}
               >
-                <Search size={28} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
-                <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+                <Search size={26} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
                   未匹配到符合条件的实质性要求条目
                 </div>
-                <p style={{ fontSize: '12px', color: '#64748b', marginBottom: '14px' }}>
+                <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
                   当前搜索关键词或筛选条件下无结果，可重置筛选查看全部 {view.totalCount} 项实质性要求。
                 </p>
                 <button
+                  type="button"
                   onClick={() => {
                     setMandatorySearch('');
                     setMandatoryMarkerFilter('all');
                     setMandatorySectionFilter('all');
                   }}
-                  style={{
-                    padding: '6px 16px',
-                    background: 'white',
-                    border: '1px solid var(--color-primary)',
-                    color: 'var(--color-primary)',
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                    fontWeight: 500,
-                  }}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   重置筛选条件
                 </button>
@@ -3965,21 +3876,13 @@ export default function InterpretPage() {
 
             {/* 板块 1: ★/▲ 强制与重要参数表 */}
             {showParamsSection && (
-              <div
-                style={{
-                  borderRadius: '10px',
-                  border: '1px solid var(--color-border)',
-                  background: 'white',
-                  overflow: 'hidden',
-                  marginBottom: '18px',
-                }}
-              >
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
                 <div
                   style={{
                     padding: '12px 16px',
-                    background: '#fef2f2',
-                    borderBottom: '1px solid #fecaca',
-                    borderLeft: '4px solid #dc2626',
+                    background: 'var(--color-surface)',
+                    borderBottom: '1px solid var(--color-border)',
+                    borderLeft: '3px solid var(--color-danger)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -3988,208 +3891,160 @@ export default function InterpretPage() {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <Star size={16} color="#dc2626" />
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                    <Star size={15} color="var(--color-danger)" />
+                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       1. ★/▲ 强制与重要参数表
                     </span>
-                    <span
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        padding: '1px 8px',
-                        borderRadius: '999px',
-                        background: '#fee2e2',
-                        color: '#dc2626',
-                      }}
-                    >
+                    <span className="bm-badge bm-badge-danger" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.mandatory_params.length} 项
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: '#7f1d1d' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                     ★ 不可偏离（负偏离即废标） · ▲ 重要指标（偏离将重点扣分）
                   </span>
                 </div>
 
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+                  <table className="bm-table">
                     <thead>
-                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                        <th style={{ padding: '10px 12px', width: '92px', color: '#475569', fontWeight: 600 }}>编号</th>
-                        <th style={{ padding: '10px 12px', width: '102px', color: '#475569', fontWeight: 600 }}>级别标记</th>
-                        <th style={{ padding: '10px 12px', width: '130px', color: '#475569', fontWeight: 600 }}>模块分类</th>
-                        <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>具体参数要求</th>
-                        <th style={{ padding: '10px 12px', width: '220px', color: '#475569', fontWeight: 600 }}>
-                          条款来源与所需佐证
-                        </th>
+                      <tr>
+                        <th style={{ width: '96px' }}>编号</th>
+                        <th style={{ width: '108px' }}>级别标记</th>
+                        <th style={{ width: '136px' }}>模块分类</th>
+                        <th>具体参数要求</th>
+                        <th style={{ width: '225px' }}>条款来源与所需佐证</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredMandatory.mandatory_params.map((item, idx) => (
-                        <tr
-                          key={`${item.id}-${idx}`}
-                          style={{
-                            borderBottom: '1px solid #f1f5f9',
-                            background:
-                              item.kind === 'star'
-                                ? '#fffafa'
-                                : item.kind === 'triangle'
-                                  ? '#fffdf5'
-                                  : idx % 2 === 1
-                                    ? '#fafbfc'
-                                    : 'white',
-                            verticalAlign: 'top',
-                          }}
-                        >
-                          <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontSize: '12px', color: '#475569' }}>
-                            {item.id}
-                          </td>
-                          <td style={{ padding: '10px 12px' }}>
-                            {item.kind === 'star' ? (
-                              <span
-                                style={{
-                                  display: 'inline-block',
-                                  padding: '2px 8px',
-                                  borderRadius: '999px',
-                                  fontSize: '11px',
-                                  fontWeight: 700,
-                                  background: '#fef2f2',
-                                  color: '#dc2626',
-                                  border: '1px solid #fecaca',
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                ★ 强制
-                              </span>
-                            ) : item.kind === 'triangle' ? (
-                              <span
-                                style={{
-                                  display: 'inline-block',
-                                  padding: '2px 8px',
-                                  borderRadius: '999px',
-                                  fontSize: '11px',
-                                  fontWeight: 700,
-                                  background: '#fffbeb',
-                                  color: '#d97706',
-                                  border: '1px solid #fde68a',
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                ▲ 重要
-                              </span>
-                            ) : (
-                              <span
-                                style={{
-                                  display: 'inline-block',
-                                  padding: '2px 8px',
-                                  borderRadius: '999px',
-                                  fontSize: '11px',
-                                  fontWeight: 500,
-                                  background: '#f1f5f9',
-                                  color: '#475569',
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                {item.marker || '实质性'}
-                              </span>
-                            )}
-                          </td>
-                          <td style={{ padding: '10px 12px' }}>
-                            <span
+                      {filteredMandatory.mandatory_params.map((item, idx) => {
+                        const leftAccent =
+                          item.kind === 'star'
+                            ? 'var(--color-danger)'
+                            : item.kind === 'triangle'
+                              ? 'var(--color-warning)'
+                              : 'transparent';
+                        return (
+                          <tr key={`${item.id}-${idx}`}>
+                            <td
                               style={{
-                                display: 'inline-block',
-                                padding: '2px 8px',
-                                borderRadius: '5px',
+                                verticalAlign: 'top',
+                                fontFamily: 'var(--font-mono)',
                                 fontSize: '12px',
-                                fontWeight: 500,
-                                background: '#eff6ff',
-                                color: '#1d4ed8',
+                                color: 'var(--color-text-secondary)',
+                                borderLeft: `3px solid ${leftAccent}`,
                               }}
                             >
-                              {item.module}
-                            </span>
-                          </td>
-                          <td style={{ padding: '10px 12px', color: '#0f172a', lineHeight: 1.65 }}>
-                            <div>{item.content}</div>
-                            {item.source_quote && item.source_quote.trim() !== item.content.trim() && (
-                              <div
+                              {item.id}
+                            </td>
+                            <td style={{ verticalAlign: 'top' }}>
+                              {item.kind === 'star' ? (
+                                <span className="bm-badge bm-badge-danger">★ 强制</span>
+                              ) : item.kind === 'triangle' ? (
+                                <span className="bm-badge bm-badge-warning">▲ 重要</span>
+                              ) : (
+                                <span className="bm-badge bm-badge-neutral">{item.marker || '实质性'}</span>
+                              )}
+                            </td>
+                            <td style={{ verticalAlign: 'top' }}>
+                              <span
+                                className="bm-badge bm-badge-neutral"
                                 style={{
-                                  marginTop: '6px',
-                                  padding: '5px 9px',
-                                  borderLeft: '3px solid #cbd5e1',
-                                  background: '#f8fafc',
-                                  fontSize: '12px',
-                                  color: '#475569',
-                                  borderRadius: '0 4px 4px 0',
+                                  height: 'auto',
+                                  padding: '3px 8px',
+                                  borderRadius: 'var(--radius-sm)',
+                                  whiteSpace: 'normal',
+                                  lineHeight: 1.4,
+                                  color: 'var(--color-text-body)',
                                 }}
                               >
-                                原文摘录：{item.source_quote}
-                              </div>
-                            )}
-                          </td>
-                          <td style={{ padding: '10px 12px' }}>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
-                              {item.clause_no ? (
-                                <span
-                                  style={{
-                                    fontSize: '11px',
-                                    fontFamily: 'monospace',
-                                    padding: '2px 7px',
-                                    borderRadius: '4px',
-                                    background: '#f1f5f9',
-                                    color: '#334155',
-                                  }}
-                                >
-                                  条款：{item.clause_no}
-                                </span>
-                              ) : null}
-                              {item.evidence_required ? (
+                                {item.module}
+                              </span>
+                            </td>
+                            <td
+                              style={{
+                                verticalAlign: 'top',
+                                color: 'var(--color-text)',
+                                fontSize: '13px',
+                                lineHeight: 1.6,
+                              }}
+                            >
+                              <div>{item.content}</div>
+                              {item.source_quote && item.source_quote.trim() !== item.content.trim() && (
                                 <div
                                   style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'flex-start',
-                                    gap: '5px',
-                                    padding: '5px 8px',
-                                    borderRadius: '6px',
-                                    background: '#fffbeb',
-                                    border: '1px solid #fde68a',
-                                    color: '#92400e',
+                                    marginTop: '8px',
+                                    padding: '6px 10px',
+                                    borderLeft: '3px solid var(--color-border-strong)',
+                                    background: 'var(--color-surface-subtle)',
                                     fontSize: '12px',
-                                    lineHeight: 1.5,
+                                    lineHeight: 1.55,
+                                    color: 'var(--color-text-secondary)',
+                                    borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
                                   }}
                                 >
-                                  <FileCheck size={13} style={{ flexShrink: 0, marginTop: '2px' }} />
-                                  <span>{item.evidence_required}</span>
+                                  原文摘录：{item.source_quote}
                                 </div>
-                              ) : !item.clause_no ? (
-                                <span style={{ fontSize: '12px', color: '#94a3b8' }}>-</span>
-                              ) : null}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              )}
+                            </td>
+                            <td style={{ verticalAlign: 'top' }}>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
+                                {item.clause_no ? (
+                                  <span
+                                    style={{
+                                      fontSize: '12px',
+                                      fontFamily: 'var(--font-mono)',
+                                      color: 'var(--color-text-secondary)',
+                                    }}
+                                  >
+                                    条款：{item.clause_no}
+                                  </span>
+                                ) : null}
+                                {item.evidence_required ? (
+                                  <div
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'flex-start',
+                                      gap: '6px',
+                                      padding: '6px 9px',
+                                      borderRadius: 'var(--radius-sm)',
+                                      background: 'var(--color-surface-subtle)',
+                                      border: '1px solid var(--color-border)',
+                                      borderLeft: '2.5px solid var(--color-warning)',
+                                      color: 'var(--color-text-body)',
+                                      fontSize: '12px',
+                                      lineHeight: 1.55,
+                                    }}
+                                  >
+                                    <FileCheck
+                                      size={13}
+                                      color="var(--color-warning)"
+                                      style={{ flexShrink: 0, marginTop: '2px' }}
+                                    />
+                                    <span>{item.evidence_required}</span>
+                                  </div>
+                                ) : !item.clause_no ? (
+                                  <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>-</span>
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
-              </div>
+              </section>
             )}
 
             {/* 板块 2: 废标红线条款清单 */}
             {showDisqSection && (
-              <div
-                style={{
-                  borderRadius: '10px',
-                  border: '1px solid var(--color-border)',
-                  background: 'white',
-                  overflow: 'hidden',
-                  marginBottom: '18px',
-                }}
-              >
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
                 <div
                   style={{
                     padding: '12px 16px',
-                    background: '#fff1f2',
-                    borderBottom: '1px solid #fecdd3',
-                    borderLeft: '4px solid #be123c',
+                    background: 'var(--color-surface)',
+                    borderBottom: '1px solid var(--color-border)',
+                    borderLeft: '3px solid var(--color-danger)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -4198,38 +4053,29 @@ export default function InterpretPage() {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <ShieldAlert size={16} color="#be123c" />
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                    <ShieldAlert size={15} color="var(--color-danger)" />
+                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       2. 废标红线条款清单
                     </span>
-                    <span
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        padding: '1px 8px',
-                        borderRadius: '999px',
-                        background: '#ffe4e6',
-                        color: '#be123c',
-                      }}
-                    >
+                    <span className="bm-badge bm-badge-danger" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.disqualification_clauses.length} 条
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: '#9f1239' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                     任何一条未满足或未按要求提供佐证，均可能触发否决投标
                   </span>
                 </div>
 
-                <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                   {filteredMandatory.disqualification_clauses.map((item, idx) => (
                     <div
                       key={`${item.id}-${idx}`}
                       style={{
                         padding: '12px 14px',
-                        borderRadius: '8px',
-                        border: `1px solid ${item.isCritical ? '#fecaca' : '#fde68a'}`,
-                        borderLeft: `4px solid ${item.isCritical ? '#dc2626' : '#d97706'}`,
-                        background: item.isCritical ? '#fef2f2' : '#fffbeb',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--color-border)',
+                        borderLeft: `3px solid ${item.isCritical ? 'var(--color-danger)' : 'var(--color-warning)'}`,
+                        background: 'var(--color-surface)',
                         fontSize: '13px',
                       }}
                     >
@@ -4242,77 +4088,57 @@ export default function InterpretPage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        <span style={{ fontFamily: 'monospace', fontSize: '11px', color: '#64748b', fontWeight: 600 }}>
-                          {item.id}
-                        </span>
                         <span
                           style={{
-                            fontSize: '11px',
-                            fontWeight: 700,
-                            padding: '2px 8px',
-                            borderRadius: '999px',
-                            background: item.isCritical ? '#dc2626' : '#d97706',
-                            color: 'white',
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: '12px',
+                            color: 'var(--color-text-secondary)',
+                            fontWeight: 600,
                           }}
                         >
+                          {item.id}
+                        </span>
+                        <span className={`bm-badge ${item.isCritical ? 'bm-badge-danger' : 'bm-badge-warning'}`}>
                           {item.isCritical ? '致命废标' : '警告风险'}
                         </span>
                         {item.clause_no && (
-                          <span
-                            style={{
-                              fontSize: '11px',
-                              fontFamily: 'monospace',
-                              color: '#475569',
-                              background: 'white',
-                              padding: '1px 7px',
-                              borderRadius: '4px',
-                              border: '1px solid #e2e8f0',
-                            }}
-                          >
+                          <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)' }}>
                             条款：{item.clause_no}
                           </span>
                         )}
                       </div>
-                      <div style={{ color: '#0f172a', lineHeight: 1.65 }}>{item.content}</div>
+                      <div style={{ color: 'var(--color-text)', lineHeight: 1.6 }}>{item.content}</div>
                       {item.consequence && (
                         <div
                           style={{
                             marginTop: '6px',
-                            fontSize: '12px',
-                            color: '#b91c1c',
-                            fontWeight: 600,
+                            fontSize: '12.5px',
+                            color: 'var(--color-danger)',
+                            fontWeight: 500,
                             display: 'flex',
                             alignItems: 'center',
-                            gap: '4px',
+                            gap: '5px',
                           }}
                         >
-                          <AlertCircle size={13} />
+                          <AlertCircle size={13} style={{ flexShrink: 0 }} />
                           <span>不满足后果：{item.consequence}</span>
                         </div>
                       )}
                     </div>
                   ))}
                 </div>
-              </div>
+              </section>
             )}
 
             {/* 板块 3: 硬性资格要求卡片网格 */}
             {showQualsSection && (
-              <div
-                style={{
-                  borderRadius: '10px',
-                  border: '1px solid var(--color-border)',
-                  background: 'white',
-                  overflow: 'hidden',
-                  marginBottom: '18px',
-                }}
-              >
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
                 <div
                   style={{
                     padding: '12px 16px',
-                    background: '#eff6ff',
-                    borderBottom: '1px solid #bfdbfe',
-                    borderLeft: '4px solid #2563eb',
+                    background: 'var(--color-surface)',
+                    borderBottom: '1px solid var(--color-border)',
+                    borderLeft: '3px solid var(--color-primary)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -4321,31 +4147,22 @@ export default function InterpretPage() {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <FileCheck size={16} color="#2563eb" />
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                    <FileCheck size={15} color="var(--color-primary)" />
+                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       3. 硬性资格要求清单
                     </span>
-                    <span
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        padding: '1px 8px',
-                        borderRadius: '999px',
-                        background: '#dbeafe',
-                        color: '#1d4ed8',
-                      }}
-                    >
+                    <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.hard_qualifications.length} 项
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: '#1e40af' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                     资格预审 / 符合性审查所需的资质、业绩、人员与财务证明材料
                   </span>
                 </div>
 
                 <div
                   style={{
-                    padding: '14px',
+                    padding: '14px 16px',
                     display: 'grid',
                     gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
                     gap: '12px',
@@ -4355,10 +4172,13 @@ export default function InterpretPage() {
                     <div
                       key={`${item.id}-${idx}`}
                       style={{
-                        padding: '12px 14px',
-                        borderRadius: '8px',
-                        border: `1px solid ${item.is_disqualification ? '#fecaca' : '#dbeafe'}`,
-                        background: item.is_disqualification ? '#fffafa' : '#f8fafc',
+                        padding: '13px 14px',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--color-border)',
+                        borderLeft: `3px solid ${
+                          item.is_disqualification ? 'var(--color-danger)' : 'var(--color-primary)'
+                        }`,
+                        background: 'var(--color-surface)',
                         fontSize: '13px',
                         display: 'flex',
                         flexDirection: 'column',
@@ -4375,81 +4195,60 @@ export default function InterpretPage() {
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                          <span
-                            style={{
-                              padding: '2px 8px',
-                              borderRadius: '4px',
-                              background: '#dbeafe',
-                              color: '#1d4ed8',
-                              fontSize: '11px',
-                              fontWeight: 600,
-                            }}
-                          >
-                            {item.type}
-                          </span>
-                          {item.is_disqualification && (
-                            <span
-                              style={{
-                                padding: '2px 6px',
-                                borderRadius: '4px',
-                                background: '#fee2e2',
-                                color: '#dc2626',
-                                fontSize: '10px',
-                                fontWeight: 700,
-                              }}
-                            >
-                              废标红线
-                            </span>
-                          )}
+                          <span className="bm-badge bm-badge-primary">{item.type}</span>
+                          {item.is_disqualification && <span className="bm-badge bm-badge-danger">废标红线</span>}
                         </div>
-                        <span style={{ fontFamily: 'monospace', fontSize: '11px', color: '#64748b' }}>
+                        <span
+                          style={{
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: '12px',
+                            color: 'var(--color-text-secondary)',
+                          }}
+                        >
                           {item.clause_no ? `${item.id} · ${item.clause_no}` : item.id}
                         </span>
                       </div>
-                      <div style={{ color: '#0f172a', lineHeight: 1.65 }}>{item.content}</div>
+                      <div style={{ color: 'var(--color-text)', lineHeight: 1.6 }}>{item.content}</div>
                       {item.evidence_required && (
                         <div
                           style={{
                             marginTop: 'auto',
-                            padding: '6px 9px',
-                            borderRadius: '6px',
-                            background: '#eff6ff',
-                            border: '1px solid #bfdbfe',
+                            padding: '6px 10px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--color-surface-subtle)',
+                            border: '1px solid var(--color-border)',
+                            borderLeft: '2.5px solid var(--color-primary)',
                             fontSize: '12px',
-                            color: '#1e40af',
+                            color: 'var(--color-text-body)',
                             display: 'flex',
                             alignItems: 'flex-start',
-                            gap: '5px',
-                            lineHeight: 1.5,
+                            gap: '6px',
+                            lineHeight: 1.55,
                           }}
                         >
-                          <FileCheck size={13} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <FileCheck
+                            size={13}
+                            color="var(--color-primary)"
+                            style={{ flexShrink: 0, marginTop: '2px' }}
+                          />
                           <span>佐证材料：{item.evidence_required}</span>
                         </div>
                       )}
                     </div>
                   ))}
                 </div>
-              </div>
+              </section>
             )}
 
             {/* 板块 4: 商务与合同硬红线表格 */}
             {showCommSection && (
-              <div
-                style={{
-                  borderRadius: '10px',
-                  border: '1px solid var(--color-border)',
-                  background: 'white',
-                  overflow: 'hidden',
-                  marginBottom: '18px',
-                }}
-              >
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
                 <div
                   style={{
                     padding: '12px 16px',
-                    background: '#fffbeb',
-                    borderBottom: '1px solid #fde68a',
-                    borderLeft: '4px solid #d97706',
+                    background: 'var(--color-surface)',
+                    borderBottom: '1px solid var(--color-border)',
+                    borderLeft: '3px solid var(--color-warning)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -4458,102 +4257,79 @@ export default function InterpretPage() {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <Briefcase size={16} color="#d97706" />
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                    <Briefcase size={15} color="var(--color-warning)" />
+                    <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       4. 商务与合同硬红线
                     </span>
-                    <span
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        padding: '1px 8px',
-                        borderRadius: '999px',
-                        background: '#fef3c7',
-                        color: '#b45309',
-                      }}
-                    >
+                    <span className="bm-badge bm-badge-warning" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.commercial_redlines.length} 项
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: '#92400e' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                     最高限价、投标保证金、工期/交货期、质保期、付款方式等商务底线
                   </span>
                 </div>
 
-                <div style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+                  <table className="bm-table">
                     <thead>
-                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                        <th style={{ padding: '10px 12px', width: '110px', color: '#475569', fontWeight: 600 }}>
-                          编号 / 条款
-                        </th>
-                        <th style={{ padding: '10px 12px', width: '175px', color: '#475569', fontWeight: 600 }}>
-                          商务主题
-                        </th>
-                        <th style={{ padding: '10px 12px', width: '220px', color: '#475569', fontWeight: 600 }}>
-                          核心指标 / 限额
-                        </th>
-                        <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                          具体规则说明
-                        </th>
+                      <tr>
+                        <th style={{ width: '116px' }}>编号 / 条款</th>
+                        <th style={{ width: '185px' }}>商务主题</th>
+                        <th style={{ width: '220px' }}>核心指标 / 限额</th>
+                        <th>具体规则说明</th>
                       </tr>
                     </thead>
                     <tbody>
                       {filteredMandatory.commercial_redlines.map((item, idx) => (
-                        <tr
-                          key={`${item.id}-${idx}`}
-                          style={{
-                            borderBottom: '1px solid #f1f5f9',
-                            background: item.is_redline ? '#fffdf5' : idx % 2 === 1 ? '#fafbfc' : 'white',
-                            verticalAlign: 'top',
-                          }}
-                        >
-                          <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontSize: '12px', color: '#64748b' }}>
+                        <tr key={`${item.id}-${idx}`}>
+                          <td
+                            style={{
+                              verticalAlign: 'top',
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: '12px',
+                              color: 'var(--color-text-secondary)',
+                              borderLeft: `3px solid ${item.is_redline ? 'var(--color-danger)' : 'transparent'}`,
+                            }}
+                          >
                             <div>{item.id}</div>
                             {item.clause_no && (
-                              <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
+                              <div style={{ color: 'var(--color-text-muted)', marginTop: '2px' }}>
                                 {item.clause_no}
                               </div>
                             )}
                           </td>
-                          <td style={{ padding: '10px 12px' }}>
+                          <td style={{ verticalAlign: 'top' }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                              <span style={{ fontWeight: 600, color: item.is_redline ? '#92400e' : '#0f172a' }}>
+                              <span style={{ fontWeight: 600, color: 'var(--color-text)', fontSize: '13px' }}>
                                 {item.topic}
                               </span>
-                              {item.is_redline && (
-                                <span
-                                  style={{
-                                    fontSize: '10px',
-                                    fontWeight: 700,
-                                    padding: '1px 6px',
-                                    borderRadius: '4px',
-                                    background: '#fee2e2',
-                                    color: '#dc2626',
-                                    border: '1px solid #fca5a5',
-                                  }}
-                                >
-                                  红线
-                                </span>
-                              )}
+                              {item.is_redline && <span className="bm-badge bm-badge-danger">红线</span>}
                             </div>
                           </td>
-                          <td style={{ padding: '10px 12px' }}>
+                          <td style={{ verticalAlign: 'top' }}>
                             <span
+                              className={`bm-badge ${item.is_redline ? 'bm-badge-danger' : 'bm-badge-primary'}`}
                               style={{
-                                display: 'inline-block',
-                                fontWeight: 700,
-                                color: item.is_redline ? '#b91c1c' : '#1d4ed8',
-                                background: item.is_redline ? '#fee2e2' : '#eff6ff',
-                                padding: '3px 8px',
-                                borderRadius: '5px',
-                                lineHeight: 1.5,
+                                height: 'auto',
+                                padding: '3px 9px',
+                                borderRadius: 'var(--radius-sm)',
+                                whiteSpace: 'normal',
+                                lineHeight: 1.45,
+                                fontWeight: 600,
                               }}
                             >
                               {item.value}
                             </span>
                           </td>
-                          <td style={{ padding: '10px 12px', color: '#334155', lineHeight: 1.65 }}>
+                          <td
+                            style={{
+                              verticalAlign: 'top',
+                              color: 'var(--color-text-body)',
+                              fontSize: '13px',
+                              lineHeight: 1.6,
+                            }}
+                          >
                             {item.detail || '-'}
                           </td>
                         </tr>
@@ -4561,7 +4337,7 @@ export default function InterpretPage() {
                     </tbody>
                   </table>
                 </div>
-              </div>
+              </section>
             )}
 
             {/* 深度扫描原始 JSON 查看（仅已运行深度扫描时显示） */}
@@ -4569,11 +4345,12 @@ export default function InterpretPage() {
               <details style={{ marginTop: '12px' }}>
                 <summary
                   style={{
-                    fontSize: '12px',
+                    fontSize: '13px',
                     color: 'var(--color-text-secondary)',
                     cursor: 'pointer',
                     userSelect: 'none',
                     padding: '6px 0',
+                    fontWeight: 500,
                   }}
                 >
                   查看全书深度扫描原始 JSON 数据
@@ -4603,40 +4380,29 @@ export default function InterpretPage() {
     return (
       <div>
         <div
+          className="bm-toolbar"
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '12px',
             marginBottom: '16px',
-            padding: '12px 16px',
-            background: '#f8fafc',
+            padding: '12px 14px',
+            background: 'var(--color-surface-subtle)',
             borderRadius: '10px',
             border: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <BarChart3 size={17} color="#059669" />
-              <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>结构化评分矩阵</span>
-            </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span className="bm-section-title" style={{ fontSize: '14px' }}>
+              <BarChart3 size={16} color="var(--color-success)" />
+              <span>结构化评分矩阵</span>
+            </span>
             {matrix && (
               <>
                 <span
-                  style={{
-                    fontSize: '12px',
-                    fontWeight: 700,
-                    padding: '2px 10px',
-                    borderRadius: '999px',
-                    background: '#ecfdf5',
-                    color: '#047857',
-                    border: '1px solid #a7f3d0',
-                  }}
+                  className="bm-badge bm-badge-success"
+                  style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
                 >
                   总分 {formatScore(matrix.total_score)} 分 · 共 {matrix.rows.length} 项
                 </span>
-                <span style={{ fontSize: '12px', color: '#64748b' }}>
+                <span className="bm-section-meta">
                   {isDerivedOnly
                     ? '当前展示重点提炼同步结果'
                     : matrix.source === 'key_points'
@@ -4650,93 +4416,74 @@ export default function InterpretPage() {
           </div>
 
           <button
+            type="button"
             onClick={handleBuildScoringMatrix}
             disabled={matrixLoading || loading}
-            style={{
-              padding: '7px 14px',
-              background: 'var(--color-primary)',
-              color: 'white',
-              border: 'none',
-              borderRadius: '7px',
-              cursor: matrixLoading || loading ? 'not-allowed' : 'pointer',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              opacity: matrixLoading || loading ? 0.7 : 1,
-            }}
+            className={`bm-btn bm-btn-sm ${matrix ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
           >
             {matrixLoading ? (
               <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
             ) : (
               <RefreshCw size={14} />
             )}
-            {matrixLoading ? '正在重构评分矩阵...' : 'AI 深度重构评分矩阵'}
+            <span>{matrixLoading ? '正在重构评分矩阵...' : 'AI 深度重构评分矩阵'}</span>
           </button>
         </div>
 
         {!matrix ? (
           <div
+            className="bm-empty"
             style={{
               padding: '44px 24px',
-              textAlign: 'center',
-              background: '#f8fafc',
-              borderRadius: '10px',
-              border: '1px dashed var(--color-border)',
+              background: 'var(--color-surface-subtle)',
+              borderRadius: 'var(--radius-lg)',
+              border: '1px dashed var(--color-border-strong)',
             }}
           >
-            <Award size={34} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
-            <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+            <Award size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
               暂未生成评分矩阵
             </div>
-            <p style={{ fontSize: '13px', color: '#64748b', marginBottom: '16px' }}>
-              点击「AI 深度重构评分矩阵」即可从全书评标办法提取完整分值构成与逐项评分标准。
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px', lineHeight: 1.6 }}>
+              点击「立即构建评分矩阵」即可从全书评标办法提取完整分值构成与逐项评分标准。
             </p>
             <button
+              type="button"
               onClick={handleBuildScoringMatrix}
               disabled={matrixLoading || loading}
-              style={{
-                padding: '9px 20px',
-                background: 'var(--color-primary)',
-                color: 'white',
-                border: 'none',
-                borderRadius: '7px',
-                cursor: matrixLoading || loading ? 'not-allowed' : 'pointer',
-                fontSize: '13px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-              }}
+              className="bm-btn bm-btn-primary"
             >
-              {matrixLoading ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Sparkles size={14} />}
-              立即构建评分矩阵
+              {matrixLoading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              <span>立即构建评分矩阵</span>
             </button>
           </div>
         ) : (
           <>
             {/* 分值构成条 */}
             {categoryEntries.length > 0 && (
-              <div
-                style={{
-                  padding: '14px 16px',
-                  background: 'white',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '10px',
-                  marginBottom: '16px',
-                }}
-              >
-                <div style={{ fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '10px' }}>
+              <div className="bm-card bm-card-pad-sm" style={{ marginBottom: '16px' }}>
+                <div
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    color: 'var(--color-text-secondary)',
+                    marginBottom: '10px',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
                   分值构成分布（总计 {formatScore(matrix.total_score)} 分）
                 </div>
                 <div
                   style={{
                     display: 'flex',
-                    height: '14px',
-                    borderRadius: '7px',
+                    height: '10px',
+                    borderRadius: '999px',
                     overflow: 'hidden',
-                    background: '#e2e8f0',
+                    background: 'var(--color-surface-muted)',
                     marginBottom: '10px',
                   }}
                 >
@@ -4755,24 +4502,35 @@ export default function InterpretPage() {
                     );
                   })}
                 </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px 18px' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 18px' }}>
                   {categoryEntries.map(([cat, score], idx) => {
                     const color = getScoreCategoryColor(cat, idx);
                     const pct = Math.round((Number(score) / totalForBar) * 100);
                     return (
-                      <div key={cat} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                      <div
+                        key={cat}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          fontSize: '12.5px',
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
                         <span
                           style={{
-                            width: '10px',
-                            height: '10px',
-                            borderRadius: '3px',
+                            width: '8px',
+                            height: '8px',
+                            borderRadius: '2px',
                             background: color,
                             display: 'inline-block',
                           }}
                         />
-                        <span style={{ color: '#334155', fontWeight: 600 }}>{cat}</span>
-                        <span style={{ color, fontWeight: 700 }}>{formatScore(Number(score))} 分</span>
-                        <span style={{ color: '#94a3b8' }}>({pct}%)</span>
+                        <span style={{ color: 'var(--color-text-body)', fontWeight: 500 }}>{cat}</span>
+                        <span style={{ color: 'var(--color-text)', fontWeight: 700 }}>
+                          {formatScore(Number(score))} 分
+                        </span>
+                        <span style={{ color: 'var(--color-text-muted)' }}>({pct}%)</span>
                       </div>
                     );
                   })}
@@ -4781,143 +4539,144 @@ export default function InterpretPage() {
             )}
 
             {/* 评分矩阵完整表格 */}
-            <div
-              style={{
-                borderRadius: '10px',
-                border: '1px solid var(--color-border)',
-                overflow: 'hidden',
-                background: 'white',
-              }}
-            >
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-                  <thead>
-                    <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
-                      <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '60px', textAlign: 'center' }}>
-                        序号
-                      </th>
-                      <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '100px' }}>
-                        类别
-                      </th>
-                      <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '180px' }}>
-                        评分项
-                      </th>
-                      <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '84px', textAlign: 'center' }}>
-                        分值
-                      </th>
-                      <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
-                        评分标准与拿满分要求
-                      </th>
-                      {hasEvidenceColumn && (
-                        <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '200px' }}>
-                          得分抓手 / 佐证
-                        </th>
-                      )}
-                      <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600, width: '160px' }}>
-                        建议应答章节
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {matrix.rows.map((row, idx) => {
-                      const catColor = getScoreCategoryColor(row.category || '', idx);
-                      return (
-                        <tr
-                          key={idx}
+            <div className="bm-table-wrap">
+              <table className="bm-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '60px', textAlign: 'center' }}>序号</th>
+                    <th style={{ width: '110px' }}>类别</th>
+                    <th style={{ width: '185px' }}>评分项</th>
+                    <th style={{ width: '88px', textAlign: 'center' }}>分值</th>
+                    <th>评分标准与拿满分要求</th>
+                    {hasEvidenceColumn && <th style={{ width: '205px' }}>得分抓手 / 佐证</th>}
+                    <th style={{ width: '170px' }}>建议应答章节</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {matrix.rows.map((row, idx) => {
+                    const catColor = getScoreCategoryColor(row.category || '', idx);
+                    return (
+                      <tr key={idx}>
+                        <td
                           style={{
-                            background: idx % 2 === 1 ? '#fafbfc' : 'white',
-                            borderBottom: '1px solid #f1f5f9',
                             verticalAlign: 'top',
+                            textAlign: 'center',
+                            color: 'var(--color-text-secondary)',
+                            fontWeight: 600,
+                            fontVariantNumeric: 'tabular-nums',
                           }}
                         >
-                          <td style={{ padding: '11px 12px', textAlign: 'center', color: '#64748b', fontWeight: 600 }}>
-                            {row.seq ?? idx + 1}
-                          </td>
-                          <td style={{ padding: '11px 12px' }}>
+                          {row.seq ?? idx + 1}
+                        </td>
+                        <td style={{ verticalAlign: 'top' }}>
+                          <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
                             <span
                               style={{
-                                fontSize: '11px',
-                                fontWeight: 600,
-                                padding: '2px 8px',
-                                borderRadius: '4px',
-                                background: `${catColor}15`,
-                                color: catColor,
-                                display: 'inline-block',
+                                width: '6px',
+                                height: '6px',
+                                borderRadius: '50%',
+                                background: catColor,
+                                flexShrink: 0,
                               }}
-                            >
-                              {row.category || '未分类'}
-                            </span>
-                          </td>
-                          <td style={{ padding: '11px 12px', fontWeight: 600, color: '#0f172a' }}>
-                            <div>{row.item}</div>
-                            {row.clause_no && (
-                              <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 400, marginTop: '3px', fontFamily: 'monospace' }}>
-                                {row.clause_no}
-                              </div>
-                            )}
-                          </td>
-                          <td style={{ padding: '11px 12px', textAlign: 'center' }}>
-                            <span
+                            />
+                            <span>{row.category || '未分类'}</span>
+                          </span>
+                        </td>
+                        <td style={{ verticalAlign: 'top', fontWeight: 600, color: 'var(--color-text)' }}>
+                          <div style={{ fontSize: '13px', lineHeight: 1.55 }}>{row.item}</div>
+                          {row.clause_no && (
+                            <div
                               style={{
-                                display: 'inline-block',
-                                padding: '3px 9px',
-                                borderRadius: '999px',
-                                background: '#ecfdf5',
-                                border: '1px solid #a7f3d0',
-                                color: '#047857',
-                                fontWeight: 700,
                                 fontSize: '12px',
-                                whiteSpace: 'nowrap',
+                                color: 'var(--color-text-muted)',
+                                fontWeight: 400,
+                                marginTop: '3px',
+                                fontFamily: 'var(--font-mono)',
                               }}
                             >
-                              {formatScore(Number(row.score) || 0)} 分
-                            </span>
-                          </td>
-                          <td style={{ padding: '11px 12px', color: '#1e293b', lineHeight: 1.65 }}>
-                            {row.criteria || '-'}
-                          </td>
-                          {hasEvidenceColumn && (
-                            <td style={{ padding: '11px 12px', fontSize: '12px', color: '#166534', lineHeight: 1.6 }}>
-                              {row.evidence_or_focus || <span style={{ color: '#94a3b8' }}>-</span>}
-                            </td>
+                              {row.clause_no}
+                            </div>
                           )}
-                          <td style={{ padding: '11px 12px' }}>
-                            {row.response_section ? (
-                              <span
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  fontSize: '12px',
-                                  color: '#1d4ed8',
-                                  background: '#eff6ff',
-                                  padding: '3px 8px',
-                                  borderRadius: '5px',
-                                }}
-                              >
-                                <BookOpen size={12} /> {row.response_section}
-                              </span>
-                            ) : (
-                              <span style={{ fontSize: '12px', color: '#94a3b8' }}>-</span>
+                        </td>
+                        <td style={{ verticalAlign: 'top', textAlign: 'center' }}>
+                          <span
+                            className="bm-badge bm-badge-success"
+                            style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}
+                          >
+                            {formatScore(Number(row.score) || 0)} 分
+                          </span>
+                        </td>
+                        <td
+                          style={{
+                            verticalAlign: 'top',
+                            color: 'var(--color-text-body)',
+                            fontSize: '13px',
+                            lineHeight: 1.6,
+                          }}
+                        >
+                          {row.criteria || '-'}
+                        </td>
+                        {hasEvidenceColumn && (
+                          <td
+                            style={{
+                              verticalAlign: 'top',
+                              fontSize: '12.5px',
+                              color: 'var(--color-text-body)',
+                              lineHeight: 1.6,
+                            }}
+                          >
+                            {row.evidence_or_focus || (
+                              <span style={{ color: 'var(--color-text-muted)' }}>-</span>
                             )}
                           </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                  <tfoot>
-                    <tr style={{ background: '#f8fafc', borderTop: '2px solid #e2e8f0' }}>
-                      <td colSpan={3} style={{ padding: '11px 12px', fontWeight: 700, color: '#0f172a' }}>
-                        总计（{matrix.rows.length} 个评分项）
-                      </td>
-                      <td style={{ padding: '11px 12px', textAlign: 'center', fontWeight: 800, color: '#047857', fontSize: '14px' }}>
-                        {formatScore(matrix.total_score)} 分
-                      </td>
-                      <td colSpan={hasEvidenceColumn ? 3 : 2} />
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
+                        )}
+                        <td style={{ verticalAlign: 'top' }}>
+                          {row.response_section ? (
+                            <span
+                              className="bm-badge bm-badge-primary"
+                              style={{
+                                height: 'auto',
+                                padding: '3px 8px',
+                                borderRadius: 'var(--radius-sm)',
+                                whiteSpace: 'normal',
+                                lineHeight: 1.4,
+                              }}
+                            >
+                              <BookOpen size={12} style={{ flexShrink: 0 }} />
+                              <span>{row.response_section}</span>
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>-</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr style={{ background: 'var(--color-surface-subtle)', borderTop: '1px solid var(--color-border-strong)' }}>
+                    <td
+                      colSpan={3}
+                      style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--color-text)' }}
+                    >
+                      总计（{matrix.rows.length} 个评分项）
+                    </td>
+                    <td
+                      style={{
+                        padding: '12px 14px',
+                        textAlign: 'center',
+                        fontWeight: 700,
+                        color: 'var(--color-success)',
+                        fontSize: '14px',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {formatScore(matrix.total_score)} 分
+                    </td>
+                    <td colSpan={hasEvidenceColumn ? 3 : 2} />
+                  </tr>
+                </tfoot>
+              </table>
             </div>
           </>
         )}
@@ -4947,38 +4706,24 @@ export default function InterpretPage() {
     return (
       <div>
         <div
+          className="bm-toolbar"
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '12px',
             marginBottom: '16px',
-            padding: '12px 16px',
-            background: '#f8fafc',
+            padding: '12px 14px',
+            background: 'var(--color-surface-subtle)',
             borderRadius: '10px',
             border: '1px solid var(--color-border)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <ShieldAlert size={17} color="#dc2626" />
-            <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>全书风险预警与控标扫描</span>
+            <span className="bm-section-title" style={{ fontSize: '14px' }}>
+              <ShieldAlert size={16} color="var(--color-danger)" />
+              <span>全书风险预警与控标扫描</span>
+            </span>
             {riskData && (
               <>
-                <span
-                  style={{
-                    fontSize: '12px',
-                    fontWeight: 700,
-                    padding: '2px 10px',
-                    borderRadius: '999px',
-                    background: overallMeta.badgeBg,
-                    color: overallMeta.color,
-                    border: `1px solid ${overallMeta.border}`,
-                  }}
-                >
-                  综合等级：{overallMeta.label}
-                </span>
-                <span style={{ fontSize: '12px', color: '#64748b' }}>
+                <span className={overallMeta.badgeClass}>综合等级：{overallMeta.label}</span>
+                <span className="bm-section-meta">
                   共识别 {riskData.total_risks ?? allRisks.length} 条风险
                   {isDerivedOnly ? '（来自重点提炼初筛，可运行深度扫描获取法律依据与质疑要点）' : ''}
                 </span>
@@ -4987,105 +4732,102 @@ export default function InterpretPage() {
           </div>
 
           <button
+            type="button"
             onClick={handleRiskAlert}
             disabled={riskLoading || loading}
-            style={{
-              padding: '7px 14px',
-              background: '#dc2626',
-              color: 'white',
-              border: 'none',
-              borderRadius: '7px',
-              cursor: riskLoading || loading ? 'not-allowed' : 'pointer',
-              fontSize: '12px',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              opacity: riskLoading || loading ? 0.7 : 1,
-            }}
+            className={`bm-btn bm-btn-sm ${
+              !riskData ? 'bm-btn-secondary' : isDerivedOnly ? 'bm-btn-primary' : 'bm-btn-soft'
+            }`}
           >
             {riskLoading ? (
               <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
             ) : (
               <Shield size={14} />
             )}
-            {riskLoading ? '正在全书深度扫描...' : '全书深度风险扫描'}
+            <span>{riskLoading ? '正在全书深度扫描...' : '全书深度风险扫描'}</span>
           </button>
         </div>
 
         {!riskData ? (
           <div
+            className="bm-empty"
             style={{
               padding: '44px 24px',
-              textAlign: 'center',
-              background: '#f8fafc',
-              borderRadius: '10px',
-              border: '1px dashed var(--color-border)',
+              background: 'var(--color-surface-subtle)',
+              borderRadius: 'var(--radius-lg)',
+              border: '1px dashed var(--color-border-strong)',
             }}
           >
-            <Shield size={34} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
-            <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+            <Shield size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
               暂未执行全书深度风险扫描
             </div>
-            <p style={{ fontSize: '13px', color: '#64748b', marginBottom: '16px' }}>
+            <p
+              style={{
+                fontSize: '13px',
+                color: 'var(--color-text-secondary)',
+                marginBottom: '18px',
+                maxWidth: '520px',
+                lineHeight: 1.65,
+              }}
+            >
               系统将扫描排他性品牌参数、倾向性主观评分、苛刻履约/付款条款与法规冲突，输出质疑与应对要点。
             </p>
             <button
+              type="button"
               onClick={handleRiskAlert}
               disabled={riskLoading || loading}
-              style={{
-                padding: '9px 20px',
-                background: '#dc2626',
-                color: 'white',
-                border: 'none',
-                borderRadius: '7px',
-                cursor: riskLoading || loading ? 'not-allowed' : 'pointer',
-                fontSize: '13px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-              }}
+              className="bm-btn bm-btn-primary"
             >
-              {riskLoading ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <ShieldAlert size={14} />}
-              立即执行全书深度风险扫描
+              {riskLoading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <ShieldAlert size={14} />
+              )}
+              <span>立即执行全书深度风险扫描</span>
             </button>
           </div>
         ) : (
           <>
-            {/* 风险等级分布卡片（支持点击按等级筛选） */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                gap: '10px',
-                marginBottom: '16px',
-              }}
-            >
+            {/* 风险等级分布纯白指标卡（支持点击按等级筛选） */}
+            <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
               {sevCards.map((card) => {
                 const meta = SEVERITY_META[card.key];
                 const active = severityFilter === card.key;
+                const valueColor =
+                  card.count > 0
+                    ? card.key === 'critical'
+                      ? 'var(--color-danger)'
+                      : card.key === 'high' || card.key === 'medium'
+                        ? 'var(--color-warning-hover)'
+                        : 'var(--color-text)'
+                    : 'var(--color-text-muted)';
                 return (
                   <button
                     key={card.key}
+                    type="button"
                     onClick={() => setSeverityFilter((prev) => (prev === card.key ? 'all' : card.key))}
-                    style={{
-                      textAlign: 'left',
-                      padding: '12px 14px',
-                      borderRadius: '9px',
-                      cursor: 'pointer',
-                      background: active ? meta.bg : 'white',
-                      border: `1px solid ${active ? meta.color : meta.border}`,
-                      boxShadow: active ? `0 0 0 2px ${meta.color}22` : 'none',
-                      transition: 'all 0.15s',
-                    }}
+                    className={`bm-kpi-card is-interactive ${meta.accentClass}${active ? ' is-active' : ''}`}
                   >
-                    <div style={{ fontSize: '12px', color: meta.color, fontWeight: 600, marginBottom: '4px' }}>
-                      {card.label} {active ? '· 已筛选' : ''}
+                    <div className="bm-kpi-head">
+                      <span className="bm-kpi-label">{card.label}</span>
+                      {active && <span className="bm-badge bm-badge-primary">已筛选</span>}
                     </div>
-                    <div style={{ fontSize: '22px', fontWeight: 800, color: meta.color }}>
+                    <div className="bm-kpi-value" style={{ color: valueColor }}>
                       {card.count}
-                      <span style={{ fontSize: '12px', fontWeight: 500, marginLeft: '4px', color: '#64748b' }}>条</span>
+                      <span
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 500,
+                          marginLeft: '4px',
+                          color: 'var(--color-text-secondary)',
+                        }}
+                      >
+                        条
+                      </span>
+                    </div>
+                    <div className="bm-kpi-meta">
+                      {active ? '再次点击取消筛选' : '点击筛选此级别风险'}
                     </div>
                   </button>
                 );
@@ -5095,28 +4837,27 @@ export default function InterpretPage() {
             {/* 总体应对建议 */}
             {riskData.actionable_recommendations && riskData.actionable_recommendations.length > 0 && (
               <div
+                className="bm-callout bm-callout-info"
                 style={{
-                  padding: '14px 16px',
-                  borderRadius: '10px',
-                  background: '#eff6ff',
-                  border: '1px solid #bfdbfe',
                   marginBottom: '16px',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  padding: '12px 16px',
                 }}
               >
-                <div
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
+                  <Scale size={15} />
+                  <span>总体应对与质疑建议</span>
+                </div>
+                <ul
                   style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
+                    margin: 0,
+                    paddingLeft: '18px',
                     fontSize: '13px',
-                    fontWeight: 700,
-                    color: '#1e40af',
-                    marginBottom: '8px',
+                    color: 'var(--color-text-body)',
+                    lineHeight: 1.65,
                   }}
                 >
-                  <Scale size={15} /> 总体应对与质疑建议
-                </div>
-                <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px', color: '#1e3a8a', lineHeight: 1.75 }}>
                   {riskData.actionable_recommendations.map((rec, i) => (
                     <li key={i}>{rec}</li>
                   ))}
@@ -5127,30 +4868,21 @@ export default function InterpretPage() {
             {/* 风险条款详情卡片列表 */}
             {filteredRisks.length === 0 ? (
               <div
+                className="bm-empty"
                 style={{
-                  padding: '28px',
-                  textAlign: 'center',
-                  background: '#f8fafc',
-                  borderRadius: '10px',
+                  padding: '28px 20px',
+                  background: 'var(--color-surface-subtle)',
+                  borderRadius: 'var(--radius-md)',
                   border: '1px solid var(--color-border)',
-                  fontSize: '13px',
-                  color: '#64748b',
+                  gap: '10px',
                 }}
               >
-                当前筛选等级下暂无风险条款
+                <span style={{ fontSize: '13px' }}>当前筛选等级下暂无风险条款</span>
                 {severityFilter !== 'all' && (
                   <button
+                    type="button"
                     onClick={() => setSeverityFilter('all')}
-                    style={{
-                      marginLeft: '10px',
-                      padding: '3px 10px',
-                      borderRadius: '5px',
-                      border: '1px solid var(--color-primary)',
-                      background: 'white',
-                      color: 'var(--color-primary)',
-                      cursor: 'pointer',
-                      fontSize: '12px',
-                    }}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     显示全部
                   </button>
@@ -5170,11 +4902,9 @@ export default function InterpretPage() {
                   return (
                     <div
                       key={risk.id || idx}
+                      className="bm-card"
                       style={{
-                        borderRadius: '10px',
-                        border: `1px solid ${meta.border}`,
-                        borderLeft: `4px solid ${meta.color}`,
-                        background: 'white',
+                        borderLeft: `3px solid ${meta.color}`,
                         padding: '14px 16px',
                       }}
                     >
@@ -5187,44 +4917,17 @@ export default function InterpretPage() {
                           marginBottom: '10px',
                         }}
                       >
-                        <span
-                          style={{
-                            fontSize: '11px',
-                            fontWeight: 700,
-                            padding: '2px 8px',
-                            borderRadius: '4px',
-                            background: meta.badgeBg,
-                            color: meta.color,
-                          }}
-                        >
-                          {meta.label}
-                        </span>
-                        <span
-                          style={{
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            padding: '2px 8px',
-                            borderRadius: '4px',
-                            background: '#f1f5f9',
-                            color: '#334155',
-                          }}
-                        >
+                        <span className={meta.badgeClass}>{meta.label}</span>
+                        <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
                           {catLabel}
                         </span>
-                        <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                           {risk.title || catLabel}
                         </span>
                         {locationText && (
                           <span
-                            style={{
-                              fontSize: '11px',
-                              color: '#64748b',
-                              marginLeft: 'auto',
-                              background: '#f8fafc',
-                              padding: '2px 8px',
-                              borderRadius: '4px',
-                              border: '1px solid #e2e8f0',
-                            }}
+                            className="bm-badge bm-badge-neutral"
+                            style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)' }}
                           >
                             位置：{locationText}
                           </span>
@@ -5235,68 +4938,80 @@ export default function InterpretPage() {
                         <div
                           style={{
                             padding: '8px 11px',
-                            background: '#f8fafc',
-                            borderLeft: '3px solid #cbd5e1',
-                            borderRadius: '0 6px 6px 0',
-                            fontSize: '12px',
-                            color: '#334155',
+                            background: 'var(--color-surface-subtle)',
+                            borderLeft: '3px solid var(--color-border-strong)',
+                            borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
+                            fontSize: '12.5px',
+                            color: 'var(--color-text-body)',
                             marginBottom: '10px',
-                            lineHeight: 1.65,
+                            lineHeight: 1.6,
                           }}
                         >
-                          <strong style={{ color: '#475569' }}>原文条款：</strong>
+                          <strong style={{ color: 'var(--color-text-secondary)' }}>原文条款：</strong>
                           {clauseText}
                         </div>
                       )}
 
                       {risk.analysis && (
-                        <div style={{ fontSize: '13px', color: '#1e293b', lineHeight: 1.65, marginBottom: '8px' }}>
-                          <strong style={{ color: '#475569' }}>风险分析：</strong>
+                        <div
+                          style={{
+                            fontSize: '13px',
+                            color: 'var(--color-text)',
+                            lineHeight: 1.6,
+                            marginBottom: '8px',
+                          }}
+                        >
+                          <strong style={{ color: 'var(--color-text-secondary)' }}>风险分析：</strong>
                           {risk.analysis}
                         </div>
                       )}
 
                       {risk.legal_basis && (
-                        <div style={{ fontSize: '12px', color: '#475569', lineHeight: 1.6, marginBottom: '8px' }}>
-                          <strong>法律依据：</strong>
+                        <div
+                          style={{
+                            fontSize: '12.5px',
+                            color: 'var(--color-text-secondary)',
+                            lineHeight: 1.6,
+                            marginBottom: '10px',
+                          }}
+                        >
+                          <strong style={{ color: 'var(--color-text-body)' }}>法律依据：</strong>
                           {risk.legal_basis}
                         </div>
                       )}
 
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '8px' }}>
-                        {suggestionText && (
-                          <div
-                            style={{
-                              padding: '8px 11px',
-                              borderRadius: '6px',
-                              background: '#ecfdf5',
-                              border: '1px solid #a7f3d0',
-                              fontSize: '12px',
-                              color: '#065f46',
-                              lineHeight: 1.6,
-                            }}
-                          >
-                            <strong>应对建议：</strong>
-                            {suggestionText}
-                          </div>
-                        )}
-                        {risk.negotiation_points && (
-                          <div
-                            style={{
-                              padding: '8px 11px',
-                              borderRadius: '6px',
-                              background: '#fff7ed',
-                              border: '1px solid #fed7aa',
-                              fontSize: '12px',
-                              color: '#9a3412',
-                              lineHeight: 1.6,
-                            }}
-                          >
-                            <strong>质疑 / 投诉要点：</strong>
-                            {risk.negotiation_points}
-                          </div>
-                        )}
-                      </div>
+                      {(suggestionText || risk.negotiation_points) && (
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                            gap: '8px',
+                          }}
+                        >
+                          {suggestionText && (
+                            <div
+                              className="bm-callout bm-callout-success"
+                              style={{ padding: '8px 12px', fontSize: '12.5px', lineHeight: 1.6 }}
+                            >
+                              <div>
+                                <strong>应对建议：</strong>
+                                {suggestionText}
+                              </div>
+                            </div>
+                          )}
+                          {risk.negotiation_points && (
+                            <div
+                              className="bm-callout bm-callout-warning"
+                              style={{ padding: '8px 12px', fontSize: '12.5px', lineHeight: 1.6 }}
+                            >
+                              <div>
+                                <strong>质疑 / 投诉要点：</strong>
+                                {risk.negotiation_points}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -5314,49 +5029,34 @@ export default function InterpretPage() {
     if (!interpretResult.success) {
       return (
         <>
-          <div style={{ padding: '16px', background: '#fef2f2', borderRadius: '8px', border: '1px solid #fecaca' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-              <AlertCircle size={18} color="#dc2626" />
-              <span style={{ fontSize: '14px', fontWeight: 600, color: '#dc2626' }}>解读失败</span>
+          <div className="bm-callout bm-callout-danger">
+            <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <div>
+              <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '4px' }}>解读失败</div>
+              <p style={{ fontSize: '13px', margin: 0 }}>{interpretResult.error || '未知错误'}</p>
             </div>
-            <p style={{ fontSize: '13px', color: '#dc2626' }}>{interpretResult.error || '未知错误'}</p>
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '20px' }}>
+          <div className="bm-toolbar" style={{ marginTop: '20px' }}>
             <button
+              type="button"
               onClick={() => goToStep('interpret')}
-              style={{
-                padding: '8px 20px',
-                background: 'white',
-                border: '1px solid var(--color-border)',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontSize: '13px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-              }}
+              className="bm-btn bm-btn-secondary"
             >
-              <ChevronLeft size={14} /> 返回上一步
+              <ChevronLeft size={14} />
+              <span>返回上一步</span>
             </button>
             <button
+              type="button"
               onClick={handleInterpret}
               disabled={loading}
-              style={{
-                padding: '8px 24px',
-                background: 'var(--color-primary)',
-                color: 'white',
-                border: 'none',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontSize: '13px',
-                fontWeight: 500,
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-              }}
+              className="bm-btn bm-btn-primary"
             >
-              {loading ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <FileSearch size={14} />}
-              重新解读
+              {loading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <FileSearch size={14} />
+              )}
+              <span>重新解读</span>
             </button>
           </div>
         </>
@@ -5403,51 +5103,42 @@ export default function InterpretPage() {
 
     const anyBusy = loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading;
 
+    const isTotalActive = activeTab === 'key_points' && quickFilter === 'all';
+    const isStarActive =
+      (activeTab === 'key_points' && quickFilter === 'star') ||
+      (activeTab === 'mandatory' && mandatorySectionFilter === 'params' && mandatoryMarkerFilter === 'star');
+    const isTriangleActive =
+      (activeTab === 'key_points' && quickFilter === 'triangle') ||
+      (activeTab === 'mandatory' && mandatorySectionFilter === 'params' && mandatoryMarkerFilter === 'triangle');
+    const isRedlineActive =
+      (activeTab === 'key_points' && quickFilter === 'redline') ||
+      (activeTab === 'mandatory' && mandatorySectionFilter === 'disqualification');
+    const isScoringActive = activeTab === 'scoring_matrix';
+    const isRiskActive = activeTab === 'risk_alert';
+
     return (
       <div>
-        {/* 顶部状态栏 + 操作工具栏 */}
+        {/* 顶部状态栏 + 操作工具栏（严格单一主按钮层级） */}
         <div
+          className="bm-toolbar"
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '12px',
+            paddingBottom: '14px',
             marginBottom: '16px',
-            padding: '14px 16px',
-            background: '#f0fdf4',
-            borderRadius: '10px',
-            border: '1px solid #bbf7d0',
+            borderBottom: '1px solid var(--color-border)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <CheckCircle2 size={18} color="#16a34a" />
-            <span style={{ fontSize: '15px', fontWeight: 700, color: '#15803d' }}>
+            <CheckCircle2 size={17} color="var(--color-success)" />
+            <h3 className="bm-section-title" style={{ fontSize: '15px' }}>
               全量招标重点解读工作台
-            </span>
+            </h3>
             {parseResult?.text_length ? (
-              <span
-                style={{
-                  fontSize: '12px',
-                  color: '#166534',
-                  background: '#dcfce7',
-                  padding: '2px 8px',
-                  borderRadius: '999px',
-                }}
-              >
+              <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
                 全书 {parseResult.text_length.toLocaleString()} 字
               </span>
             ) : null}
             {interpretResult.warnings && interpretResult.warnings.length > 0 && (
-              <span
-                style={{
-                  fontSize: '12px',
-                  color: '#b45309',
-                  background: '#fef3c7',
-                  padding: '2px 8px',
-                  borderRadius: '999px',
-                }}
-              >
+              <span className="bm-badge bm-badge-warning" style={{ fontVariantNumeric: 'tabular-nums' }}>
                 {interpretResult.warnings.length} 条提示
               </span>
             )}
@@ -5455,97 +5146,59 @@ export default function InterpretPage() {
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <button
+              type="button"
               onClick={handleInterpret}
               disabled={anyBusy}
-              style={{
-                padding: '6px 12px',
-                background: 'var(--color-primary)',
-                color: 'white',
-                border: 'none',
-                borderRadius: '6px',
-                cursor: anyBusy ? 'not-allowed' : 'pointer',
-                fontSize: '12px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                opacity: anyBusy ? 0.65 : 1,
-              }}
+              className="bm-btn bm-btn-primary bm-btn-sm"
             >
-              {loading ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : <RefreshCw size={13} />}
-              重新全量解读
+              {loading ? (
+                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              <span>重新全量解读</span>
             </button>
 
             <button
+              type="button"
               onClick={handleExtractKeyPoints}
               disabled={anyBusy}
-              style={{
-                padding: '6px 12px',
-                background: 'white',
-                color: '#1d4ed8',
-                border: '1px solid #93c5fd',
-                borderRadius: '6px',
-                cursor: anyBusy ? 'not-allowed' : 'pointer',
-                fontSize: '12px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                opacity: anyBusy ? 0.65 : 1,
-              }}
+              className="bm-btn bm-btn-soft bm-btn-sm"
             >
-              {kpLoading ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : <Sparkles size={13} />}
-              单独刷新重点提炼
+              {kpLoading ? (
+                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Sparkles size={13} />
+              )}
+              <span>单独刷新重点提炼</span>
             </button>
 
             <button
+              type="button"
               onClick={() => handleExport('markdown')}
               disabled={exportingFormat !== null}
-              style={{
-                padding: '6px 12px',
-                background: 'white',
-                color: '#334155',
-                border: '1px solid #cbd5e1',
-                borderRadius: '6px',
-                cursor: exportingFormat !== null ? 'not-allowed' : 'pointer',
-                fontSize: '12px',
-                fontWeight: 500,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               {exportingFormat === 'markdown' ? (
                 <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
               ) : (
                 <Download size={13} />
               )}
-              导出 Markdown 报告
+              <span>导出 Markdown</span>
             </button>
 
             <button
+              type="button"
               onClick={() => handleExport('html')}
               disabled={exportingFormat !== null}
-              style={{
-                padding: '6px 12px',
-                background: 'white',
-                color: '#334155',
-                border: '1px solid #cbd5e1',
-                borderRadius: '6px',
-                cursor: exportingFormat !== null ? 'not-allowed' : 'pointer',
-                fontSize: '12px',
-                fontWeight: 500,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               {exportingFormat === 'html' ? (
                 <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
               ) : (
                 <Download size={13} />
               )}
-              导出 HTML 报告
+              <span>导出 HTML</span>
             </button>
           </div>
         </div>
@@ -5553,32 +5206,40 @@ export default function InterpretPage() {
         {/* 重跑全量解读时的内联进度条 */}
         {loading && taskInfo && (
           <div
+            className="bm-callout bm-callout-info"
             style={{
               marginBottom: '16px',
+              flexDirection: 'column',
+              gap: '8px',
               padding: '12px 16px',
-              background: '#eff6ff',
-              borderRadius: '10px',
-              border: '1px solid #bfdbfe',
             }}
           >
             <div
               style={{
+                width: '100%',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                marginBottom: '6px',
                 fontSize: '13px',
-                color: '#1e40af',
                 fontWeight: 600,
+                fontVariantNumeric: 'tabular-nums',
               }}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                {taskInfo.message || '正在重新执行全量深度解读...'}
+                <span>{taskInfo.message || '正在重新执行全量深度解读...'}</span>
               </span>
               <span>{Math.round((taskInfo.progress || 0) * 100)}%</span>
             </div>
-            <div style={{ height: '6px', background: '#dbeafe', borderRadius: '3px', overflow: 'hidden' }}>
+            <div
+              style={{
+                width: '100%',
+                height: '6px',
+                background: 'var(--color-primary-border)',
+                borderRadius: '999px',
+                overflow: 'hidden',
+              }}
+            >
               <div
                 style={{
                   width: `${Math.round((taskInfo.progress || 0) * 100)}%`,
@@ -5591,43 +5252,48 @@ export default function InterpretPage() {
           </div>
         )}
 
-        {/* 6 张高对比度核心指标概览卡片 */}
+        {/* 6 张人因纯白核心指标概览卡片（去彩虹满铺，左侧 3px 语义色条） */}
         <div
+          className="bm-kpi-grid"
           style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
-            gap: '12px',
-            marginBottom: '20px',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(172px, 1fr))',
+            marginBottom: '18px',
           }}
         >
           {/* 1. 提炼总要点 */}
-          <div
+          <button
+            type="button"
             onClick={() => {
               setActiveTab('key_points');
               setQuickFilter('all');
             }}
-            style={{
-              padding: '14px 16px',
-              borderRadius: '10px',
-              background: '#eff6ff',
-              border: '1px solid #bfdbfe',
-              cursor: 'pointer',
-            }}
+            className={`bm-kpi-card is-interactive bm-kpi-accent-primary${isTotalActive ? ' is-active' : ''}`}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 600, color: '#1e40af' }}>提炼总要点</span>
-              <Layers size={15} color="#2563eb" />
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">提炼总要点</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
+              >
+                <Layers size={14} />
+              </span>
             </div>
-            <div style={{ fontSize: '24px', fontWeight: 800, color: '#1d4ed8', lineHeight: 1.2 }}>
+            <div
+              className="bm-kpi-value"
+              style={{
+                color: kpiMetrics.totalPoints !== null ? 'var(--color-text)' : 'var(--color-text-muted)',
+              }}
+            >
               {kpiMetrics.totalPoints !== null ? kpiMetrics.totalPoints : '-'}
             </div>
-            <div style={{ fontSize: '11px', color: '#3b82f6', marginTop: '4px' }}>
+            <div className="bm-kpi-meta">
               {kpiMetrics.totalPoints !== null ? '6大类条目级覆盖' : '点击下方一键提炼'}
             </div>
-          </div>
+          </button>
 
-          {/* 2. ★ 实质性废标参数（红色强调） */}
-          <div
+          {/* 2. ★ 实质性废标参数 */}
+          <button
+            type="button"
             onClick={() => {
               if (keyPoints) {
                 setActiveTab('key_points');
@@ -5638,28 +5304,36 @@ export default function InterpretPage() {
                 setMandatoryMarkerFilter('star');
               }
             }}
-            style={{
-              padding: '14px 16px',
-              borderRadius: '10px',
-              background: '#fef2f2',
-              border: '1px solid #fca5a5',
-              cursor: 'pointer',
-            }}
+            className={`bm-kpi-card is-interactive bm-kpi-accent-danger${isStarActive ? ' is-active' : ''}`}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 700, color: '#b91c1c' }}>★ 实质性废标参数</span>
-              <Star size={15} color="#dc2626" />
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">★ 实质性废标参数</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
+              >
+                <Star size={14} />
+              </span>
             </div>
-            <div style={{ fontSize: '24px', fontWeight: 800, color: '#dc2626', lineHeight: 1.2 }}>
+            <div
+              className="bm-kpi-value"
+              style={{
+                color:
+                  kpiMetrics.starCount !== null && kpiMetrics.starCount > 0
+                    ? 'var(--color-danger)'
+                    : kpiMetrics.starCount === 0
+                      ? 'var(--color-text)'
+                      : 'var(--color-text-muted)',
+              }}
+            >
               {kpiMetrics.starCount !== null ? kpiMetrics.starCount : '-'}
             </div>
-            <div style={{ fontSize: '11px', color: '#b91c1c', marginTop: '4px' }}>
-              不满足将直接废标
-            </div>
-          </div>
+            <div className="bm-kpi-meta">不满足将直接废标</div>
+          </button>
 
-          {/* 3. ▲ 重要技术参数（琥珀色） */}
-          <div
+          {/* 3. ▲ 重要技术参数 */}
+          <button
+            type="button"
             onClick={() => {
               if (keyPoints) {
                 setActiveTab('key_points');
@@ -5670,28 +5344,36 @@ export default function InterpretPage() {
                 setMandatoryMarkerFilter('triangle');
               }
             }}
-            style={{
-              padding: '14px 16px',
-              borderRadius: '10px',
-              background: '#fffbeb',
-              border: '1px solid #fcd34d',
-              cursor: 'pointer',
-            }}
+            className={`bm-kpi-card is-interactive bm-kpi-accent-warning${isTriangleActive ? ' is-active' : ''}`}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 700, color: '#92400e' }}>▲ 重要技术参数</span>
-              <AlertTriangle size={15} color="#d97706" />
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">▲ 重要技术参数</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
+              >
+                <AlertTriangle size={14} />
+              </span>
             </div>
-            <div style={{ fontSize: '24px', fontWeight: 800, color: '#b45309', lineHeight: 1.2 }}>
+            <div
+              className="bm-kpi-value"
+              style={{
+                color:
+                  kpiMetrics.triangleCount !== null && kpiMetrics.triangleCount > 0
+                    ? 'var(--color-warning-hover)'
+                    : kpiMetrics.triangleCount === 0
+                      ? 'var(--color-text)'
+                      : 'var(--color-text-muted)',
+              }}
+            >
               {kpiMetrics.triangleCount !== null ? kpiMetrics.triangleCount : '-'}
             </div>
-            <div style={{ fontSize: '11px', color: '#b45309', marginTop: '4px' }}>
-              负偏离将重点扣分
-            </div>
-          </div>
+            <div className="bm-kpi-meta">负偏离将重点扣分</div>
+          </button>
 
           {/* 4. 资格与废标红线 */}
-          <div
+          <button
+            type="button"
             onClick={() => {
               if (keyPoints) {
                 setActiveTab('key_points');
@@ -5701,128 +5383,125 @@ export default function InterpretPage() {
                 setMandatorySectionFilter('disqualification');
               }
             }}
-            style={{
-              padding: '14px 16px',
-              borderRadius: '10px',
-              background: '#fff1f2',
-              border: '1px solid #fda4af',
-              cursor: 'pointer',
-            }}
+            className={`bm-kpi-card is-interactive bm-kpi-accent-danger${isRedlineActive ? ' is-active' : ''}`}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 700, color: '#9f1239' }}>资格与废标红线</span>
-              <ShieldAlert size={15} color="#be123c" />
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">资格与废标红线</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
+              >
+                <ShieldAlert size={14} />
+              </span>
             </div>
-            <div style={{ fontSize: '24px', fontWeight: 800, color: '#be123c', lineHeight: 1.2 }}>
+            <div
+              className="bm-kpi-value"
+              style={{
+                color:
+                  kpiMetrics.disqCount !== null && kpiMetrics.disqCount > 0
+                    ? 'var(--color-danger)'
+                    : kpiMetrics.disqCount === 0
+                      ? 'var(--color-text)'
+                      : 'var(--color-text-muted)',
+              }}
+            >
               {kpiMetrics.disqCount !== null ? kpiMetrics.disqCount : '-'}
             </div>
-            <div style={{ fontSize: '11px', color: '#be123c', marginTop: '4px' }}>
+            <div className="bm-kpi-meta">
               {kpiMetrics.qualTotalCount !== null
                 ? `共 ${kpiMetrics.qualTotalCount} 条资格门槛`
                 : '资格与符合性红线'}
             </div>
-          </div>
+          </button>
 
-          {/* 5. 评分细则（项数/总分） */}
-          <div
+          {/* 5. 评分细则（项/分） */}
+          <button
+            type="button"
             onClick={() => setActiveTab('scoring_matrix')}
-            style={{
-              padding: '14px 16px',
-              borderRadius: '10px',
-              background: '#ecfdf5',
-              border: '1px solid #6ee7b7',
-              cursor: 'pointer',
-            }}
+            className={`bm-kpi-card is-interactive bm-kpi-accent-success${isScoringActive ? ' is-active' : ''}`}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 700, color: '#065f46' }}>评分细则（项/分）</span>
-              <Award size={15} color="#059669" />
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">评分细则（项/分）</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
+              >
+                <Award size={14} />
+              </span>
             </div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#047857', lineHeight: 1.25 }}>
+            <div
+              className="bm-kpi-value"
+              style={{
+                fontSize: '20px',
+                color: kpiMetrics.scoringCount > 0 ? 'var(--color-text)' : 'var(--color-text-muted)',
+              }}
+            >
               {kpiMetrics.scoringCount} 项
-              <span style={{ fontSize: '14px', fontWeight: 700, marginLeft: '5px', color: '#059669' }}>
+              <span
+                style={{
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  marginLeft: '5px',
+                  color: kpiMetrics.scoringTotal > 0 ? 'var(--color-success)' : 'var(--color-text-muted)',
+                }}
+              >
                 / {formatScore(kpiMetrics.scoringTotal)}分
               </span>
             </div>
-            <div style={{ fontSize: '11px', color: '#047857', marginTop: '4px' }}>
-              点击查看评分矩阵
-            </div>
-          </div>
+            <div className="bm-kpi-meta">点击查看评分矩阵</div>
+          </button>
 
           {/* 6. 排他/高风险预警 */}
-          <div
+          <button
+            type="button"
             onClick={() => setActiveTab('risk_alert')}
-            style={{
-              padding: '14px 16px',
-              borderRadius: '10px',
-              background: '#fff7ed',
-              border: '1px solid #fdba74',
-              cursor: 'pointer',
-            }}
+            className={`bm-kpi-card is-interactive bm-kpi-accent-warning${isRiskActive ? ' is-active' : ''}`}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 700, color: '#9a3412' }}>排他/高风险预警</span>
-              <Flag size={15} color="#ea580c" />
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">排他/高风险预警</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
+              >
+                <Flag size={14} />
+              </span>
             </div>
-            <div style={{ fontSize: '24px', fontWeight: 800, color: '#c2410c', lineHeight: 1.2 }}>
+            <div
+              className="bm-kpi-value"
+              style={{
+                color:
+                  kpiMetrics.highRiskCount > 0
+                    ? 'var(--color-warning-hover)'
+                    : 'var(--color-text-secondary)',
+              }}
+            >
               {kpiMetrics.highRiskCount}
             </div>
-            <div style={{ fontSize: '11px', color: '#c2410c', marginTop: '4px' }}>
-              致命及高风险条款
-            </div>
-          </div>
+            <div className="bm-kpi-meta">致命及高风险条款</div>
+          </button>
         </div>
 
-        {/* 5 个结果视图切换标签页 */}
+        {/* 5 个结果视图切换标签页（统一 .bm-tabs-underline） */}
         <div
-          style={{
-            display: 'flex',
-            gap: '6px',
-            borderBottom: '2px solid #e2e8f0',
-            marginBottom: '20px',
-            overflowX: 'auto',
-          }}
+          className="bm-tabs-underline"
+          role="tablist"
+          aria-label="招标解读结果视图"
+          style={{ marginBottom: '18px' }}
         >
           {tabs.map((tab) => {
             const active = activeTab === tab.key;
             return (
               <button
                 key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
                 onClick={() => setActiveTab(tab.key)}
-                style={{
-                  padding: '10px 16px',
-                  background: active ? '#eff6ff' : 'transparent',
-                  border: 'none',
-                  borderBottom: active ? '2px solid var(--color-primary)' : '2px solid transparent',
-                  marginBottom: '-2px',
-                  borderRadius: '8px 8px 0 0',
-                  cursor: 'pointer',
-                  fontSize: '13px',
-                  fontWeight: active ? 700 : 500,
-                  color: active ? 'var(--color-primary)' : '#475569',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '7px',
-                  whiteSpace: 'nowrap',
-                  transition: 'all 0.15s',
-                }}
+                className={`bm-tab-underline${active ? ' is-active' : ''}`}
               >
                 {tab.icon}
                 <span>{tab.label}</span>
-                {tab.badge !== undefined && (
-                  <span
-                    style={{
-                      fontSize: '11px',
-                      fontWeight: 600,
-                      padding: '1px 7px',
-                      borderRadius: '999px',
-                      background: active ? 'var(--color-primary)' : '#e2e8f0',
-                      color: active ? 'white' : '#475569',
-                    }}
-                  >
-                    {tab.badge}
-                  </span>
-                )}
+                {tab.badge !== undefined && <span className="bm-tab-count">{tab.badge}</span>}
               </button>
             );
           })}
@@ -5837,33 +5516,22 @@ export default function InterpretPage() {
 
         {/* 底部步骤导航 */}
         <div
+          className="bm-toolbar"
           style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginTop: '24px',
-            paddingTop: '16px',
-            borderTop: '1px solid #e2e8f0',
+            marginTop: '22px',
+            paddingTop: '14px',
+            borderTop: '1px solid var(--color-border)',
           }}
         >
           <button
+            type="button"
             onClick={() => goToStep('interpret')}
-            style={{
-              padding: '8px 18px',
-              background: 'white',
-              border: '1px solid var(--color-border)',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontSize: '13px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px',
-              color: '#334155',
-            }}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
           >
-            <ChevronLeft size={14} /> 返回上一步
+            <ChevronLeft size={14} />
+            <span>返回上一步</span>
           </button>
-          <div style={{ fontSize: '12px', color: '#64748b' }}>
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
             重点提炼、实质性要求与评分矩阵已持久化，将自动同步至「Step 2 投标生成」与「标书合规审查」
           </div>
         </div>
@@ -5872,127 +5540,100 @@ export default function InterpretPage() {
   };
 
   return (
-    <div className="page-fade-in">
-      <StepHeader
-        step={1}
-        title="招标解读"
-        subtitle="上传招标文件，AI全量提炼6大类具体要点、实质性要求与红线、评分矩阵、风险预警与15维度全景"
-        color="#3b82f6"
-        nextPath="/generate"
-        nextLabel="下一步：投标生成"
-      />
+    <div className="bm-page">
+      <div style={{ marginBottom: '-16px' }}>
+        <StepHeader
+          step={1}
+          title="招标解读"
+          subtitle="上传并深度解读招标文件，提炼实质性红线、评分矩阵与风险要点"
+          color="#2563eb"
+          nextPath="/generate"
+          nextLabel="下一步：投标生成"
+        />
+      </div>
 
       {!selectedProjectId && (
-        <div
-          style={{
-            background: '#fffbeb',
-            borderRadius: '10px',
-            padding: '12px 16px',
-            border: '1px solid #fde68a',
-            marginBottom: '16px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            fontSize: '13px',
-            color: '#92400e',
-          }}
-        >
-          <AlertCircle size={16} color="#d97706" style={{ flexShrink: 0 }} />
+        <div className="bm-callout bm-callout-warning">
+          <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
           <span>请先在最上方导航栏的「项目」下拉框中选择或新建一个投标项目，再上传招标文件开始解读。</span>
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
-        {STEP_CONFIG.map((step, i) => {
-          const isCurrent = i === stepIndex;
-          const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
-          const isReachable = !loading && !restoring && i <= reachableMax;
-          const isDone = isStepCompleted(step.key);
-          const canClick = isReachable && !isCurrent;
-          const Icon = step.icon;
-          return (
-            <div
-              key={step.key}
-              onClick={() => goToStep(step.key)}
-              role="button"
-              tabIndex={canClick ? 0 : -1}
-              title={
-                isCurrent
-                  ? `当前步骤：${step.label}`
-                  : canClick
-                    ? `点击切换到「${step.label}」`
-                    : loading || restoring
-                      ? '正在处理中，请稍候'
-                      : '请先完成前置步骤'
-              }
-              onKeyDown={(e) => {
-                if (canClick && (e.key === 'Enter' || e.key === ' ')) {
-                  e.preventDefault();
-                  goToStep(step.key);
+      {/* 子步骤轻量分段切换（克制低噪，不与 StepHeader 争抢焦点） */}
+      <div className="bm-toolbar">
+        <div className="bm-segmented" role="tablist" aria-label="招标解读子步骤">
+          {STEP_CONFIG.map((step, i) => {
+            const isCurrent = i === stepIndex;
+            const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
+            const isReachable = !loading && !restoring && i <= reachableMax;
+            const isDone = isStepCompleted(step.key);
+            const canClick = isReachable && !isCurrent;
+            const Icon = step.icon;
+            return (
+              <button
+                key={step.key}
+                type="button"
+                role="tab"
+                aria-selected={isCurrent}
+                disabled={!isReachable && !isCurrent}
+                onClick={() => canClick && goToStep(step.key)}
+                title={
+                  isCurrent
+                    ? `当前步骤：${step.label}`
+                    : canClick
+                      ? `点击切换到「${step.label}」`
+                      : loading || restoring
+                        ? '正在处理中，请稍候'
+                        : '请先完成前置步骤'
                 }
-              }}
-              style={{
-                flex: 1,
-                padding: '10px 12px',
-                borderRadius: '8px',
-                textAlign: 'center',
-                fontSize: '13px',
-                fontWeight: 500,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px',
-                background: isCurrent
-                  ? 'var(--color-primary)'
-                  : isDone || isReachable
-                    ? '#eff6ff'
-                    : 'var(--color-surface)',
-                color: isCurrent
-                  ? 'white'
-                  : isDone || isReachable
-                    ? 'var(--color-primary)'
-                    : 'var(--color-text-secondary)',
-                border: `1px solid ${isCurrent ? 'var(--color-primary)' : isDone || isReachable ? '#bfdbfe' : 'var(--color-border)'}`,
-                cursor: canClick ? 'pointer' : 'default',
-                transition: 'all 0.2s',
-              }}
-            >
-              {!isCurrent && isDone ? <CheckCircle2 size={14} /> : <Icon size={14} />}
-              {step.label}
-            </div>
-          );
-        })}
+                className={`bm-segmented-item${isCurrent ? ' is-active' : ''}`}
+                style={{
+                  cursor: canClick ? 'pointer' : isCurrent ? 'default' : 'not-allowed',
+                }}
+              >
+                {!isCurrent && isDone ? (
+                  <CheckCircle2 size={14} color="var(--color-success)" />
+                ) : (
+                  <Icon size={14} />
+                )}
+                <span>{step.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {documents.length > 0 && (
+          <span className="bm-section-meta" style={{ fontVariantNumeric: 'tabular-nums' }}>
+            已关联 {documents.length} 份招标文档
+            {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
+          </span>
+        )}
       </div>
 
-      <div
-        style={{
-          background: 'var(--color-surface)',
-          borderRadius: '12px',
-          padding: '28px',
-          border: '1px solid var(--color-border)',
-        }}
-      >
+      <div className="bm-card bm-card-pad">
         {restoring ? (
-          <div style={{ textAlign: 'center', padding: '40px' }}>
+          <div className="bm-empty">
             <Loader2
               size={28}
               color="var(--color-primary)"
-              style={{ animation: 'spin 1s linear infinite', margin: '0 auto 12px' }}
+              style={{ animation: 'spin 1s linear infinite', marginBottom: '12px' }}
             />
-            <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>正在恢复项目状态...</p>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
+              正在恢复项目状态...
+            </p>
           </div>
         ) : (
           currentStep === 'upload' && (
             <>
               <div
                 style={{
-                  border: `2px dashed ${dragOver ? 'var(--color-primary)' : 'var(--color-border)'}`,
-                  borderRadius: '12px',
-                  padding: '40px',
+                  border: `1.5px dashed ${dragOver ? 'var(--color-primary)' : 'var(--color-border-strong)'}`,
+                  borderRadius: 'var(--radius-lg)',
+                  padding: '38px 24px',
                   textAlign: 'center',
                   cursor: 'pointer',
-                  background: dragOver ? '#eff6ff' : 'transparent',
-                  transition: 'all 0.2s',
+                  background: dragOver ? 'var(--color-primary-light)' : 'var(--color-surface-subtle)',
+                  transition: 'all var(--transition-fast)',
                 }}
                 onClick={() => document.getElementById('file-input')?.click()}
                 onDragOver={(e) => {
@@ -6007,12 +5648,22 @@ export default function InterpretPage() {
                   setFiles((prev) => [...prev, ...newFiles]);
                 }}
               >
-                <Upload
-                  size={36}
-                  color="var(--color-text-secondary)"
-                  style={{ margin: '0 auto 12px' }}
-                />
-                <p style={{ fontSize: '15px', fontWeight: 500, color: 'var(--color-text)' }}>
+                <div
+                  style={{
+                    width: '44px',
+                    height: '44px',
+                    borderRadius: '11px',
+                    background: 'var(--color-surface)',
+                    border: '1px solid var(--color-border)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: '12px',
+                  }}
+                >
+                  <Upload size={20} color="var(--color-primary)" />
+                </div>
+                <p style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', margin: 0 }}>
                   点击或拖拽上传招标文件
                 </p>
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
@@ -6034,82 +5685,68 @@ export default function InterpretPage() {
 
               {files.length > 0 && (
                 <div style={{ marginTop: '16px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      marginBottom: '8px',
-                    }}
-                  >
-                    <h4 style={{ fontSize: '13px', fontWeight: 600 }}>待上传文件 ({files.length})</h4>
+                  <div className="bm-toolbar" style={{ marginBottom: '8px' }}>
+                    <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', margin: 0 }}>
+                      待上传文件 ({files.length})
+                    </h4>
                     <button
+                      type="button"
                       onClick={() => setFiles([])}
-                      style={{
-                        fontSize: '12px',
-                        color: '#dc2626',
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                      }}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ color: 'var(--color-danger)' }}
                     >
                       清空全部
                     </button>
                   </div>
-                  {files.map((f, i) => (
-                    <div
-                      key={i}
-                      style={{
-                        padding: '8px 12px',
-                        background: '#f8fafc',
-                        borderRadius: '6px',
-                        border: '1px solid var(--color-border)',
-                        marginBottom: '6px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '10px',
-                      }}
-                    >
-                      <File size={16} color="var(--color-primary)" />
-                      <span style={{ flex: 1, fontSize: '13px' }}>{f.name}</span>
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                        {formatFileSize(f.size)}
-                      </span>
-                      <button
-                        onClick={() => setFiles((prev) => prev.filter((_, idx) => idx !== i))}
-                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8' }}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {files.map((f, i) => (
+                      <div
+                        key={i}
+                        style={{
+                          padding: '9px 12px',
+                          background: 'var(--color-surface-subtle)',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1px solid var(--color-border)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '10px',
+                        }}
                       >
-                        <X size={14} />
-                      </button>
-                    </div>
-                  ))}
+                        <File size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+                        <span style={{ flex: 1, fontSize: '13px', color: 'var(--color-text)' }}>{f.name}</span>
+                        <span
+                          style={{
+                            fontSize: '12px',
+                            color: 'var(--color-text-secondary)',
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {formatFileSize(f.size)}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`移除 ${f.name}`}
+                          onClick={() => setFiles((prev) => prev.filter((_, idx) => idx !== i))}
+                          className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                   <button
+                    type="button"
                     onClick={handleUpload}
                     disabled={loading || !selectedProjectId}
-                    style={{
-                      marginTop: '12px',
-                      width: '100%',
-                      padding: '10px',
-                      background: 'var(--color-primary)',
-                      color: 'white',
-                      border: 'none',
-                      borderRadius: '8px',
-                      cursor: loading || !selectedProjectId ? 'not-allowed' : 'pointer',
-                      fontSize: '14px',
-                      fontWeight: 500,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '6px',
-                      opacity: !selectedProjectId ? 0.5 : 1,
-                    }}
+                    className="bm-btn bm-btn-primary bm-btn-lg"
+                    style={{ marginTop: '12px', width: '100%' }}
                   >
                     {loading ? (
-                      <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                      <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                     ) : (
-                      <Upload size={14} />
+                      <Upload size={15} />
                     )}
-                    {loading ? '上传中...' : `上传 ${files.length} 个文件`}
+                    <span>{loading ? '上传中...' : `上传 ${files.length} 个文件`}</span>
                   </button>
                 </div>
               )}
@@ -6117,74 +5754,63 @@ export default function InterpretPage() {
               {documents.length > 0 && (
                 <div
                   style={{
-                    marginTop: '20px',
-                    padding: '14px',
-                    background: '#f0fdf4',
-                    borderRadius: '8px',
-                    border: '1px solid #bbf7d0',
+                    marginTop: '18px',
+                    padding: '14px 16px',
+                    background: 'var(--color-surface-subtle)',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-border)',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-                    <CheckCircle2 size={16} color="#16a34a" />
-                    <span style={{ fontSize: '13px', fontWeight: 600, color: '#16a34a' }}>
-                      已上传 {documents.length} 个文件
-                    </span>
-                  </div>
-                  {documents.map((d) => (
-                    <div
-                      key={d.id}
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-text-secondary)',
-                        padding: '2px 0',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                      }}
-                    >
-                      <FileText size={12} /> {d.file_name} ({formatFileSize(d.file_size)}){' '}
-                      {d.parsed ? '✓ 已解析' : ''}
+                  <div className="bm-toolbar" style={{ marginBottom: '10px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <CheckCircle2 size={15} color="var(--color-success)" />
+                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        已上传 {documents.length} 个文件
+                      </span>
                     </div>
-                  ))}
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' }}>
-                    <button
-                      onClick={() => goToStep('parse')}
-                      style={{
-                        padding: '6px 14px',
-                        background: 'white',
-                        color: '#334155',
-                        border: '1px solid var(--color-border)',
-                        borderRadius: '6px',
-                        cursor: 'pointer',
-                        fontSize: '12px',
-                        fontWeight: 500,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                      }}
-                    >
-                      前往解析文件 <ChevronRight size={14} />
-                    </button>
-                    {hasInterpretResult && (
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                       <button
-                        onClick={() => goToStep('done')}
+                        type="button"
+                        onClick={() => goToStep('parse')}
+                        className={`bm-btn bm-btn-sm ${
+                          files.length === 0 && !hasInterpretResult ? 'bm-btn-primary' : 'bm-btn-secondary'
+                        }`}
+                      >
+                        <span>前往解析文件</span>
+                        <ChevronRight size={14} />
+                      </button>
+                      {hasInterpretResult && (
+                        <button
+                          type="button"
+                          onClick={() => goToStep('done')}
+                          className={`bm-btn bm-btn-sm ${files.length === 0 ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+                        >
+                          <CheckCircle2 size={14} />
+                          <span>返回解读结果</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {documents.map((d) => (
+                      <div
+                        key={d.id}
                         style={{
-                          padding: '6px 14px',
-                          background: 'var(--color-primary)',
-                          color: 'white',
-                          border: 'none',
-                          borderRadius: '6px',
-                          cursor: 'pointer',
-                          fontSize: '12px',
-                          fontWeight: 500,
-                          display: 'inline-flex',
+                          fontSize: '12.5px',
+                          color: 'var(--color-text-body)',
+                          display: 'flex',
                           alignItems: 'center',
-                          gap: '4px',
+                          gap: '8px',
                         }}
                       >
-                        <CheckCircle2 size={14} /> 返回解读结果
-                      </button>
-                    )}
+                        <FileText size={13} color="var(--color-text-secondary)" />
+                        <span>{d.file_name}</span>
+                        <span style={{ color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                          ({formatFileSize(d.file_size)})
+                        </span>
+                        {d.parsed && <span className="bm-badge bm-badge-success">已解析</span>}
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -6195,64 +5821,80 @@ export default function InterpretPage() {
         {!restoring && currentStep === 'parse' && (
           <>
             <div style={{ marginBottom: '16px' }}>
-              <h4 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '10px' }}>
+              <h4 style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '10px' }}>
                 已上传文件 ({documents.length})
               </h4>
-              {documents.map((d) => (
-                <div
-                  key={d.id}
-                  style={{
-                    padding: '10px 14px',
-                    background: d.parsed ? '#f0fdf4' : '#f8fafc',
-                    borderRadius: '8px',
-                    border: `1px solid ${d.parsed ? '#bbf7d0' : 'var(--color-border)'}`,
-                    marginBottom: '8px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
-                  }}
-                >
-                  <FileText size={18} color={d.parsed ? '#16a34a' : 'var(--color-primary)'} />
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: '13px', fontWeight: 500 }}>{d.file_name}</div>
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
-                      {formatFileSize(d.file_size)} {d.parsed ? '· 已解析' : '· 待解析'}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => handlePreviewDoc(d.id, d.file_name)}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {documents.map((d) => (
+                  <div
+                    key={d.id}
                     style={{
-                      padding: '4px 10px',
-                      background: 'white',
+                      padding: '10px 14px',
+                      background: 'var(--color-surface)',
+                      borderRadius: 'var(--radius-md)',
                       border: '1px solid var(--color-border)',
-                      borderRadius: '4px',
-                      cursor: 'pointer',
-                      fontSize: '12px',
+                      borderLeft: `3px solid ${d.parsed ? 'var(--color-success)' : 'var(--color-border-strong)'}`,
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '4px',
-                      color: 'var(--color-primary)',
+                      gap: '10px',
                     }}
                   >
-                    <Eye size={12} /> 预览
-                  </button>
-                </div>
-              ))}
+                    <FileText
+                      size={17}
+                      color={d.parsed ? 'var(--color-success)' : 'var(--color-primary)'}
+                      style={{ flexShrink: 0 }}
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)' }}>
+                        {d.file_name}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--color-text-secondary)',
+                          marginTop: '2px',
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {formatFileSize(d.file_size)}
+                      </div>
+                    </div>
+                    <span className={`bm-badge ${d.parsed ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
+                      {d.parsed ? '已解析' : '待解析'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handlePreviewDoc(d.id, d.file_name)}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      <Eye size={13} />
+                      <span>预览</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
 
             {loading ? (
-              <div style={{ textAlign: 'center', padding: '40px' }}>
+              <div className="bm-empty" style={{ padding: '36px 20px' }}>
                 <Loader2
-                  size={32}
+                  size={30}
                   color="var(--color-primary)"
-                  style={{ animation: 'spin 1s linear infinite', margin: '0 auto 12px' }}
+                  style={{ animation: 'spin 1s linear infinite', marginBottom: '12px' }}
                 />
-                <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>
+                <p style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text)', margin: 0 }}>
                   正在解析文件，提取文本和表格...
                 </p>
                 {taskInfo && (
-                  <div style={{ marginTop: '14px', maxWidth: '420px', margin: '14px auto 0' }}>
-                    <div style={{ height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
+                  <div style={{ width: '100%', maxWidth: '420px', marginTop: '14px' }}>
+                    <div
+                      style={{
+                        height: '6px',
+                        background: 'var(--color-surface-muted)',
+                        borderRadius: '999px',
+                        overflow: 'hidden',
+                      }}
+                    >
                       <div
                         style={{
                           width: `${Math.round((taskInfo.progress || 0) * 100)}%`,
@@ -6262,55 +5904,41 @@ export default function InterpretPage() {
                         }}
                       />
                     </div>
-                    <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px' }}>
+                    <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
                       {taskInfo.message || '处理中...'}
                     </p>
                   </div>
                 )}
-                <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '10px' }}>
+                <p style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '10px' }}>
                   大文件解析可能需要几分钟，可离开本页，任务在后台继续执行
                 </p>
               </div>
             ) : parseResult ? (
               <div>
-                <div
-                  style={{
-                    marginBottom: '16px',
-                    padding: '14px',
-                    background: '#f0fdf4',
-                    borderRadius: '8px',
-                    border: '1px solid #bbf7d0',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-                    <CheckCircle2 size={16} color="#16a34a" />
-                    <span style={{ fontSize: '14px', fontWeight: 600, color: '#16a34a' }}>文件解析完成</span>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: '13px',
-                      color: 'var(--color-text-secondary)',
-                      display: 'flex',
-                      gap: '20px',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <span>文本长度: {parseResult.text_length?.toLocaleString()} 字</span>
-                    <span>表格数: {parseResult.tables_count}</span>
-                    <span>章节数: {parseResult.sections_count}</span>
+                <div className="bm-callout bm-callout-success" style={{ marginBottom: '16px' }}>
+                  <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 18px' }}>
+                    <span style={{ fontWeight: 600 }}>文件解析完成</span>
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      文本长度：{parseResult.text_length?.toLocaleString()} 字
+                    </span>
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>表格数：{parseResult.tables_count}</span>
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>章节数：{parseResult.sections_count}</span>
                   </div>
                 </div>
 
                 {parseResult.sections && parseResult.sections.length > 0 && (
                   <div style={{ marginBottom: '16px' }}>
-                    <h4 style={{ fontSize: '13px', fontWeight: 600, marginBottom: '8px' }}>章节结构</h4>
+                    <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px' }}>
+                      章节结构
+                    </h4>
                     <div
                       style={{
-                        background: '#f8fafc',
-                        borderRadius: '8px',
-                        padding: '12px',
+                        background: 'var(--color-surface-subtle)',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '12px 14px',
                         border: '1px solid var(--color-border)',
-                        maxHeight: '200px',
+                        maxHeight: '220px',
                         overflow: 'auto',
                       }}
                     >
@@ -6318,14 +5946,23 @@ export default function InterpretPage() {
                         <div
                           key={i}
                           style={{
-                            paddingLeft: `${(s.level - 1) * 20}px`,
+                            paddingLeft: `${(s.level - 1) * 18}px`,
                             fontSize: '13px',
-                            paddingTop: '2px',
-                            paddingBottom: '2px',
-                            color: 'var(--color-text-secondary)',
+                            lineHeight: 1.65,
+                            color: 'var(--color-text-body)',
                           }}
                         >
-                          <span style={{ color: 'var(--color-primary)', marginRight: '6px' }}>H{s.level}</span>
+                          <span
+                            style={{
+                              color: 'var(--color-primary)',
+                              fontWeight: 600,
+                              fontSize: '12px',
+                              marginRight: '6px',
+                              fontFamily: 'var(--font-mono)',
+                            }}
+                          >
+                            H{s.level}
+                          </span>
                           {s.title}
                         </div>
                       ))}
@@ -6333,118 +5970,64 @@ export default function InterpretPage() {
                   </div>
                 )}
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px', flexWrap: 'wrap' }}>
                   <button
+                    type="button"
                     onClick={() => goToStep('upload')}
-                    style={{
-                      padding: '8px 20px',
-                      background: 'white',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '6px',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                    }}
+                    className="bm-btn bm-btn-secondary"
                   >
-                    <ChevronLeft size={14} /> 重新上传
+                    <ChevronLeft size={14} />
+                    <span>重新上传</span>
                   </button>
                   <button
+                    type="button"
                     onClick={handleParse}
-                    style={{
-                      padding: '8px 20px',
-                      background: 'white',
-                      color: 'var(--color-primary)',
-                      border: '1px solid #93c5fd',
-                      borderRadius: '6px',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      fontWeight: 500,
-                    }}
+                    className="bm-btn bm-btn-soft"
                   >
-                    重新解析
+                    <span>重新解析</span>
                   </button>
                   <button
+                    type="button"
                     onClick={() => goToStep('interpret')}
-                    style={{
-                      padding: '8px 20px',
-                      background: hasInterpretResult ? 'white' : 'var(--color-primary)',
-                      color: hasInterpretResult ? '#334155' : 'white',
-                      border: hasInterpretResult ? '1px solid var(--color-border)' : 'none',
-                      borderRadius: '6px',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      fontWeight: 500,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                    }}
+                    className={`bm-btn ${hasInterpretResult ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
                   >
-                    前往 AI 解读 <ChevronRight size={14} />
+                    <span>前往 AI 解读</span>
+                    <ChevronRight size={14} />
                   </button>
                   {hasInterpretResult && (
                     <button
+                      type="button"
                       onClick={() => goToStep('done')}
-                      style={{
-                        padding: '8px 24px',
-                        background: 'var(--color-primary)',
-                        color: 'white',
-                        border: 'none',
-                        borderRadius: '6px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        fontWeight: 500,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                      }}
+                      className="bm-btn bm-btn-primary"
                     >
-                      <CheckCircle2 size={14} /> 返回解读结果
+                      <CheckCircle2 size={14} />
+                      <span>返回解读结果</span>
                     </button>
                   )}
                 </div>
               </div>
             ) : (
-              <div style={{ textAlign: 'center', padding: '32px' }}>
-                <FileText size={32} color="var(--color-text-secondary)" style={{ margin: '0 auto 12px' }} />
-                <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
+              <div className="bm-empty" style={{ padding: '32px 20px' }}>
+                <FileText size={30} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
+                <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
                   文件已上传，点击下方按钮开始解析
                 </p>
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
+                    type="button"
                     onClick={() => goToStep('upload')}
-                    style={{
-                      padding: '10px 20px',
-                      background: 'white',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '8px',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                    }}
+                    className="bm-btn bm-btn-secondary"
                   >
-                    <ChevronLeft size={14} /> 继续上传
+                    <ChevronLeft size={14} />
+                    <span>继续上传</span>
                   </button>
                   <button
+                    type="button"
                     onClick={handleParse}
-                    style={{
-                      padding: '10px 32px',
-                      background: 'var(--color-primary)',
-                      color: 'white',
-                      border: 'none',
-                      borderRadius: '8px',
-                      cursor: 'pointer',
-                      fontSize: '14px',
-                      fontWeight: 500,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                    }}
+                    className="bm-btn bm-btn-primary"
                   >
-                    <FileSearch size={16} /> 开始解析
+                    <FileSearch size={15} />
+                    <span>开始解析</span>
                   </button>
                 </div>
               </div>
@@ -6455,80 +6038,70 @@ export default function InterpretPage() {
         {!restoring && currentStep === 'interpret' && (
           <>
             {parseResult && (
-              <div
-                style={{
-                  marginBottom: '16px',
-                  padding: '10px 14px',
-                  background: '#f0fdf4',
-                  borderRadius: '8px',
-                  border: '1px solid #bbf7d0',
-                  fontSize: '13px',
-                  color: '#16a34a',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                }}
-              >
-                <CheckCircle2 size={14} />
-                解析完成: {parseResult.text_length?.toLocaleString()} 字 | {parseResult.tables_count} 表格 |{' '}
-                {parseResult.sections_count} 章节
+              <div className="bm-callout bm-callout-success" style={{ marginBottom: '16px' }}>
+                <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  解析完成：{parseResult.text_length?.toLocaleString()} 字 · {parseResult.tables_count} 表格 ·{' '}
+                  {parseResult.sections_count} 章节
+                </span>
               </div>
             )}
 
             <div style={{ marginBottom: '16px' }}>
-              <h4 style={{ fontSize: '13px', fontWeight: 600, marginBottom: '8px' }}>已解析文件</h4>
-              {documents
-                .filter((d) => d.parsed)
-                .map((d) => (
-                  <div
-                    key={d.id}
-                    style={{
-                      padding: '8px 12px',
-                      background: '#f8fafc',
-                      borderRadius: '6px',
-                      border: '1px solid var(--color-border)',
-                      marginBottom: '6px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                    }}
-                  >
-                    <FileText size={16} color="#16a34a" />
-                    <span style={{ flex: 1, fontSize: '13px' }}>{d.file_name}</span>
-                    <button
-                      onClick={() => handlePreviewDoc(d.id, d.file_name)}
+              <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px' }}>
+                已解析文件
+              </h4>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {documents
+                  .filter((d) => d.parsed)
+                  .map((d) => (
+                    <div
+                      key={d.id}
                       style={{
-                        padding: '4px 10px',
-                        background: 'white',
+                        padding: '9px 12px',
+                        background: 'var(--color-surface-subtle)',
+                        borderRadius: 'var(--radius-md)',
                         border: '1px solid var(--color-border)',
-                        borderRadius: '4px',
-                        cursor: 'pointer',
-                        fontSize: '12px',
                         display: 'flex',
                         alignItems: 'center',
-                        gap: '4px',
-                        color: 'var(--color-primary)',
+                        gap: '10px',
                       }}
                     >
-                      <Eye size={12} /> 查看内容
-                    </button>
-                  </div>
-                ))}
+                      <FileText size={15} color="var(--color-success)" style={{ flexShrink: 0 }} />
+                      <span style={{ flex: 1, fontSize: '13px', color: 'var(--color-text)' }}>{d.file_name}</span>
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewDoc(d.id, d.file_name)}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        <Eye size={13} />
+                        <span>查看内容</span>
+                      </button>
+                    </div>
+                  ))}
+              </div>
             </div>
 
             {loading ? (
-              <div style={{ textAlign: 'center', padding: '40px' }}>
+              <div className="bm-empty" style={{ padding: '36px 20px' }}>
                 <Loader2
-                  size={32}
+                  size={30}
                   color="var(--color-primary)"
-                  style={{ animation: 'spin 1s linear infinite', margin: '0 auto 12px' }}
+                  style={{ animation: 'spin 1s linear infinite', marginBottom: '12px' }}
                 />
-                <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>
+                <p style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text)', margin: 0 }}>
                   正在进行全量 AI 解读（15维度 + 6大类重点提炼），请稍候...
                 </p>
                 {taskInfo && (
-                  <div style={{ marginTop: '14px', maxWidth: '420px', margin: '14px auto 0' }}>
-                    <div style={{ height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
+                  <div style={{ width: '100%', maxWidth: '420px', marginTop: '14px' }}>
+                    <div
+                      style={{
+                        height: '6px',
+                        background: 'var(--color-surface-muted)',
+                        borderRadius: '999px',
+                        overflow: 'hidden',
+                      }}
+                    >
                       <div
                         style={{
                           width: `${Math.round((taskInfo.progress || 0) * 100)}%`,
@@ -6538,74 +6111,46 @@ export default function InterpretPage() {
                         }}
                       />
                     </div>
-                    <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '6px' }}>
+                    <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
                       {taskInfo.message || '处理中...'}
                     </p>
                   </div>
                 )}
-                <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '10px' }}>
+                <p style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '10px' }}>
                   此过程可能需要 1-3 分钟；重跑解读会非破坏合并，不会丢失已提取的关键信息
                 </p>
               </div>
             ) : (
-              <div style={{ textAlign: 'center', padding: '24px' }}>
-                <FileSearch size={32} color="var(--color-primary)" style={{ margin: '0 auto 12px' }} />
-                <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
+              <div className="bm-empty" style={{ padding: '28px 20px' }}>
+                <FileSearch size={30} color="var(--color-primary)" style={{ marginBottom: '10px' }} />
+                <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '18px' }}>
                   文件解析完成，点击下方按钮执行全书深度 AI 重点解读
                 </p>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
+                    type="button"
                     onClick={() => goToStep('parse')}
-                    style={{
-                      padding: '10px 20px',
-                      background: 'white',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '8px',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                    }}
+                    className="bm-btn bm-btn-secondary"
                   >
-                    <ChevronLeft size={14} /> 返回解析
+                    <ChevronLeft size={14} />
+                    <span>返回解析</span>
                   </button>
                   <button
+                    type="button"
                     onClick={handleInterpret}
-                    style={{
-                      padding: '10px 28px',
-                      background: hasInterpretResult ? 'white' : 'var(--color-primary)',
-                      color: hasInterpretResult ? 'var(--color-primary)' : 'white',
-                      border: hasInterpretResult ? '1px solid #93c5fd' : 'none',
-                      borderRadius: '8px',
-                      cursor: 'pointer',
-                      fontSize: '14px',
-                      fontWeight: 500,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                    }}
+                    className={`bm-btn ${hasInterpretResult ? 'bm-btn-soft' : 'bm-btn-primary'}`}
                   >
-                    <FileSearch size={16} /> {hasInterpretResult ? '重新全量 AI 解读' : '开始全量 AI 解读'}
+                    <FileSearch size={15} />
+                    <span>{hasInterpretResult ? '重新全量 AI 解读' : '开始全量 AI 解读'}</span>
                   </button>
                   {hasInterpretResult && (
                     <button
+                      type="button"
                       onClick={() => goToStep('done')}
-                      style={{
-                        padding: '10px 28px',
-                        background: 'var(--color-primary)',
-                        color: 'white',
-                        border: 'none',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        fontSize: '14px',
-                        fontWeight: 500,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                      }}
+                      className="bm-btn bm-btn-primary"
                     >
-                      <CheckCircle2 size={16} /> 返回完成页（查看解读结果）
+                      <CheckCircle2 size={15} />
+                      <span>返回完成页（查看解读结果）</span>
                     </button>
                   )}
                 </div>
@@ -6618,21 +6163,15 @@ export default function InterpretPage() {
 
         {notices.length > 0 && (
           <div
-            style={{
-              marginTop: '16px',
-              padding: '12px',
-              background: '#fffbeb',
-              borderRadius: '8px',
-              border: '1px solid #fde68a',
-              color: '#b45309',
-              fontSize: '13px',
-            }}
+            className="bm-callout bm-callout-warning"
+            style={{ marginTop: '16px', flexDirection: 'column', gap: '4px' }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, marginBottom: '6px' }}>
-              <AlertCircle size={14} /> 提示（{notices.length}）
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+              <AlertCircle size={15} />
+              <span>提示（{notices.length}）</span>
             </div>
             {notices.map((n, i) => (
-              <div key={i} style={{ padding: '2px 0' }}>
+              <div key={i} style={{ paddingLeft: '21px', fontSize: '13px' }}>
                 {n}
               </div>
             ))}
@@ -6640,21 +6179,9 @@ export default function InterpretPage() {
         )}
 
         {error && (
-          <div
-            style={{
-              marginTop: '16px',
-              padding: '12px',
-              background: '#fef2f2',
-              borderRadius: '8px',
-              border: '1px solid #fecaca',
-              color: '#dc2626',
-              fontSize: '13px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-            }}
-          >
-            <AlertCircle size={16} /> {error}
+          <div className="bm-callout bm-callout-danger" style={{ marginTop: '16px' }}>
+            <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{error}</span>
           </div>
         )}
       </div>
@@ -6663,26 +6190,23 @@ export default function InterpretPage() {
         <div
           style={{
             position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(0,0,0,0.5)',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.45)',
+            backdropFilter: 'blur(2px)',
             zIndex: 1000,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
+            padding: '20px',
           }}
           onClick={() => setPreviewDoc(null)}
         >
           <div
+            className="bm-popover"
             style={{
-              width: '80%',
+              width: '100%',
               maxWidth: '900px',
               maxHeight: '85vh',
-              background: 'white',
-              borderRadius: '12px',
-              overflow: 'hidden',
               display: 'flex',
               flexDirection: 'column',
             }}
@@ -6690,50 +6214,64 @@ export default function InterpretPage() {
           >
             <div
               style={{
-                padding: '16px 20px',
+                padding: '14px 18px',
                 borderBottom: '1px solid var(--color-border)',
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                gap: '12px',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <FileText size={18} color="var(--color-primary)" />
-                <span style={{ fontSize: '15px', fontWeight: 600 }}>{previewDoc.name}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                <FileText size={17} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+                <span
+                  style={{
+                    fontSize: '15px',
+                    fontWeight: 600,
+                    color: 'var(--color-text)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {previewDoc.name}
+                </span>
               </div>
               <button
+                type="button"
+                aria-label="关闭预览"
                 onClick={() => setPreviewDoc(null)}
-                style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8' }}
+                className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
               >
-                <X size={20} />
+                <X size={17} />
               </button>
             </div>
-            <div
-              style={{
-                padding: '12px 20px',
-                background: '#f8fafc',
-                borderBottom: '1px solid var(--color-border)',
-                fontSize: '12px',
-                color: 'var(--color-text-secondary)',
-                display: 'flex',
-                gap: '16px',
-                flexWrap: 'wrap',
-              }}
-            >
-              {Object.entries(previewDoc.metadata).map(([k, v]) => (
-                <span key={k}>
-                  {k}: {String(v)}
-                </span>
-              ))}
-            </div>
-            <div style={{ flex: 1, overflow: 'auto', padding: '20px' }}>
+            {Object.keys(previewDoc.metadata).length > 0 && (
+              <div
+                style={{
+                  padding: '10px 18px',
+                  background: 'var(--color-surface-subtle)',
+                  borderBottom: '1px solid var(--color-border)',
+                  display: 'flex',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                {Object.entries(previewDoc.metadata).map(([k, v]) => (
+                  <span key={k} className="bm-badge bm-badge-neutral">
+                    {k}: {String(v)}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div style={{ flex: 1, overflow: 'auto', padding: '18px 20px' }}>
               <pre
                 style={{
                   whiteSpace: 'pre-wrap',
                   wordBreak: 'break-word',
                   fontSize: '13px',
-                  lineHeight: 1.8,
-                  color: 'var(--color-text)',
+                  lineHeight: 1.75,
+                  color: 'var(--color-text-body)',
                   margin: 0,
                   fontFamily: 'inherit',
                 }}

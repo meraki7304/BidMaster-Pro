@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from typing import Any
 
@@ -20,7 +21,7 @@ from services.agents.agent_bootstrap import (
     register_all_tools,
 )
 from services.database import get_db
-from services.llm_factory import get_llm_gateway
+from services.llm_factory import get_llm_gateway, get_llm_gateway_for_provider
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access
 from services.models import User
 
@@ -74,9 +75,10 @@ _AGENT_CONFIG_NAME_MAP = {
 
 
 async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
-    """把 agent_configs 表的按 Agent 模型配置应用到实例。
+    """把 agent_configs 表的按 Agent 供应商/模型配置应用到实例。
 
-    此前该表只有 llm_config 写入、无任何读取方，界面上的配置从不生效。
+    支持按 Agent 绑定独立的 LLM 供应商（provider_id）与模型（model）；
+    未指定 provider_id 时继续沿用全局默认 LLMGateway。
     """
     from services.models import AgentConfig
 
@@ -88,8 +90,18 @@ async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
         if not row or not row.enabled:
             continue
         cfg = row.config or {}
-        if cfg.get("model"):
-            agent.default_model = cfg["model"]
+        provider_id = (cfg.get("provider_id") or "").strip()
+        model = (cfg.get("model") or "").strip()
+        if provider_id:
+            agent_llm = get_llm_gateway_for_provider(
+                provider_id=provider_id,
+                model=model or None,
+            )
+            agent.ctx = dataclasses.replace(agent.ctx, llm=agent_llm)
+        if model:
+            agent.default_model = model
+        elif provider_id:
+            agent.default_model = None
         if cfg.get("temperature") is not None:
             agent.default_temperature = float(cfg["temperature"])
 

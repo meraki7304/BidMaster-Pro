@@ -238,6 +238,9 @@ class MonitoringTask(Base):
     exclude_keywords = Column(Text, default="")
     must_contain_keywords = Column(Text, default="")
     sites = Column(JSON, default=list)
+    biz_nets = Column(JSON, default=list)
+    lookback_hours = Column(Integer, default=72)
+    max_pages = Column(Integer, default=2)
     interval_minutes = Column(Integer, default=60)
     enabled = Column(Boolean, default=True)
     last_run_at = Column(DateTime, nullable=True)
@@ -249,10 +252,28 @@ class CrawlResult(Base):
 
     id = Column(String(36), primary_key=True, default=_uuid_default)
     task_id = Column(String(36), ForeignKey("monitoring_tasks.id"), nullable=False, index=True)
+    content_id = Column(String(64), default="", index=True)
     title = Column(String(500), nullable=False)
     url = Column(String(1000), nullable=False)
     source = Column(String(500), default="")
+    source_id = Column(String(64), default="custom", index=True)
+    biz_net = Column(String(64), default="", index=True)
+    industry = Column(String(64), default="")
+    notice_type = Column(String(64), default="招标公告", index=True)
+    area = Column(String(64), default="全国", index=True)
     pub_date = Column(String(50), nullable=True)
+    project_code = Column(String(120), nullable=True)
+    budget = Column(String(200), nullable=True)
+    budget_label = Column(String(64), nullable=True)
+    tender_end_time = Column(String(100), nullable=True)
+    purchaser = Column(String(300), nullable=True)
+    agency = Column(String(300), nullable=True)
+    purchase_method = Column(String(100), nullable=True)
+    winning_bidder = Column(String(300), nullable=True)
+    winning_amount = Column(String(200), nullable=True)
+    contacts = Column(JSON, default=list)
+    file_urls = Column(JSON, default=list)
+    extra_meta = Column(JSON, default=dict)
     content = Column(LONGTEXT, nullable=True)
     keyword_score = Column(Float, default=0.0)
     relevance_score = Column(Float, default=0.0)
@@ -300,3 +321,32 @@ class RBACRolePermission(Base):
     role_id = Column(String(36), ForeignKey("rbac_roles.id"), nullable=False, index=True)
     permission_id = Column(String(36), ForeignKey("rbac_permissions.id"), nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.now)
+
+
+class ModelProvider(Base):
+    __tablename__ = "model_providers"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(120), nullable=False)
+    api_base = Column(String(500), default="")
+    api_key = Column(Text, default="")
+    llm_protocol = Column(String(40), default="openai")
+    image_protocol = Column(String(40), default="")
+    capabilities = Column(JSON, default=list)
+    models = Column(JSON, default=dict)
+    is_builtin = Column(Boolean, default=False)
+    enabled = Column(Boolean, default=True)
+    sort_order = Column(Integer, default=100)
+    extra = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ModelBinding(Base):
+    __tablename__ = "model_bindings"
+
+    capability = Column(String(32), primary_key=True)
+    provider_id = Column(String(64), default="")
+    model = Column(String(200), default="")
+    config = Column(JSON, default=dict)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)

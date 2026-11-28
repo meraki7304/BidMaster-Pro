@@ -1,48 +1,43 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  FileSearch, PenTool, ShieldCheck, FileText, Plus, ArrowRight,
+  FileSearch, PenTool, Download, Wand2, Plus, ArrowRight,
   CheckCircle2, Clock, Newspaper, FolderOpen,
-  Zap, Activity, ChevronDown, Lightbulb, AlertCircle, ShieldAlert, FileCheck,
+  Zap, Activity, ChevronDown, Lightbulb, AlertCircle, ShieldAlert,
 } from 'lucide-react';
-import { projectApi, type Project } from '../services/api';
+import { projectApi } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 
 const pipelineSteps = [
   { path: '/interpret', icon: FileSearch, label: '招标解读', color: '#3b82f6', bg: '#eff6ff',
-    desc: '上传招标文件，AI提取关键信息',
+    desc: '上传招标文件，提取实质要求与评分点',
     input: '招标文件 (PDF/DOCX/TXT)',
-    output: '15维度解读报告、评分矩阵、风险预警',
-    rules: ['支持自动解析表格/图片', '评分标准自动映射', '强制性条款自动标注'] },
+    output: '15维度解读报告、★▲实质性要求清单、评分矩阵、风险预警',
+    rules: ['支持自动解析表格与章节结构', '自动提取 ★/▲ 实质性条款与废标红线', '评分细则结构化映射，驱动后续大纲与撰写'] },
   { path: '/generate', icon: PenTool, label: '投标生成', color: '#059669', bg: '#ecfdf5',
-    desc: '大纲编辑→AI生成正文',
-    input: '解读结果 + 知识库资料',
-    output: '完整投标文件正文、配图',
-    rules: ['大纲可拖拽编辑调整', '闸门审核通过后进入下一步', 'AI配图自动去水印'] },
-  { path: '/check', icon: ShieldCheck, label: '投标检查', color: '#d97706', bg: '#fffbeb',
-    desc: '21项全面检查审核',
-    input: '生成的投标文件',
-    output: '检查报告 (合规/废标/资质/查重)',
-    rules: ['21项检查可单独或批量运行', '支持上传已有标书直接检查', '★▲参数逐条响应对照'] },
-  { path: '/format', icon: FileText, label: '文档输出', color: '#475569', bg: '#f8fafc',
-    desc: '一键排版→PDF导出',
-    input: '检查通过的投标文件',
-    output: '格式化DOCX/PDF、修订痕迹',
-    rules: ['4种模式：排版/检查/对比/美化', '7种标题编号格式', '60+排版配置项'] },
+    desc: '大纲编排覆盖诊断，AI撰写与改写正文',
+    input: '解读结果 + 章节补充素材 + 企业知识库',
+    output: '结构化标书大纲、各章节投标正文、AI配图',
+    rules: ['大纲支持拖拽编排、结构模板套用与评分覆盖诊断', '各章节支持补充素材、在线精修与按修改建议重写', '支持单章流式撰写与批量一键生成'] },
+  { path: '/export', icon: Download, label: '标书导出', color: '#0f766e', bg: '#f0fdfa',
+    desc: '章节进度汇总，套用模板导出Word/PDF',
+    input: '已生成的项目章节正文 + 排版样式模板',
+    output: '规范排版 Word (.docx)、带书签 PDF、ZIP 打包文件',
+    rules: ['自动汇总章节完成度与累计正文字数', '自动生成标题目录、跨页表头、页码与嵌入配图', '正式导出前可随时联动「标书合规审查」执行体检'] },
 ];
 
 const quickActions = [
-  { path: '/interpret', icon: FileSearch, label: '上传招标文件', desc: '开始解读', color: '#3b82f6', bg: '#eff6ff' },
-  { path: '/check', icon: ShieldAlert, label: '上传标书检查', desc: '快速检查', color: '#d97706', bg: '#fffbeb' },
-  { path: '/format', icon: FileCheck, label: '上传文档排版', desc: '一键排版', color: '#475569', bg: '#f8fafc' },
+  { path: '/interpret', icon: FileSearch, label: '开始招标解读', desc: '上传招标文件', color: '#3b82f6', bg: '#eff6ff' },
+  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书审查', desc: '独立合规对比', color: '#d97706', bg: '#fffbeb' },
+  { path: '/format?tab=format', icon: Wand2, label: '外部Word排版', desc: '一键规范排版', color: '#475569', bg: '#f8fafc' },
   { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '热点资讯', color: '#059669', bg: '#ecfdf5' },
 ];
 
 const statusToStep: Record<string, number> = {
   created: 0, interpreting: 0, analyzing: 0,
   outlining: 1, generating: 1,
-  checking: 2, formatting: 3,
-  completed: 4, archived: 4,
+  checking: 2, formatting: 2,
+  completed: 3, archived: 3,
 };
 
 const statusMap: Record<string, { label: string; color: string }> = {
@@ -52,26 +47,26 @@ const statusMap: Record<string, { label: string; color: string }> = {
   outlining: { label: '大纲中', color: '#059669' },
   generating: { label: '生成中', color: '#059669' },
   checking: { label: '检查中', color: '#d97706' },
-  formatting: { label: '排版中', color: '#475569' },
+  formatting: { label: '导出排版中', color: '#0f766e' },
   completed: { label: '已完成', color: '#059669' },
   archived: { label: '已归档', color: '#6b7280' },
 };
 
 export default function DashboardPage() {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { projects, refreshProjects, setCurrentProject, currentProjectId } = useAppStore();
+  const [loading, setLoading] = useState(() => useAppStore.getState().projects.length === 0);
   const [showCreate, setShowCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [expandedFlow, setExpandedFlow] = useState<number | null>(null);
-  const { setCurrentProject, currentProjectId } = useAppStore();
   const navigate = useNavigate();
 
-  useEffect(() => { loadProjects(); }, []);
+  useEffect(() => {
+    void loadProjects();
+  }, []);
 
   const loadProjects = async () => {
     try {
-      const res = await projectApi.list();
-      setProjects(res.data.projects || []);
+      await refreshProjects();
     } catch (e) {
       console.error('加载项目列表失败', e);
     } finally {
@@ -157,10 +152,10 @@ export default function DashboardPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
               <div style={{
                 width: '34px', height: '34px', borderRadius: '10px',
-                background: `linear-gradient(135deg, ${pipelineSteps[Math.min(currentStep, 3)].color}, ${pipelineSteps[Math.min(currentStep, 3)].color}cc)`,
+                background: `linear-gradient(135deg, ${pipelineSteps[Math.min(currentStep, 2)].color}, ${pipelineSteps[Math.min(currentStep, 2)].color}cc)`,
                 display: 'flex', alignItems: 'center', justifyContent: 'center',
               }}>
-                {(() => { const I = pipelineSteps[Math.min(currentStep, 3)].icon; return <I size={15} color="white" />; })()}
+                {(() => { const I = pipelineSteps[Math.min(currentStep, 2)].icon; return <I size={15} color="white" />; })()}
               </div>
               <div>
                 <div style={{ fontSize: '14px', fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -177,9 +172,9 @@ export default function DashboardPage() {
               </div>
             </div>
             <button
-              onClick={() => navigate(pipelineSteps[Math.min(currentStep, 3)].path)}
+              onClick={() => navigate(pipelineSteps[Math.min(currentStep, 2)].path)}
               style={{
-                padding: '6px 14px', background: pipelineSteps[Math.min(currentStep, 3)].color,
+                padding: '6px 14px', background: pipelineSteps[Math.min(currentStep, 2)].color,
                 color: 'white', border: 'none', borderRadius: '7px', cursor: 'pointer',
                 fontSize: '12px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '4px',
               }}
@@ -261,6 +256,8 @@ export default function DashboardPage() {
                     border: `2px solid ${isExpanded ? step.color : `${step.color}40`}`,
                     boxShadow: isExpanded ? `0 4px 12px ${step.color}30` : 'none',
                     transition: 'all 0.2s ease',
+                    position: 'relative',
+                    zIndex: 1,
                   }}>
                     <step.icon size={20} color={isExpanded ? 'white' : step.color} />
                   </div>
@@ -282,11 +279,12 @@ export default function DashboardPage() {
                   <div style={{
                     position: 'absolute',
                     top: '30px',
-                    left: `calc(${(idx + 0.5) * 25}% + 12px)`,
-                    width: `calc(25% - 56px)`,
+                    left: `calc(${(idx + 0.5) * (100 / 3)}% + 16px)`,
+                    width: `calc(${100 / 3}% - 64px)`,
                     height: '2px',
                     background: `linear-gradient(90deg, ${step.color}60, ${pipelineSteps[idx + 1].color}60)`,
                     borderRadius: '1px',
+                    pointerEvents: 'none',
                   }} />
                 )}
               </div>
@@ -450,7 +448,7 @@ export default function DashboardPage() {
                 const st = statusMap[project.status] || { label: project.status, color: '#6b7280' };
                 const pStep = statusToStep[project.status] ?? 0;
                 const isActive = project.id === currentProjectId;
-                const stepIdx = Math.min(pStep, 3);
+                const stepIdx = Math.min(pStep, 2);
                 const StepIcon = pipelineSteps[stepIdx].icon;
                 const stepColor = pipelineSteps[stepIdx].color;
 

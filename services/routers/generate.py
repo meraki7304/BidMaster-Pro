@@ -4,10 +4,11 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -26,6 +27,27 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 
 def _chapter_illustration_path(project_id: str, chapter_id: str) -> Path:
     return get_settings().get_projects_dir() / project_id / "illustrations" / f"{chapter_id}.png"
+
+
+def _get_chapter_supplement(project: Project | None, chapter_id: str) -> str:
+    """读取章节补充说明（持久化在 Project.config['chapter_supplements'][chapter_id]）。"""
+    if not project or not isinstance(project.config, dict):
+        return ""
+    sups = project.config.get("chapter_supplements")
+    if not isinstance(sups, dict):
+        return ""
+    val = sups.get(chapter_id)
+    return str(val) if val is not None else ""
+
+
+def _set_chapter_supplement(project: Project, chapter_id: str, text: str) -> None:
+    """写入章节补充说明，重新赋值 dict 确保 SQLAlchemy 检测 JSON 字段变更。"""
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    raw_sups = cfg.get("chapter_supplements")
+    sups = dict(raw_sups) if isinstance(raw_sups, dict) else {}
+    sups[chapter_id] = text
+    cfg["chapter_supplements"] = sups
+    project.config = cfg
 
 
 async def _save_illustration_data(project_id: str, chapter_id: str, data: dict) -> Path | None:
@@ -428,12 +450,13 @@ async def generate_structure(
     }
 
 
-@router.get("/{project_id}/score-coverage")
-async def get_score_coverage(
+async def _evaluate_score_coverage_impl(
     project_id: str,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
+    db: AsyncSession,
+    current_user: User,
+    nodes: list | None = None,
+    auto_save: bool = False,
+) -> dict:
     project = await load_project_with_access(db, project_id, current_user)
 
     analysis_result = await db.execute(
@@ -473,20 +496,54 @@ async def get_score_coverage(
             detail="暂无评分矩阵数据：请先在「招标解读」页完成解读（需提取到评分细则），或确认招标文件包含评分办法",
         )
 
-    outline_result = await db.execute(
-        select(Outline).where(Outline.project_id == project.id)
-    )
-    outline = outline_result.scalar_one_or_none()
-    outline_sections = []
-    if outline and outline.tree:
-        # 保留完整章节节点树（含二三级子节），供 ScoreCoverageSkill 递归匹配评分项
-        if isinstance(outline.tree, dict):
-            raw_nodes = outline.tree.get("chapters", []) or []
-        elif isinstance(outline.tree, list):
-            raw_nodes = outline.tree
-        else:
-            raw_nodes = []
-        outline_sections = [n for n in raw_nodes if isinstance(n, (dict, str))]
+    outline_sections: list = []
+    saved_outline = False
+    if isinstance(nodes, list) and len(nodes) > 0:
+        tree_data = _nodes_to_outline_tree(nodes)
+        if auto_save:
+            outline_result = await db.execute(
+                select(Outline).where(Outline.project_id == project.id)
+            )
+            outline = outline_result.scalar_one_or_none()
+            if outline:
+                outline.tree = tree_data
+                outline.reviewed = False
+            else:
+                outline = Outline(
+                    project_id=project.id,
+                    mode="free",
+                    tree=tree_data,
+                    score_mapping={},
+                    reviewed=False,
+                )
+                db.add(outline)
+            if project.status in (
+                ProjectStatus.CREATED.value,
+                ProjectStatus.INTERPRETING.value,
+                ProjectStatus.ANALYZING.value,
+            ):
+                project.status = ProjectStatus.OUTLINING.value
+            await db.flush()
+            await _sync_chapters_from_outline(db, project.id, outline, tree_data)
+            await db.commit()
+            saved_outline = True
+        outline_sections = [
+            n for n in (tree_data.get("chapters") or []) if isinstance(n, (dict, str))
+        ]
+    else:
+        outline_result = await db.execute(
+            select(Outline).where(Outline.project_id == project.id)
+        )
+        outline = outline_result.scalar_one_or_none()
+        if outline and outline.tree:
+            # 保留完整章节节点树（含二三级子节），供 ScoreCoverageSkill 递归匹配评分项
+            if isinstance(outline.tree, dict):
+                raw_nodes = outline.tree.get("chapters", []) or []
+            elif isinstance(outline.tree, list):
+                raw_nodes = outline.tree
+            else:
+                raw_nodes = []
+            outline_sections = [n for n in raw_nodes if isinstance(n, (dict, str))]
 
     from services.generate.skills.structure_template_skill import ScoreCoverageSkill
 
@@ -505,11 +562,47 @@ async def get_score_coverage(
     )
     skill_result = await skill.safe_execute(ctx)
 
-    return {
+    resp = {
         "success": skill_result.success,
         "data": skill_result.data,
         "error": skill_result.error,
     }
+    if saved_outline:
+        resp["saved"] = True
+    return resp
+
+
+@router.get("/{project_id}/score-coverage")
+async def get_score_coverage(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return await _evaluate_score_coverage_impl(
+        project_id=project_id,
+        db=db,
+        current_user=current_user,
+    )
+
+
+@router.post("/{project_id}/score-coverage")
+async def evaluate_score_coverage(
+    project_id: str,
+    body: dict | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """实时评估大纲评分覆盖率：支持传入前端未落库节点树并可选自动落库同步章节。"""
+    payload = body if isinstance(body, dict) else {}
+    nodes = payload.get("nodes")
+    auto_save = bool(payload.get("auto_save", False))
+    return await _evaluate_score_coverage_impl(
+        project_id=project_id,
+        db=db,
+        current_user=current_user,
+        nodes=nodes if isinstance(nodes, list) else None,
+        auto_save=auto_save,
+    )
 
 
 @router.get("/{project_id}/chapters")
@@ -519,7 +612,7 @@ async def list_chapters(
     current_user: User = Depends(get_current_user),
 ):
     """列出项目章节（大纲生成后自动落库），供前端下拉选择，无需手输章节ID。"""
-    await load_project_with_access(db, project_id, current_user)
+    project = await load_project_with_access(db, project_id, current_user)
 
     chapter_result = await db.execute(
         select(Chapter)
@@ -554,6 +647,7 @@ async def list_chapters(
                 "mode": ch.mode,
                 "word_count": ch.word_count,
                 "sort_order": ch.sort_order,
+                "has_supplement": bool(_get_chapter_supplement(project, ch.id).strip()),
             }
             for ch in chapters
         ],
@@ -567,8 +661,8 @@ async def get_chapter_content(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """读取章节已生成正文，供前端回显（重开项目/断线后查看已生成内容）。"""
-    await load_project_with_access(db, project_id, current_user)
+    """读取章节已生成正文、用户补充说明及本章关联招标要点提示。"""
+    project = await load_project_with_access(db, project_id, current_user)
 
     chapter_result = await db.execute(
         select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
@@ -576,6 +670,17 @@ async def get_chapter_content(
     chapter = chapter_result.scalar_one_or_none()
     if not chapter:
         raise HTTPException(status_code=404, detail="章节不存在")
+
+    outline_result = await db.execute(
+        select(Outline).where(Outline.project_id == project_id)
+    )
+    outline = outline_result.scalar_one_or_none()
+    chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+
+    analysis_result = await db.execute(
+        select(Analysis).where(Analysis.project_id == project_id)
+    )
+    analysis = analysis_result.scalar_one_or_none()
 
     return {
         "success": True,
@@ -587,6 +692,62 @@ async def get_chapter_content(
             "mode": chapter.mode,
             "word_count": chapter.word_count,
             "sort_order": chapter.sort_order,
+            "supplement": _get_chapter_supplement(project, chapter.id),
+            "has_illustration": _chapter_illustration_path(project_id, chapter.id).exists(),
+            "chapter_hints": _build_chapter_hints(analysis, chapter.title, chapter_outline_text),
+        },
+    }
+
+
+@router.put("/{project_id}/content/{chapter_id}")
+async def save_chapter_content(
+    project_id: str,
+    chapter_id: str,
+    body: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """手动编辑/保存章节正文或本章用户补充说明。"""
+    project = await load_project_with_access(db, project_id, current_user)
+
+    chapter_result = await db.execute(
+        select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
+    )
+    chapter = chapter_result.scalar_one_or_none()
+    if not chapter:
+        raise HTTPException(status_code=404, detail="章节不存在")
+
+    payload = body if isinstance(body, dict) else {}
+
+    if "content" in payload and payload["content"] is not None:
+        new_content = str(payload["content"])
+        chapter.content = new_content
+        chapter.word_count = len(new_content.strip())
+        chapter.status = "generated" if new_content.strip() else "pending"
+        if new_content.strip() and project.status in (
+            ProjectStatus.CREATED.value,
+            ProjectStatus.INTERPRETING.value,
+            ProjectStatus.ANALYZING.value,
+            ProjectStatus.OUTLINING.value,
+        ):
+            project.status = ProjectStatus.GENERATING.value
+
+    if "supplement" in payload and payload["supplement"] is not None:
+        _set_chapter_supplement(project, chapter.id, str(payload["supplement"]))
+
+    await db.commit()
+
+    return {
+        "success": True,
+        "chapter": {
+            "id": chapter.id,
+            "title": chapter.title,
+            "content": chapter.content or "",
+            "status": chapter.status,
+            "mode": chapter.mode,
+            "word_count": chapter.word_count,
+            "sort_order": chapter.sort_order,
+            "supplement": _get_chapter_supplement(project, chapter.id),
             "has_illustration": _chapter_illustration_path(project_id, chapter.id).exists(),
         },
     }
@@ -630,6 +791,119 @@ def _score_item_relevance(text_haystack: str, chapter_title: str, chapter_keywor
         if kl and kl in hay:
             score += 3 if kl in title_l else 2
     return score
+
+
+def _build_chapter_hints(
+    analysis: Analysis | None,
+    chapter_title: str,
+    chapter_outline: str = "",
+) -> dict:
+    """按章节标题与大纲匹配关联的评分细则得分点（最多 6 条）与 ★/▲ 实质性参数（最多 8 条）。"""
+    if analysis is None:
+        return {"scoring_points": [], "mandatory_params": []}
+
+    from services.check.skills._passage_matcher import (
+        extract_analysis_context,
+        extract_query_keywords,
+    )
+
+    analysis_ctx = extract_analysis_context(analysis)
+    chapter_keywords = extract_query_keywords(
+        [chapter_title, (chapter_outline or "")[:800]],
+        max_keywords=28,
+    )
+
+    # 1) 关联评分细则得分点（最多 6 条）
+    scoring_hints: list[dict] = []
+    scoring_points = analysis_ctx.get("scoring_points") or []
+    if scoring_points:
+        scored_sp: list[tuple[int, float, dict]] = []
+        for sp in scoring_points:
+            if not isinstance(sp, dict):
+                continue
+            hay = (
+                f"{sp.get('category', '')} {sp.get('item', '')} "
+                f"{sp.get('suggested_section', '')} {sp.get('full_score_criteria', '')} "
+                f"{sp.get('evidence_or_focus', '')}"
+            )
+            rel = _score_item_relevance(hay, chapter_title, chapter_keywords)
+            scored_sp.append((rel, float(sp.get("score") or 0), sp))
+        matched_sp = [x for x in scored_sp if x[0] > 0]
+        matched_sp.sort(key=lambda x: (-x[0], -x[1]))
+        for _, _, sp in matched_sp[:6]:
+            item_name = str(sp.get("item") or "").strip()
+            if not item_name:
+                continue
+            scoring_hints.append({
+                "item": item_name,
+                "category": str(sp.get("category") or "").strip(),
+                "score": float(sp.get("score") or 0),
+                "full_score_criteria": str(sp.get("full_score_criteria") or "").strip(),
+                "clause_no": str(sp.get("clause_no") or "").strip(),
+                "evidence_or_focus": str(sp.get("evidence_or_focus") or "").strip(),
+            })
+
+    # 2) 关联 ★/▲ 实质性与重要参数（最多 8 条；合并 _key_points 与已持久化的 _mandatory_extract）
+    mandatory_tech: list[dict] = []
+    seen_reqs: set[str] = set()
+
+    def _append_mt(entry: dict) -> None:
+        req = str(entry.get("requirement") or entry.get("content") or "").strip()
+        if not req:
+            return
+        norm = re.sub(r"\s+", "", req)[:60]
+        if norm in seen_reqs:
+            return
+        seen_reqs.add(norm)
+        marker = str(
+            entry.get("marker")
+            or ("★" if "★" in req else ("▲" if "▲" in req else ""))
+        ).strip()
+        mandatory_tech.append({
+            "marker": marker,
+            "clause_no": str(entry.get("clause_no") or "").strip(),
+            "module": str(entry.get("module") or entry.get("category") or "").strip(),
+            "requirement": req,
+            "evidence_required": str(entry.get("evidence_required") or "").strip(),
+        })
+
+    for mt in analysis_ctx.get("mandatory_technical") or []:
+        if isinstance(mt, dict):
+            _append_mt(mt)
+
+    raw_dims = (
+        analysis.get("dimensions")
+        if isinstance(analysis, dict)
+        else getattr(analysis, "dimensions", None)
+    )
+    if isinstance(raw_dims, dict) and isinstance(raw_dims.get("_mandatory_extract"), dict):
+        for mp in raw_dims["_mandatory_extract"].get("mandatory_params") or []:
+            if isinstance(mp, dict):
+                _append_mt(mp)
+
+    mandatory_hints: list[dict] = []
+    if mandatory_tech:
+        scored_mt: list[tuple[int, int, dict]] = []
+        for mt in mandatory_tech:
+            hay = f"{mt['module']} {mt['clause_no']} {mt['requirement']} {mt['evidence_required']}"
+            rel = _score_item_relevance(hay, chapter_title, chapter_keywords)
+            marker_prio = 2 if mt["marker"] == "★" else (1 if mt["marker"] == "▲" else 0)
+            scored_mt.append((rel, marker_prio, mt))
+        matched_mt = [x for x in scored_mt if x[0] > 0]
+        matched_mt.sort(key=lambda x: (-x[0], -x[1]))
+        chosen_mt = [x[2] for x in matched_mt[:8]]
+        if not chosen_mt and any(
+            w in (chapter_title or "")
+            for w in ("技术参数", "参数偏离", "技术偏离", "实质性要求", "点对点")
+        ):
+            star_sorted = sorted(scored_mt, key=lambda x: -x[1])
+            chosen_mt = [x[2] for x in star_sorted if x[1] > 0][:8]
+        mandatory_hints = chosen_mt
+
+    return {
+        "scoring_points": scoring_hints,
+        "mandatory_params": mandatory_hints,
+    }
 
 
 async def _build_chapter_tender_context(
@@ -804,7 +1078,12 @@ async def generate_chapter(
     mode: str = "A",
     enable_illustration: bool = False,
     illustration_provider: str = "default",
+    illustration_model: str = "",
     illustration_size: str = "landscape_16_9",
+    remove_watermark: bool = True,
+    supplement: str = "",
+    revision_instruction: str = "",
+    use_existing_content: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -816,6 +1095,20 @@ async def generate_chapter(
     chapter = chapter_result.scalar_one_or_none()
     if not chapter:
         raise HTTPException(status_code=404, detail="章节不存在")
+
+    if (supplement or "").strip():
+        effective_supplement = supplement
+        _set_chapter_supplement(project, chapter.id, effective_supplement)
+        await db.flush()
+    else:
+        effective_supplement = _get_chapter_supplement(project, chapter.id)
+
+    rev_text = (revision_instruction or "").strip()
+    existing_text = (
+        (chapter.content or "")
+        if (rev_text and (use_existing_content or bool(chapter.content)))
+        else ""
+    )
 
     outline_result = await db.execute(
         select(Outline).where(Outline.project_id == project.id)
@@ -829,6 +1122,10 @@ async def generate_chapter(
 
     from services.generate.skills.content_gen_skill import ContentGenSkill
 
+    normalized_illustration_provider = (
+        "" if (illustration_provider or "").strip().lower() in ("", "default") else illustration_provider.strip()
+    )
+
     gateway = get_llm_gateway()
     skill = ContentGenSkill()
     ctx = SkillContext(
@@ -841,9 +1138,14 @@ async def generate_chapter(
             "chapter_outline": chapter_outline_text,
             "tender_context": tender_context,
             "word_count": 3000,
+            "user_supplement": effective_supplement,
+            "revision_instruction": rev_text,
+            "existing_content": existing_text,
             "enable_illustration": enable_illustration,
-            "illustration_provider": "fallback" if illustration_provider == "default" else illustration_provider,
+            "illustration_provider": normalized_illustration_provider,
+            "illustration_model": (illustration_model or "").strip(),
             "illustration_size": illustration_size,
+            "remove_watermark": remove_watermark,
         },
     )
     skill_result = await skill.safe_execute(ctx)
@@ -867,20 +1169,24 @@ async def generate_chapter(
     }
 
 
-@router.get("/{project_id}/content/stream/{chapter_id}")
-async def stream_generate_chapter(
+async def _stream_generate_chapter_impl(
     project_id: str,
     chapter_id: str,
+    *,
     mode: str = "A",
+    supplement: str | None = None,
+    revision_instruction: str = "",
+    use_existing_content: bool = False,
     enable_illustration: bool = False,
     illustration_provider: str = "default",
+    illustration_model: str = "",
     illustration_size: str = "landscape_16_9",
     remove_watermark: bool = True,
     illustration_prompt: str = "",
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """流式生成章节正文（SSE）。前端用 EventSource 接收，只能是 GET 方法。"""
+    db: AsyncSession,
+    current_user: User,
+) -> StreamingResponse:
+    """流式生成/按建议重写章节正文的核心实现（GET EventSource 与 POST fetch SSE 共用）。"""
     project = await load_project_with_access(db, project_id, current_user)
 
     chapter_result = await db.execute(
@@ -889,6 +1195,20 @@ async def stream_generate_chapter(
     chapter = chapter_result.scalar_one_or_none()
     if not chapter:
         raise HTTPException(status_code=404, detail="章节不存在")
+
+    if supplement is not None:
+        effective_supplement = supplement
+        _set_chapter_supplement(project, chapter.id, effective_supplement)
+        await db.commit()
+    else:
+        effective_supplement = _get_chapter_supplement(project, chapter.id)
+
+    rev_text = (revision_instruction or "").strip()
+    existing_text = (
+        (chapter.content or "")
+        if (rev_text and (use_existing_content or bool(chapter.content)))
+        else ""
+    )
 
     outline_result = await db.execute(
         select(Outline).where(Outline.project_id == project.id)
@@ -917,6 +1237,7 @@ async def stream_generate_chapter(
         kb_context = format_kb_context(await search_all_knowledge(query, top_k=5))
 
     precheck_error: str | None = None
+    messages: list[dict] = []
     try:
         from services.generate.skills.content_gen_skill import NO_KB_ERROR, ContentGenSkill
 
@@ -924,14 +1245,21 @@ async def stream_generate_chapter(
             precheck_error = NO_KB_ERROR
         else:
             messages = ContentGenSkill.build_messages(
-                mode, chapter.title, chapter_outline_text, tender_context, kb_context
+                mode,
+                chapter.title,
+                chapter_outline_text,
+                tender_context,
+                kb_context,
+                user_supplement=effective_supplement,
+                revision_instruction=rev_text,
+                existing_content=existing_text,
             )
     except ValueError as e:
         precheck_error = str(e)
 
     async def event_generator():
         # 模式前置校验失败（如B模式无知识库）：以标准 error 事件下发，
-        # 前端 EventSource 的 data.error 分支会展示具体原因，而非笼统的连接失败
+        # 前端 EventSource/fetch SSE 的 data.error 分支会展示具体原因，而非笼统的连接失败
         if precheck_error:
             yield f"data: {json.dumps({'error': precheck_error}, ensure_ascii=False)}\n\n"
             return
@@ -956,29 +1284,40 @@ async def stream_generate_chapter(
                 try:
                     from services.generate.skills.ai_image_skill import AiImageSkill
 
+                    normalized_illustration_provider = (
+                        ""
+                        if (illustration_provider or "").strip().lower() in ("", "default")
+                        else illustration_provider.strip()
+                    )
                     img_prompt = illustration_prompt.strip() or f"Professional technical diagram for bidding section: {chapter.title}"
+                    img_params: dict[str, object] = {
+                        "prompt": img_prompt,
+                        "provider_id": normalized_illustration_provider,
+                        "provider": normalized_illustration_provider,
+                        "image_size": illustration_size,
+                        "remove_watermark": remove_watermark,
+                        "chapter_title": chapter.title,
+                    }
+                    if (illustration_model or "").strip():
+                        img_params["model"] = illustration_model.strip()
                     img_ctx = SkillContext(
                         project_id=project_id,
                         db=db,
                         llm=gateway,
-                        parameters={
-                            "prompt": img_prompt,
-                            "provider": "fallback" if illustration_provider in ("default", "") else illustration_provider,
-                            "image_size": illustration_size,
-                            "remove_watermark": remove_watermark,
-                            "chapter_title": chapter.title,
-                        },
+                        parameters=img_params,
                     )
-                    img_res = await asyncio.wait_for(AiImageSkill().safe_execute(img_ctx), timeout=30.0)
+                    img_res = await asyncio.wait_for(AiImageSkill().safe_execute(img_ctx), timeout=60.0)
                     if img_res.success and isinstance(img_res.data, dict):
                         saved_p = await _save_illustration_data(project_id, chapter.id, img_res.data)
                         illustration_saved = saved_p is not None
+                    elif not img_res.success:
+                        logger.warning(f"[章节流式] 自动配图失败({chapter.title}): {img_res.error}")
                 except Exception as img_err:
                     logger.info(f"[章节流式] 自动配图跳过({chapter.title}): {img_err}")
 
             yield f"data: {json.dumps({'done': True, 'word_count': len(full_content), 'illustration_saved': illustration_saved}, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
-            # 客户端断开（EventSource 关闭）会以 CancelledError 取消生成器，
+            # 客户端断开（EventSource/fetch 关闭）会以 CancelledError 取消生成器，
             # 不属于 Exception 子类；同样保留足够的半途内容后再向上传播取消
             partial = "".join(collected_content)
             try:
@@ -1015,6 +1354,76 @@ async def stream_generate_chapter(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.get("/{project_id}/content/stream/{chapter_id}")
+async def stream_generate_chapter(
+    project_id: str,
+    chapter_id: str,
+    mode: str = "A",
+    enable_illustration: bool = False,
+    illustration_provider: str = "default",
+    illustration_model: str = "",
+    illustration_size: str = "landscape_16_9",
+    remove_watermark: bool = True,
+    illustration_prompt: str = "",
+    supplement: str = "",
+    revision_instruction: str = "",
+    use_existing_content: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """流式生成章节正文（GET SSE，兼容 EventSource）。"""
+    supplement_arg = supplement if (supplement or "").strip() else None
+    return await _stream_generate_chapter_impl(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        mode=mode,
+        supplement=supplement_arg,
+        revision_instruction=revision_instruction,
+        use_existing_content=use_existing_content,
+        enable_illustration=enable_illustration,
+        illustration_provider=illustration_provider,
+        illustration_model=illustration_model,
+        illustration_size=illustration_size,
+        remove_watermark=remove_watermark,
+        illustration_prompt=illustration_prompt,
+        db=db,
+        current_user=current_user,
+    )
+
+
+@router.post("/{project_id}/content/stream/{chapter_id}")
+async def stream_generate_chapter_post(
+    project_id: str,
+    chapter_id: str,
+    body: dict | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """流式生成或按建议重写章节正文（POST SSE，支持大段补充素材与修改建议，无 URL 长度限制）。"""
+    payload = body if isinstance(body, dict) else {}
+    supplement_arg = (
+        str(payload["supplement"])
+        if ("supplement" in payload and payload["supplement"] is not None)
+        else None
+    )
+    return await _stream_generate_chapter_impl(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        mode=str(payload.get("mode") or "A"),
+        supplement=supplement_arg,
+        revision_instruction=str(payload.get("revision_instruction") or ""),
+        use_existing_content=bool(payload.get("use_existing_content", False)),
+        enable_illustration=bool(payload.get("enable_illustration", False)),
+        illustration_provider=str(payload.get("illustration_provider") or "default"),
+        illustration_model=str(payload.get("illustration_model") or ""),
+        illustration_size=str(payload.get("illustration_size") or "landscape_16_9"),
+        remove_watermark=bool(payload.get("remove_watermark", True)),
+        illustration_prompt=str(payload.get("illustration_prompt") or ""),
+        db=db,
+        current_user=current_user,
     )
 
 
@@ -1193,6 +1602,32 @@ async def export_bid_package(
     )
 
 
+@router.get("/{project_id}/mandatory-extract")
+async def get_mandatory_requirements(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """读取已持久化的全书实质性要求提取结果（存于 Analysis.dimensions['_mandatory_extract']）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+
+    analysis_result = await db.execute(
+        select(Analysis).where(Analysis.project_id == project.id)
+    )
+    analysis = analysis_result.scalar_one_or_none()
+    saved = None
+    if analysis and isinstance(analysis.dimensions, dict):
+        raw = analysis.dimensions.get("_mandatory_extract")
+        if isinstance(raw, dict) and raw:
+            saved = raw
+
+    return {
+        "success": True,
+        "has_data": bool(saved),
+        "data": saved,
+    }
+
+
 @router.post("/{project_id}/mandatory-extract")
 async def extract_mandatory_requirements(
     project_id: str,
@@ -1229,6 +1664,19 @@ async def extract_mandatory_requirements(
         },
     )
     skill_result = await skill.safe_execute(ctx)
+
+    if skill_result.success and isinstance(skill_result.data, dict):
+        if analysis is None:
+            analysis = Analysis(
+                project_id=project.id,
+                dimensions={"_mandatory_extract": skill_result.data},
+            )
+            db.add(analysis)
+        else:
+            dims = dict(analysis.dimensions or {}) if isinstance(analysis.dimensions, dict) else {}
+            dims["_mandatory_extract"] = skill_result.data
+            analysis.dimensions = dims
+        await db.commit()
 
     return {
         "success": skill_result.success,

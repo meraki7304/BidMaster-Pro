@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import { ShieldCheck, Loader2, AlertTriangle, CheckCircle2, XCircle, Download, FileText, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X } from 'lucide-react';
-import { checkApi, projectApi, getApiErrorMessage, type Project } from '../services/api';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight } from 'lucide-react';
+import { checkApi, getApiErrorMessage } from '../services/api';
 import { useAppStore } from '../stores/appStore';
-import StepHeader from '../components/common/StepHeader';
 
 type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
@@ -1516,9 +1516,12 @@ function StructuredCheckView({
 }
 
 export default function CheckPage() {
-  const [checkMode, setCheckMode] = useState<CheckMode>('upload');
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+
+  const initialMode: CheckMode = searchParams.get('mode') === 'project' ? 'project' : 'upload';
+
+  const [checkMode, setCheckMode] = useState<CheckMode>(initialMode);
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<Record<string, unknown> | null>(null);
   const [resultCheckType, setResultCheckType] = useState<CheckType>('fullCheck');
@@ -1539,25 +1542,32 @@ export default function CheckPage() {
   const [bidUploadMsg, setBidUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const projectBidFileRef = useRef<HTMLInputElement>(null);
 
-  const { currentProjectId } = useAppStore();
+  const { currentProjectId, projects, setCurrentProject } = useAppStore();
+  const selectedProjectId = currentProjectId || '';
+  const selectedProject = projects.find((p) => p.id === selectedProjectId) || null;
 
   useEffect(() => {
-    loadProjects();
-  }, []);
-
-  useEffect(() => {
-    if (currentProjectId && !selectedProjectId) {
-      setSelectedProjectId(currentProjectId);
+    const urlMode = searchParams.get('mode');
+    if (urlMode === 'project' || urlMode === 'upload') {
+      setCheckMode(urlMode);
     }
-  }, [currentProjectId]);
-
-  const loadProjects = async () => {
-    try {
-      const res = await projectApi.list();
-      setProjects(res.data.projects || []);
-    } catch (e) {
-      console.error('加载项目列表失败', e);
+    const urlProjectId = searchParams.get('projectId');
+    if (urlProjectId) {
+      setCurrentProject(urlProjectId);
+      const cleaned = new URLSearchParams(searchParams);
+      cleaned.delete('projectId');
+      setSearchParams(cleaned, { replace: true });
     }
+  }, [searchParams, setCurrentProject, setSearchParams]);
+
+  const handleSelectMode = (nextMode: CheckMode) => {
+    setCheckMode(nextMode);
+    setResults(null);
+    setError('');
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('mode', nextMode);
+    nextParams.delete('projectId');
+    setSearchParams(nextParams, { replace: true });
   };
 
   const checkOptions: CheckOption[] = [
@@ -1707,7 +1717,16 @@ export default function CheckPage() {
   };
 
   useEffect(() => {
-    if (selectedProjectId && checkMode === 'project') loadReports();
+    if (checkMode !== 'project') return;
+    setResults(null);
+    setError('');
+    setBidUploadMsg(null);
+    setProjectBidFile(null);
+    if (selectedProjectId) {
+      void loadReports();
+    } else {
+      setReports([]);
+    }
   }, [selectedProjectId, checkMode]);
 
   const renderUploadZone = (
@@ -2034,40 +2053,171 @@ export default function CheckPage() {
 
   return (
     <div className="page-fade-in">
-      <StepHeader
-        step={3}
-        title="投标检查"
-        subtitle="上传已有标书直接检查，或从项目中检查，21项全面审核"
-        color="#d97706"
-        nextPath="/format"
-        nextLabel="下一步：文档输出"
-      />
-
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
-        {([
-          { key: 'upload' as CheckMode, label: '上传标书检查', icon: <Upload size={14} /> },
-          { key: 'project' as CheckMode, label: '项目检查', icon: <FolderOpen size={14} /> },
-        ]).map(tab => (
-          <button
-            key={tab.key}
-            onClick={() => { setCheckMode(tab.key); setResults(null); setError(''); }}
+      {/* 独立工具头部卡片 */}
+      <div
+        className="step-slide-in"
+        style={{
+          background: 'var(--color-surface)',
+          borderRadius: '14px',
+          padding: '20px 24px',
+          border: '1px solid var(--color-border)',
+          marginBottom: '20px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '16px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flex: 1 }}>
+          <div
             style={{
-              padding: '8px 16px',
-              background: checkMode === tab.key ? 'var(--color-primary)' : 'var(--color-surface)',
-              color: checkMode === tab.key ? 'white' : 'var(--color-text)',
-              border: `1px solid ${checkMode === tab.key ? 'var(--color-primary)' : 'var(--color-border)'}`,
+              width: '44px',
+              height: '44px',
+              borderRadius: '12px',
+              background: 'linear-gradient(135deg, #d97706, #b45309)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+              boxShadow: '0 4px 12px rgba(217,119,6,0.25)',
+            }}
+          >
+            <ShieldCheck size={22} color="white" />
+          </div>
+          <div style={{ flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+              <h2 style={{ fontSize: '17px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>标书合规审查</h2>
+              <span
+                style={{
+                  fontSize: '11px',
+                  padding: '2px 8px',
+                  borderRadius: '6px',
+                  background: '#fffbeb',
+                  color: '#d97706',
+                  border: '1px solid #fde68a',
+                  fontWeight: 600,
+                }}
+              >
+                独立工具
+              </span>
+            </div>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
+              面向外部已有标书或站内生成项目，提供 21 项合规性、废标红线、★▲ 参数偏离与交叉比对审查
+            </p>
+          </div>
+        </div>
+        {checkMode === 'project' && (
+          <button
+            onClick={() => {
+              if (selectedProjectId) setCurrentProject(selectedProjectId);
+              navigate('/export');
+            }}
+            style={{
+              padding: '8px 14px',
+              background: '#f0fdfa',
+              color: '#0f766e',
+              border: '1px solid #99f6e4',
               borderRadius: '8px',
               cursor: 'pointer',
-              fontSize: '13px',
-              fontWeight: 500,
+              fontSize: '12px',
+              fontWeight: 600,
               display: 'flex',
               alignItems: 'center',
               gap: '6px',
+              flexShrink: 0,
             }}
           >
-            {tab.icon} {tab.label}
+            检查无误？前往「标书导出」 <ArrowRight size={13} />
           </button>
-        ))}
+        )}
+      </div>
+
+      {/* 两个自解释场景模式卡片 */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '20px' }}>
+        <div
+          onClick={() => handleSelectMode('upload')}
+          style={{
+            padding: '16px 18px',
+            borderRadius: '12px',
+            border: `2px solid ${checkMode === 'upload' ? '#d97706' : 'var(--color-border)'}`,
+            background: checkMode === 'upload' ? '#fffbeb' : 'var(--color-surface)',
+            cursor: 'pointer',
+            transition: 'all 0.15s ease',
+            boxShadow: checkMode === 'upload' ? '0 2px 10px rgba(217,119,6,0.12)' : 'none',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  borderRadius: '8px',
+                  background: checkMode === 'upload' ? '#d97706' : '#f1f5f9',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Upload size={15} color={checkMode === 'upload' ? 'white' : '#64748b'} />
+              </div>
+              <span style={{ fontSize: '14px', fontWeight: 700, color: checkMode === 'upload' ? '#92400e' : 'var(--color-text)' }}>
+                模式一：外部标书招投标对比
+              </span>
+            </div>
+            {checkMode === 'upload' && (
+              <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#d97706', color: 'white', fontWeight: 600 }}>
+                当前模式
+              </span>
+            )}
+          </div>
+          <p style={{ fontSize: '12px', color: checkMode === 'upload' ? '#78350f' : 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
+            适合审查您自己在线下编写好的标书。上传『投标文件 + 招标文件』逐条核查合规性、废标红线与 ★▲ 参数偏离；仅上传投标文件可做查重、报价核验与 AI 文本检查。
+          </p>
+        </div>
+
+        <div
+          onClick={() => handleSelectMode('project')}
+          style={{
+            padding: '16px 18px',
+            borderRadius: '12px',
+            border: `2px solid ${checkMode === 'project' ? '#059669' : 'var(--color-border)'}`,
+            background: checkMode === 'project' ? '#ecfdf5' : 'var(--color-surface)',
+            cursor: 'pointer',
+            transition: 'all 0.15s ease',
+            boxShadow: checkMode === 'project' ? '0 2px 10px rgba(5,150,105,0.12)' : 'none',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  borderRadius: '8px',
+                  background: checkMode === 'project' ? '#059669' : '#f1f5f9',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <FolderOpen size={15} color={checkMode === 'project' ? 'white' : '#64748b'} />
+              </div>
+              <span style={{ fontSize: '14px', fontWeight: 700, color: checkMode === 'project' ? '#065f46' : 'var(--color-text)' }}>
+                模式二：站内项目生成标书自检
+              </span>
+            </div>
+            {checkMode === 'project' && (
+              <span style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#059669', color: 'white', fontWeight: 600 }}>
+                当前模式
+              </span>
+            )}
+          </div>
+          <p style={{ fontSize: '12px', color: checkMode === 'project' ? '#065f46' : 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
+            适合检查站内『Step 1 招标解读 + Step 2 投标生成』产出的标书。系统自动读取已解析的招标要求与已生成的各章正文进行对比审核（无需重复上传文件）。
+          </p>
+        </div>
       </div>
 
       {checkMode === 'upload' && (
@@ -2084,73 +2234,123 @@ export default function CheckPage() {
       )}
 
       {checkMode === 'project' && (
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)', marginBottom: '20px' }}>
-          <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px' }}>选择项目</h3>
-          <select
-            value={selectedProjectId}
-            onChange={(e) => setSelectedProjectId(e.target.value)}
-            style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px' }}
-          >
-            <option value="">请选择项目</option>
-            {projects.map(p => (
-              <option key={p.id} value={p.id}>{p.name} ({p.status})</option>
-            ))}
-          </select>
+        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '20px 24px', border: '1px solid var(--color-border)', marginBottom: '20px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h3 style={{ fontSize: '14px', fontWeight: 600, margin: 0 }}>站内项目自检上下文</h3>
+                {selectedProject ? (
+                  <span
+                    style={{
+                      fontSize: '12px',
+                      padding: '2px 10px',
+                      borderRadius: '999px',
+                      background: '#ecfdf5',
+                      color: '#047857',
+                      border: '1px solid #a7f3d0',
+                      fontWeight: 600,
+                    }}
+                  >
+                    当前项目：{selectedProject.name}
+                  </span>
+                ) : (
+                  <span
+                    style={{
+                      fontSize: '12px',
+                      padding: '2px 10px',
+                      borderRadius: '999px',
+                      background: '#fffbeb',
+                      color: '#b45309',
+                      border: '1px solid #fde68a',
+                      fontWeight: 600,
+                    }}
+                  >
+                    未选择项目（请在顶部导航栏选择）
+                  </span>
+                )}
+              </div>
+              <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '5px 0 0' }}>
+                直接跟随顶部导航栏所选项目，自动关联该项目已解析的招标文件与「投标生成」已产出的正文内容，无需重复上传。
+              </p>
+            </div>
+            <button
+              onClick={() => navigate('/export')}
+              style={{
+                padding: '6px 12px',
+                background: 'white',
+                color: '#0f766e',
+                border: '1px solid #99f6e4',
+                borderRadius: '6px',
+                cursor: 'pointer',
+                fontSize: '12px',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+              }}
+            >
+              检查无误？前往「标书导出」 →
+            </button>
+          </div>
 
-          <div style={{ marginTop: '16px', paddingTop: '16px', borderTop: '1px dashed var(--color-border)' }}>
-            <h4 style={{ fontSize: '13px', fontWeight: 600, marginBottom: '8px' }}>上传外部成稿（可选）</h4>
-            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-              <input
-                ref={projectBidFileRef}
-                type="file"
-                accept=".docx,.pdf,.txt,.md"
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  if (e.target.files && e.target.files[0]) setProjectBidFile(e.target.files[0]);
-                }}
-              />
-              <button
-                onClick={() => projectBidFileRef.current?.click()}
-                disabled={!selectedProjectId || bidUploading}
-                style={{
-                  padding: '6px 14px',
-                  background: selectedProjectId ? '#2563eb' : '#94a3b8',
-                  color: 'white',
-                  border: 'none',
-                  borderRadius: '6px',
-                  cursor: selectedProjectId && !bidUploading ? 'pointer' : 'not-allowed',
-                  fontSize: '13px',
-                }}
-              >
-                {bidUploading ? '上传中...' : '选择投标文件'}
-              </button>
-              {projectBidFile && <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{projectBidFile.name}</span>}
-              {projectBidFile && (
+          <details style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px dashed var(--color-border)' }}>
+            <summary style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+              上传外部成稿覆盖项目正文（高级可选）
+            </summary>
+            <div style={{ marginTop: '12px' }}>
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  ref={projectBidFileRef}
+                  type="file"
+                  accept=".docx,.pdf,.txt,.md"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files[0]) setProjectBidFile(e.target.files[0]);
+                  }}
+                />
                 <button
-                  onClick={handleUploadBid}
-                  disabled={bidUploading}
+                  onClick={() => projectBidFileRef.current?.click()}
+                  disabled={!selectedProjectId || bidUploading}
                   style={{
                     padding: '6px 14px',
-                    background: '#059669',
+                    background: selectedProjectId ? '#2563eb' : '#94a3b8',
                     color: 'white',
                     border: 'none',
                     borderRadius: '6px',
-                    cursor: bidUploading ? 'not-allowed' : 'pointer',
+                    cursor: selectedProjectId && !bidUploading ? 'pointer' : 'not-allowed',
                     fontSize: '13px',
                   }}
                 >
-                  上传到项目
+                  {bidUploading ? '上传中...' : '选择投标文件'}
                 </button>
-              )}
+                {projectBidFile && <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{projectBidFile.name}</span>}
+                {projectBidFile && (
+                  <button
+                    onClick={handleUploadBid}
+                    disabled={bidUploading}
+                    style={{
+                      padding: '6px 14px',
+                      background: '#059669',
+                      color: 'white',
+                      border: 'none',
+                      borderRadius: '6px',
+                      cursor: bidUploading ? 'not-allowed' : 'pointer',
+                      fontSize: '13px',
+                    }}
+                  >
+                    上传到项目
+                  </button>
+                )}
+              </div>
+              <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                {bidUploadMsg ? (
+                  <span style={{ color: bidUploadMsg.type === 'success' ? '#059669' : '#dc2626' }}>{bidUploadMsg.text}</span>
+                ) : (
+                  '仅在您已线下修改定稿并希望以该文件替代站内章节正文参与本项目审查时使用；一般场景请直接跳过。'
+                )}
+              </div>
             </div>
-            <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              {bidUploadMsg ? (
-                <span style={{ color: bidUploadMsg.type === 'success' ? '#059669' : '#dc2626' }}>{bidUploadMsg.text}</span>
-              ) : (
-                '有站内生成的正文时可跳过；上传外部成稿后将以该文件内容作为投标文件参与检查'
-              )}
-            </div>
-          </div>
+          </details>
         </div>
       )}
 

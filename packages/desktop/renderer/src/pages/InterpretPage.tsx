@@ -35,9 +35,8 @@ import {
 } from 'lucide-react';
 import {
   interpretApi,
-  projectApi,
+  generateApi,
   getApiErrorMessage,
-  type Project,
   type InterpretResult,
   type TenderKeyPoints,
   type TenderKeyPointsSummary,
@@ -56,9 +55,11 @@ import { useAppStore } from '../stores/appStore';
 import StepHeader from '../components/common/StepHeader';
 
 type Step = 'upload' | 'parse' | 'interpret' | 'done';
-type ResultTab = 'key_points' | 'scoring_matrix' | 'risk_alert' | 'dimensions';
+type ResultTab = 'key_points' | 'mandatory' | 'scoring_matrix' | 'risk_alert' | 'dimensions';
 type QuickFilter = 'all' | 'star' | 'triangle' | 'redline' | 'evidence';
 type SeverityFilter = 'all' | 'critical' | 'high' | 'medium' | 'low';
+type MandatoryMarkerFilter = 'all' | 'star' | 'triangle' | 'other';
+type MandatorySectionFilter = 'all' | 'params' | 'disqualification' | 'qualifications' | 'commercial';
 
 interface DocInfo {
   id: string;
@@ -363,6 +364,490 @@ function deriveRisksFromKeyPoints(kp: TenderKeyPoints | null): RiskAlertData | n
   return normalizeRiskFlags({ risks });
 }
 
+interface NormalizedMandatoryParam {
+  id: string;
+  marker: string;
+  kind: 'star' | 'triangle' | 'other';
+  module: string;
+  content: string;
+  clause_no: string;
+  evidence_required: string;
+  source_quote: string;
+}
+
+interface NormalizedDisqualificationClause {
+  id: string;
+  content: string;
+  severity: string;
+  isCritical: boolean;
+  clause_no: string;
+  consequence: string;
+}
+
+interface NormalizedHardQualification {
+  id: string;
+  type: string;
+  content: string;
+  clause_no: string;
+  evidence_required: string;
+  is_disqualification: boolean;
+}
+
+interface NormalizedCommercialRedline {
+  id: string;
+  topic: string;
+  value: string;
+  detail: string;
+  clause_no: string;
+  is_redline: boolean;
+}
+
+interface ScoringWeightEntry {
+  key: string;
+  label: string;
+  value: string;
+  pct: number;
+  scoreDetail?: string;
+  color: string;
+}
+
+interface NormalizedMandatoryView {
+  source: 'deep_scan' | 'derived';
+  mandatory_params: NormalizedMandatoryParam[];
+  disqualification_clauses: NormalizedDisqualificationClause[];
+  hard_qualifications: NormalizedHardQualification[];
+  commercial_redlines: NormalizedCommercialRedline[];
+  scoring_weights: ScoringWeightEntry[];
+  starCount: number;
+  triangleCount: number;
+  otherParamCount: number;
+  totalCount: number;
+  raw: Record<string, unknown> | null;
+}
+
+function asRecordList(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      return item as Record<string, unknown>;
+    }
+    return { content: String(item ?? '') };
+  });
+}
+
+function pickString(obj: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const v = obj[key];
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      return String(v).trim();
+    }
+  }
+  return '';
+}
+
+function classifyMandatoryMarker(marker: string, level: string, content: string): 'star' | 'triangle' | 'other' {
+  const m = marker || '';
+  const lv = (level || '').toLowerCase();
+  const c = content || '';
+  if (m.includes('★') || lv === 'star' || c.startsWith('★')) return 'star';
+  if (m.includes('▲') || lv === 'triangle' || c.startsWith('▲')) return 'triangle';
+  return 'other';
+}
+
+function extractWeightNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const m = val.trim().match(/(\d+(?:\.\d+)?)/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+function buildScoringWeightEntries(
+  rawWeights: unknown,
+  matrix: ScoringMatrixData | null,
+  kp: TenderKeyPoints | null,
+  dims: Record<string, unknown> | null,
+): ScoringWeightEntry[] {
+  const canonicalMeta: Array<[string, string, string]> = [
+    ['technical', '技术', '#059669'],
+    ['commercial', '商务', '#2563eb'],
+    ['price', '价格', '#d97706'],
+    ['service', '服务', '#7c3aed'],
+  ];
+
+  // 1) 优先使用深度扫描提取的 scoring_weights（忽略全 0 占位）
+  if (rawWeights && typeof rawWeights === 'object' && !Array.isArray(rawWeights)) {
+    const wObj = rawWeights as Record<string, unknown>;
+    const tempEntries: Array<{ key: string; label: string; rawVal: unknown; num: number | null; color: string }> = [];
+    for (const [k, label, color] of canonicalMeta) {
+      const v = wObj[k];
+      if (v === undefined || v === null || v === '') continue;
+      const num = extractWeightNumber(v);
+      if (num !== null && num <= 0) continue;
+      tempEntries.push({ key: k, label, rawVal: v, num, color });
+    }
+    const knownKeys = new Set(canonicalMeta.map(([k]) => k));
+    for (const [k, v] of Object.entries(wObj)) {
+      if (knownKeys.has(k) || v === undefined || v === null || v === '') continue;
+      const num = extractWeightNumber(v);
+      if (num !== null && num <= 0) continue;
+      tempEntries.push({ key: k, label: k, rawVal: v, num, color: '#475569' });
+    }
+    if (tempEntries.length > 0) {
+      const sumNums = tempEntries.reduce((acc, e) => acc + (e.num ?? 0), 0);
+      return tempEntries.map((e) => {
+        const s = String(e.rawVal).trim();
+        const hasPercent = s.includes('%');
+        const pct =
+          e.num !== null && sumNums > 0
+            ? Math.round((e.num / sumNums) * 1000) / 10
+            : 0;
+        let displayVal = s;
+        if (typeof e.rawVal === 'number' || /^\d+(?:\.\d+)?$/.test(s)) {
+          displayVal =
+            sumNums >= 99 && sumNums <= 101
+              ? `${formatScore(e.num ?? 0)}%`
+              : `${formatScore(pct)}%`;
+        } else if (!hasPercent && e.num !== null && sumNums > 0 && sumNums !== 100) {
+          displayVal = `${formatScore(pct)}%`;
+        }
+        const scoreDetail =
+          e.num !== null && (sumNums < 99 || sumNums > 101) ? `${formatScore(e.num)}分` : undefined;
+        return {
+          key: e.key,
+          label: e.label,
+          value: displayVal,
+          pct,
+          scoreDetail,
+          color: e.color,
+        };
+      });
+    }
+  }
+
+  // 2) 从 scoringMatrix 或 keyPoints.scoring_points 推导分类权重分布
+  const rawCategoryScores: Array<[string, number]> = [];
+  if (matrix?.category_scores && Object.keys(matrix.category_scores).length > 0) {
+    for (const [cat, score] of Object.entries(matrix.category_scores)) {
+      const n = Number(score) || 0;
+      if (n > 0) rawCategoryScores.push([cat, n]);
+    }
+  } else if (kp?.scoring_points && kp.scoring_points.length > 0) {
+    const map = new Map<string, number>();
+    for (const sp of kp.scoring_points) {
+      const cat = (sp.category || '其他').trim() || '其他';
+      const n = Number(sp.score) || 0;
+      if (n > 0) {
+        map.set(cat, Math.round(((map.get(cat) || 0) + n) * 100) / 100);
+      }
+    }
+    rawCategoryScores.push(...Array.from(map.entries()));
+  }
+
+  if (rawCategoryScores.length > 0) {
+    const buckets = new Map<string, { label: string; score: number; color: string }>();
+    for (const [cat, score] of rawCategoryScores) {
+      let key = cat;
+      let label = cat;
+      let color = getScoreCategoryColor(cat, buckets.size);
+      if (cat.includes('价格') || cat.includes('报价')) {
+        key = 'price';
+        label = '价格';
+        color = '#d97706';
+      } else if (cat.includes('商务') || cat.includes('资信') || cat.includes('业绩') || cat.includes('资质')) {
+        key = 'commercial';
+        label = '商务';
+        color = '#2563eb';
+      } else if (cat.includes('技术') || cat.includes('方案') || cat.includes('实施')) {
+        key = 'technical';
+        label = '技术';
+        color = '#059669';
+      } else if (cat.includes('服务') || cat.includes('售后')) {
+        key = 'service';
+        label = '服务';
+        color = '#7c3aed';
+      }
+      const prev = buckets.get(key);
+      if (prev) {
+        prev.score = Math.round((prev.score + score) * 100) / 100;
+      } else {
+        buckets.set(key, { label, score, color });
+      }
+    }
+    const order = ['technical', 'commercial', 'price', 'service'];
+    const ordered = [
+      ...order.filter((k) => buckets.has(k)).map((k) => [k, buckets.get(k)!] as const),
+      ...Array.from(buckets.entries()).filter(([k]) => !order.includes(k)),
+    ];
+    const total = ordered.reduce((sum, [, b]) => sum + b.score, 0);
+    if (total > 0) {
+      return ordered.map(([key, b]) => {
+        const pct = Math.round((b.score / total) * 1000) / 10;
+        return {
+          key,
+          label: b.label,
+          value: `${formatScore(pct)}%`,
+          pct,
+          scoreDetail: `${formatScore(b.score)}分`,
+          color: b.color,
+        };
+      });
+    }
+  }
+
+  // 3) 兜底：从 15 维度 scoring 读取权重字段
+  const scoringDim =
+    dims?.scoring && typeof dims.scoring === 'object' && !Array.isArray(dims.scoring)
+      ? (dims.scoring as Record<string, unknown>)
+      : null;
+  if (scoringDim) {
+    const fallbackEntries: Array<{ key: string; label: string; rawVal: unknown; num: number | null; color: string }> = [];
+    const dimMap: Array<[string, string, string, string]> = [
+      ['technical_weight', 'technical', '技术', '#059669'],
+      ['business_weight', 'commercial', '商务', '#2563eb'],
+      ['price_weight', 'price', '价格', '#d97706'],
+    ];
+    for (const [srcKey, key, label, color] of dimMap) {
+      const v = scoringDim[srcKey];
+      if (v === undefined || v === null || v === '') continue;
+      const num = extractWeightNumber(v);
+      if (num !== null && num <= 0) continue;
+      fallbackEntries.push({ key, label, rawVal: v, num, color });
+    }
+    if (fallbackEntries.length > 0) {
+      const sum = fallbackEntries.reduce((acc, e) => acc + (e.num ?? 0), 0);
+      return fallbackEntries.map((e) => {
+        const pct = e.num !== null && sum > 0 ? Math.round((e.num / sum) * 1000) / 10 : 0;
+        const s = String(e.rawVal).trim();
+        return {
+          key: e.key,
+          label: e.label,
+          value: /^\d+(?:\.\d+)?$/.test(s) ? `${formatScore(e.num ?? 0)}%` : s,
+          pct,
+          color: e.color,
+        };
+      });
+    }
+  }
+
+  return [];
+}
+
+function finalizeMandatoryView(
+  source: 'deep_scan' | 'derived',
+  params: NormalizedMandatoryParam[],
+  disqualification: NormalizedDisqualificationClause[],
+  qualifications: NormalizedHardQualification[],
+  commercial: NormalizedCommercialRedline[],
+  weights: ScoringWeightEntry[],
+  raw: Record<string, unknown> | null,
+): NormalizedMandatoryView | null {
+  const kindOrder: Record<'star' | 'triangle' | 'other', number> = { star: 0, triangle: 1, other: 2 };
+  const sortedParams = [...params].sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind]);
+  const starCount = sortedParams.filter((p) => p.kind === 'star').length;
+  const triangleCount = sortedParams.filter((p) => p.kind === 'triangle').length;
+  const otherParamCount = sortedParams.length - starCount - triangleCount;
+  const totalCount =
+    sortedParams.length + disqualification.length + qualifications.length + commercial.length;
+
+  if (totalCount === 0 && weights.length === 0) return null;
+
+  return {
+    source,
+    mandatory_params: sortedParams,
+    disqualification_clauses: disqualification,
+    hard_qualifications: qualifications,
+    commercial_redlines: commercial,
+    scoring_weights: weights,
+    starCount,
+    triangleCount,
+    otherParamCount,
+    totalCount,
+    raw,
+  };
+}
+
+function normalizeMandatoryData(
+  raw: Record<string, unknown> | null,
+  matrix: ScoringMatrixData | null,
+  kp: TenderKeyPoints | null,
+  dims: Record<string, unknown> | null,
+): NormalizedMandatoryView | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const mData: Record<string, unknown> =
+    raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)
+      ? (raw.data as Record<string, unknown>)
+      : raw;
+
+  const mandatory_params: NormalizedMandatoryParam[] = asRecordList(mData.mandatory_params).map((item, idx) => {
+    const content = pickString(item, 'content', 'requirement', 'description') || '-';
+    const rawMarker = pickString(item, 'marker');
+    const level = pickString(item, 'level');
+    const kind = classifyMandatoryMarker(rawMarker, level, content);
+    return {
+      id: pickString(item, 'id', 'param_id') || `MP-${String(idx + 1).padStart(3, '0')}`,
+      marker: kind === 'star' ? '★' : kind === 'triangle' ? '▲' : rawMarker,
+      kind,
+      module: pickString(item, 'module', 'category') || '技术',
+      content,
+      clause_no: pickString(item, 'clause_no', 'source_location'),
+      evidence_required: pickString(item, 'evidence_required'),
+      source_quote: pickString(item, 'source_quote'),
+    };
+  });
+
+  const disqualification_clauses: NormalizedDisqualificationClause[] = asRecordList(
+    mData.disqualification_clauses,
+  ).map((item, idx) => {
+    const sevRaw = pickString(item, 'severity').toLowerCase();
+    const isCritical =
+      sevRaw === '' ||
+      sevRaw === 'critical' ||
+      sevRaw === 'high' ||
+      sevRaw.includes('致命') ||
+      sevRaw.includes('废标');
+    return {
+      id: pickString(item, 'id', 'clause_id') || `DQ-${String(idx + 1).padStart(3, '0')}`,
+      content: pickString(item, 'content', 'clause_content', 'requirement', 'description') || '-',
+      severity: sevRaw || 'critical',
+      isCritical,
+      clause_no: pickString(item, 'clause_no'),
+      consequence: pickString(item, 'consequence'),
+    };
+  });
+
+  const hard_qualifications: NormalizedHardQualification[] = asRecordList(mData.hard_qualifications).map(
+    (item, idx) => ({
+      id: pickString(item, 'id') || `HQ-${String(idx + 1).padStart(3, '0')}`,
+      type: pickString(item, 'type', 'category') || '资格门槛',
+      content: pickString(item, 'content', 'requirement', 'description') || '-',
+      clause_no: pickString(item, 'clause_no'),
+      evidence_required: pickString(item, 'evidence_required'),
+      is_disqualification: Boolean(item.is_disqualification),
+    }),
+  );
+
+  const commercial_redlines: NormalizedCommercialRedline[] = asRecordList(mData.commercial_redlines)
+    .map((item, idx) => {
+      const value = pickString(item, 'value', 'content', 'requirement') || '-';
+      const rawDetail = pickString(item, 'detail', 'description', 'content');
+      const detail = rawDetail && rawDetail !== value ? rawDetail : '';
+      return {
+        id: pickString(item, 'id') || `CR-${String(idx + 1).padStart(3, '0')}`,
+        topic: pickString(item, 'topic', 'category', 'name') || `商务条款 ${idx + 1}`,
+        value,
+        detail,
+        clause_no: pickString(item, 'clause_no'),
+        is_redline: item.is_redline !== false,
+      };
+    })
+    .sort((a, b) => Number(b.is_redline) - Number(a.is_redline));
+
+  const weights = buildScoringWeightEntries(mData.scoring_weights, matrix, kp, dims);
+
+  return finalizeMandatoryView(
+    'deep_scan',
+    mandatory_params,
+    disqualification_clauses,
+    hard_qualifications,
+    commercial_redlines,
+    weights,
+    mData,
+  );
+}
+
+function deriveMandatoryFromKeyPoints(
+  kp: TenderKeyPoints | null,
+  matrix: ScoringMatrixData | null,
+  dims: Record<string, unknown> | null,
+): NormalizedMandatoryView | null {
+  const mandatory_params: NormalizedMandatoryParam[] = (kp?.mandatory_technical || []).map((mt, idx) => {
+    const kind = classifyMandatoryMarker(mt.marker || '', mt.level || '', mt.requirement || '');
+    return {
+      id: mt.id || `MP-${String(idx + 1).padStart(3, '0')}`,
+      marker: kind === 'star' ? '★' : kind === 'triangle' ? '▲' : mt.marker || '',
+      kind,
+      module: mt.module || '通用技术要求',
+      content: mt.requirement || '-',
+      clause_no: mt.clause_no || '',
+      evidence_required: mt.evidence_required || '',
+      source_quote: mt.source_quote || '',
+    };
+  });
+
+  const disqualification_clauses: NormalizedDisqualificationClause[] = (kp?.qualification_redlines || [])
+    .filter((qr) => qr.is_disqualification)
+    .map((qr, idx) => ({
+      id: qr.id || `DQ-${String(idx + 1).padStart(3, '0')}`,
+      content: qr.requirement || '-',
+      severity: 'critical',
+      isCritical: true,
+      clause_no: qr.clause_no || '',
+      consequence: qr.consequence || '资格审查不通过 / 废标',
+    }));
+
+  // 兼容旧项目（无 keyPoints 但有 15 维度 disqualification）
+  if (disqualification_clauses.length === 0 && dims?.disqualification && typeof dims.disqualification === 'object') {
+    const disqDim = dims.disqualification as Record<string, unknown>;
+    const rawList = [
+      ...asRecordList(disqDim.disqualification_clauses),
+      ...asRecordList(disqDim.mandatory_conditions),
+      ...asRecordList(disqDim.substantive_requirements),
+    ];
+    rawList.forEach((item, idx) => {
+      const content = pickString(item, 'content', 'requirement', 'description');
+      if (content) {
+        disqualification_clauses.push({
+          id: `DQ-${String(idx + 1).padStart(3, '0')}`,
+          content,
+          severity: 'critical',
+          isCritical: true,
+          clause_no: pickString(item, 'clause_no'),
+          consequence: pickString(item, 'consequence') || '负偏离或不满足将导致废标',
+        });
+      }
+    });
+  }
+
+  const hard_qualifications: NormalizedHardQualification[] = (kp?.qualification_redlines || []).map(
+    (qr, idx) => ({
+      id: qr.id || `HQ-${String(idx + 1).padStart(3, '0')}`,
+      type: qr.category || '资格门槛',
+      content: qr.requirement || '-',
+      clause_no: qr.clause_no || '',
+      evidence_required: qr.evidence_required || '',
+      is_disqualification: Boolean(qr.is_disqualification),
+    }),
+  );
+
+  const commercial_redlines: NormalizedCommercialRedline[] = [...(kp?.commercial_contract || [])]
+    .sort((a, b) => Number(Boolean(b.is_redline)) - Number(Boolean(a.is_redline)))
+    .map((cc, idx) => ({
+      id: cc.id || `CR-${String(idx + 1).padStart(3, '0')}`,
+      topic: cc.topic || `商务条款 ${idx + 1}`,
+      value: cc.value || '-',
+      detail: cc.detail && cc.detail !== cc.value ? cc.detail : '',
+      clause_no: cc.clause_no || '',
+      is_redline: Boolean(cc.is_redline),
+    }));
+
+  const weights = buildScoringWeightEntries(null, matrix, kp, dims);
+
+  return finalizeMandatoryView(
+    'derived',
+    mandatory_params,
+    disqualification_clauses,
+    hard_qualifications,
+    commercial_redlines,
+    weights,
+    null,
+  );
+}
+
 function matchesSearch(keyword: string, values: Array<string | number | undefined | null>): boolean {
   if (!keyword) return true;
   const q = keyword.toLowerCase();
@@ -605,8 +1090,8 @@ const DIMENSION_ORDER = Object.keys(DIMENSION_META);
 
 export default function InterpretPage() {
   const [files, setFiles] = useState<File[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const { currentProjectId, projects } = useAppStore();
+  const selectedProjectId = currentProjectId || '';
   const [currentStep, setCurrentStep] = useState<Step>('upload');
   const [loading, setLoading] = useState(false);
   const [documents, setDocuments] = useState<DocInfo[]>([]);
@@ -616,6 +1101,7 @@ export default function InterpretPage() {
   // 工作台结构化数据状态
   const [dimensions, setDimensions] = useState<Record<string, unknown> | null>(null);
   const [keyPoints, setKeyPoints] = useState<TenderKeyPoints | null>(null);
+  const [mandatoryData, setMandatoryData] = useState<Record<string, unknown> | null>(null);
   const [scoringMatrix, setScoringMatrix] = useState<ScoringMatrixData | null>(null);
   const [riskFlags, setRiskFlags] = useState<RiskAlertData | null>(null);
 
@@ -623,9 +1109,13 @@ export default function InterpretPage() {
   const [activeTab, setActiveTab] = useState<ResultTab>('key_points');
   const [searchQuery, setSearchQuery] = useState('');
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
+  const [mandatorySearch, setMandatorySearch] = useState('');
+  const [mandatoryMarkerFilter, setMandatoryMarkerFilter] = useState<MandatoryMarkerFilter>('all');
+  const [mandatorySectionFilter, setMandatorySectionFilter] = useState<MandatorySectionFilter>('all');
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [kpLoading, setKpLoading] = useState(false);
+  const [mandatoryLoading, setMandatoryLoading] = useState(false);
   const [matrixLoading, setMatrixLoading] = useState(false);
   const [riskLoading, setRiskLoading] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<'markdown' | 'html' | null>(null);
@@ -652,37 +1142,20 @@ export default function InterpretPage() {
     };
   }, []);
 
-  const { currentProjectId } = useAppStore();
-
-  useEffect(() => {
-    loadProjects();
-  }, []);
-
-  useEffect(() => {
-    if (currentProjectId && !selectedProjectId) {
-      setSelectedProjectId(currentProjectId);
-    }
-  }, [currentProjectId, selectedProjectId]);
-
-  const loadProjects = async () => {
-    try {
-      const res = await projectApi.list();
-      setProjects(res.data.projects || []);
-    } catch (e) {
-      console.error('加载项目列表失败', e);
-    }
-  };
-
   const resetAnalysisStates = useCallback(() => {
     setDocuments([]);
     setParseResult(null);
     setInterpretResult(null);
     setDimensions(null);
     setKeyPoints(null);
+    setMandatoryData(null);
     setScoringMatrix(null);
     setRiskFlags(null);
     setSearchQuery('');
     setQuickFilter('all');
+    setMandatorySearch('');
+    setMandatoryMarkerFilter('all');
+    setMandatorySectionFilter('all');
     setSeverityFilter('all');
     setCollapsedSections({});
     setActiveTab('key_points');
@@ -722,17 +1195,49 @@ export default function InterpretPage() {
           }
         : null;
 
+      // 在剥离内部键之前先提取持久化在 dimensions._mandatory_extract 中的全书深度扫描结果
+      const rawMandatory = (data.analysis?.dimensions as Record<string, unknown> | null | undefined)
+        ?._mandatory_extract;
+      let restoredMandatory: Record<string, unknown> | null =
+        rawMandatory && typeof rawMandatory === 'object' && !Array.isArray(rawMandatory)
+          ? (rawMandatory as Record<string, unknown>)
+          : null;
+
+      // 兼容后端 /interpret/analysis 剥离 '_' 内部键的场景，通过专用端点回显持久化记录
+      if (!restoredMandatory && (data.has_analysis || data.has_parsed)) {
+        try {
+          const maybeGetMandatory = (
+            generateApi as {
+              getMandatoryExtract?: (
+                id: string,
+              ) => Promise<{ data?: { success?: boolean; has_data?: boolean; data?: unknown } }>;
+            }
+          ).getMandatoryExtract;
+          if (typeof maybeGetMandatory === 'function') {
+            const mRes = await maybeGetMandatory(projectId);
+            if (seq !== restoreSeqRef.current) return;
+            const mPayload = mRes.data?.data;
+            if (mRes.data?.has_data && mPayload && typeof mPayload === 'object' && !Array.isArray(mPayload)) {
+              restoredMandatory = mPayload as Record<string, unknown>;
+            }
+          }
+        } catch {
+          /* 忽略旧后端或暂无深度扫描记录时的请求异常 */
+        }
+      }
+
       const cleanDims = stripInternalKeys(data.analysis?.dimensions);
       const kp = normalizeKeyPoints(data.analysis?.key_points);
       const sm = normalizeScoringMatrix(data.analysis?.scoring_matrix);
       const rf = normalizeRiskFlags(data.analysis?.risk_flags);
 
       const hasDims = Boolean(cleanDims && Object.keys(cleanDims).length > 0);
-      const hasAnyAnalysis = Boolean((data.has_analysis && (hasDims || kp)) || hasDims || kp);
+      const hasAnyAnalysis = Boolean((data.has_analysis && (hasDims || kp)) || hasDims || kp || restoredMandatory);
 
       if (hasAnyAnalysis) {
         setDimensions(cleanDims);
         setKeyPoints(kp);
+        setMandatoryData(restoredMandatory);
         setScoringMatrix(sm);
         setRiskFlags(rf);
         setInterpretResult({
@@ -747,11 +1252,12 @@ export default function InterpretPage() {
         if (parsedObj) {
           setParseResult(parsedObj);
         }
-        setActiveTab('key_points');
+        setActiveTab(kp || hasDims ? 'key_points' : 'mandatory');
         setCurrentStep('done');
       } else if (data.has_parsed) {
         setDimensions(null);
         setKeyPoints(null);
+        setMandatoryData(null);
         setScoringMatrix(sm);
         setRiskFlags(rf);
         setInterpretResult(null);
@@ -762,6 +1268,7 @@ export default function InterpretPage() {
       } else if (data.has_documents) {
         setDimensions(null);
         setKeyPoints(null);
+        setMandatoryData(null);
         setScoringMatrix(null);
         setRiskFlags(null);
         setInterpretResult(null);
@@ -773,6 +1280,7 @@ export default function InterpretPage() {
         setInterpretResult(null);
         setDimensions(null);
         setKeyPoints(null);
+        setMandatoryData(null);
         setScoringMatrix(null);
         setRiskFlags(null);
       }
@@ -783,6 +1291,7 @@ export default function InterpretPage() {
       setInterpretResult(null);
       setDimensions(null);
       setKeyPoints(null);
+      setMandatoryData(null);
       setScoringMatrix(null);
       setRiskFlags(null);
     } finally {
@@ -793,10 +1302,17 @@ export default function InterpretPage() {
   }, []);
 
   useEffect(() => {
+    resetAnalysisStates();
+    setCurrentStep('upload');
+    setLoading(false);
     if (selectedProjectId) {
-      restoreProjectState(selectedProjectId);
+      void restoreProjectState(selectedProjectId);
+    } else {
+      restoreSeqRef.current += 1;
+      pollSessionRef.current += 1;
+      setRestoring(false);
     }
-  }, [selectedProjectId, restoreProjectState]);
+  }, [selectedProjectId, resetAnalysisStates, restoreProjectState]);
 
   const loadDocuments = async (projectId = selectedProjectId) => {
     if (!projectId) return;
@@ -909,6 +1425,15 @@ export default function InterpretPage() {
       }
 
       const payload = result.data || {};
+      const payloadRawMandatory = (payload.dimensions as Record<string, unknown> | undefined)
+        ?._mandatory_extract;
+      if (
+        payloadRawMandatory &&
+        typeof payloadRawMandatory === 'object' &&
+        !Array.isArray(payloadRawMandatory)
+      ) {
+        setMandatoryData(payloadRawMandatory as Record<string, unknown>);
+      }
       const nextDims = stripInternalKeys(payload.dimensions);
       const nextKp = normalizeKeyPoints(payload.key_points);
       const nextSm = normalizeScoringMatrix(payload.scoring_matrix);
@@ -1049,6 +1574,46 @@ export default function InterpretPage() {
     }
   };
 
+  const handleExtractMandatory = async () => {
+    if (!selectedProjectId) return;
+    setMandatoryLoading(true);
+    setError('');
+    try {
+      const res = await generateApi.mandatoryExtract(selectedProjectId);
+      const body = res.data as {
+        success?: boolean;
+        data?: Record<string, unknown> | null;
+        error?: string;
+        warnings?: string[];
+      };
+      if (body?.success === false) {
+        setError(body.error || '全书 ★/▲ 深度扫描核验失败');
+        return;
+      }
+      const payload =
+        body?.data && typeof body.data === 'object' && !Array.isArray(body.data)
+          ? body.data
+          : body && typeof body === 'object' && !Array.isArray(body)
+            ? (body as Record<string, unknown>)
+            : null;
+      if (payload) {
+        setMandatoryData(payload);
+        setMandatoryMarkerFilter('all');
+        setMandatorySectionFilter('all');
+      } else {
+        setError('未识别到有效实质性要求数据，请确认招标文件已正确解析');
+      }
+      if (Array.isArray(body?.warnings) && body.warnings.length > 0) {
+        setNotices(body.warnings);
+      }
+      setActiveTab('mandatory');
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '全书 ★/▲ 深度扫描核验失败'));
+    } finally {
+      setMandatoryLoading(false);
+    }
+  };
+
   const handleExport = async (format: 'markdown' | 'html') => {
     if (!selectedProjectId) return;
     setExportingFormat(format);
@@ -1175,6 +1740,78 @@ export default function InterpretPage() {
     () => riskFlags || deriveRisksFromKeyPoints(keyPoints),
     [riskFlags, keyPoints],
   );
+
+  const effectiveMandatory = useMemo(
+    () =>
+      normalizeMandatoryData(mandatoryData, effectiveScoringMatrix, keyPoints, dimensions) ||
+      deriveMandatoryFromKeyPoints(keyPoints, effectiveScoringMatrix, dimensions),
+    [mandatoryData, effectiveScoringMatrix, keyPoints, dimensions],
+  );
+
+  const filteredMandatory = useMemo(() => {
+    if (!effectiveMandatory) {
+      return {
+        mandatory_params: [] as NormalizedMandatoryParam[],
+        disqualification_clauses: [] as NormalizedDisqualificationClause[],
+        hard_qualifications: [] as NormalizedHardQualification[],
+        commercial_redlines: [] as NormalizedCommercialRedline[],
+        totalMatches: 0,
+      };
+    }
+
+    const kw = mandatorySearch.trim();
+    const showParams = mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params';
+    const showDisq = mandatorySectionFilter === 'all' || mandatorySectionFilter === 'disqualification';
+    const showQuals = mandatorySectionFilter === 'all' || mandatorySectionFilter === 'qualifications';
+    const showComm = mandatorySectionFilter === 'all' || mandatorySectionFilter === 'commercial';
+
+    const mandatory_params = showParams
+      ? effectiveMandatory.mandatory_params.filter((item) => {
+          if (mandatoryMarkerFilter !== 'all' && item.kind !== mandatoryMarkerFilter) {
+            return false;
+          }
+          return matchesSearch(kw, [
+            item.id,
+            item.marker,
+            item.module,
+            item.content,
+            item.clause_no,
+            item.evidence_required,
+            item.source_quote,
+          ]);
+        })
+      : [];
+
+    const disqualification_clauses = showDisq
+      ? effectiveMandatory.disqualification_clauses.filter((item) =>
+          matchesSearch(kw, [item.id, item.content, item.clause_no, item.consequence, item.severity]),
+        )
+      : [];
+
+    const hard_qualifications = showQuals
+      ? effectiveMandatory.hard_qualifications.filter((item) =>
+          matchesSearch(kw, [item.id, item.type, item.content, item.clause_no, item.evidence_required]),
+        )
+      : [];
+
+    const commercial_redlines = showComm
+      ? effectiveMandatory.commercial_redlines.filter((item) =>
+          matchesSearch(kw, [item.id, item.topic, item.value, item.detail, item.clause_no]),
+        )
+      : [];
+
+    return {
+      mandatory_params,
+      disqualification_clauses,
+      hard_qualifications,
+      commercial_redlines,
+      totalMatches:
+        mandatory_params.length +
+        disqualification_clauses.length +
+        hard_qualifications.length +
+        commercial_redlines.length,
+    };
+  }, [effectiveMandatory, mandatorySearch, mandatoryMarkerFilter, mandatorySectionFilter]);
 
   // Tab 1 实时搜索 + 快捷筛选计算
   const filteredKeyPoints = useMemo(() => {
@@ -1332,15 +1969,23 @@ export default function InterpretPage() {
 
     return {
       totalPoints: s ? s.total_points : null,
-      starCount: s ? s.star_mandatory_count : null,
-      triangleCount: s ? s.triangle_important_count : null,
-      disqCount: s ? s.disqualification_count : null,
-      qualTotalCount: keyPoints ? keyPoints.qualification_redlines.length : null,
+      starCount: s ? s.star_mandatory_count : effectiveMandatory ? effectiveMandatory.starCount : null,
+      triangleCount: s ? s.triangle_important_count : effectiveMandatory ? effectiveMandatory.triangleCount : null,
+      disqCount: s
+        ? s.disqualification_count
+        : effectiveMandatory
+          ? effectiveMandatory.disqualification_clauses.length
+          : null,
+      qualTotalCount: keyPoints
+        ? keyPoints.qualification_redlines.length
+        : effectiveMandatory
+          ? effectiveMandatory.hard_qualifications.length
+          : null,
       scoringCount: s ? s.scoring_items_count : matrixCount,
       scoringTotal: s ? s.total_score : matrixScore,
       highRiskCount: s ? s.high_risk_count : riskHighFallback,
     };
-  }, [keyPoints, effectiveScoringMatrix, effectiveRiskData]);
+  }, [keyPoints, effectiveMandatory, effectiveScoringMatrix, effectiveRiskData]);
 
   const dimensionCount = useMemo(() => {
     if (!dimensions) return 0;
@@ -1465,6 +2110,7 @@ export default function InterpretPage() {
           data={{
             dimensions,
             key_points: keyPoints,
+            mandatory_extract: mandatoryData,
             scoring_matrix: scoringMatrix,
             risk_flags: riskFlags,
           }}
@@ -2718,6 +3364,1229 @@ export default function InterpretPage() {
     );
   };
 
+  const renderMandatoryTab = () => {
+    const view = effectiveMandatory;
+    const isDeepScanned = Boolean(mandatoryData && view?.source === 'deep_scan');
+    const isFiltered =
+      mandatorySearch.trim() !== '' ||
+      mandatoryMarkerFilter !== 'all' ||
+      mandatorySectionFilter !== 'all';
+
+    const showParamsSection =
+      (mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params') &&
+      (filteredMandatory.mandatory_params.length > 0 || (!isFiltered && (view?.mandatory_params.length ?? 0) > 0));
+    const showDisqSection =
+      (mandatorySectionFilter === 'all' || mandatorySectionFilter === 'disqualification') &&
+      (filteredMandatory.disqualification_clauses.length > 0 ||
+        (!isFiltered && (view?.disqualification_clauses.length ?? 0) > 0));
+    const showQualsSection =
+      (mandatorySectionFilter === 'all' || mandatorySectionFilter === 'qualifications') &&
+      (filteredMandatory.hard_qualifications.length > 0 ||
+        (!isFiltered && (view?.hard_qualifications.length ?? 0) > 0));
+    const showCommSection =
+      (mandatorySectionFilter === 'all' || mandatorySectionFilter === 'commercial') &&
+      (filteredMandatory.commercial_redlines.length > 0 ||
+        (!isFiltered && (view?.commercial_redlines.length ?? 0) > 0));
+
+    return (
+      <div>
+        {/* 下游衔接说明横幅 */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '10px',
+            padding: '12px 16px',
+            borderRadius: '10px',
+            background: 'linear-gradient(135deg, #fffbeb 0%, #eff6ff 100%)',
+            border: '1px solid #fde68a',
+            marginBottom: '16px',
+            fontSize: '13px',
+            color: '#78350f',
+            lineHeight: 1.65,
+          }}
+        >
+          <ShieldAlert size={18} color="#d97706" style={{ flexShrink: 0, marginTop: '2px' }} />
+          <div>
+            集中汇总本招标文件中所有不可偏离的 ★/▲ 技术参数、废标红线条款、硬性资格门槛与商务合同限额。进入下一步『投标生成』撰写各章正文时，系统会自动匹配并推送本章关联的实质性要求，辅助逐条正面响应。
+          </div>
+        </div>
+
+        {/* 顶部操作栏 */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '12px',
+            marginBottom: '16px',
+            padding: '12px 16px',
+            background: '#f8fafc',
+            borderRadius: '10px',
+            border: '1px solid var(--color-border)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <Shield size={17} color="#d97706" />
+              <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>实质性要求与红线总览</span>
+            </div>
+            {view && (
+              <>
+                <span
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    padding: '2px 10px',
+                    borderRadius: '999px',
+                    background: isDeepScanned ? '#ecfdf5' : '#eff6ff',
+                    color: isDeepScanned ? '#047857' : '#1d4ed8',
+                    border: `1px solid ${isDeepScanned ? '#a7f3d0' : '#bfdbfe'}`,
+                  }}
+                >
+                  {isDeepScanned ? '已完成全书 ★/▲ 深度扫描核验（已持久化）' : '已从重点提炼自动汇总'}
+                </span>
+                <span style={{ fontSize: '12px', color: '#64748b' }}>
+                  共 {view.totalCount} 项实质性条目
+                  {!isDeepScanned ? '（建议运行全书深度扫描核验，防遗漏行级 ★/▲ 参数）' : ''}
+                </span>
+              </>
+            )}
+          </div>
+
+          <button
+            onClick={handleExtractMandatory}
+            disabled={mandatoryLoading || loading}
+            style={{
+              padding: '8px 16px',
+              background: '#d97706',
+              color: 'white',
+              border: 'none',
+              borderRadius: '7px',
+              cursor: mandatoryLoading || loading ? 'not-allowed' : 'pointer',
+              fontSize: '12px',
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              boxShadow: '0 2px 6px rgba(217, 119, 6, 0.25)',
+              opacity: mandatoryLoading || loading ? 0.7 : 1,
+            }}
+          >
+            {mandatoryLoading ? (
+              <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+            ) : (
+              <Shield size={14} />
+            )}
+            {mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}
+          </button>
+        </div>
+
+        {!view ? (
+          <div
+            style={{
+              padding: '44px 24px',
+              textAlign: 'center',
+              background: '#f8fafc',
+              borderRadius: '10px',
+              border: '1px dashed var(--color-border)',
+            }}
+          >
+            <Shield size={34} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+              暂未提取到实质性要求与红线数据
+            </div>
+            <p
+              style={{
+                fontSize: '13px',
+                color: '#64748b',
+                maxWidth: '520px',
+                margin: '0 auto 16px',
+                lineHeight: 1.65,
+              }}
+            >
+              点击下方按钮即可执行全书确定性 ★/▲ 行级扫描 + AI 深度提取，完整识别强制技术参数、废标红线、硬性资格门槛与商务合同限额。
+            </p>
+            <button
+              onClick={handleExtractMandatory}
+              disabled={mandatoryLoading || loading}
+              style={{
+                padding: '9px 22px',
+                background: '#d97706',
+                color: 'white',
+                border: 'none',
+                borderRadius: '7px',
+                cursor: mandatoryLoading || loading ? 'not-allowed' : 'pointer',
+                fontSize: '13px',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                opacity: mandatoryLoading || loading ? 0.7 : 1,
+              }}
+            >
+              {mandatoryLoading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              {mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* 4 张核心汇总统计卡片 */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                gap: '12px',
+                marginBottom: '16px',
+              }}
+            >
+              {/* 1. ★/▲ 强制与重要参数 */}
+              <div
+                onClick={() =>
+                  setMandatorySectionFilter((prev) => (prev === 'params' ? 'all' : 'params'))
+                }
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: '10px',
+                  background: '#fffbeb',
+                  border:
+                    mandatorySectionFilter === 'params' ? '2px solid #d97706' : '1px solid #fde68a',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#92400e' }}>
+                    ★/▲ 强制与重要参数
+                  </span>
+                  <Star size={15} color="#d97706" />
+                </div>
+                <div style={{ fontSize: '24px', fontWeight: 800, color: '#b45309', lineHeight: 1.2 }}>
+                  {view.mandatory_params.length}
+                </div>
+                <div
+                  style={{
+                    fontSize: '11px',
+                    color: '#78350f',
+                    marginTop: '6px',
+                    display: 'flex',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ color: '#dc2626', fontWeight: 700 }}>★ 强制 {view.starCount}</span>
+                  <span style={{ color: '#d97706', fontWeight: 700 }}>▲ 重要 {view.triangleCount}</span>
+                  {view.otherParamCount > 0 && (
+                    <span style={{ color: '#64748b' }}>其他 {view.otherParamCount}</span>
+                  )}
+                </div>
+              </div>
+
+              {/* 2. 废标红线条款 */}
+              <div
+                onClick={() =>
+                  setMandatorySectionFilter((prev) =>
+                    prev === 'disqualification' ? 'all' : 'disqualification',
+                  )
+                }
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: '10px',
+                  background: '#fef2f2',
+                  border:
+                    mandatorySectionFilter === 'disqualification'
+                      ? '2px solid #dc2626'
+                      : '1px solid #fecaca',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#991b1b' }}>废标红线条款</span>
+                  <ShieldAlert size={15} color="#dc2626" />
+                </div>
+                <div style={{ fontSize: '24px', fontWeight: 800, color: '#dc2626', lineHeight: 1.2 }}>
+                  {view.disqualification_clauses.length}
+                </div>
+                <div style={{ fontSize: '11px', color: '#b91c1c', marginTop: '6px' }}>
+                  {view.disqualification_clauses.length > 0
+                    ? '不满足将直接废标，须逐条回应'
+                    : '未识别到显式废标条款'}
+                </div>
+              </div>
+
+              {/* 3. 硬性资格门槛 */}
+              <div
+                onClick={() =>
+                  setMandatorySectionFilter((prev) =>
+                    prev === 'qualifications' ? 'all' : 'qualifications',
+                  )
+                }
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: '10px',
+                  background: '#eff6ff',
+                  border:
+                    mandatorySectionFilter === 'qualifications'
+                      ? '2px solid #2563eb'
+                      : '1px solid #bfdbfe',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#1e40af' }}>硬性资格门槛</span>
+                  <FileCheck size={15} color="#2563eb" />
+                </div>
+                <div style={{ fontSize: '24px', fontWeight: 800, color: '#1d4ed8', lineHeight: 1.2 }}>
+                  {view.hard_qualifications.length}
+                </div>
+                <div style={{ fontSize: '11px', color: '#3b82f6', marginTop: '6px' }}>
+                  资质 / 业绩 / 人员 / 财务门槛
+                </div>
+              </div>
+
+              {/* 4. 评分权重分布 */}
+              <div
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: '10px',
+                  background: '#f8fafc',
+                  border: '1px solid var(--color-border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: '#334155' }}>评分权重分布</span>
+                  <BarChart3 size={15} color="#059669" />
+                </div>
+                {view.scoring_weights.length > 0 ? (
+                  <>
+                    <div
+                      style={{
+                        display: 'flex',
+                        height: '7px',
+                        borderRadius: '999px',
+                        overflow: 'hidden',
+                        background: '#e2e8f0',
+                        marginBottom: '8px',
+                      }}
+                    >
+                      {view.scoring_weights.map((w) => (
+                        <div
+                          key={w.key}
+                          title={`${w.label}: ${w.value}${w.scoreDetail ? ` (${w.scoreDetail})` : ''}`}
+                          style={{
+                            width: `${Math.max(6, w.pct || 100 / view.scoring_weights.length)}%`,
+                            background: w.color,
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                      {view.scoring_weights.map((w) => (
+                        <span
+                          key={w.key}
+                          title={w.scoreDetail ? `${w.label} ${w.scoreDetail}` : undefined}
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            padding: '2px 7px',
+                            borderRadius: '6px',
+                            background: 'white',
+                            border: `1px solid ${w.color}33`,
+                            color: w.color,
+                          }}
+                        >
+                          {w.label} {w.value}
+                        </span>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
+                    暂未提取到商务/技术/价格权重占比
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 搜索与快捷筛选工具条 */}
+            <div
+              style={{
+                background: '#f8fafc',
+                border: '1px solid var(--color-border)',
+                borderRadius: '10px',
+                padding: '12px 16px',
+                marginBottom: '18px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                  marginBottom: '10px',
+                }}
+              >
+                <div style={{ position: 'relative', flex: '1 1 280px', minWidth: '220px' }}>
+                  <Search
+                    size={15}
+                    color="#94a3b8"
+                    style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)' }}
+                  />
+                  <input
+                    type="text"
+                    value={mandatorySearch}
+                    onChange={(e) => setMandatorySearch(e.target.value)}
+                    placeholder="按编号、条款号、模块分类、★/▲ 参数要求、废标条款、资格门槛或商务限额实时搜索..."
+                    style={{
+                      width: '100%',
+                      padding: '8px 32px 8px 34px',
+                      borderRadius: '7px',
+                      border: '1px solid #cbd5e1',
+                      background: 'white',
+                      fontSize: '13px',
+                      color: '#0f172a',
+                      outline: 'none',
+                    }}
+                  />
+                  {mandatorySearch && (
+                    <button
+                      onClick={() => setMandatorySearch('')}
+                      title="清空搜索"
+                      style={{
+                        position: 'absolute',
+                        right: '8px',
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        background: 'none',
+                        border: 'none',
+                        cursor: 'pointer',
+                        color: '#94a3b8',
+                        display: 'flex',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+
+                {/* 板块筛选 */}
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  {(
+                    [
+                      { key: 'all', label: `全部模块 (${view.totalCount})`, color: '#1d4ed8', bg: '#dbeafe' },
+                      {
+                        key: 'params',
+                        label: `★/▲ 参数 (${view.mandatory_params.length})`,
+                        color: '#b45309',
+                        bg: '#fef3c7',
+                      },
+                      {
+                        key: 'disqualification',
+                        label: `废标红线 (${view.disqualification_clauses.length})`,
+                        color: '#dc2626',
+                        bg: '#fee2e2',
+                      },
+                      {
+                        key: 'qualifications',
+                        label: `硬性资格 (${view.hard_qualifications.length})`,
+                        color: '#1d4ed8',
+                        bg: '#dbeafe',
+                      },
+                      {
+                        key: 'commercial',
+                        label: `商务红线 (${view.commercial_redlines.length})`,
+                        color: '#c2410c',
+                        bg: '#ffedd5',
+                      },
+                    ] as Array<{ key: MandatorySectionFilter; label: string; color: string; bg: string }>
+                  ).map((opt) => {
+                    const active = mandatorySectionFilter === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        onClick={() => setMandatorySectionFilter(opt.key)}
+                        style={{
+                          padding: '5px 11px',
+                          borderRadius: '999px',
+                          fontSize: '12px',
+                          fontWeight: active ? 600 : 500,
+                          cursor: 'pointer',
+                          border: `1px solid ${active ? opt.color : '#cbd5e1'}`,
+                          background: active ? opt.bg : 'white',
+                          color: active ? opt.color : '#475569',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* ★/▲ 级别细分筛选与当前命中数 */}
+              {(((mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params') &&
+                view.mandatory_params.length > 0) ||
+                isFiltered) && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    paddingTop: '10px',
+                    borderTop: '1px dashed #e2e8f0',
+                  }}
+                >
+                  {(mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params') &&
+                  view.mandatory_params.length > 0 ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '12px', color: '#64748b' }}>参数级别筛选：</span>
+                      {(
+                        [
+                          { key: 'all', label: `全部参数 (${view.mandatory_params.length})`, color: '#334155', bg: '#e2e8f0' },
+                          { key: 'star', label: `★ 强制参数 (${view.starCount})`, color: '#dc2626', bg: '#fee2e2' },
+                          { key: 'triangle', label: `▲ 重要参数 (${view.triangleCount})`, color: '#b45309', bg: '#fef3c7' },
+                          ...(view.otherParamCount > 0
+                            ? [
+                                {
+                                  key: 'other' as MandatoryMarkerFilter,
+                                  label: `其他实质性 (${view.otherParamCount})`,
+                                  color: '#475569',
+                                  bg: '#f1f5f9',
+                                },
+                              ]
+                            : []),
+                        ] as Array<{ key: MandatoryMarkerFilter; label: string; color: string; bg: string }>
+                      ).map((opt) => {
+                        const active = mandatoryMarkerFilter === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            onClick={() => setMandatoryMarkerFilter(opt.key)}
+                            style={{
+                              padding: '3px 10px',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: active ? 600 : 500,
+                              cursor: 'pointer',
+                              border: `1px solid ${active ? opt.color : '#e2e8f0'}`,
+                              background: active ? opt.bg : 'white',
+                              color: active ? opt.color : '#475569',
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: '12px', color: '#64748b' }}>已启用板块 / 关键词过滤</span>
+                  )}
+
+                  {isFiltered && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginLeft: 'auto' }}>
+                      <span style={{ fontSize: '12px', color: '#475569' }}>
+                        当前命中 <strong>{filteredMandatory.totalMatches}</strong> 项
+                      </span>
+                      <button
+                        onClick={() => {
+                          setMandatorySearch('');
+                          setMandatoryMarkerFilter('all');
+                          setMandatorySectionFilter('all');
+                        }}
+                        style={{
+                          padding: '3px 9px',
+                          fontSize: '12px',
+                          background: 'white',
+                          border: '1px solid #cbd5e1',
+                          borderRadius: '5px',
+                          cursor: 'pointer',
+                          color: '#475569',
+                        }}
+                      >
+                        重置筛选
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 筛选零命中提示 */}
+            {isFiltered && filteredMandatory.totalMatches === 0 && (
+              <div
+                style={{
+                  padding: '36px 20px',
+                  textAlign: 'center',
+                  background: '#f8fafc',
+                  borderRadius: '10px',
+                  border: '1px dashed #cbd5e1',
+                  marginBottom: '16px',
+                }}
+              >
+                <Search size={28} color="#94a3b8" style={{ margin: '0 auto 10px' }} />
+                <div style={{ fontSize: '14px', fontWeight: 600, color: '#334155', marginBottom: '6px' }}>
+                  未匹配到符合条件的实质性要求条目
+                </div>
+                <p style={{ fontSize: '12px', color: '#64748b', marginBottom: '14px' }}>
+                  当前搜索关键词或筛选条件下无结果，可重置筛选查看全部 {view.totalCount} 项实质性要求。
+                </p>
+                <button
+                  onClick={() => {
+                    setMandatorySearch('');
+                    setMandatoryMarkerFilter('all');
+                    setMandatorySectionFilter('all');
+                  }}
+                  style={{
+                    padding: '6px 16px',
+                    background: 'white',
+                    border: '1px solid var(--color-primary)',
+                    color: 'var(--color-primary)',
+                    borderRadius: '6px',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                    fontWeight: 500,
+                  }}
+                >
+                  重置筛选条件
+                </button>
+              </div>
+            )}
+
+            {/* 板块 1: ★/▲ 强制与重要参数表 */}
+            {showParamsSection && (
+              <div
+                style={{
+                  borderRadius: '10px',
+                  border: '1px solid var(--color-border)',
+                  background: 'white',
+                  overflow: 'hidden',
+                  marginBottom: '18px',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '12px 16px',
+                    background: '#fef2f2',
+                    borderBottom: '1px solid #fecaca',
+                    borderLeft: '4px solid #dc2626',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Star size={16} color="#dc2626" />
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                      1. ★/▲ 强制与重要参数表
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        padding: '1px 8px',
+                        borderRadius: '999px',
+                        background: '#fee2e2',
+                        color: '#dc2626',
+                      }}
+                    >
+                      {filteredMandatory.mandatory_params.length} 项
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '12px', color: '#7f1d1d' }}>
+                    ★ 不可偏离（负偏离即废标） · ▲ 重要指标（偏离将重点扣分）
+                  </span>
+                </div>
+
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                    <thead>
+                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
+                        <th style={{ padding: '10px 12px', width: '92px', color: '#475569', fontWeight: 600 }}>编号</th>
+                        <th style={{ padding: '10px 12px', width: '102px', color: '#475569', fontWeight: 600 }}>级别标记</th>
+                        <th style={{ padding: '10px 12px', width: '130px', color: '#475569', fontWeight: 600 }}>模块分类</th>
+                        <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>具体参数要求</th>
+                        <th style={{ padding: '10px 12px', width: '220px', color: '#475569', fontWeight: 600 }}>
+                          条款来源与所需佐证
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredMandatory.mandatory_params.map((item, idx) => (
+                        <tr
+                          key={`${item.id}-${idx}`}
+                          style={{
+                            borderBottom: '1px solid #f1f5f9',
+                            background:
+                              item.kind === 'star'
+                                ? '#fffafa'
+                                : item.kind === 'triangle'
+                                  ? '#fffdf5'
+                                  : idx % 2 === 1
+                                    ? '#fafbfc'
+                                    : 'white',
+                            verticalAlign: 'top',
+                          }}
+                        >
+                          <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontSize: '12px', color: '#475569' }}>
+                            {item.id}
+                          </td>
+                          <td style={{ padding: '10px 12px' }}>
+                            {item.kind === 'star' ? (
+                              <span
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                  fontSize: '11px',
+                                  fontWeight: 700,
+                                  background: '#fef2f2',
+                                  color: '#dc2626',
+                                  border: '1px solid #fecaca',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                ★ 强制
+                              </span>
+                            ) : item.kind === 'triangle' ? (
+                              <span
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                  fontSize: '11px',
+                                  fontWeight: 700,
+                                  background: '#fffbeb',
+                                  color: '#d97706',
+                                  border: '1px solid #fde68a',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                ▲ 重要
+                              </span>
+                            ) : (
+                              <span
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                  fontSize: '11px',
+                                  fontWeight: 500,
+                                  background: '#f1f5f9',
+                                  color: '#475569',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {item.marker || '实质性'}
+                              </span>
+                            )}
+                          </td>
+                          <td style={{ padding: '10px 12px' }}>
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                padding: '2px 8px',
+                                borderRadius: '5px',
+                                fontSize: '12px',
+                                fontWeight: 500,
+                                background: '#eff6ff',
+                                color: '#1d4ed8',
+                              }}
+                            >
+                              {item.module}
+                            </span>
+                          </td>
+                          <td style={{ padding: '10px 12px', color: '#0f172a', lineHeight: 1.65 }}>
+                            <div>{item.content}</div>
+                            {item.source_quote && item.source_quote.trim() !== item.content.trim() && (
+                              <div
+                                style={{
+                                  marginTop: '6px',
+                                  padding: '5px 9px',
+                                  borderLeft: '3px solid #cbd5e1',
+                                  background: '#f8fafc',
+                                  fontSize: '12px',
+                                  color: '#475569',
+                                  borderRadius: '0 4px 4px 0',
+                                }}
+                              >
+                                原文摘录：{item.source_quote}
+                              </div>
+                            )}
+                          </td>
+                          <td style={{ padding: '10px 12px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
+                              {item.clause_no ? (
+                                <span
+                                  style={{
+                                    fontSize: '11px',
+                                    fontFamily: 'monospace',
+                                    padding: '2px 7px',
+                                    borderRadius: '4px',
+                                    background: '#f1f5f9',
+                                    color: '#334155',
+                                  }}
+                                >
+                                  条款：{item.clause_no}
+                                </span>
+                              ) : null}
+                              {item.evidence_required ? (
+                                <div
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'flex-start',
+                                    gap: '5px',
+                                    padding: '5px 8px',
+                                    borderRadius: '6px',
+                                    background: '#fffbeb',
+                                    border: '1px solid #fde68a',
+                                    color: '#92400e',
+                                    fontSize: '12px',
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  <FileCheck size={13} style={{ flexShrink: 0, marginTop: '2px' }} />
+                                  <span>{item.evidence_required}</span>
+                                </div>
+                              ) : !item.clause_no ? (
+                                <span style={{ fontSize: '12px', color: '#94a3b8' }}>-</span>
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* 板块 2: 废标红线条款清单 */}
+            {showDisqSection && (
+              <div
+                style={{
+                  borderRadius: '10px',
+                  border: '1px solid var(--color-border)',
+                  background: 'white',
+                  overflow: 'hidden',
+                  marginBottom: '18px',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '12px 16px',
+                    background: '#fff1f2',
+                    borderBottom: '1px solid #fecdd3',
+                    borderLeft: '4px solid #be123c',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <ShieldAlert size={16} color="#be123c" />
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                      2. 废标红线条款清单
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        padding: '1px 8px',
+                        borderRadius: '999px',
+                        background: '#ffe4e6',
+                        color: '#be123c',
+                      }}
+                    >
+                      {filteredMandatory.disqualification_clauses.length} 条
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '12px', color: '#9f1239' }}>
+                    任何一条未满足或未按要求提供佐证，均可能触发否决投标
+                  </span>
+                </div>
+
+                <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {filteredMandatory.disqualification_clauses.map((item, idx) => (
+                    <div
+                      key={`${item.id}-${idx}`}
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: '8px',
+                        border: `1px solid ${item.isCritical ? '#fecaca' : '#fde68a'}`,
+                        borderLeft: `4px solid ${item.isCritical ? '#dc2626' : '#d97706'}`,
+                        background: item.isCritical ? '#fef2f2' : '#fffbeb',
+                        fontSize: '13px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          marginBottom: '6px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span style={{ fontFamily: 'monospace', fontSize: '11px', color: '#64748b', fontWeight: 600 }}>
+                          {item.id}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            background: item.isCritical ? '#dc2626' : '#d97706',
+                            color: 'white',
+                          }}
+                        >
+                          {item.isCritical ? '致命废标' : '警告风险'}
+                        </span>
+                        {item.clause_no && (
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              fontFamily: 'monospace',
+                              color: '#475569',
+                              background: 'white',
+                              padding: '1px 7px',
+                              borderRadius: '4px',
+                              border: '1px solid #e2e8f0',
+                            }}
+                          >
+                            条款：{item.clause_no}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ color: '#0f172a', lineHeight: 1.65 }}>{item.content}</div>
+                      {item.consequence && (
+                        <div
+                          style={{
+                            marginTop: '6px',
+                            fontSize: '12px',
+                            color: '#b91c1c',
+                            fontWeight: 600,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}
+                        >
+                          <AlertCircle size={13} />
+                          <span>不满足后果：{item.consequence}</span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 板块 3: 硬性资格要求卡片网格 */}
+            {showQualsSection && (
+              <div
+                style={{
+                  borderRadius: '10px',
+                  border: '1px solid var(--color-border)',
+                  background: 'white',
+                  overflow: 'hidden',
+                  marginBottom: '18px',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '12px 16px',
+                    background: '#eff6ff',
+                    borderBottom: '1px solid #bfdbfe',
+                    borderLeft: '4px solid #2563eb',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <FileCheck size={16} color="#2563eb" />
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                      3. 硬性资格要求清单
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        padding: '1px 8px',
+                        borderRadius: '999px',
+                        background: '#dbeafe',
+                        color: '#1d4ed8',
+                      }}
+                    >
+                      {filteredMandatory.hard_qualifications.length} 项
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '12px', color: '#1e40af' }}>
+                    资格预审 / 符合性审查所需的资质、业绩、人员与财务证明材料
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    padding: '14px',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
+                    gap: '12px',
+                  }}
+                >
+                  {filteredMandatory.hard_qualifications.map((item, idx) => (
+                    <div
+                      key={`${item.id}-${idx}`}
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: '8px',
+                        border: `1px solid ${item.is_disqualification ? '#fecaca' : '#dbeafe'}`,
+                        background: item.is_disqualification ? '#fffafa' : '#f8fafc',
+                        fontSize: '13px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '6px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span
+                            style={{
+                              padding: '2px 8px',
+                              borderRadius: '4px',
+                              background: '#dbeafe',
+                              color: '#1d4ed8',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {item.type}
+                          </span>
+                          {item.is_disqualification && (
+                            <span
+                              style={{
+                                padding: '2px 6px',
+                                borderRadius: '4px',
+                                background: '#fee2e2',
+                                color: '#dc2626',
+                                fontSize: '10px',
+                                fontWeight: 700,
+                              }}
+                            >
+                              废标红线
+                            </span>
+                          )}
+                        </div>
+                        <span style={{ fontFamily: 'monospace', fontSize: '11px', color: '#64748b' }}>
+                          {item.clause_no ? `${item.id} · ${item.clause_no}` : item.id}
+                        </span>
+                      </div>
+                      <div style={{ color: '#0f172a', lineHeight: 1.65 }}>{item.content}</div>
+                      {item.evidence_required && (
+                        <div
+                          style={{
+                            marginTop: 'auto',
+                            padding: '6px 9px',
+                            borderRadius: '6px',
+                            background: '#eff6ff',
+                            border: '1px solid #bfdbfe',
+                            fontSize: '12px',
+                            color: '#1e40af',
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: '5px',
+                            lineHeight: 1.5,
+                          }}
+                        >
+                          <FileCheck size={13} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <span>佐证材料：{item.evidence_required}</span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 板块 4: 商务与合同硬红线表格 */}
+            {showCommSection && (
+              <div
+                style={{
+                  borderRadius: '10px',
+                  border: '1px solid var(--color-border)',
+                  background: 'white',
+                  overflow: 'hidden',
+                  marginBottom: '18px',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '12px 16px',
+                    background: '#fffbeb',
+                    borderBottom: '1px solid #fde68a',
+                    borderLeft: '4px solid #d97706',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Briefcase size={16} color="#d97706" />
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+                      4. 商务与合同硬红线
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        padding: '1px 8px',
+                        borderRadius: '999px',
+                        background: '#fef3c7',
+                        color: '#b45309',
+                      }}
+                    >
+                      {filteredMandatory.commercial_redlines.length} 项
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '12px', color: '#92400e' }}>
+                    最高限价、投标保证金、工期/交货期、质保期、付款方式等商务底线
+                  </span>
+                </div>
+
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                    <thead>
+                      <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
+                        <th style={{ padding: '10px 12px', width: '110px', color: '#475569', fontWeight: 600 }}>
+                          编号 / 条款
+                        </th>
+                        <th style={{ padding: '10px 12px', width: '175px', color: '#475569', fontWeight: 600 }}>
+                          商务主题
+                        </th>
+                        <th style={{ padding: '10px 12px', width: '220px', color: '#475569', fontWeight: 600 }}>
+                          核心指标 / 限额
+                        </th>
+                        <th style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>
+                          具体规则说明
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredMandatory.commercial_redlines.map((item, idx) => (
+                        <tr
+                          key={`${item.id}-${idx}`}
+                          style={{
+                            borderBottom: '1px solid #f1f5f9',
+                            background: item.is_redline ? '#fffdf5' : idx % 2 === 1 ? '#fafbfc' : 'white',
+                            verticalAlign: 'top',
+                          }}
+                        >
+                          <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontSize: '12px', color: '#64748b' }}>
+                            <div>{item.id}</div>
+                            {item.clause_no && (
+                              <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
+                                {item.clause_no}
+                              </div>
+                            )}
+                          </td>
+                          <td style={{ padding: '10px 12px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 600, color: item.is_redline ? '#92400e' : '#0f172a' }}>
+                                {item.topic}
+                              </span>
+                              {item.is_redline && (
+                                <span
+                                  style={{
+                                    fontSize: '10px',
+                                    fontWeight: 700,
+                                    padding: '1px 6px',
+                                    borderRadius: '4px',
+                                    background: '#fee2e2',
+                                    color: '#dc2626',
+                                    border: '1px solid #fca5a5',
+                                  }}
+                                >
+                                  红线
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td style={{ padding: '10px 12px' }}>
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                fontWeight: 700,
+                                color: item.is_redline ? '#b91c1c' : '#1d4ed8',
+                                background: item.is_redline ? '#fee2e2' : '#eff6ff',
+                                padding: '3px 8px',
+                                borderRadius: '5px',
+                                lineHeight: 1.5,
+                              }}
+                            >
+                              {item.value}
+                            </span>
+                          </td>
+                          <td style={{ padding: '10px 12px', color: '#334155', lineHeight: 1.65 }}>
+                            {item.detail || '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* 深度扫描原始 JSON 查看（仅已运行深度扫描时显示） */}
+            {view.raw && (
+              <details style={{ marginTop: '12px' }}>
+                <summary
+                  style={{
+                    fontSize: '12px',
+                    color: 'var(--color-text-secondary)',
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                    padding: '6px 0',
+                  }}
+                >
+                  查看全书深度扫描原始 JSON 数据
+                </summary>
+                <CopyableJson data={view.raw} maxheight="280px" />
+              </details>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
   const renderScoringMatrixTab = () => {
     const matrix = effectiveScoringMatrix;
     const isDerivedOnly = !scoringMatrix && Boolean(matrix);
@@ -3502,6 +5371,17 @@ export default function InterpretPage() {
         badge: keyPoints ? keyPoints.summary.total_points : '待提炼',
       },
       {
+        key: 'mandatory',
+        label: '实质性要求与红线',
+        icon: <Shield size={15} />,
+        badge:
+          effectiveMandatory && effectiveMandatory.totalCount > 0
+            ? effectiveMandatory.totalCount
+            : mandatoryData
+              ? 0
+              : '待扫描',
+      },
+      {
         key: 'scoring_matrix',
         label: '评分矩阵',
         icon: <BarChart3 size={15} />,
@@ -3521,7 +5401,7 @@ export default function InterpretPage() {
       },
     ];
 
-    const anyBusy = loading || kpLoading || matrixLoading || riskLoading;
+    const anyBusy = loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading;
 
     return (
       <div>
@@ -3749,8 +5629,14 @@ export default function InterpretPage() {
           {/* 2. ★ 实质性废标参数（红色强调） */}
           <div
             onClick={() => {
-              setActiveTab('key_points');
-              if (keyPoints) setQuickFilter('star');
+              if (keyPoints) {
+                setActiveTab('key_points');
+                setQuickFilter('star');
+              } else {
+                setActiveTab('mandatory');
+                setMandatorySectionFilter('params');
+                setMandatoryMarkerFilter('star');
+              }
             }}
             style={{
               padding: '14px 16px',
@@ -3775,8 +5661,14 @@ export default function InterpretPage() {
           {/* 3. ▲ 重要技术参数（琥珀色） */}
           <div
             onClick={() => {
-              setActiveTab('key_points');
-              if (keyPoints) setQuickFilter('triangle');
+              if (keyPoints) {
+                setActiveTab('key_points');
+                setQuickFilter('triangle');
+              } else {
+                setActiveTab('mandatory');
+                setMandatorySectionFilter('params');
+                setMandatoryMarkerFilter('triangle');
+              }
             }}
             style={{
               padding: '14px 16px',
@@ -3801,8 +5693,13 @@ export default function InterpretPage() {
           {/* 4. 资格与废标红线 */}
           <div
             onClick={() => {
-              setActiveTab('key_points');
-              if (keyPoints) setQuickFilter('redline');
+              if (keyPoints) {
+                setActiveTab('key_points');
+                setQuickFilter('redline');
+              } else {
+                setActiveTab('mandatory');
+                setMandatorySectionFilter('disqualification');
+              }
             }}
             style={{
               padding: '14px 16px',
@@ -3876,7 +5773,7 @@ export default function InterpretPage() {
           </div>
         </div>
 
-        {/* 4 个结果视图切换标签页 */}
+        {/* 5 个结果视图切换标签页 */}
         <div
           style={{
             display: 'flex',
@@ -3933,6 +5830,7 @@ export default function InterpretPage() {
 
         {/* 当前激活标签页主体内容 */}
         {activeTab === 'key_points' && renderKeyPointsTab()}
+        {activeTab === 'mandatory' && renderMandatoryTab()}
         {activeTab === 'scoring_matrix' && renderScoringMatrixTab()}
         {activeTab === 'risk_alert' && renderRiskAlertTab()}
         {activeTab === 'dimensions' && renderDimensionsTab()}
@@ -3966,7 +5864,7 @@ export default function InterpretPage() {
             <ChevronLeft size={14} /> 返回上一步
           </button>
           <div style={{ fontSize: '12px', color: '#64748b' }}>
-            重点提炼与评分矩阵已持久化，将自动同步至「Step 2 投标生成」与「Step 3 投标检查」
+            重点提炼、实质性要求与评分矩阵已持久化，将自动同步至「Step 2 投标生成」与「标书合规审查」
           </div>
         </div>
       </div>
@@ -3978,45 +5876,31 @@ export default function InterpretPage() {
       <StepHeader
         step={1}
         title="招标解读"
-        subtitle="上传招标文件，AI全量提炼6大类具体要点、评分矩阵、风险预警与15维度全景"
+        subtitle="上传招标文件，AI全量提炼6大类具体要点、实质性要求与红线、评分矩阵、风险预警与15维度全景"
         color="#3b82f6"
         nextPath="/generate"
         nextLabel="下一步：投标生成"
       />
 
-      <div
-        style={{
-          background: 'var(--color-surface)',
-          borderRadius: '12px',
-          padding: '20px',
-          border: '1px solid var(--color-border)',
-          marginBottom: '20px',
-        }}
-      >
-        <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '10px' }}>选择项目</h3>
-        <select
-          value={selectedProjectId}
-          onChange={(e) => {
-            setSelectedProjectId(e.target.value);
-            resetAnalysisStates();
-          }}
+      {!selectedProjectId && (
+        <div
           style={{
-            width: '100%',
-            padding: '8px 12px',
-            border: '1px solid var(--color-border)',
-            borderRadius: '6px',
-            fontSize: '14px',
-            background: 'white',
+            background: '#fffbeb',
+            borderRadius: '10px',
+            padding: '12px 16px',
+            border: '1px solid #fde68a',
+            marginBottom: '16px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            fontSize: '13px',
+            color: '#92400e',
           }}
         >
-          <option value="">请选择项目</option>
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name} ({p.status})
-            </option>
-          ))}
-        </select>
-      </div>
+          <AlertCircle size={16} color="#d97706" style={{ flexShrink: 0 }} />
+          <span>请先在最上方导航栏的「项目」下拉框中选择或新建一个投标项目，再上传招标文件开始解读。</span>
+        </div>
+      )}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
         {STEP_CONFIG.map((step, i) => {

@@ -13,8 +13,7 @@ interface StepHeaderProps {
 const pipelineSteps = [
   { path: '/interpret', label: '招标解读', color: '#3b82f6' },
   { path: '/generate', label: '投标生成', color: '#059669' },
-  { path: '/check', label: '投标检查', color: '#d97706' },
-  { path: '/format', label: '文档输出', color: '#475569' },
+  { path: '/export', label: '标书导出', color: '#0f766e' },
 ];
 
 export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel }: StepHeaderProps) {
@@ -58,7 +57,7 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
               color: color,
               fontWeight: 500,
             }}>
-              Step {step}/4
+              Step {step}/3
             </span>
           </div>
           <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>{subtitle}</p>

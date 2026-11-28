@@ -63,7 +63,17 @@ async def lifespan(app: FastAPI):
                 await seed_rbac_defaults(db)
         except Exception:
             logging.getLogger(__name__).exception("RBAC 种子数据初始化失败")
+        try:
+            from services.model_hub import init_model_hub
+            await init_model_hub()
+        except Exception:
+            logging.getLogger(__name__).exception("模型供应商中心初始化失败")
     yield
+    try:
+        from services.model_hub import reset_model_hub_cache
+        reset_model_hub_cache()
+    except Exception:
+        pass
     await close_db()
 
 

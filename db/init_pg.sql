@@ -310,6 +310,54 @@ COMMENT ON COLUMN notifications.status IS '通知状态：pending/sent/failed';
 COMMENT ON COLUMN notifications.sent_at IS '实际发送时间';
 COMMENT ON COLUMN notifications.created_at IS '通知创建时间';
 
+-- 6.4 模型供应商池表 - 统一管理大模型/向量/AI配图供应商凭证与协议
+CREATE TABLE IF NOT EXISTS model_providers (
+    id VARCHAR(64) PRIMARY KEY,                        -- 供应商唯一标识（如 siliconflow/deepseek/dashscope/volcengine/openai/google/ollama/builtin_free/custom-xxxx）
+    name VARCHAR(120) NOT NULL,                        -- 供应商显示名称
+    api_base VARCHAR(500) DEFAULT '',                  -- API 基础地址
+    api_key TEXT DEFAULT '',                           -- API 密钥（服务端存储，对外接口脱敏返回）
+    llm_protocol VARCHAR(40) DEFAULT 'openai',         -- 对话协议：openai / openai_responses / anthropic
+    image_protocol VARCHAR(40) DEFAULT '',             -- 配图协议：openai_image / siliconflow_image / dashscope_image / google_imagen / volcengine_ark / builtin_free / ''
+    capabilities JSON DEFAULT '[]',                    -- 支持的能力列表：["llm", "embedding", "image"] 的子集
+    models JSON DEFAULT '{}',                          -- 已拉取/配置的模型分类：{"llm": [], "embedding": [], "image": []}
+    is_builtin BOOLEAN DEFAULT FALSE,                  -- 是否为内置预设供应商
+    enabled BOOLEAN DEFAULT TRUE,                      -- 是否启用
+    sort_order INTEGER DEFAULT 100,                    -- 排序权重（升序）
+    extra JSON DEFAULT '{}',                           -- 扩展元数据（如描述说明等）
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+COMMENT ON TABLE model_providers IS '模型供应商池表 - 统一存储各模型供应商端点、密钥、协议与可用模型';
+COMMENT ON COLUMN model_providers.id IS '供应商唯一标识';
+COMMENT ON COLUMN model_providers.name IS '供应商显示名称';
+COMMENT ON COLUMN model_providers.api_base IS 'API 基础地址';
+COMMENT ON COLUMN model_providers.api_key IS 'API 密钥';
+COMMENT ON COLUMN model_providers.llm_protocol IS 'LLM 协议类型：openai/openai_responses/anthropic';
+COMMENT ON COLUMN model_providers.image_protocol IS 'AI 配图协议类型';
+COMMENT ON COLUMN model_providers.capabilities IS '支持的能力子集：llm/embedding/image';
+COMMENT ON COLUMN model_providers.models IS '按能力分类的可用模型列表';
+COMMENT ON COLUMN model_providers.is_builtin IS '是否为系统内置预设供应商';
+COMMENT ON COLUMN model_providers.enabled IS '供应商是否启用';
+COMMENT ON COLUMN model_providers.sort_order IS '展示排序权重';
+COMMENT ON COLUMN model_providers.extra IS '扩展元数据';
+COMMENT ON COLUMN model_providers.created_at IS '创建时间';
+COMMENT ON COLUMN model_providers.updated_at IS '更新时间';
+
+-- 6.5 模型能力默认绑定表 - 为 llm/embedding/image 绑定默认供应商与模型
+CREATE TABLE IF NOT EXISTS model_bindings (
+    capability VARCHAR(32) PRIMARY KEY,                -- 能力标识：llm / embedding / image
+    provider_id VARCHAR(64) DEFAULT '',                -- 绑定的供应商 ID
+    model VARCHAR(200) DEFAULT '',                     -- 默认模型名称
+    config JSON DEFAULT '{}',                          -- 能力级默认参数（如 image 的 default_size、remove_watermark）
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+COMMENT ON TABLE model_bindings IS '模型能力默认绑定表 - 管理对话/向量/配图三类能力的默认路由';
+COMMENT ON COLUMN model_bindings.capability IS '能力类型：llm/embedding/image';
+COMMENT ON COLUMN model_bindings.provider_id IS '绑定的模型供应商 ID';
+COMMENT ON COLUMN model_bindings.model IS '默认模型名称';
+COMMENT ON COLUMN model_bindings.config IS '能力级附加配置';
+COMMENT ON COLUMN model_bindings.updated_at IS '更新时间';
+
 -- ============================================================
 -- 七、知识库与资讯
 -- ============================================================
@@ -339,7 +387,10 @@ CREATE TABLE IF NOT EXISTS monitoring_tasks (
     keywords TEXT NOT NULL,                            -- 监控关键词（逗号分隔）
     exclude_keywords TEXT DEFAULT '',                  -- 排除关键词
     must_contain_keywords TEXT DEFAULT '',             -- 必须包含关键词
-    sites JSON,                                        -- 监控站点列表（URL列表）
+    sites JSON DEFAULT '[]',                           -- 监控站点列表（源头ID或URL列表）
+    biz_nets JSON DEFAULT '[]',                        -- 监控业务网列表（六张网ID列表）
+    lookback_hours INTEGER DEFAULT 72,                 -- 采集回溯时间窗口（小时）
+    max_pages INTEGER DEFAULT 2,                       -- 单栏目最大翻页数
     interval_minutes INTEGER DEFAULT 60,               -- 监控间隔（分钟）
     enabled BOOLEAN DEFAULT TRUE,                      -- 任务是否启用
     last_run_at TIMESTAMP,                             -- 上次执行时间
@@ -352,7 +403,10 @@ COMMENT ON COLUMN monitoring_tasks.name IS '任务名称';
 COMMENT ON COLUMN monitoring_tasks.keywords IS '监控关键词（逗号分隔）';
 COMMENT ON COLUMN monitoring_tasks.exclude_keywords IS '排除关键词（逗号分隔）';
 COMMENT ON COLUMN monitoring_tasks.must_contain_keywords IS '必须包含的关键词（逗号分隔）';
-COMMENT ON COLUMN monitoring_tasks.sites IS '监控站点列表（URL列表）';
+COMMENT ON COLUMN monitoring_tasks.sites IS '监控站点列表（源头ID或URL列表）';
+COMMENT ON COLUMN monitoring_tasks.biz_nets IS '监控业务网列表（六张网ID列表）';
+COMMENT ON COLUMN monitoring_tasks.lookback_hours IS '采集回溯时间窗口（小时）';
+COMMENT ON COLUMN monitoring_tasks.max_pages IS '单栏目最大翻页数';
 COMMENT ON COLUMN monitoring_tasks.interval_minutes IS '监控间隔（分钟）';
 COMMENT ON COLUMN monitoring_tasks.enabled IS '任务是否启用';
 COMMENT ON COLUMN monitoring_tasks.last_run_at IS '上次执行时间';
@@ -362,10 +416,28 @@ COMMENT ON COLUMN monitoring_tasks.created_at IS '任务创建时间';
 CREATE TABLE IF NOT EXISTS crawl_results (
     id VARCHAR(36) PRIMARY KEY,
     task_id VARCHAR(36) NOT NULL REFERENCES monitoring_tasks(id) ON DELETE CASCADE,
+    content_id VARCHAR(64) DEFAULT '',                 -- 清洗后标题 MD5 跨平台去重指纹
     title VARCHAR(500) NOT NULL,                       -- 资讯标题
     url VARCHAR(1000) NOT NULL,                        -- 资讯链接地址
     source VARCHAR(500) DEFAULT '',                    -- 来源网站名称
+    source_id VARCHAR(64) DEFAULT 'custom',            -- 内置采集源头ID（custom表示自定义或补录）
+    biz_net VARCHAR(64) DEFAULT '',                    -- 所属业务网名称（六张网）
+    industry VARCHAR(64) DEFAULT '',                   -- 所属行业
+    notice_type VARCHAR(64) DEFAULT '招标公告',        -- 公告类型（招标公告/采购公告/中标公告等）
+    area VARCHAR(64) DEFAULT '全国',                   -- 所属省市地区
     pub_date VARCHAR(50),                              -- 发布日期
+    project_code VARCHAR(120),                         -- 项目/招标编号
+    budget VARCHAR(200),                               -- 预算/控制价/最高限价
+    budget_label VARCHAR(64),                          -- 预算命中级别标签
+    tender_end_time VARCHAR(100),                      -- 投标/响应/开标截止时间
+    purchaser VARCHAR(300),                            -- 采购人/招标人
+    agency VARCHAR(300),                               -- 代理机构
+    purchase_method VARCHAR(100),                      -- 采购/招标方式
+    winning_bidder VARCHAR(300),                       -- 中标/成交人
+    winning_amount VARCHAR(200),                       -- 中标/成交金额
+    contacts JSON DEFAULT '[]',                        -- 结构化联系人列表
+    file_urls JSON DEFAULT '[]',                       -- 公开附件下载链接列表
+    extra_meta JSON DEFAULT '{}',                      -- 扩展结构化元数据
     content TEXT,                                      -- 资讯正文内容
     keyword_score FLOAT DEFAULT 0.0,                   -- 关键词匹配分数（0-1）
     relevance_score FLOAT DEFAULT 0.0,                 -- 语义相关分数（0-1）
@@ -374,13 +446,31 @@ CREATE TABLE IF NOT EXISTS crawl_results (
     hot_score FLOAT DEFAULT 0.0,                       -- 热度分数（keyword*0.4 + relevance*0.6）
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
-COMMENT ON TABLE crawl_results IS '爬取结果表 - 存储资讯爬取结果';
+COMMENT ON TABLE crawl_results IS '爬取结果表 - 存储资讯爬取结果与结构化招投标要素';
 COMMENT ON COLUMN crawl_results.id IS '爬取结果唯一标识，UUID 字符串格式';
 COMMENT ON COLUMN crawl_results.task_id IS '关联的监控任务ID';
+COMMENT ON COLUMN crawl_results.content_id IS '清洗后标题 MD5 跨平台去重指纹';
 COMMENT ON COLUMN crawl_results.title IS '资讯标题';
 COMMENT ON COLUMN crawl_results.url IS '资讯链接地址';
 COMMENT ON COLUMN crawl_results.source IS '来源网站名称';
+COMMENT ON COLUMN crawl_results.source_id IS '内置采集源头ID';
+COMMENT ON COLUMN crawl_results.biz_net IS '所属业务网名称（六张网）';
+COMMENT ON COLUMN crawl_results.industry IS '所属行业';
+COMMENT ON COLUMN crawl_results.notice_type IS '公告类型';
+COMMENT ON COLUMN crawl_results.area IS '所属省市地区';
 COMMENT ON COLUMN crawl_results.pub_date IS '发布日期';
+COMMENT ON COLUMN crawl_results.project_code IS '项目/招标编号';
+COMMENT ON COLUMN crawl_results.budget IS '预算/控制价/最高限价';
+COMMENT ON COLUMN crawl_results.budget_label IS '预算命中级别标签';
+COMMENT ON COLUMN crawl_results.tender_end_time IS '投标/响应/开标截止时间';
+COMMENT ON COLUMN crawl_results.purchaser IS '采购人/招标人';
+COMMENT ON COLUMN crawl_results.agency IS '代理机构';
+COMMENT ON COLUMN crawl_results.purchase_method IS '采购/招标方式';
+COMMENT ON COLUMN crawl_results.winning_bidder IS '中标/成交人';
+COMMENT ON COLUMN crawl_results.winning_amount IS '中标/成交金额';
+COMMENT ON COLUMN crawl_results.contacts IS '结构化联系人列表';
+COMMENT ON COLUMN crawl_results.file_urls IS '公开附件下载链接列表';
+COMMENT ON COLUMN crawl_results.extra_meta IS '扩展结构化元数据';
 COMMENT ON COLUMN crawl_results.content IS '资讯正文内容';
 COMMENT ON COLUMN crawl_results.keyword_score IS '关键词匹配分数（0-1）';
 COMMENT ON COLUMN crawl_results.relevance_score IS '语义相关分数（0-1）';
@@ -422,6 +512,11 @@ CREATE INDEX IF NOT EXISTS idx_monitoring_tasks_user ON monitoring_tasks(user_id
 
 -- 爬取结果索引
 CREATE INDEX IF NOT EXISTS idx_crawl_results_task ON crawl_results(task_id);
+CREATE INDEX IF NOT EXISTS idx_crawl_results_content_id ON crawl_results(content_id);
+CREATE INDEX IF NOT EXISTS idx_crawl_results_source_id ON crawl_results(source_id);
+CREATE INDEX IF NOT EXISTS idx_crawl_results_biz_net ON crawl_results(biz_net);
+CREATE INDEX IF NOT EXISTS idx_crawl_results_notice_type ON crawl_results(notice_type);
+CREATE INDEX IF NOT EXISTS idx_crawl_results_area ON crawl_results(area);
 CREATE INDEX IF NOT EXISTS idx_crawl_results_category ON crawl_results(category);
 CREATE INDEX IF NOT EXISTS idx_crawl_results_hot ON crawl_results(is_hot) WHERE is_hot = TRUE;
 

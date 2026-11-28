@@ -30,10 +30,16 @@ celery_app.conf.update(
 
 @celery_app.task(name="services.celery_app.run_news_monitor", bind=True)
 def run_news_monitor(self):
-    from services.models import MonitoringTask
-    from services.database import get_engine, async_session
-    from sqlalchemy import select
     import asyncio
+    from datetime import datetime
+    from sqlalchemy import select
+
+    from core.skill_engine.base import SkillContext
+    from services.database import async_session, get_engine
+    from services.llm_factory import get_llm_gateway
+    from services.models import MonitoringTask
+    from services.news.skills.news_crawler_skill import NewsCrawlerSkill
+    from services.routers.news import _get_user_fingerprints, _save_crawl_results
 
     async def _run():
         get_engine()
@@ -43,9 +49,62 @@ def run_news_monitor(self):
                 select(MonitoringTask).where(MonitoringTask.enabled == True)
             )
             tasks = result.scalars().all()
+            gateway = get_llm_gateway()
+            skill = NewsCrawlerSkill()
             results = []
             for task in tasks:
-                results.append({"task_id": str(task.id), "name": task.name, "status": "processed"})
+                try:
+                    existing_fps = await _get_user_fingerprints(db, str(task.user_id))
+                    ctx = SkillContext(
+                        project_id="",
+                        db=db,
+                        llm=gateway,
+                        parameters={
+                            "task_id": str(task.id),
+                            "keywords": task.keywords,
+                            "exclude_keywords": task.exclude_keywords or "",
+                            "must_contain_keywords": task.must_contain_keywords or "",
+                            "sites": task.sites or [],
+                            "biz_nets": task.biz_nets or [],
+                            "lookback_hours": task.lookback_hours or 72,
+                            "max_pages": task.max_pages or 2,
+                            "existing_fingerprints": existing_fps,
+                        },
+                    )
+                    skill_result = await skill.safe_execute(ctx)
+                    if skill_result.success:
+                        data = skill_result.data or {}
+                        items = data.get("results", [])
+                        saved_count = await _save_crawl_results(db, str(task.id), items)
+                        task.last_run_at = datetime.now()
+                        await db.commit()
+                        results.append({
+                            "task_id": str(task.id),
+                            "name": task.name,
+                            "status": "completed",
+                            "crawled_count": int(data.get("total_crawled", len(items))),
+                            "matched_count": len(items),
+                            "saved_count": saved_count,
+                        })
+                    else:
+                        results.append({
+                            "task_id": str(task.id),
+                            "name": task.name,
+                            "status": "failed",
+                            "crawled_count": 0,
+                            "saved_count": 0,
+                            "error": skill_result.error,
+                        })
+                except Exception as exc:
+                    await db.rollback()
+                    results.append({
+                        "task_id": str(task.id),
+                        "name": task.name,
+                        "status": "error",
+                        "crawled_count": 0,
+                        "saved_count": 0,
+                        "error": str(exc)[:200],
+                    })
             return results
 
     loop = asyncio.new_event_loop()

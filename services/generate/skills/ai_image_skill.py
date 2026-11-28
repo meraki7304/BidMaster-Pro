@@ -1,17 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
 import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
+try:
+    from services import model_hub
+except ImportError:  # pragma: no cover - 仅在 model_hub 尚未落地时兜底
+    model_hub = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
-IMAGE_SIZES = {
+IMAGE_SIZES: dict[str, str] = {
     "landscape_16_9": "1792x1024",
     "landscape_4_3": "1024x768",
     "portrait_16_9": "1024x1792",
@@ -19,6 +29,63 @@ IMAGE_SIZES = {
     "square_hd": "1024x1024",
     "square": "512x512",
 }
+
+SILICONFLOW_SIZES: dict[str, str] = {
+    "landscape_16_9": "1024x576",
+    "landscape_4_3": "1024x768",
+    "portrait_16_9": "576x1024",
+    "portrait_4_3": "768x1024",
+    "square_hd": "1024x1024",
+    "square": "1024x1024",
+}
+
+DASHSCOPE_SIZES: dict[str, str] = {
+    "landscape_16_9": "1280*720",
+    "landscape_4_3": "1024*768",
+    "portrait_16_9": "720*1280",
+    "portrait_4_3": "768*1024",
+    "square_hd": "1024*1024",
+    "square": "1024*1024",
+}
+
+SUPPORTED_IMAGE_PROTOCOLS: frozenset[str] = frozenset({
+    "openai_image",
+    "siliconflow_image",
+    "volcengine_ark",
+    "dashscope_image",
+    "google_imagen",
+    "builtin_free",
+})
+
+_BUILTIN_DEFAULT_PROTOCOLS: dict[str, str] = {
+    "siliconflow": "siliconflow_image",
+    "volcengine": "volcengine_ark",
+    "dashscope": "dashscope_image",
+    "google": "google_imagen",
+    "openai": "openai_image",
+    "builtin_free": "builtin_free",
+}
+
+_BUILTIN_DEFAULT_BASES: dict[str, str] = {
+    "openai_image": "https://api.openai.com/v1",
+    "siliconflow_image": "https://api.siliconflow.cn/v1",
+    "volcengine_ark": "https://ark.cn-beijing.volces.com/api/v3",
+    "dashscope_image": "https://dashscope.aliyuncs.com/api/v1",
+    "google_imagen": "https://generativelanguage.googleapis.com/v1beta",
+    "builtin_free": "",
+}
+
+_BUILTIN_DEFAULT_MODELS: dict[str, str] = {
+    "openai_image": "dall-e-3",
+    "siliconflow_image": "Kwai-Kolors/Kolors",
+    "volcengine_ark": "doubao-seedream-3-0-t2i-250415",
+    "dashscope_image": "wanx2.1-t2i-turbo",
+    "google_imagen": "imagen-3.0-generate-002",
+    "builtin_free": "",
+}
+
+_WXH_PATTERN = re.compile(r"^(\d{2,5})\s*[xX*×]\s*(\d{2,5})$")
+_QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s'\"]+", re.IGNORECASE)
 
 WATERMARK_PATTERNS = [
     re.compile(r'[\u00a9\u00ae\u2122]', re.IGNORECASE),
@@ -28,41 +95,428 @@ WATERMARK_PATTERNS = [
 ]
 
 
+@dataclass
+class _FallbackResolvedConfig:
+    provider_id: str = "builtin_free"
+    provider_name: str = "内置免费配图"
+    api_base: str = ""
+    api_key: str = ""
+    llm_protocol: str = "openai"
+    image_protocol: str = "builtin_free"
+    model: str = ""
+    capabilities: list[str] = field(default_factory=lambda: ["image"])
+    extra: dict[str, Any] = field(default_factory=dict)
+    binding_config: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize_provider_alias(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    lowered = cleaned.lower()
+    if not cleaned or lowered in ("default", "auto"):
+        return None
+    if lowered == "fallback":
+        return "builtin_free"
+    return cleaned
+
+
+def _extract_host(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    return (parsed.hostname or "").lower()
+
+
+def _is_local_url(url: str) -> bool:
+    return _extract_host(url) in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def _is_official_dashscope_host(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    host = _extract_host(raw)
+    return host in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com") or host.endswith(".aliyuncs.com")
+
+
+def _parse_dimensions(image_size: str) -> tuple[int, int]:
+    raw = (image_size or "").strip()
+    preset = IMAGE_SIZES.get(raw, raw)
+    m = _WXH_PATTERN.match(preset)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return 1792, 1024
+
+
+def _normalize_wxh(image_size: str) -> str:
+    w, h = _parse_dimensions(image_size)
+    return f"{w}x{h}"
+
+
+def _resolve_openai_size(image_size: str, model: str) -> str:
+    w, h = _parse_dimensions(image_size)
+    direct = f"{w}x{h}"
+    m = (model or "").strip().lower()
+
+    if "dall-e-3" in m:
+        if direct in ("1024x1024", "1792x1024", "1024x1792"):
+            return direct
+        if w > h:
+            return "1792x1024"
+        if h > w:
+            return "1024x1792"
+        return "1024x1024"
+
+    if "dall-e-2" in m:
+        if direct in ("256x256", "512x512", "1024x1024"):
+            return direct
+        side = max(w, h)
+        if side <= 256:
+            return "256x256"
+        if side <= 512:
+            return "512x512"
+        return "1024x1024"
+
+    if "gpt-image" in m:
+        if direct in ("1024x1024", "1536x1024", "1024x1536"):
+            return direct
+        if w > h:
+            return "1536x1024"
+        if h > w:
+            return "1024x1536"
+        return "1024x1024"
+
+    return direct
+
+
+def _resolve_siliconflow_size(image_size: str) -> str:
+    raw = (image_size or "").strip()
+    m = _WXH_PATTERN.match(raw)
+    if m:
+        return f"{int(m.group(1))}x{int(m.group(2))}"
+    return SILICONFLOW_SIZES.get(raw, "1024x576")
+
+
+def _resolve_dashscope_size(image_size: str) -> str:
+    raw = (image_size or "").strip()
+    m = _WXH_PATTERN.match(raw)
+    if m:
+        return f"{int(m.group(1))}*{int(m.group(2))}"
+    return DASHSCOPE_SIZES.get(raw, "1280*720")
+
+
+def _build_images_generations_url(api_base: str, default_base: str) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        base = default_base.rstrip("/")
+    if base.endswith("/images/generations"):
+        return base
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    if not re.search(r"/v\d+[a-z0-9_-]*$", base):
+        parsed = urlparse(base if "://" in base else f"https://{base}")
+        if parsed.path in ("", "/"):
+            base = f"{base}/v1"
+    return f"{base}/images/generations"
+
+
+def _normalize_google_base(api_base: str) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        return _BUILTIN_DEFAULT_BASES["google_imagen"]
+    if base.endswith("/openai"):
+        base = base[: -len("/openai")].rstrip("/")
+    if base.endswith("/models"):
+        base = base[: -len("/models")].rstrip("/")
+    return base
+
+
+def _split_data_uri(url: str) -> tuple[str, str]:
+    raw = (url or "").strip()
+    if raw.startswith("data:image/") and "," in raw:
+        return "", raw.split(",", 1)[1].strip()
+    return raw, ""
+
+
+def _extract_image_from_payload(data: Any) -> tuple[str, str]:
+    """统一解析主流文生图响应结构，返回 (image_url, base64_data)。"""
+    image_url = ""
+    base64_data = ""
+    if not isinstance(data, dict):
+        return image_url, base64_data
+
+    def _pull_from_obj(obj: Any) -> tuple[str, str]:
+        if isinstance(obj, str):
+            return _split_data_uri(obj)
+        if not isinstance(obj, dict):
+            return "", ""
+        u = str(obj.get("url") or obj.get("image_url") or "").strip()
+        b = str(
+            obj.get("b64_json")
+            or obj.get("base64")
+            or obj.get("b64_image")
+            or obj.get("bytesBase64Encoded")
+            or obj.get("image")
+            or ""
+        ).strip()
+        if u and not b:
+            u, extracted_b64 = _split_data_uri(u)
+            if extracted_b64:
+                b = extracted_b64
+        return u, b
+
+    # 1) OpenAI / Ark / 通用 data 列表或字典
+    data_field = data.get("data")
+    if isinstance(data_field, list) and data_field:
+        image_url, base64_data = _pull_from_obj(data_field[0])
+    elif isinstance(data_field, dict):
+        image_url, base64_data = _pull_from_obj(data_field)
+
+    # 2) SiliconFlow / 常见 images 列表
+    if not image_url and not base64_data:
+        images_field = data.get("images")
+        if isinstance(images_field, list) and images_field:
+            image_url, base64_data = _pull_from_obj(images_field[0])
+
+    # 3) DashScope output.results 列表
+    if not image_url and not base64_data:
+        output_field = data.get("output")
+        if isinstance(output_field, dict):
+            results = output_field.get("results")
+            if isinstance(results, list) and results:
+                image_url, base64_data = _pull_from_obj(results[0])
+
+    # 4) 顶层兜底字段
+    if not image_url and not base64_data:
+        image_url, base64_data = _pull_from_obj(data)
+
+    return image_url, base64_data
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("msg") or err.get("detail") or err.get("code")
+                if msg:
+                    return str(msg).strip()[:240]
+            elif isinstance(err, str) and err.strip():
+                return err.strip()[:240]
+            for key in ("message", "msg", "detail", "code"):
+                val = payload.get(key)
+                if val:
+                    return str(val).strip()[:240]
+    except Exception:
+        pass
+    return (resp.text or "").strip()[:240]
+
+
+def _redact_sensitive_text(text: str, api_key: str = "") -> str:
+    """脱敏异常或响应文本中的查询参数 key=... 与明文 API Key。"""
+    sanitized = _QUERY_KEY_RE.sub(r"\1***", str(text or ""))
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key and len(cleaned_key) >= 4:
+        sanitized = sanitized.replace(cleaned_key, "***")
+    return sanitized
+
+
+def _format_http_error(provider_name: str, resp: httpx.Response, api_key: str = "") -> str:
+    status = resp.status_code
+    detail = _redact_sensitive_text(_extract_http_error_detail(resp), api_key)
+    hint = ""
+    if status in (401, 403):
+        hint = "（鉴权失败，请检查 API Key 权限或有效性）"
+    elif status == 404:
+        hint = "（接口地址或模型不存在，请检查 API Base 与模型 ID）"
+    elif status == 429:
+        hint = "（请求频率受限或账户额度不足）"
+    if detail:
+        return f"{provider_name} 生图失败（HTTP {status}）{hint}: {detail}"
+    return f"{provider_name} 生图失败（HTTP {status}）{hint}"
+
+
 class AiImageSkill(Skill):
     name = "ai_image"
-    description = "AI配图生成，支持火山方舟/Google AI Studio，自动去水印"
+    description = "AI配图多协议引擎，支持 OpenAI / 硅基流动 / 火山方舟 / 阿里百炼 / Google Imagen / 内置免费服务，支持自动去水印"
     category = "generate"
-    version = "2.0.0"
+    version = "3.0.0"
     triggers = ["配图", "生成图片", "AI配图", "插图"]
 
-    async def execute(self, ctx: SkillContext) -> SkillResult:
-        prompt = ctx.parameters.get("prompt", "")
-        provider = ctx.parameters.get("provider", "fallback")
-        image_size = ctx.parameters.get("image_size", "landscape_16_9")
-        remove_watermark = ctx.parameters.get("remove_watermark", True)
-        chapter_title = ctx.parameters.get("chapter_title", "")
-        style_hint = ctx.parameters.get("style_hint", "professional,business,clean")
+    DASHSCOPE_POLL_INTERVAL: float = 1.5
+    DASHSCOPE_MAX_POLLS: int = 40
+    DASHSCOPE_POLL_TIMEOUT: float = 90.0
 
+    def _resolve_provider_config(
+        self,
+        requested_provider: str | None,
+        explicit_model: str | None,
+    ) -> Any:
+        if model_hub is not None:
+            return model_hub.resolve_capability(
+                "image",
+                provider_id=requested_provider,
+                model=explicit_model or None,
+            )
+        pid = requested_provider or "builtin_free"
+        proto = _BUILTIN_DEFAULT_PROTOCOLS.get(pid, "openai_image" if pid != "builtin_free" else "builtin_free")
+        return _FallbackResolvedConfig(
+            provider_id=pid,
+            provider_name=pid,
+            api_base=_BUILTIN_DEFAULT_BASES.get(proto, ""),
+            api_key="",
+            image_protocol=proto,
+            model=explicit_model or _BUILTIN_DEFAULT_MODELS.get(proto, ""),
+        )
+
+    async def execute(self, ctx: SkillContext) -> SkillResult:
+        prompt = str(ctx.parameters.get("prompt") or "").strip()
         if not prompt:
             return SkillResult(success=False, error="缺少图片描述prompt")
+
+        raw_provider_id = ctx.parameters.get("provider_id")
+        raw_provider = ctx.parameters.get("provider")
+        requested_raw = raw_provider_id if raw_provider_id not in (None, "") else raw_provider
+        requested_provider = _normalize_provider_alias(
+            str(requested_raw) if requested_raw is not None else None
+        )
+
+        explicit_model = str(ctx.parameters.get("model") or "").strip()
+        explicit_protocol = str(ctx.parameters.get("image_protocol") or "").strip()
+        explicit_api_base = str(ctx.parameters.get("api_base") or "").strip()
+        explicit_api_key = str(ctx.parameters.get("api_key") or "").strip()
+        volc_key = str(ctx.parameters.get("volcengine_api_key") or "").strip()
+        google_key = str(ctx.parameters.get("google_api_key") or "").strip()
+        chapter_title = str(ctx.parameters.get("chapter_title") or "").strip()
+        style_hint = str(ctx.parameters.get("style_hint", "professional,business,clean") or "").strip()
+        allow_fallback = bool(ctx.parameters.get("allow_fallback", False))
+
+        cfg = self._resolve_provider_config(requested_provider, explicit_model)
+
+        provider_id = (getattr(cfg, "provider_id", "") or requested_provider or "builtin_free").strip()
+        provider_name = (getattr(cfg, "provider_name", "") or provider_id).strip()
+        stored_api_base = str(getattr(cfg, "api_base", "") or "").strip()
+        api_base = explicit_api_base or stored_api_base
+        image_protocol = explicit_protocol or str(getattr(cfg, "image_protocol", "") or "").strip()
+        capabilities = list(getattr(cfg, "capabilities", []) or [])
+        if not image_protocol:
+            image_protocol = _BUILTIN_DEFAULT_PROTOCOLS.get(provider_id, "")
+        if not image_protocol and "image" in capabilities and api_base:
+            image_protocol = "openai_image"
+
+        model = explicit_model or str(getattr(cfg, "model", "") or "").strip()
+        if not model:
+            model = _BUILTIN_DEFAULT_MODELS.get(image_protocol, "")
+
+        # 严禁将已保存的供应商密钥发送给不同 host 的显式自定义 api_base（防 SSRF/密钥外泄）
+        stored_host = _extract_host(stored_api_base)
+        explicit_host = _extract_host(explicit_api_base)
+        same_host = (not explicit_api_base) or (bool(stored_host) and explicit_host == stored_host)
+
+        if explicit_api_key:
+            api_key = explicit_api_key
+        elif volc_key and (provider_id == "volcengine" or image_protocol == "volcengine_ark"):
+            api_key = volc_key
+        elif google_key and (provider_id == "google" or image_protocol == "google_imagen"):
+            api_key = google_key
+        elif same_host:
+            api_key = str(getattr(cfg, "api_key", "") or "").strip()
+        else:
+            api_key = ""
+
+        binding_cfg = getattr(cfg, "binding_config", None)
+        if not isinstance(binding_cfg, dict):
+            binding_cfg = {}
+
+        raw_size = ctx.parameters.get("image_size")
+        if raw_size is not None and str(raw_size).strip():
+            image_size = str(raw_size).strip()
+        else:
+            image_size = str(binding_cfg.get("default_size") or "landscape_16_9").strip() or "landscape_16_9"
+
+        if "remove_watermark" in ctx.parameters and ctx.parameters["remove_watermark"] is not None:
+            remove_watermark = bool(ctx.parameters["remove_watermark"])
+        elif "remove_watermark" in binding_cfg:
+            remove_watermark = bool(binding_cfg["remove_watermark"])
+        else:
+            remove_watermark = True
+
+        if not image_protocol:
+            return SkillResult(
+                success=False,
+                error=f"供应商「{provider_name}」未配置可用的 AI 配图协议",
+            )
+        if image_protocol not in SUPPORTED_IMAGE_PROTOCOLS:
+            return SkillResult(
+                success=False,
+                error=f"不支持的 AI 配图协议: {image_protocol}",
+            )
 
         enhanced_prompt = self._enhance_prompt(prompt, chapter_title, style_hint)
 
         try:
-            if provider == "volcengine":
-                result = await self._generate_volcengine(ctx, enhanced_prompt, image_size)
-            elif provider == "google":
-                result = await self._generate_google(ctx, enhanced_prompt, image_size)
-            else:
-                result = await self._generate_fallback(ctx, enhanced_prompt, image_size)
+            result = await self._dispatch_protocol(
+                image_protocol=image_protocol,
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt=enhanced_prompt,
+                image_size=image_size,
+            )
+        except httpx.HTTPStatusError as e:
+            result = SkillResult(
+                success=False,
+                error=_format_http_error(provider_name, e.response, api_key),
+            )
+        except httpx.TimeoutException:
+            result = SkillResult(
+                success=False,
+                error=f"{provider_name} 生图请求超时，请检查网络或稍后重试",
+            )
+        except httpx.RequestError as e:
+            result = SkillResult(
+                success=False,
+                error=f"{provider_name} 生图网络请求失败: {_redact_sensitive_text(str(e), api_key)}",
+            )
         except Exception as e:
-            logger.warning(f"Provider {provider} failed, falling back: {e}")
+            result = SkillResult(
+                success=False,
+                error=f"{provider_name} 生图调用异常: {_redact_sensitive_text(str(e), api_key)}",
+            )
+
+        if not result.success and image_protocol != "builtin_free" and allow_fallback:
+            primary_error = result.error or f"{provider_name} 生图失败"
+            logger.warning(
+                "AI image provider %s (%s) failed, allow_fallback=True -> builtin_free: %s",
+                provider_id,
+                image_protocol,
+                primary_error,
+            )
             try:
-                result = await self._generate_fallback(ctx, enhanced_prompt, image_size)
-            except Exception as fallback_err:
+                fallback_res = await self._generate_builtin_free(
+                    provider_id="builtin_free",
+                    provider_name="内置免费配图",
+                    prompt=enhanced_prompt,
+                    image_size=image_size,
+                )
+            except Exception as fb_err:
+                fallback_res = SkillResult(
+                    success=False,
+                    error=_redact_sensitive_text(str(fb_err), api_key),
+                )
+
+            if fallback_res.success:
+                fallback_res.data["fallback_from"] = provider_id
+                result = fallback_res
+            else:
                 return SkillResult(
                     success=False,
-                    error=f"所有图片生成服务均失败: {str(fallback_err)}",
+                    error=f"{primary_error}；内置免费服务回退也失败: {fallback_res.error}",
                 )
 
         if result.success and remove_watermark:
@@ -70,12 +524,131 @@ class AiImageSkill(Skill):
 
         return result
 
+    async def _dispatch_protocol(
+        self,
+        *,
+        image_protocol: str,
+        provider_id: str,
+        provider_name: str,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        image_size: str,
+    ) -> SkillResult:
+        if image_protocol == "builtin_free":
+            return await self._generate_builtin_free(
+                provider_id=provider_id or "builtin_free",
+                provider_name=provider_name or "内置免费配图",
+                prompt=prompt,
+                image_size=image_size,
+            )
+
+        if image_protocol == "openai_image":
+            return await self._generate_openai_image(
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                image_size=image_size,
+                reported_protocol="openai_image",
+            )
+
+        if image_protocol == "siliconflow_image":
+            return await self._generate_siliconflow_image(
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                image_size=image_size,
+            )
+
+        if image_protocol == "volcengine_ark":
+            return await self._generate_volcengine_ark(
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                image_size=image_size,
+            )
+
+        if image_protocol == "dashscope_image":
+            return await self._generate_dashscope_image(
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                image_size=image_size,
+            )
+
+        if image_protocol == "google_imagen":
+            return await self._generate_google_imagen(
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                image_size=image_size,
+            )
+
+        return SkillResult(success=False, error=f"不支持的 AI 配图协议: {image_protocol}")
+
+    @staticmethod
+    def _build_success_result(
+        *,
+        image_url: str,
+        base64_data: str,
+        provider_id: str,
+        provider_name: str,
+        model: str,
+        image_protocol: str,
+        prompt: str,
+        image_size: str,
+    ) -> SkillResult:
+        if not image_url and not base64_data:
+            return SkillResult(
+                success=False,
+                error=f"{provider_name} 返回结果为空（未包含有效图片 URL 或 base64 数据）",
+            )
+        return SkillResult(
+            success=True,
+            data={
+                "image_url": image_url,
+                "base64": base64_data,
+                "provider": provider_id,
+                "provider_id": provider_id,
+                "provider_name": provider_name,
+                "model": model,
+                "image_protocol": image_protocol,
+                "prompt": prompt,
+                "image_size": image_size,
+            },
+        )
+
+    @staticmethod
+    def _require_api_key(provider_name: str, api_key: str, api_base: str) -> str | None:
+        if api_key:
+            return None
+        if api_base and _is_local_url(api_base):
+            return None
+        return f"未配置「{provider_name}」的 API Key，请先在平台设置 → 模型配置中填写"
+
     def _enhance_prompt(self, prompt: str, chapter_title: str, style_hint: str) -> str:
         parts = []
         if chapter_title:
             parts.append(f"Context: bidding document section about '{chapter_title}'")
         parts.append(prompt)
-        parts.append(f"Style: {style_hint}")
+        if style_hint:
+            parts.append(f"Style: {style_hint}")
         parts.append("No text overlay, no watermark, no logo, no copyright mark, clean professional image")
         return ". ".join(parts)
 
@@ -212,120 +785,448 @@ class AiImageSkill(Skill):
         img.save(output, format=fmt if fmt.upper() in ("PNG", "JPEG", "WEBP") else "PNG", quality=95)
         return output.getvalue()
 
-    async def _generate_volcengine(
-        self, ctx: SkillContext, prompt: str, image_size: str
+    async def _generate_openai_image(
+        self,
+        *,
+        provider_id: str,
+        provider_name: str,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        image_size: str,
+        reported_protocol: str = "openai_image",
     ) -> SkillResult:
-        api_key = ctx.parameters.get("volcengine_api_key", "")
-        if not api_key:
-            api_key = ctx.parameters.get("api_key", "")
-        if not api_key:
-            return SkillResult(success=False, error="未配置火山方舟API Key")
+        key_err = self._require_api_key(provider_name, api_key, api_base)
+        if key_err:
+            return SkillResult(success=False, error=key_err)
 
-        size_str = IMAGE_SIZES.get(image_size, "1792x1024")
+        effective_model = model or _BUILTIN_DEFAULT_MODELS["openai_image"]
+        url = _build_images_generations_url(api_base, _BUILTIN_DEFAULT_BASES["openai_image"])
+        size_str = _resolve_openai_size(image_size, effective_model)
 
-        async with httpx.AsyncClient(timeout=60) as client:
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload = {
+            "model": effective_model,
+            "prompt": prompt,
+            "size": size_str,
+            "n": 1,
+        }
+
+        async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        image_url, base64_data = _extract_image_from_payload(data)
+        return self._build_success_result(
+            image_url=image_url,
+            base64_data=base64_data,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            model=effective_model,
+            image_protocol=reported_protocol,
+            prompt=prompt,
+            image_size=image_size,
+        )
+
+    async def _generate_siliconflow_image(
+        self,
+        *,
+        provider_id: str,
+        provider_name: str,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        image_size: str,
+    ) -> SkillResult:
+        key_err = self._require_api_key(provider_name, api_key, api_base)
+        if key_err:
+            return SkillResult(success=False, error=key_err)
+
+        effective_model = model or _BUILTIN_DEFAULT_MODELS["siliconflow_image"]
+        url = _build_images_generations_url(api_base, _BUILTIN_DEFAULT_BASES["siliconflow_image"])
+        sf_size = _resolve_siliconflow_size(image_size)
+
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": effective_model,
+            "prompt": prompt,
+            "image_size": sf_size,
+            "batch_size": 1,
+        }
+
+        async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        image_url, base64_data = _extract_image_from_payload(data)
+        return self._build_success_result(
+            image_url=image_url,
+            base64_data=base64_data,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            model=effective_model,
+            image_protocol="siliconflow_image",
+            prompt=prompt,
+            image_size=image_size,
+        )
+
+    async def _generate_volcengine_ark(
+        self,
+        *,
+        provider_id: str,
+        provider_name: str,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        image_size: str,
+    ) -> SkillResult:
+        key_err = self._require_api_key(provider_name, api_key, api_base)
+        if key_err:
+            return SkillResult(success=False, error=key_err)
+
+        raw_base = (api_base or "").strip()
+        w, h = _parse_dimensions(image_size)
+
+        # 兼容旧版 visual.volcengineapi.com 接口
+        if "visual.volcengineapi.com" in raw_base.lower():
+            legacy_url = raw_base if raw_base.endswith("/") else f"{raw_base}/"
+            effective_model = model or "high_aes"
+            async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+                resp = await client.post(
+                    legacy_url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "req_key": effective_model,
+                        "prompt": prompt,
+                        "width": w,
+                        "height": h,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+            image_url, base64_data = _extract_image_from_payload(data)
+            return self._build_success_result(
+                image_url=image_url,
+                base64_data=base64_data,
+                provider_id=provider_id,
+                provider_name=provider_name,
+                model=effective_model,
+                image_protocol="volcengine_ark",
+                prompt=prompt,
+                image_size=image_size,
+            )
+
+        effective_model = model or _BUILTIN_DEFAULT_MODELS["volcengine_ark"]
+        url = _build_images_generations_url(raw_base, _BUILTIN_DEFAULT_BASES["volcengine_ark"])
+        payload = {
+            "model": effective_model,
+            "prompt": prompt,
+            "size": f"{w}x{h}",
+            "response_format": "url",
+        }
+
+        async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(
-                "https://visual.volcengineapi.com/",
+                url,
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "req_key": "high_aes",
-                    "prompt": prompt,
-                    "width": int(size_str.split("x")[0]),
-                    "height": int(size_str.split("x")[1]),
-                },
+                json=payload,
             )
             resp.raise_for_status()
             data = resp.json()
+
+        image_url, base64_data = _extract_image_from_payload(data)
+        return self._build_success_result(
+            image_url=image_url,
+            base64_data=base64_data,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            model=effective_model,
+            image_protocol="volcengine_ark",
+            prompt=prompt,
+            image_size=image_size,
+        )
+
+    async def _generate_dashscope_image(
+        self,
+        *,
+        provider_id: str,
+        provider_name: str,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        image_size: str,
+    ) -> SkillResult:
+        # 自定义中转域名直接走 OpenAI 兼容 /images/generations
+        if api_base and not _is_official_dashscope_host(api_base):
+            return await self._generate_openai_image(
+                provider_id=provider_id,
+                provider_name=provider_name,
+                api_base=api_base,
+                api_key=api_key,
+                model=model or _BUILTIN_DEFAULT_MODELS["dashscope_image"],
+                prompt=prompt,
+                image_size=image_size,
+                reported_protocol="dashscope_image",
+            )
+
+        key_err = self._require_api_key(provider_name, api_key, api_base)
+        if key_err:
+            return SkillResult(success=False, error=key_err)
+
+        effective_model = model or _BUILTIN_DEFAULT_MODELS["dashscope_image"]
+        parsed = urlparse(api_base) if api_base and "://" in api_base else urlparse("https://dashscope.aliyuncs.com")
+        origin = f"{parsed.scheme or 'https'}://{parsed.netloc or 'dashscope.aliyuncs.com'}"
+        submit_url = f"{origin}/api/v1/services/aigc/text2image/image-synthesis"
+
+        payload = {
+            "model": effective_model,
+            "input": {"prompt": prompt},
+            "parameters": {
+                "size": _resolve_dashscope_size(image_size),
+                "n": 1,
+            },
+        }
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-DashScope-Async": "enable",
+        }
+
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            submit_resp = await client.post(submit_url, headers=headers, json=payload)
+            submit_resp.raise_for_status()
+            submit_data = submit_resp.json()
+
+            # 兼容同步直接返回结果的情况
+            direct_url, direct_b64 = _extract_image_from_payload(submit_data)
+            if direct_url or direct_b64:
+                return self._build_success_result(
+                    image_url=direct_url,
+                    base64_data=direct_b64,
+                    provider_id=provider_id,
+                    provider_name=provider_name,
+                    model=effective_model,
+                    image_protocol="dashscope_image",
+                    prompt=prompt,
+                    image_size=image_size,
+                )
+
+            output = submit_data.get("output") if isinstance(submit_data, dict) else None
+            task_id = str((output or {}).get("task_id") or "").strip() if isinstance(output, dict) else ""
+            if not task_id:
+                err_msg = (
+                    submit_data.get("message") or submit_data.get("code") or "未返回 task_id"
+                    if isinstance(submit_data, dict)
+                    else "响应格式异常"
+                )
+                return SkillResult(success=False, error=f"{provider_name} 创建文生图任务失败: {err_msg}")
+
+            task_url = f"{origin}/api/v1/tasks/{task_id}"
+            poll_headers = {"Authorization": f"Bearer {api_key}"}
+            deadline = time.monotonic() + self.DASHSCOPE_POLL_TIMEOUT
+
+            for attempt in range(self.DASHSCOPE_MAX_POLLS):
+                if attempt > 0:
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(self.DASHSCOPE_POLL_INTERVAL)
+
+                poll_resp = await client.get(task_url, headers=poll_headers)
+                poll_resp.raise_for_status()
+                poll_data = poll_resp.json()
+                poll_output = poll_data.get("output") if isinstance(poll_data, dict) else {}
+                if not isinstance(poll_output, dict):
+                    poll_output = {}
+
+                status = str(poll_output.get("task_status") or "").upper()
+                if status == "SUCCEEDED":
+                    image_url, base64_data = _extract_image_from_payload(poll_data)
+                    return self._build_success_result(
+                        image_url=image_url,
+                        base64_data=base64_data,
+                        provider_id=provider_id,
+                        provider_name=provider_name,
+                        model=effective_model,
+                        image_protocol="dashscope_image",
+                        prompt=prompt,
+                        image_size=image_size,
+                    )
+                if status in ("FAILED", "CANCELED", "UNKNOWN"):
+                    err_detail = (
+                        poll_output.get("message")
+                        or poll_output.get("code")
+                        or poll_data.get("message")
+                        or status
+                    )
+                    return SkillResult(
+                        success=False,
+                        error=f"{provider_name} 文生图任务失败（{status}）: {err_detail}",
+                    )
+
+        return SkillResult(
+            success=False,
+            error=f"{provider_name} 文生图异步任务超时（超过最大轮询次数或时长），请稍后重试",
+        )
+
+    async def _generate_google_imagen(
+        self,
+        *,
+        provider_id: str,
+        provider_name: str,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt: str,
+        image_size: str,
+    ) -> SkillResult:
+        key_err = self._require_api_key(provider_name, api_key, api_base)
+        if key_err:
+            return SkillResult(success=False, error=key_err)
+
+        base = _normalize_google_base(api_base)
+        effective_model = (model or _BUILTIN_DEFAULT_MODELS["google_imagen"]).strip()
+        if effective_model.startswith("models/"):
+            effective_model = effective_model[len("models/") :]
 
         image_url = ""
-        if "data" in data and isinstance(data["data"], dict):
-            image_url = data["data"].get("image_url", "") or data["data"].get("url", "")
-        if not image_url and "image_url" in data:
-            image_url = data["image_url"]
-
-        return SkillResult(
-            success=True,
-            data={
-                "image_url": image_url,
-                "provider": "volcengine",
-                "prompt": prompt,
-                "image_size": image_size,
-            },
-        )
-
-    async def _generate_google(
-        self, ctx: SkillContext, prompt: str, image_size: str
-    ) -> SkillResult:
-        api_key = ctx.parameters.get("google_api_key", "")
-        if not api_key:
-            api_key = ctx.parameters.get("api_key", "")
-        if not api_key:
-            return SkillResult(success=False, error="未配置Google AI Studio API Key")
-
-        async with httpx.AsyncClient(timeout=60) as client:
-            resp = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-001:predict?key={api_key}",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "instances": [{"prompt": prompt}],
-                    "parameters": {
-                        "sampleCount": 1,
-                        "aspectRatio": self._get_aspect_ratio(image_size),
-                    },
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-
         base64_data = ""
-        if "predictions" in data and len(data["predictions"]) > 0:
-            base64_data = data["predictions"][0].get("bytesBase64Encoded", "")
 
-        return SkillResult(
-            success=True,
-            data={
-                "base64": base64_data,
-                "provider": "google",
-                "prompt": prompt,
-                "image_size": image_size,
-            },
+        if "gemini" in effective_model.lower():
+            url = f"{base}/models/{effective_model}:generateContent?key={api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseModalities": ["IMAGE"]},
+            }
+            async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+                resp = await client.post(
+                    url,
+                    headers={"Content-Type": "application/json"},
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+            if isinstance(data, dict):
+                for candidate in data.get("candidates") or []:
+                    if not isinstance(candidate, dict):
+                        continue
+                    content = candidate.get("content") or {}
+                    for part in content.get("parts") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline, dict) and inline.get("data"):
+                            base64_data = str(inline["data"]).strip()
+                            break
+                    if base64_data:
+                        break
+        else:
+            url = f"{base}/models/{effective_model}:predict?key={api_key}"
+            payload = {
+                "instances": [{"prompt": prompt}],
+                "parameters": {
+                    "sampleCount": 1,
+                    "aspectRatio": self._get_aspect_ratio(image_size),
+                },
+            }
+            async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+                resp = await client.post(
+                    url,
+                    headers={"Content-Type": "application/json"},
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+            if isinstance(data, dict):
+                predictions = data.get("predictions")
+                if isinstance(predictions, list) and predictions:
+                    first = predictions[0]
+                    if isinstance(first, dict):
+                        base64_data = str(
+                            first.get("bytesBase64Encoded")
+                            or first.get("b64_json")
+                            or first.get("base64")
+                            or ""
+                        ).strip()
+                        image_url = str(first.get("url") or first.get("image_url") or "").strip()
+
+        return self._build_success_result(
+            image_url=image_url,
+            base64_data=base64_data,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            model=effective_model,
+            image_protocol="google_imagen",
+            prompt=prompt,
+            image_size=image_size,
         )
 
-    async def _generate_fallback(
-        self, ctx: SkillContext, prompt: str, image_size: str
+    async def _generate_builtin_free(
+        self,
+        *,
+        provider_id: str,
+        provider_name: str,
+        prompt: str,
+        image_size: str,
     ) -> SkillResult:
         encoded_prompt = base64.urlsafe_b64encode(prompt.encode("utf-8")).decode("ascii")
-        url = f"https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt={encoded_prompt}&image_size={image_size}"
+        size_param = image_size if image_size in IMAGE_SIZES else self._size_to_preset(image_size)
+        url = (
+            "https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image"
+            f"?prompt={encoded_prompt}&image_size={size_param}"
+        )
 
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = resp.json()
 
-        image_url = ""
-        base64_data = ""
-
-        if isinstance(data, dict):
-            image_url = data.get("image_url", "") or data.get("url", "")
-            base64_data = data.get("base64", "") or data.get("image", "")
-            if not image_url and not base64_data:
-                if "data" in data and isinstance(data["data"], dict):
-                    image_url = data["data"].get("image_url", "") or data["data"].get("url", "")
-                    base64_data = data["data"].get("base64", "") or data["data"].get("image", "")
-
-        return SkillResult(
-            success=True,
-            data={
-                "image_url": image_url,
-                "base64": base64_data,
-                "provider": "fallback",
-                "prompt": prompt,
-                "image_size": image_size,
-            },
+        image_url, base64_data = _extract_image_from_payload(data)
+        return self._build_success_result(
+            image_url=image_url,
+            base64_data=base64_data,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            model="",
+            image_protocol="builtin_free",
+            prompt=prompt,
+            image_size=image_size,
         )
+
+    @staticmethod
+    def _size_to_preset(image_size: str) -> str:
+        if image_size in IMAGE_SIZES:
+            return image_size
+        w, h = _parse_dimensions(image_size)
+        if w == h:
+            return "square_hd" if w >= 768 else "square"
+        ratio = w / max(h, 1)
+        if ratio >= 1.5:
+            return "landscape_16_9"
+        if ratio > 1.0:
+            return "landscape_4_3"
+        if ratio <= 0.67:
+            return "portrait_16_9"
+        return "portrait_4_3"
 
     @staticmethod
     def _get_aspect_ratio(image_size: str) -> str:
@@ -337,4 +1238,16 @@ class AiImageSkill(Skill):
             "square_hd": "1:1",
             "square": "1:1",
         }
-        return mapping.get(image_size, "16:9")
+        if image_size in mapping:
+            return mapping[image_size]
+        w, h = _parse_dimensions(image_size)
+        if w == h:
+            return "1:1"
+        ratio = w / max(h, 1)
+        if ratio >= 1.5:
+            return "16:9"
+        if ratio > 1.0:
+            return "4:3"
+        if ratio <= 0.67:
+            return "9:16"
+        return "3:4"

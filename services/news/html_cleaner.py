@@ -15,7 +15,7 @@ _CHROME_LINE = re.compile(
     r"^(首页\s*[>＞/].*|当前位置\s*[：:].*|招标采购\s*[>＞].*|导航菜单|登录|注册|全文检索|智能客服|"
     r"公告文件|变更公告文件|下载公告文件|下载变更公告文件|获取招标文件|获取资格预审文件|"
     r"电子商务平台\(ECP\)|E-Commercial Platform.*|版本[：:].*|"
-    r"联系我们\s*[|｜].*|.*版权所有.*|.*Copyright\s*@.*)$",
+    r"联系我们\s*[|｜].*|.*版权所有.*|.*Copyright\s*[@©].*)$",
     re.IGNORECASE,
 )
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "head"}

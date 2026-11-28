@@ -565,6 +565,25 @@ export interface ChapterInfo {
   mode: string;
   word_count: number;
   sort_order: number;
+  has_supplement?: boolean;
+}
+
+export interface ChapterHints {
+  scoring_points?: Array<{
+    item: string;
+    category?: string;
+    score?: number;
+    full_score_criteria?: string;
+    clause_no?: string;
+    evidence_or_focus?: string;
+  }>;
+  mandatory_params?: Array<{
+    marker?: string;
+    clause_no?: string;
+    module?: string;
+    requirement: string;
+    evidence_required?: string;
+  }>;
 }
 
 export const generateApi = {
@@ -578,9 +597,31 @@ export const generateApi = {
   getTaskStatus: (taskId: string) =>
     api.get(`/generate/task/${taskId}`),
   listChapters: (projectId: string) => api.get<{ success: boolean; chapters: ChapterInfo[] }>(`/generate/${projectId}/chapters`),
-  // 读取章节已生成正文（重开项目/断线后回显）
+  // 读取章节已生成正文、补充说明及关联招标要点（重开项目/切换章节自动回显）
   getChapterContent: (projectId: string, chapterId: string) =>
-    api.get<{ success: boolean; chapter: ChapterInfo & { content: string } }>(`/generate/${projectId}/content/${chapterId}`),
+    api.get<{
+      success: boolean;
+      chapter: ChapterInfo & {
+        content: string;
+        supplement?: string;
+        has_illustration?: boolean;
+        chapter_hints?: ChapterHints;
+      };
+    }>(`/generate/${projectId}/content/${chapterId}`),
+  // 保存手动修改的章节正文或本章补充说明
+  saveChapterContent: (
+    projectId: string,
+    chapterId: string,
+    payload: { content?: string; supplement?: string },
+  ) =>
+    api.put<{
+      success: boolean;
+      chapter: ChapterInfo & {
+        content: string;
+        supplement?: string;
+        has_illustration?: boolean;
+      };
+    }>(`/generate/${projectId}/content/${chapterId}`, payload),
   generateChapter: (projectId: string, chapterId: string, mode: string = 'A') =>
     api.post(`/generate/${projectId}/content/${chapterId}?mode=${mode}`, {}, { timeout: 300000 }),
   streamChapter: (
@@ -590,6 +631,8 @@ export const generateApi = {
     options?: {
       enableIllustration?: boolean;
       provider?: string;
+      providerId?: string;
+      model?: string;
       imageSize?: string;
       removeWatermark?: boolean;
       prompt?: string;
@@ -604,13 +647,177 @@ export const generateApi = {
     }
     if (options?.enableIllustration) {
       params.set('enable_illustration', 'true');
-      if (options.provider) params.set('illustration_provider', options.provider);
+      const resolvedProvider = options.providerId ?? options.provider;
+      if (resolvedProvider) params.set('illustration_provider', resolvedProvider);
+      if (options.model) params.set('illustration_model', options.model);
       if (options.imageSize) params.set('illustration_size', options.imageSize);
       params.set('remove_watermark', String(options.removeWatermark ?? true));
       if (options.prompt) params.set('illustration_prompt', options.prompt);
     }
     // EventSource 不走 axios 实例，必须动态读取当前 API 基址以支持运行期切换服务模式
     return `${getApiBase()}/generate/${projectId}/content/stream/${chapterId}?${params.toString()}`;
+  },
+  // POST 流式生成/按建议重写章节正文（支持长文本补充素材与修改建议，不受 URL 长度限制）
+  streamChapterPost: async (
+    projectId: string,
+    chapterId: string,
+    payload: {
+      mode?: string;
+      supplement?: string;
+      revision_instruction?: string;
+      use_existing_content?: boolean;
+      enable_illustration?: boolean;
+      illustration_provider?: string;
+      illustration_model?: string;
+      illustration_size?: string;
+      remove_watermark?: boolean;
+      illustration_prompt?: string;
+    },
+    handlers: {
+      onChunk: (chunk: string) => void;
+      onDone: (meta: { word_count?: number; illustration_saved?: boolean }) => void;
+      onError: (err: string) => void;
+    },
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const token = getValidStoredToken();
+    let doneCalled = false;
+    let errorCalled = false;
+
+    const emitError = (msg: string) => {
+      if (!errorCalled && !doneCalled) {
+        errorCalled = true;
+        handlers.onError(msg);
+      }
+    };
+
+    const emitDone = (meta: { word_count?: number; illustration_saved?: boolean }) => {
+      if (!doneCalled && !errorCalled) {
+        doneCalled = true;
+        handlers.onDone(meta);
+      }
+    };
+
+    try {
+      const res = await fetch(`${getApiBase()}/generate/${projectId}/content/stream/${chapterId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal,
+      });
+
+      if (!res.ok) {
+        let errText = `流式请求失败（HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}）`;
+        try {
+          const errJson = await res.json();
+          if (errJson && typeof errJson === 'object') {
+            const detail =
+              (errJson as { detail?: unknown; error?: unknown }).detail ??
+              (errJson as { error?: unknown }).error;
+            if (typeof detail === 'string' && detail.trim()) {
+              errText = detail.trim();
+            } else if (detail !== undefined && detail !== null) {
+              errText = JSON.stringify(detail);
+            }
+          }
+        } catch {
+          try {
+            const rawText = await res.text();
+            if (rawText.trim()) errText = rawText.trim();
+          } catch {
+            // 忽略解析失败，保留状态码文案
+          }
+        }
+        emitError(errText);
+        return;
+      }
+
+      if (!res.body) {
+        emitError('流式响应为空，请重试');
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      const processLine = (rawLine: string) => {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data:')) return;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr) return;
+        try {
+          const parsed = JSON.parse(dataStr) as {
+            content?: string;
+            done?: boolean;
+            word_count?: number;
+            illustration_saved?: boolean;
+            error?: string;
+          };
+          if (parsed.error) {
+            emitError(String(parsed.error));
+            return;
+          }
+          if (typeof parsed.content === 'string' && parsed.content.length > 0) {
+            handlers.onChunk(parsed.content);
+          }
+          if (parsed.done) {
+            emitDone({
+              word_count: parsed.word_count,
+              illustration_saved: parsed.illustration_saved,
+            });
+          }
+        } catch {
+          handlers.onChunk(dataStr);
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          const tail = decoder.decode();
+          if (tail) buffer += tail;
+          if (buffer.trim()) {
+            const remainingLines = buffer.split('\n');
+            for (const line of remainingLines) {
+              processLine(line);
+              if (errorCalled || doneCalled) break;
+            }
+          }
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          processLine(line);
+          if (errorCalled || doneCalled) {
+            try {
+              await reader.cancel();
+            } catch {
+              // 忽略取消异常
+            }
+            return;
+          }
+        }
+      }
+
+      if (!doneCalled && !errorCalled && !signal?.aborted) {
+        emitDone({});
+      }
+    } catch (e: unknown) {
+      if (
+        signal?.aborted ||
+        (e instanceof DOMException && e.name === 'AbortError') ||
+        (e instanceof Error && e.name === 'AbortError')
+      ) {
+        return;
+      }
+      emitError(e instanceof Error ? e.message : '流式生成连接中断');
+    }
   },
   saveChapterIllustration: (
     projectId: string,
@@ -619,10 +826,16 @@ export const generateApi = {
   ) => api.put(`/generate/${projectId}/content/${chapterId}/illustration`, payload),
   mandatoryExtract: (projectId: string) =>
     api.post(`/generate/${projectId}/mandatory-extract`),
+  getMandatoryExtract: (projectId: string) =>
+    api.get<{ success: boolean; has_data: boolean; data: Record<string, unknown> | null }>(
+      `/generate/${projectId}/mandatory-extract`,
+    ),
   generateStructure: (projectId: string, structureType: string) =>
     api.post(`/generate/${projectId}/structure/${structureType}`),
   scoreCoverage: (projectId: string) =>
     api.get(`/generate/${projectId}/score-coverage`),
+  evaluateScoreCoverage: (projectId: string, nodes?: OutlineNode[], autoSave?: boolean) =>
+    api.post(`/generate/${projectId}/score-coverage`, { nodes, auto_save: Boolean(autoSave) }),
   exportDocx: (projectId: string, template: string = 'default') =>
     api.get(`/generate/${projectId}/export/docx?template=${encodeURIComponent(template)}`, { responseType: 'blob', timeout: 180000 }),
   exportPdf: (projectId: string, template: string = 'default') =>
@@ -734,14 +947,166 @@ export const skillApi = {
     api.post(`/skills/${name}/execute?project_id=${projectId}`, parameters),
 };
 
+export type ModelCapability = 'llm' | 'embedding' | 'image';
 export type LlmProtocol = 'openai' | 'openai_responses' | 'anthropic';
 export type EmbeddingProtocol = 'openai';
+export type ImageProtocol =
+  | 'openai_image'
+  | 'siliconflow_image'
+  | 'volcengine_ark'
+  | 'dashscope_image'
+  | 'google_imagen'
+  | 'builtin_free'
+  | '';
 
 export interface LlmProtocolInfo {
   id: LlmProtocol;
   name: string;
   endpoint_hint?: string;
   default_base: string;
+}
+
+export interface ImageProtocolInfo {
+  id: string;
+  name: string;
+  endpoint_hint?: string;
+}
+
+export interface ModelProviderModels {
+  llm: string[];
+  embedding: string[];
+  image: string[];
+}
+
+export interface ModelProviderItem {
+  id: string;
+  name: string;
+  api_base: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  llm_protocol: LlmProtocol;
+  image_protocol: string;
+  capabilities: ModelCapability[];
+  models: ModelProviderModels;
+  is_builtin: boolean;
+  enabled: boolean;
+  configured: boolean;
+  sort_order: number;
+  extra?: Record<string, unknown>;
+}
+
+export interface ImageBindingConfig {
+  default_size?: string;
+  remove_watermark?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ModelBindingItem<C extends ModelCapability = ModelCapability> {
+  capability: C;
+  provider_id: string;
+  model: string;
+  config?: C extends 'image' ? ImageBindingConfig : Record<string, unknown>;
+}
+
+export interface ModelHubResponse {
+  protocols: {
+    llm: LlmProtocolInfo[];
+    image: ImageProtocolInfo[];
+  };
+  providers: ModelProviderItem[];
+  bindings: {
+    llm: ModelBindingItem<'llm'>;
+    embedding: ModelBindingItem<'embedding'>;
+    image: ModelBindingItem<'image'>;
+  };
+}
+
+export interface CreateModelProviderRequest {
+  name: string;
+  api_base: string;
+  api_key?: string;
+  llm_protocol: LlmProtocol;
+  image_protocol: string;
+  capabilities: ModelCapability[];
+  models?: Partial<ModelProviderModels>;
+  enabled?: boolean;
+  extra?: Record<string, unknown>;
+}
+
+export interface UpdateModelProviderRequest {
+  name?: string;
+  api_base?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  llm_protocol?: LlmProtocol;
+  image_protocol?: string;
+  capabilities?: ModelCapability[];
+  models?: Partial<ModelProviderModels>;
+  enabled?: boolean;
+  extra?: Record<string, unknown>;
+}
+
+export interface ModelProviderMutationResponse {
+  success: boolean;
+  provider: ModelProviderItem;
+  error?: string;
+}
+
+export interface FetchProviderModelsRequest {
+  api_base?: string;
+  api_key?: string;
+  llm_protocol?: LlmProtocol;
+  kind?: 'all' | 'llm' | 'embedding' | 'image';
+}
+
+export interface FetchProviderModelsResponse {
+  success: boolean;
+  models: ModelProviderModels;
+  raw_total: number;
+  error?: string;
+}
+
+export interface UpdateModelBindingRequest {
+  provider_id: string;
+  model: string;
+  config?: Record<string, unknown>;
+}
+
+export interface UpdateModelBindingResponse {
+  success: boolean;
+  binding: ModelBindingItem;
+  error?: string;
+}
+
+export interface TestModelBindingRequest {
+  capability: ModelCapability;
+  provider_id: string;
+  model?: string;
+  api_base?: string;
+  api_key?: string;
+  llm_protocol?: LlmProtocol;
+  image_protocol?: string;
+}
+
+export interface TestModelBindingResponse {
+  success: boolean;
+  message?: string;
+  response?: string;
+  dimension?: number;
+  image_url?: string;
+  base64?: string;
+  error?: string;
+}
+
+export interface AgentModelConfig {
+  name: string;
+  display_name: string;
+  description: string;
+  provider_id?: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  enabled: boolean;
 }
 
 export interface LlmProviderInfo {
@@ -881,12 +1246,35 @@ export interface KnowledgeSearchResult {
 }
 
 export const llmApi = {
+  // 统一供应商池与能力默认路由（Model Hub）
+  getModelHub: () => api.get<ModelHubResponse>('/llm/model-hub'),
+  createModelProvider: (payload: CreateModelProviderRequest) =>
+    api.post<ModelProviderMutationResponse>('/llm/model-providers', payload),
+  updateModelProvider: (providerId: string, payload: UpdateModelProviderRequest) =>
+    api.put<ModelProviderMutationResponse>(`/llm/model-providers/${encodeURIComponent(providerId)}`, payload),
+  deleteModelProvider: (providerId: string) =>
+    api.delete<{ success: boolean; error?: string }>(`/llm/model-providers/${encodeURIComponent(providerId)}`),
+  fetchProviderModels: (providerId: string, payload: FetchProviderModelsRequest = { kind: 'all' }) =>
+    api.post<FetchProviderModelsResponse>(
+      `/llm/model-providers/${encodeURIComponent(providerId)}/fetch-models`,
+      payload,
+      { timeout: 30000 },
+    ),
+  updateModelBinding: (capability: ModelCapability, payload: UpdateModelBindingRequest) =>
+    api.put<UpdateModelBindingResponse>(`/llm/model-bindings/${capability}`, payload),
+  testModelBinding: (payload: TestModelBindingRequest) =>
+    api.post<TestModelBindingResponse>('/llm/model-bindings/test', payload, {
+      timeout: payload.capability === 'image' ? 120000 : 30000,
+    }),
+
+  // 向后兼容旧接口与智能体/统计接口
   listProviders: () => api.get<LlmProvidersResponse>('/llm/providers'),
   testConnection: (config: TestLlmConnectionRequest) =>
     api.post<{ success: boolean; protocol?: LlmProtocol; response?: string; error?: string }>('/llm/test', config),
   getUsage: () => api.get('/llm/usage'),
-  listAgentModels: () => api.get('/llm/agent-models'),
-  updateAgentModel: (name: string, config: Record<string, unknown>) => api.put(`/llm/agent-models/${name}`, config),
+  listAgentModels: () => api.get<{ agents: AgentModelConfig[] }>('/llm/agent-models'),
+  updateAgentModel: (name: string, config: Partial<AgentModelConfig> & Record<string, unknown>) =>
+    api.put(`/llm/agent-models/${encodeURIComponent(name)}`, config),
   resetAgentModels: () => api.post('/llm/agent-models/reset'),
   setDefaultModel: (config: SetDefaultModelRequest) =>
     api.put<{ success: boolean; protocol?: LlmProtocol; model?: string; has_api_key?: boolean; error?: string }>(
@@ -902,20 +1290,260 @@ export const llmApi = {
     api.post<TestEmbeddingResponse>('/llm/embedding-test', payload, { timeout: 30000 }),
 };
 
+export interface TenderChannelSpec {
+  code: string;
+  name: string;
+}
+
+export interface TenderNetSpec {
+  id: string;
+  name: string;
+  summary: string;
+  source_ids: string[];
+  source_count: number;
+}
+
+export interface TenderBreakerStatus {
+  failures: number;
+  circuit_open: boolean;
+  open_until: string | null;
+  last_error: string;
+}
+
+export interface TenderSourceSpec {
+  id: string;
+  name: string;
+  net_id: string;
+  net_name: string;
+  industry: string;
+  origin: string;
+  home_url: string;
+  engine_mode: 'http' | 'hybrid' | string;
+  supports_keyword_search: boolean;
+  interval_minutes: number;
+  channels: TenderChannelSpec[];
+  breaker?: TenderBreakerStatus;
+}
+
+export interface TenderSpanSpec {
+  code: string;
+  label: string;
+  hours: number;
+}
+
+export interface TenderBrowserInfo {
+  available: boolean;
+  selenium_installed: boolean;
+  chrome_found: boolean;
+  chrome_path?: string;
+}
+
+export interface TenderCatalogResponse {
+  nets: TenderNetSpec[];
+  sources: TenderSourceSpec[];
+  spans: TenderSpanSpec[];
+  notice_types: string[];
+  provinces: string[];
+  browser?: TenderBrowserInfo;
+}
+
+export interface TenderContact {
+  name?: string;
+  phone?: string;
+  role?: string;
+}
+
+export interface TenderNoticeItem {
+  id: string;
+  task_id: string;
+  content_id: string;
+  title: string;
+  url: string;
+  source: string;
+  source_id: string;
+  biz_net: string;
+  industry: string;
+  notice_type: string;
+  area: string;
+  pub_date: string;
+  project_code?: string | null;
+  budget?: string | null;
+  budget_label?: string | null;
+  tender_end_time?: string | null;
+  purchaser?: string | null;
+  agency?: string | null;
+  purchase_method?: string | null;
+  winning_bidder?: string | null;
+  winning_amount?: string | null;
+  contacts: TenderContact[];
+  file_urls: string[];
+  has_annex: boolean;
+  brief_text: string;
+  content?: string;
+  keyword_score: number;
+  relevance_score: number;
+  category: string;
+  is_hot: boolean;
+  hot_score: number;
+  extra_meta?: Record<string, unknown>;
+  created_at?: string | null;
+}
+
+export interface TenderNoticeSearchParams {
+  q?: string;
+  biz_net?: string;
+  source_id?: string;
+  notice_type?: string;
+  area?: string;
+  has_annex?: boolean;
+  category?: string;
+  task_id?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface TenderNoticeSearchResponse {
+  total: number;
+  page: number;
+  page_size: number;
+  items: TenderNoticeItem[];
+}
+
+export interface DirectCrawlRequest {
+  source_ids?: string[];
+  biz_nets?: string[];
+  channels?: string[];
+  keywords?: string;
+  exclude_keywords?: string;
+  must_contain_keywords?: string;
+  lookback_hours?: number;
+  max_pages?: number;
+  pace?: string;
+  task_id?: string;
+}
+
+export interface DirectCrawlResponse {
+  success: boolean;
+  task_id?: string;
+  saved_count?: number;
+  total_crawled?: number;
+  after_filter?: number;
+  duplicates_skipped?: number;
+  sources_used?: string[];
+  results?: TenderNoticeItem[];
+  blocked_sites?: Array<{ source_id?: string; site?: string; reason?: string }>;
+  errors?: Array<{ source_id?: string; site?: string; error?: string }>;
+  crawled_at?: string;
+  error?: string;
+}
+
+export interface CreateManualNoticeRequest {
+  title: string;
+  url: string;
+  source_id?: string;
+  source?: string;
+  pub_date?: string;
+  project_code?: string;
+  content?: string;
+}
+
+export type UpdateNoticeRequest = Partial<{
+  notice_type: string;
+  area: string;
+  purchaser: string;
+  agency: string;
+  project_code: string;
+  budget: string;
+  tender_end_time: string;
+  purchase_method: string;
+  category: string;
+}>;
+
+export interface ConvertToProjectResponse {
+  success: boolean;
+  project_id: string;
+  name: string;
+  documents_count: number;
+  warnings?: string[];
+}
+
+export interface MonitorTaskItem {
+  id: string;
+  name: string;
+  keywords: string;
+  exclude_keywords?: string;
+  must_contain_keywords?: string;
+  sites: string[];
+  biz_nets?: string[];
+  lookback_hours?: number;
+  max_pages?: number;
+  interval_minutes?: number;
+  enabled: boolean;
+  last_run_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface MonitorTaskCreateRequest {
+  name: string;
+  keywords: string;
+  exclude_keywords?: string;
+  must_contain_keywords?: string;
+  sites?: string[];
+  biz_nets?: string[];
+  lookback_hours?: number;
+  max_pages?: number;
+  interval_minutes?: number;
+}
+
+export interface MonitorTaskUpdateRequest {
+  enabled?: boolean;
+  name?: string;
+  keywords?: string;
+  exclude_keywords?: string;
+  must_contain_keywords?: string;
+  sites?: string[];
+  biz_nets?: string[];
+  lookback_hours?: number;
+  max_pages?: number;
+  interval_minutes?: number;
+}
+
 export const newsApi = {
-  listTasks: () => api.get('/news/tasks'),
-  createTask: (data: { name: string; keywords: string; sites?: string[]; interval_minutes?: number }) =>
-    api.post('/news/tasks', data),
-  updateTask: (id: string, data: { enabled?: boolean; name?: string; keywords?: string }) =>
-    api.patch(`/news/tasks/${id}`, data),
+  listTasks: () => api.get<{ tasks: MonitorTaskItem[] }>('/news/tasks'),
+  createTask: (data: MonitorTaskCreateRequest) => api.post('/news/tasks', data),
+  updateTask: (id: string, data: MonitorTaskUpdateRequest) => api.patch(`/news/tasks/${id}`, data),
   deleteTask: (id: string) => api.delete(`/news/tasks/${id}`),
-  runTask: (id: string) => api.post(`/news/tasks/${id}/run`),
-  semanticFilter: (taskId: string, companyProfile: string = '', threshold: number = 0.6) =>
-    api.post(`/news/tasks/${taskId}/semantic-filter?company_profile=${encodeURIComponent(companyProfile)}&threshold=${threshold}`),
+  runTask: (id: string) => api.post(`/news/tasks/${id}/run`, {}, { timeout: 180000 }),
+  semanticFilter: (taskId: string, companyProfile: string = '', threshold: number = 0.6) => {
+    const query =
+      companyProfile.length <= 300
+        ? `company_profile=${encodeURIComponent(companyProfile)}&threshold=${threshold}`
+        : `threshold=${threshold}`;
+    return api.post(
+      `/news/tasks/${taskId}/semantic-filter?${query}`,
+      { company_profile: companyProfile, threshold },
+      { timeout: 180000 },
+    );
+  },
   listResults: (taskId: string) => api.get(`/news/tasks/${taskId}/results`),
   todayHot: (category: string = 'all', limit: number = 50) =>
     api.get(`/news/today-hot?category=${category}&limit=${limit}`),
-  refreshHot: () => api.post('/news/refresh-hot'),
+  refreshHot: () => api.post('/news/refresh-hot', {}, { timeout: 180000 }),
+  getCatalog: () => api.get<TenderCatalogResponse>('/news/catalog'),
+  resetBreaker: (sourceId?: string) =>
+    api.post<{ success: boolean }>('/news/breaker/reset', { source_id: sourceId ?? null }),
+  directCrawl: (data: DirectCrawlRequest) =>
+    api.post<DirectCrawlResponse>('/news/crawl', data, { timeout: 180000 }),
+  searchNotices: (params: TenderNoticeSearchParams) =>
+    api.get<TenderNoticeSearchResponse>('/news/notices', { params }),
+  getNoticeDetail: (id: string) => api.get<{ notice: TenderNoticeItem }>(`/news/notices/${id}`),
+  createManualNotice: (data: CreateManualNoticeRequest) =>
+    api.post<{ success: boolean; duplicate?: boolean; notice: TenderNoticeItem }>('/news/notices', data),
+  updateNotice: (id: string, data: UpdateNoticeRequest) =>
+    api.patch<{ success: boolean; notice: TenderNoticeItem }>(`/news/notices/${id}`, data),
+  deleteNotice: (id: string) => api.delete<{ success: boolean }>(`/news/notices/${id}`),
+  convertToProject: (id: string, data?: { project_name?: string; download_attachments?: boolean }) =>
+    api.post<ConvertToProjectResponse>(`/news/notices/${id}/to-project`, data || {}, { timeout: 180000 }),
 };
 
 export const knowledgeApi = {
@@ -955,10 +1583,77 @@ export const rbacApi = {
   initRbac: () => api.post('/rbac/init'),
 };
 
+export interface AiImageProviderItem {
+  id: string;
+  name: string;
+  display_name: string;
+  configured: boolean;
+  image_protocol: string;
+  models: string[];
+  description: string;
+}
+
+export interface AiImageActiveBinding {
+  provider_id: string;
+  provider_name: string;
+  model: string;
+  image_protocol: string;
+  configured: boolean;
+  default_size: string;
+  remove_watermark: boolean;
+}
+
+export interface AiImageProvidersResponse {
+  providers: AiImageProviderItem[];
+  active_binding?: AiImageActiveBinding;
+}
+
+export interface AiImageGenerateRequest {
+  prompt: string;
+  provider?: string;
+  provider_id?: string;
+  model?: string;
+  image_size?: string;
+  remove_watermark?: boolean;
+}
+
+export interface AiImageGenerateResponse {
+  success: boolean;
+  data?: {
+    image_url?: string;
+    url?: string;
+    base64?: string;
+    provider?: string;
+    provider_id?: string;
+    provider_name?: string;
+    model?: string;
+    image_protocol?: string;
+    prompt?: string;
+    image_size?: string;
+  };
+  error?: string;
+}
+
 export const aiImageApi = {
-  generate: (prompt: string, provider: string = 'default', imageSize: string = 'landscape_16_9') =>
-    api.post('/ai-image/generate', { prompt, provider, image_size: imageSize }, { timeout: 120000 }),
-  listProviders: () => api.get('/ai-image/providers'),
+  generate: (
+    promptOrPayload: string | AiImageGenerateRequest,
+    provider: string = 'default',
+    imageSize: string = 'landscape_16_9',
+    removeWatermark?: boolean,
+  ) => {
+    const payload: AiImageGenerateRequest =
+      typeof promptOrPayload === 'string'
+        ? {
+            prompt: promptOrPayload,
+            provider,
+            provider_id: provider && provider !== 'default' ? provider : '',
+            image_size: imageSize,
+            remove_watermark: removeWatermark,
+          }
+        : promptOrPayload;
+    return api.post<AiImageGenerateResponse>('/ai-image/generate', payload, { timeout: 120000 });
+  },
+  listProviders: () => api.get<AiImageProvidersResponse>('/ai-image/providers'),
   saveConfig: (provider: string, apiKey: string) => api.put('/ai-image/config', { provider, api_key: apiKey }),
 };
 

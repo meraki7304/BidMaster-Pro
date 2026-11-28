@@ -1,11 +1,10 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { FileText, Upload, CheckCircle, AlertTriangle, Download, Settings, Eye, Wand2, Palette, Save, Plus, Trash2, RotateCcw, ChevronDown, ChevronRight, Copy, Archive } from 'lucide-react';
-import { formatApi, projectApi, generateApi, getApiErrorMessage, type Project } from '../services/api';
-import { useAppStore } from '../stores/appStore';
-import StepHeader from '../components/common/StepHeader';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { FileText, Upload, CheckCircle, AlertTriangle, Download, Settings, Eye, Wand2, Palette, Save, Plus, Trash2, RotateCcw, ChevronDown, ChevronRight, Copy, ArrowRight } from 'lucide-react';
+import { formatApi } from '../services/api';
 
 type FormatMode = 'format' | 'pdf' | 'check' | 'diff' | 'beautify';
-type PageTab = 'export' | 'format' | 'config';
+type PageTab = 'format' | 'config';
 
 interface FormatIssue {
   type: string;
@@ -204,12 +203,11 @@ const CONFIG_GROUPS: ConfigGroup[] = [
 ];
 
 export default function FormatPage() {
-  const [pageTab, setPageTab] = useState<PageTab>('export');
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [exportProjectId, setExportProjectId] = useState<string>('');
-  const [exportTemplate, setExportTemplate] = useState<string>('default');
-  const [exportingType, setExportingType] = useState<'docx' | 'pdf' | 'zip' | null>(null);
-  const [exportMsg, setExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+
+  const initialTab: PageTab = searchParams.get('tab') === 'config' ? 'config' : 'format';
+  const [pageTab, setPageTab] = useState<PageTab>(initialTab);
   const [file, setFile] = useState<File | null>(null);
   const [template, setTemplate] = useState<string>('default');
   const [mode, setMode] = useState<FormatMode>('format');
@@ -235,6 +233,20 @@ export default function FormatPage() {
     body: true, other_font: false, table: true, advanced: false,
   });
 
+  useEffect(() => {
+    const urlTab = searchParams.get('tab');
+    if (urlTab === 'config' || urlTab === 'format') {
+      setPageTab(urlTab);
+    }
+  }, [searchParams]);
+
+  const handleSelectTab = (nextTab: PageTab) => {
+    setPageTab(nextTab);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('tab', nextTab);
+    setSearchParams(nextParams, { replace: true });
+  };
+
   const loadTemplates = useCallback(async () => {
     try {
       const res = await formatApi.listTemplates();
@@ -243,96 +255,6 @@ export default function FormatPage() {
       console.error('加载模板列表失败', e);
     }
   }, []);
-
-  const loadProjects = useCallback(async () => {
-    try {
-      const res = await projectApi.list();
-      setProjects(res.data.projects || []);
-    } catch (e) {
-      console.error('加载项目列表失败', e);
-    }
-  }, []);
-
-  useEffect(() => {
-    loadProjects();
-  }, [loadProjects]);
-
-  const { currentProjectId } = useAppStore();
-
-  useEffect(() => {
-    if (currentProjectId && !exportProjectId) {
-      setExportProjectId(currentProjectId);
-    }
-  }, [currentProjectId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleExportProjectFile = async (kind: 'docx' | 'pdf' | 'zip') => {
-    if (!exportProjectId) return;
-    setExportingType(kind);
-    setExportMsg(null);
-    try {
-      const res = kind === 'pdf'
-        ? await generateApi.exportPdf(exportProjectId, exportTemplate)
-        : kind === 'zip'
-          ? await generateApi.exportPackage(exportProjectId, exportTemplate, true)
-          : await generateApi.exportDocx(exportProjectId, exportTemplate);
-
-      const mimeType = kind === 'pdf'
-        ? 'application/pdf'
-        : kind === 'zip'
-          ? 'application/zip'
-          : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-      const ext = kind === 'pdf' ? 'pdf' : kind === 'zip' ? 'zip' : 'docx';
-
-      const blob = new Blob([res.data as unknown as BlobPart], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const proj = projects.find(p => p.id === exportProjectId);
-      a.href = url;
-      a.download = `${proj?.name || '投标文件'}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
-
-      const stats = String(res.headers?.['x-generated-chapters'] || '');
-      const [done, total] = stats.split('/');
-      const kindLabel = kind === 'pdf' ? 'PDF' : kind === 'zip' ? 'ZIP 压缩包（含 Word + PDF）' : 'Word';
-      let text = done && total
-        ? `${kindLabel}导出成功：已包含 ${done}/${total} 章${done !== total ? '（未生成正文的章节未包含）' : ''}`
-        : `${kindLabel}导出成功`;
-      const pdfPages = res.headers?.['x-pdf-pages'];
-      if (kind === 'pdf' && pdfPages) {
-        text += `，共 ${pdfPages} 页`;
-      }
-      text += `，文件 ${(blob.size / 1024).toFixed(0)} KB，已保存到默认下载目录`;
-      const rawWarning = res.headers?.['x-format-warning'];
-      if (rawWarning) {
-        try { text += `。注意：${decodeURIComponent(String(rawWarning))}`; } catch { /* 忽略解码失败 */ }
-      }
-      setExportMsg({ type: 'success', text });
-    } catch (e: unknown) {
-      let msg = '';
-      const err = e as { response?: { status?: number; data?: unknown } };
-      if (err?.response?.data instanceof Blob) {
-        try {
-          const text = await err.response.data.text();
-          try {
-            const parsed = JSON.parse(text) as { detail?: string };
-            msg = parsed.detail || text.slice(0, 200);
-          } catch {
-            msg = text.slice(0, 200) || `导出失败 (HTTP ${err.response?.status ?? '未知'})`;
-          }
-        } catch {
-          msg = `导出失败 (HTTP ${err.response?.status ?? '未知'})`;
-        }
-      } else {
-        msg = getApiErrorMessage(e, '导出失败');
-      }
-      setExportMsg({ type: 'error', text: msg });
-    } finally {
-      setExportingType(null);
-    }
-  };
 
   const loadTemplateConfig = useCallback(async (name: string) => {
     try {
@@ -902,7 +824,7 @@ export default function FormatPage() {
           </select>
           <div style={{ marginTop: '4px' }}>
             <button
-              onClick={() => { setConfigTemplate(template); setPageTab('config'); }}
+              onClick={() => { setConfigTemplate(template); handleSelectTab('config'); }}
               style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '12px', color: 'var(--color-primary)', display: 'flex', alignItems: 'center', gap: '4px' }}
             >
               <Settings size={12} /> 编辑此模板配置
@@ -981,7 +903,45 @@ export default function FormatPage() {
   );
 
   const renderConfigTab = () => (
-    <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: '20px' }}>
+    <div>
+      <div
+        style={{
+          marginBottom: '16px',
+          padding: '10px 14px',
+          background: '#f0fdfa',
+          border: '1px solid #ccfbf1',
+          borderRadius: '8px',
+          fontSize: '12px',
+          color: '#0f766e',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '10px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span>
+          此处配置并保存的排版样式模板为全站共用，在「Step 3 标书导出」与「外部 Word 排版操作」中均可直接选用。
+        </span>
+        <button
+          onClick={() => navigate('/export')}
+          style={{
+            background: 'none',
+            border: 'none',
+            color: '#0f766e',
+            cursor: 'pointer',
+            fontSize: '12px',
+            fontWeight: 600,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '4px',
+            padding: 0,
+          }}
+        >
+          前往「标书导出」使用模板 <ArrowRight size={12} />
+        </button>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: '20px' }}>
       <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '20px', border: '1px solid var(--color-border)' }}>
         <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>模板管理</h3>
 
@@ -1171,132 +1131,97 @@ export default function FormatPage() {
           ))}
         </div>
       </div>
-    </div>
-  );
-
-  const renderExportTab = () => (
-    <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-      <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '8px' }}>从项目导出标书（Word / PDF / ZIP）</h3>
-      <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.7, marginBottom: '16px' }}>
-        将"投标生成"步骤中已生成正文的章节按所选标书模板一键组装并正式排版：自动生成文档大标题、自动目录（TOC）、
-        多级标题层级（防倒置与孤行）、正文首行缩进、跨页重复表头表格、居中页脚页码（— 1 —），并自动嵌入章节已绑定的 AI 配图；
-        导出 PDF 时同步保留中文字体、版心边距与 PDF 大纲书签。
-      </p>
-      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap' }}>
-        <select
-          value={exportProjectId}
-          onChange={(e) => { setExportProjectId(e.target.value); setExportMsg(null); }}
-          style={{ flex: 2, minWidth: '220px', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', background: 'white' }}
-        >
-          <option value="">选择项目</option>
-          {projects.map(p => (
-            <option key={p.id} value={p.id}>{p.name}</option>
-          ))}
-        </select>
-        <select
-          value={exportTemplate}
-          onChange={(e) => { setExportTemplate(e.target.value); setExportMsg(null); }}
-          style={{ flex: 1, minWidth: '180px', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', background: 'white' }}
-          title="导出时直接按此模板排版"
-        >
-          <option value="default">排版：默认标书模板</option>
-          <option value="government">排版：政府采购标书</option>
-          <option value="engineering">排版：工程标书</option>
-          {templates.filter(t => !['default', 'government', 'engineering'].includes(t.name)).map(t => (
-            <option key={t.name} value={t.name}>排版：{t.description || t.name}</option>
-          ))}
-          <option value="none">不排版（原始内容）</option>
-        </select>
-        <button
-          onClick={() => handleExportProjectFile('docx')}
-          disabled={!!exportingType || !exportProjectId}
-          style={{
-            padding: '8px 16px',
-            background: exportingType || !exportProjectId ? '#94a3b8' : '#059669',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: exportingType || !exportProjectId ? 'not-allowed' : 'pointer',
-            fontSize: '13px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <Download size={14} /> {exportingType === 'docx' ? '导出 Word 中...' : '导出 Word'}
-        </button>
-        <button
-          onClick={() => handleExportProjectFile('pdf')}
-          disabled={!!exportingType || !exportProjectId}
-          style={{
-            padding: '8px 16px',
-            background: exportingType || !exportProjectId ? '#94a3b8' : '#2563eb',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: exportingType || !exportProjectId ? 'not-allowed' : 'pointer',
-            fontSize: '13px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <FileText size={14} /> {exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF'}
-        </button>
-        <button
-          onClick={() => handleExportProjectFile('zip')}
-          disabled={!!exportingType || !exportProjectId}
-          style={{
-            padding: '8px 16px',
-            background: exportingType || !exportProjectId ? '#94a3b8' : '#0f766e',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: exportingType || !exportProjectId ? 'not-allowed' : 'pointer',
-            fontSize: '13px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <Archive size={14} /> {exportingType === 'zip' ? '打包中...' : '打包导出 (Word+PDF)'}
-        </button>
       </div>
-      {exportMsg && (
-        <div style={{
-          padding: '10px 12px',
-          borderRadius: '6px',
-          fontSize: '13px',
-          background: exportMsg.type === 'success' ? '#ecfdf5' : '#fef2f2',
-          color: exportMsg.type === 'success' ? '#059669' : '#dc2626',
-        }}>
-          {exportMsg.text}
-        </div>
-      )}
     </div>
   );
 
   return (
     <div className="page-fade-in">
-      <StepHeader
-        step={4}
-        title="文档输出"
-        subtitle="项目导出→一键排版→格式检查→差异对比，模板灵活配置"
-        color="#475569"
-      />
+      {/* 独立工具头部卡片 */}
+      <div
+        className="step-slide-in"
+        style={{
+          background: 'var(--color-surface)',
+          borderRadius: '14px',
+          padding: '20px 24px',
+          border: '1px solid var(--color-border)',
+          marginBottom: '20px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '16px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flex: 1 }}>
+          <div
+            style={{
+              width: '44px',
+              height: '44px',
+              borderRadius: '12px',
+              background: 'linear-gradient(135deg, #475569, #334155)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+              boxShadow: '0 4px 12px rgba(71,85,105,0.25)',
+            }}
+          >
+            <Wand2 size={22} color="white" />
+          </div>
+          <div style={{ flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+              <h2 style={{ fontSize: '17px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+                Word 排版与样式模板
+              </h2>
+              <span
+                style={{
+                  fontSize: '11px',
+                  padding: '2px 8px',
+                  borderRadius: '6px',
+                  background: '#f1f5f9',
+                  color: '#475569',
+                  border: '1px solid #cbd5e1',
+                  fontWeight: 600,
+                }}
+              >
+                独立工具
+              </span>
+            </div>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
+              针对外部已有 Word (.docx) 文档进行一键规范排版、格式检查、差异对比与美化；或管理全站共用的标书排版样式模板
+            </p>
+          </div>
+        </div>
+        <button
+          onClick={() => navigate('/export')}
+          style={{
+            padding: '8px 14px',
+            background: '#f0fdfa',
+            color: '#0f766e',
+            border: '1px solid #99f6e4',
+            borderRadius: '8px',
+            cursor: 'pointer',
+            fontSize: '12px',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            flexShrink: 0,
+          }}
+        >
+          去导出站内项目标书 <ArrowRight size={13} />
+        </button>
+      </div>
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
         {([
-          { key: 'export' as PageTab, label: '项目导出', icon: <Download size={14} /> },
-          { key: 'format' as PageTab, label: '排版操作', icon: <Wand2 size={14} /> },
-          { key: 'config' as PageTab, label: '模板配置', icon: <Settings size={14} /> },
+          { key: 'format' as PageTab, label: '外部 Word 排版操作', icon: <Wand2 size={14} /> },
+          { key: 'config' as PageTab, label: '排版样式模板配置', icon: <Settings size={14} /> },
         ]).map(tab => (
           <button
             key={tab.key}
-            onClick={() => setPageTab(tab.key)}
+            onClick={() => handleSelectTab(tab.key)}
             style={{
               padding: '8px 16px',
               background: pageTab === tab.key ? 'var(--color-primary)' : 'var(--color-surface)',
@@ -1316,7 +1241,6 @@ export default function FormatPage() {
         ))}
       </div>
 
-      {pageTab === 'export' && renderExportTab()}
       {pageTab === 'format' && renderFormatTab()}
       {pageTab === 'config' && renderConfigTab()}
     </div>

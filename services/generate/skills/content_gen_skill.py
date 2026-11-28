@@ -40,6 +40,9 @@ class ContentGenSkill(Skill):
         kb_context: str = "",
         word_count: int = 3000,
         json_output: bool = False,
+        user_supplement: str = "",
+        revision_instruction: str = "",
+        existing_content: str = "",
     ) -> list[dict]:
         """按 UI 四模式语义构建对话消息（流式/非流式共用）。
 
@@ -101,6 +104,35 @@ class ContentGenSkill(Skill):
         else:
             raise ValueError(f"未知模式: {mode}（可选 A/B/C/D）")
 
+        sup = (user_supplement or "").strip()
+        rev = (revision_instruction or "").strip()
+        existing = (existing_content or "").strip()
+        extra_user_parts: list[str] = []
+
+        if sup:
+            system += (
+                "用户已提供本章补充素材与特定要求，必须优先将其中的具体事实、技术参数、设备与团队配置、"
+                "企业优势及量化履约承诺自然融入章节正文中，确保内容真实贴合、不遗漏重点。"
+            )
+            extra_user_parts.append(f"本章用户补充素材与特定要求（优先融入正文）：\n{sup[:6000]}")
+
+        if rev:
+            if existing:
+                system += (
+                    "本次为基于当前章节已有正文的定向改写与精修任务：请严格按照用户的修改/重写建议逐条落实每一项改动，"
+                    "同时保留原稿中真实有效的项目特定事实、关键参数与标准表格，输出完整、连贯、可直接入标的章节正文。"
+                )
+                extra_user_parts.append(
+                    f"当前章节已有正文（请在此基础上按修改意见重写完整章节）：\n{existing[:12000]}"
+                )
+                extra_user_parts.append(f"用户修改/重写建议（必须严格落实）：\n{rev[:4000]}")
+            else:
+                system += "用户给出了明确的写作要求与建议，必须严格逐条落实并在正文中充分体现。"
+                extra_user_parts.append(f"用户写作要求与建议（必须严格落实）：\n{rev[:4000]}")
+
+        if extra_user_parts:
+            user = "\n\n".join(([user] if user else []) + extra_user_parts)
+
         if json_output:
             system += (
                 ' 返回JSON: {"content": "章节正文内容", "word_count": 实际字数, '
@@ -117,12 +149,22 @@ class ContentGenSkill(Skill):
         chapter_outline = ctx.parameters.get("chapter_outline", "")
         tender_context = ctx.parameters.get("tender_context", "")
         word_count_target = ctx.parameters.get("word_count", 3000)
+        user_supplement = str(
+            ctx.parameters.get("user_supplement")
+            if ctx.parameters.get("user_supplement") is not None
+            else (ctx.parameters.get("supplement") or "")
+        )
+        revision_instruction = str(ctx.parameters.get("revision_instruction") or "")
+        existing_content = str(ctx.parameters.get("existing_content") or "")
         # 默认关闭自动配图：生成的 illustration 目前仅随任务结果返回，不落库、
         # 不进导出文档（导出只渲染[插图位置]占位），却要付出一次外部图片服务
         # 调用（最长120s）。需要配图时显式传 enable_illustration=true。
         enable_illustration = ctx.parameters.get("enable_illustration", False)
-        illustration_provider = ctx.parameters.get("illustration_provider", "default")
+        raw_provider = str(ctx.parameters.get("illustration_provider", "") or "").strip()
+        illustration_provider = "" if raw_provider.lower() == "default" else raw_provider
+        illustration_model = str(ctx.parameters.get("illustration_model", "") or "").strip()
         illustration_size = ctx.parameters.get("illustration_size", "landscape_16_9")
+        remove_watermark = bool(ctx.parameters.get("remove_watermark", True))
 
         # A/B 模式接通知识库：调用方未显式注入 kb_context 时全局检索兜底
         kb_context = ctx.parameters.get("kb_context", "") or ""
@@ -140,8 +182,16 @@ class ContentGenSkill(Skill):
 
         try:
             messages = self.build_messages(
-                mode, chapter_title, chapter_outline, tender_context,
-                kb_context, word_count_target, json_output=True,
+                mode,
+                chapter_title,
+                chapter_outline,
+                tender_context,
+                kb_context,
+                word_count_target,
+                json_output=True,
+                user_supplement=user_supplement,
+                revision_instruction=revision_instruction,
+                existing_content=existing_content,
             )
         except ValueError as e:
             return SkillResult(success=False, error=str(e))
@@ -156,6 +206,8 @@ class ContentGenSkill(Skill):
             return await self._add_illustration(
                 SkillResult(success=True, data=result), ctx, chapter_title,
                 illustration_provider, illustration_size,
+                model=illustration_model,
+                remove_watermark=remove_watermark,
             )
         return SkillResult(success=True, data=result)
 
@@ -166,23 +218,33 @@ class ContentGenSkill(Skill):
         chapter_title: str,
         provider: str,
         image_size: str,
+        model: str = "",
+        remove_watermark: bool = True,
     ) -> SkillResult:
         try:
             from services.generate.skills.ai_image_skill import AiImageSkill
+
+            normalized_provider = (
+                "" if (provider or "").strip().lower() in ("", "default") else provider.strip()
+            )
+            image_params: dict[str, object] = {
+                "prompt": f"Professional illustration for bidding document section: {chapter_title}",
+                "provider_id": normalized_provider,
+                "provider": normalized_provider,
+                "image_size": image_size,
+                "remove_watermark": remove_watermark,
+                "chapter_title": chapter_title,
+                "style_hint": "professional,business,technical,clean,diagram",
+            }
+            if (model or "").strip():
+                image_params["model"] = model.strip()
 
             image_skill = AiImageSkill()
             image_ctx = SkillContext(
                 project_id=ctx.project_id,
                 db=ctx.db,
                 llm=ctx.llm,
-                parameters={
-                    "prompt": f"Professional illustration for bidding document section: {chapter_title}",
-                    "provider": provider,
-                    "image_size": image_size,
-                    "remove_watermark": True,
-                    "chapter_title": chapter_title,
-                    "style_hint": "professional,business,technical,clean,diagram",
-                },
+                parameters=image_params,
             )
             image_result = await image_skill.safe_execute(image_ctx)
 
@@ -193,6 +255,10 @@ class ContentGenSkill(Skill):
                     "image_url": image_result.data.get("image_url", ""),
                     "base64": image_result.data.get("base64", ""),
                     "provider": image_result.data.get("provider", ""),
+                    "provider_id": image_result.data.get("provider_id", ""),
+                    "provider_name": image_result.data.get("provider_name", ""),
+                    "model": image_result.data.get("model", ""),
+                    "image_protocol": image_result.data.get("image_protocol", ""),
                     "watermark_removed": image_result.data.get("watermark_removed", False),
                     "prompt": image_result.data.get("prompt", ""),
                 }

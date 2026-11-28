@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import os
 import re
+import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,19 +22,35 @@ from core.settings import (
     normalize_llm_protocol,
     reset_settings,
 )
-from services.database import get_db
+from services.database import get_db, is_db_ready
 from services.llm_factory import get_llm_gateway, reset_llm_gateway
 from services.middleware.rbac_middleware import get_current_user
-from services.models import AgentConfig
+from services.model_hub import (
+    CAPABILITIES,
+    DEFAULT_IMAGE_BINDING_CONFIG,
+    IMAGE_PROTOCOLS,
+    init_model_hub,
+    is_provider_configured,
+    match_host_to_provider_id,
+    normalize_capabilities,
+    normalize_image_protocol,
+    normalize_models_dict,
+    reload_model_hub,
+    resolve_capability,
+)
+from services.models import AgentConfig, ModelBinding, ModelProvider
 from services.routers.knowledge import reset_embedder
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
+# ==================== Agent 模型配置 ====================
+
 class AgentModelConfig(BaseModel):
     name: str
     display_name: str = ""
     description: str = ""
+    provider_id: str = ""
     model: str = ""
     temperature: float = 0.7
     max_tokens: int = 4096
@@ -44,6 +62,7 @@ DEFAULT_AGENTS = [
         "name": "interpret",
         "display_name": "招标解读Agent",
         "description": "解读招标文件，提取关键信息、评分标准、资质要求",
+        "provider_id": "",
         "model": "",
         "temperature": 0.3,
         "max_tokens": 8192,
@@ -53,6 +72,7 @@ DEFAULT_AGENTS = [
         "name": "outline",
         "display_name": "大纲生成Agent",
         "description": "根据解读结果生成投标大纲，对齐评分项",
+        "provider_id": "",
         "model": "",
         "temperature": 0.5,
         "max_tokens": 4096,
@@ -62,6 +82,7 @@ DEFAULT_AGENTS = [
         "name": "content",
         "display_name": "内容生成Agent",
         "description": "根据大纲逐章节生成标书内容",
+        "provider_id": "",
         "model": "",
         "temperature": 0.7,
         "max_tokens": 8192,
@@ -71,6 +92,7 @@ DEFAULT_AGENTS = [
         "name": "check",
         "display_name": "质量检查Agent",
         "description": "对生成内容进行合规性、一致性、完整性检查",
+        "provider_id": "",
         "model": "",
         "temperature": 0.2,
         "max_tokens": 4096,
@@ -80,6 +102,7 @@ DEFAULT_AGENTS = [
         "name": "format",
         "display_name": "格式排版Agent",
         "description": "对文档进行格式排版和美化",
+        "provider_id": "",
         "model": "",
         "temperature": 0.1,
         "max_tokens": 2048,
@@ -89,6 +112,7 @@ DEFAULT_AGENTS = [
         "name": "final_check",
         "display_name": "终审Agent",
         "description": "最终全面检查，确保无遗漏",
+        "provider_id": "",
         "model": "",
         "temperature": 0.1,
         "max_tokens": 4096,
@@ -98,6 +122,7 @@ DEFAULT_AGENTS = [
         "name": "export",
         "display_name": "导出Agent",
         "description": "导出最终投标文件",
+        "provider_id": "",
         "model": "",
         "temperature": 0.0,
         "max_tokens": 2048,
@@ -122,13 +147,14 @@ async def list_agent_models(db: AsyncSession = Depends(get_db)):
                 "name": agent_name,
                 "display_name": cfg.get("display_name", default["display_name"]),
                 "description": cfg.get("description", default["description"]),
+                "provider_id": cfg.get("provider_id", ""),
                 "model": cfg.get("model", ""),
                 "temperature": cfg.get("temperature", default["temperature"]),
                 "max_tokens": cfg.get("max_tokens", default["max_tokens"]),
                 "enabled": db_map[agent_name].enabled,
             })
         else:
-            agents.append(default)
+            agents.append(dict(default))
 
     return {"agents": agents}
 
@@ -147,6 +173,7 @@ async def update_agent_model(
     config_dict = {
         "display_name": config.display_name,
         "description": config.description,
+        "provider_id": (config.provider_id or "").strip(),
         "model": config.model,
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
@@ -181,6 +208,8 @@ async def reset_agent_models(db: AsyncSession = Depends(get_db)):
 
     return {"success": True, "message": "已重置所有Agent模型配置为默认值"}
 
+
+# ==================== 协议与历史兼容预设 ====================
 
 PROTOCOLS: list[dict[str, Any]] = [
     {
@@ -292,9 +321,45 @@ EMBEDDING_PRESETS: list[dict[str, Any]] = [
     },
 ]
 
-_EMBEDDING_KEYWORDS = ("embed", "bge", "gte", "jina", "m3e", "e5", "nomic-embed")
-_NON_LLM_KEYWORDS = ("embedding", "embed", "rerank", "whisper", "tts-", "dall-e", "bge-", "/bge")
+_CAPABILITY_LABELS: dict[str, str] = {
+    "llm": "对话大模型",
+    "embedding": "知识库向量",
+    "image": "AI 配图",
+}
 
+_EMBEDDING_KEYWORDS = ("embed", "bge", "gte", "jina", "m3e", "e5", "nomic-embed")
+_IMAGE_KEYWORDS = (
+    "flux",
+    "kolors",
+    "dall-e",
+    "gpt-image",
+    "imagen",
+    "seedream",
+    "cogview",
+    "qwen-image",
+    "stable-diffusion",
+    "sdxl",
+    "sd3",
+    "sd-3",
+    "wanx",
+    "jimeng",
+    "ideogram",
+    "recraft",
+    "hidream",
+    "image-generation",
+)
+_NON_LLM_KEYWORDS = (
+    "embedding",
+    "embed",
+    "rerank",
+    "whisper",
+    "tts-",
+    "bge-",
+    "/bge",
+) + _IMAGE_KEYWORDS
+
+
+# ==================== 请求体模型 ====================
 
 class FetchModelsRequest(BaseModel):
     protocol: str = ""
@@ -320,6 +385,59 @@ class EmbeddingTestRequest(BaseModel):
     api_base: str | None = None
     api_key: str | None = None
 
+
+class ModelProviderCreate(BaseModel):
+    id: str | None = None
+    name: str
+    api_base: str = ""
+    api_key: str = ""
+    llm_protocol: str = "openai"
+    image_protocol: str = ""
+    capabilities: list[str] = Field(default_factory=lambda: ["llm"])
+    models: dict[str, list[str]] | None = None
+    enabled: bool = True
+    sort_order: int | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelProviderUpdate(BaseModel):
+    name: str | None = None
+    api_base: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    llm_protocol: str | None = None
+    image_protocol: str | None = None
+    capabilities: list[str] | None = None
+    models: dict[str, list[str]] | None = None
+    enabled: bool | None = None
+    sort_order: int | None = None
+    extra: dict[str, Any] | None = None
+
+
+class ProviderFetchModelsRequest(BaseModel):
+    api_base: str = ""
+    api_key: str = ""
+    llm_protocol: str = ""
+    kind: str = "all"
+
+
+class ModelBindingUpdate(BaseModel):
+    provider_id: str
+    model: str = ""
+    config: dict[str, Any] | None = None
+
+
+class ModelBindingTestRequest(BaseModel):
+    capability: str
+    provider_id: str | None = None
+    model: str | None = None
+    api_base: str | None = None
+    api_key: str | None = None
+    llm_protocol: str | None = None
+    image_protocol: str | None = None
+
+
+# ==================== 公共工具函数 ====================
 
 def _mask_key(key: str | None) -> str:
     raw = (key or "").strip()
@@ -420,12 +538,39 @@ def _extract_model_ids(payload: Any) -> list[str]:
         if isinstance(item, str):
             model_id = item.strip()
         elif isinstance(item, dict):
-            raw = item.get("id") or item.get("name") or item.get("model") or ""
+            raw_id = item.get("id")
+            raw_name = item.get("name")
+            raw_model = item.get("model")
+            raw = raw_id or raw_name or raw_model or ""
             if isinstance(raw, str):
                 model_id = raw.strip()
+                # Google AI Studio /v1beta/models 返回 "models/imagen-3.0-generate-002"
+                if not raw_id and model_id.startswith("models/"):
+                    model_id = model_id[len("models/"):]
         if model_id:
             model_ids.add(model_id)
     return sorted(model_ids)
+
+
+def classify_models(all_models: list[str]) -> dict[str, list[str]]:
+    """按模型 ID 关键词自动归类为 llm / embedding / image 三组。"""
+    embedding = [
+        m for m in all_models
+        if any(kw in m.lower() for kw in _EMBEDDING_KEYWORDS)
+        and "rerank" not in m.lower()
+    ]
+    emb_set = set(embedding)
+    image = [
+        m for m in all_models
+        if m not in emb_set
+        and any(kw in m.lower() for kw in _IMAGE_KEYWORDS)
+        and "rerank" not in m.lower()
+    ]
+    llm = [
+        m for m in all_models
+        if not any(kw in m.lower() for kw in _NON_LLM_KEYWORDS)
+    ]
+    return {"llm": llm, "embedding": embedding, "image": image}
 
 
 def _filter_models_by_kind(all_models: list[str], kind: str) -> tuple[list[str], bool]:
@@ -433,6 +578,16 @@ def _filter_models_by_kind(all_models: list[str], kind: str) -> tuple[list[str],
         matched = [
             m for m in all_models
             if any(kw in m.lower() for kw in _EMBEDDING_KEYWORDS)
+            and "rerank" not in m.lower()
+        ]
+        if matched:
+            return matched, True
+        return all_models, False
+
+    if kind == "image":
+        matched = [
+            m for m in all_models
+            if any(kw in m.lower() for kw in _IMAGE_KEYWORDS)
             and "rerank" not in m.lower()
         ]
         if matched:
@@ -475,18 +630,819 @@ def _http_error_message(resp: httpx.Response) -> str:
     )
 
 
+def _serialize_provider(p: ModelProvider) -> dict[str, Any]:
+    raw_key = (p.api_key or "").strip()
+    return {
+        "id": p.id,
+        "name": p.name,
+        "api_base": (p.api_base or "").strip(),
+        "has_api_key": bool(raw_key),
+        "api_key_masked": _mask_key(raw_key),
+        "llm_protocol": normalize_llm_protocol(p.llm_protocol),
+        "image_protocol": normalize_image_protocol(p.image_protocol),
+        "capabilities": normalize_capabilities(p.capabilities),
+        "models": normalize_models_dict(p.models),
+        "is_builtin": bool(p.is_builtin),
+        "enabled": bool(p.enabled),
+        "configured": is_provider_configured(p.id, p.api_base, raw_key, p.image_protocol),
+        "sort_order": int(p.sort_order if p.sort_order is not None else 100),
+        "extra": dict(p.extra or {}),
+    }
+
+
+def _serialize_binding(cap: str, row: ModelBinding | None) -> dict[str, Any]:
+    default_cfg = dict(DEFAULT_IMAGE_BINDING_CONFIG) if cap == "image" else {}
+    if row is None:
+        return {
+            "capability": cap,
+            "provider_id": "builtin_free" if cap == "image" else "",
+            "model": "",
+            "config": default_cfg,
+        }
+    merged_cfg = dict(default_cfg)
+    if isinstance(row.config, dict):
+        merged_cfg.update(row.config)
+    return {
+        "capability": cap,
+        "provider_id": (row.provider_id or "").strip(),
+        "model": (row.model or "").strip(),
+        "config": merged_cfg,
+    }
+
+
+def _sanitize_error_text(text: str) -> str:
+    """脱敏异常文本中可能携带的查询参数密钥（如 ?key=... 或 &key=...）。"""
+    return re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", text or "", flags=re.IGNORECASE)
+
+
+async def _fetch_remote_model_ids(
+    raw_base: str,
+    api_key: str,
+    protocol: str,
+    provider_id: str = "",
+) -> tuple[list[str] | None, str]:
+    """统一拉取远端模型列表（支持 OpenAI / Anthropic / Google / 本机 Ollama）。"""
+    primary_error = ""
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            if protocol == "anthropic":
+                anthropic_base = _normalize_anthropic_base(raw_base)
+                models_url = f"{anthropic_base}/v1/models"
+                headers: dict[str, str] = {"anthropic-version": "2023-06-01"}
+                if api_key:
+                    headers["x-api-key"] = api_key
+                try:
+                    resp = await client.get(models_url, headers=headers)
+                    # 部分兼容中转站要求 Authorization: Bearer，返回 401 时自动兜底重试一次
+                    if resp.status_code == 401 and api_key:
+                        bearer_headers = {
+                            "Authorization": f"Bearer {api_key}",
+                            "anthropic-version": "2023-06-01",
+                        }
+                        resp = await client.get(models_url, headers=bearer_headers)
+                    if resp.status_code == 200:
+                        return _extract_model_ids(resp.json()), ""
+                    primary_error = _http_error_message(resp)
+                except httpx.TimeoutException:
+                    primary_error = "请求超时，请检查 API Base 地址与网络连接"
+                except httpx.ConnectError:
+                    primary_error = "无法连接到模型服务，请检查 API Base 地址或网络连接"
+                except Exception as e:
+                    primary_error = f"获取模型列表失败: {e}"
+                return None, primary_error or "获取模型列表失败"
+
+            # Google AI Studio 原生模型列表端点（通过 x-goog-api-key 请求头传参，避免 URL 泄露密钥）
+            if _extract_host(raw_base) == "generativelanguage.googleapis.com":
+                base_clean = raw_base.rstrip("/")
+                models_url = f"{base_clean}/models"
+                google_headers: dict[str, str] = {}
+                if api_key:
+                    google_headers["x-goog-api-key"] = api_key
+                try:
+                    resp = await client.get(models_url, headers=google_headers)
+                    if resp.status_code == 200:
+                        return _extract_model_ids(resp.json()), ""
+                    primary_error = _http_error_message(resp)
+                except httpx.TimeoutException:
+                    primary_error = "请求超时，请检查 API Base 地址与网络连接"
+                except httpx.ConnectError:
+                    primary_error = "无法连接到 Google AI Studio 服务，请检查网络连接"
+                except Exception as e:
+                    primary_error = f"获取模型列表失败: {_sanitize_error_text(str(e))}"
+                return None, primary_error or "获取模型列表失败"
+
+            # openai / openai_responses
+            normalized_base = _normalize_openai_base(raw_base)
+            models_url = f"{normalized_base}/models"
+            headers = {}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            parsed = urlparse(normalized_base)
+            is_local_ollama = _is_local_host(normalized_base) and (
+                parsed.port == 11434 or (provider_id or "").strip().lower() == "ollama"
+            )
+            ollama_tags_url = f"{parsed.scheme}://{parsed.netloc}/api/tags" if is_local_ollama else ""
+
+            raw_models: list[str] | None = None
+            try:
+                resp = await client.get(models_url, headers=headers)
+                if resp.status_code == 200:
+                    extracted = _extract_model_ids(resp.json())
+                    if extracted or not ollama_tags_url:
+                        raw_models = extracted
+                    else:
+                        primary_error = "OpenAI 兼容接口返回空模型列表"
+                else:
+                    primary_error = _http_error_message(resp)
+            except httpx.TimeoutException:
+                primary_error = "请求超时，请检查 API Base 地址与网络连接"
+            except httpx.ConnectError:
+                primary_error = "无法连接到模型服务，请检查 API Base 地址或本地服务是否已启动"
+            except Exception as e:
+                primary_error = f"获取模型列表失败: {e}"
+
+            if raw_models is None and ollama_tags_url:
+                try:
+                    tags_resp = await client.get(ollama_tags_url)
+                    if tags_resp.status_code == 200:
+                        raw_models = _extract_model_ids(tags_resp.json())
+                except Exception:
+                    pass
+
+            if raw_models is None:
+                return None, primary_error or "获取模型列表失败"
+            return raw_models, ""
+    except Exception as e:
+        return None, f"获取模型列表失败: {_sanitize_error_text(str(e))}"
+
+
+def _sync_env_for_llm_binding(provider: ModelProvider, model: str) -> None:
+    env_path = get_settings().get_env_file_path()
+    updates: dict[str, str] = {
+        "BMP_LLM_PROTOCOL": normalize_llm_protocol(provider.llm_protocol),
+        "BMP_LLM_API_BASE": (provider.api_base or "").strip(),
+        "BMP_LLM_API_KEY": (provider.api_key or "").strip(),
+    }
+    if (model or "").strip():
+        updates["BMP_LLM_DEFAULT_MODEL"] = model.strip()
+    _write_env_updates(env_path, updates)
+    reset_llm_gateway()
+
+
+def _sync_env_for_embedding_binding(provider: ModelProvider, model: str) -> None:
+    env_path = get_settings().get_env_file_path()
+    updates: dict[str, str] = {
+        "BMP_EMBEDDING_MODE": "api",
+        "BMP_EMBEDDING_PROTOCOL": "openai",
+        "BMP_EMBEDDING_API_BASE": (provider.api_base or "").strip(),
+        "BMP_EMBEDDING_API_KEY": (provider.api_key or "").strip(),
+    }
+    if (model or "").strip():
+        updates["BMP_EMBEDDING_MODEL"] = model.strip()
+    _write_env_updates(env_path, updates)
+    reset_settings()
+    reset_embedder()
+
+
+def _sync_env_for_image_provider(provider: ModelProvider) -> None:
+    env_path = get_settings().get_env_file_path()
+    key = (provider.api_key or "").strip()
+    if provider.id == "volcengine":
+        _write_env_updates(env_path, {"VOLCENGINE_API_KEY": key})
+    elif provider.id == "google":
+        _write_env_updates(env_path, {"GOOGLE_API_KEY": key})
+
+
+async def _ensure_hub_seeded(db: AsyncSession) -> None:
+    first = (await db.execute(select(ModelProvider.id).limit(1))).scalar_one_or_none()
+    if first is None:
+        await init_model_hub(db=db)
+
+
+# ==================== Model Hub REST API（两层解耦新架构） ====================
+
+@router.get("/model-hub")
+async def get_model_hub(db: AsyncSession = Depends(get_db)):
+    await _ensure_hub_seeded(db)
+    providers = (
+        await db.execute(
+            select(ModelProvider).order_by(ModelProvider.sort_order, ModelProvider.created_at, ModelProvider.id)
+        )
+    ).scalars().all()
+    binding_rows = {
+        b.capability: b for b in (await db.execute(select(ModelBinding))).scalars().all()
+    }
+    bindings = {cap: _serialize_binding(cap, binding_rows.get(cap)) for cap in CAPABILITIES}
+    return {
+        "protocols": {
+            "llm": PROTOCOLS,
+            "image": IMAGE_PROTOCOLS,
+        },
+        "providers": [_serialize_provider(p) for p in providers],
+        "bindings": bindings,
+    }
+
+
+@router.post("/model-providers")
+async def create_model_provider(
+    req: ModelProviderCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    await _ensure_hub_seeded(db)
+    name = (req.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="供应商名称不能为空")
+
+    if req.id and req.id.strip():
+        pid = re.sub(r"[^a-z0-9_-]+", "-", req.id.strip().lower()).strip("-")
+        if not pid:
+            raise HTTPException(status_code=400, detail="供应商 ID 格式无效")
+    else:
+        pid = f"custom-{uuid.uuid4().hex[:8]}"
+
+    exists = (
+        await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
+    ).scalar_one_or_none()
+    if exists is not None:
+        raise HTTPException(status_code=400, detail=f"供应商 ID「{pid}」已存在")
+
+    caps = normalize_capabilities(req.capabilities) or ["llm"]
+    llm_proto = normalize_llm_protocol(req.llm_protocol)
+    image_proto = normalize_image_protocol(req.image_protocol)
+    if "image" in caps and not image_proto:
+        image_proto = "openai_image"
+
+    provider = ModelProvider(
+        id=pid,
+        name=name,
+        api_base=(req.api_base or "").strip(),
+        api_key=(req.api_key or "").strip(),
+        llm_protocol=llm_proto,
+        image_protocol=image_proto,
+        capabilities=caps,
+        models=normalize_models_dict(req.models),
+        is_builtin=False,
+        enabled=bool(req.enabled),
+        sort_order=req.sort_order if req.sort_order is not None else 100,
+        extra=dict(req.extra or {}),
+    )
+    db.add(provider)
+    await db.flush()
+    await reload_model_hub(db=db)
+    return {"success": True, "provider": _serialize_provider(provider)}
+
+
+@router.put("/model-providers/{provider_id}")
+async def update_model_provider(
+    provider_id: str,
+    req: ModelProviderUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    await _ensure_hub_seeded(db)
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.id == provider_id))
+    ).scalar_one_or_none()
+    if provider is None:
+        raise HTTPException(status_code=404, detail="供应商不存在")
+
+    if req.name is not None:
+        cleaned_name = req.name.strip()
+        if not cleaned_name:
+            raise HTTPException(status_code=400, detail="供应商名称不能为空")
+        provider.name = cleaned_name
+
+    if req.api_base is not None:
+        provider.api_base = req.api_base.strip()
+
+    key_changed = False
+    if req.clear_api_key:
+        provider.api_key = ""
+        key_changed = True
+    elif req.api_key is not None and req.api_key.strip():
+        provider.api_key = req.api_key.strip()
+        key_changed = True
+
+    if req.llm_protocol is not None:
+        provider.llm_protocol = normalize_llm_protocol(req.llm_protocol)
+
+    if req.image_protocol is not None:
+        provider.image_protocol = normalize_image_protocol(req.image_protocol)
+
+    if req.capabilities is not None:
+        caps = normalize_capabilities(req.capabilities)
+        if not caps:
+            raise HTTPException(status_code=400, detail="请至少为供应商选择一项能力")
+        provider.capabilities = caps
+
+    if req.models is not None:
+        merged_models = normalize_models_dict(provider.models)
+        incoming_models = normalize_models_dict(req.models)
+        for cap in CAPABILITIES:
+            if cap in req.models:
+                merged_models[cap] = incoming_models[cap]
+        provider.models = merged_models
+
+    if req.enabled is not None:
+        provider.enabled = bool(req.enabled)
+
+    if req.sort_order is not None:
+        provider.sort_order = int(req.sort_order)
+
+    if req.extra is not None:
+        provider.extra = dict(req.extra)
+
+    provider.updated_at = datetime.now()
+    await db.flush()
+    await reload_model_hub(db=db)
+
+    # 若该供应商已被默认绑定为 llm / embedding，同步刷新运行时工厂与 .env
+    active_bindings = (
+        await db.execute(select(ModelBinding).where(ModelBinding.provider_id == provider_id))
+    ).scalars().all()
+    bound_caps = {b.capability for b in active_bindings}
+    for binding in active_bindings:
+        if binding.capability == "llm":
+            _sync_env_for_llm_binding(provider, binding.model)
+        elif binding.capability == "embedding":
+            _sync_env_for_embedding_binding(provider, binding.model)
+
+    # 非默认绑定的供应商变更后也清理网关/向量缓存（避免按 Agent 缓存的独立网关残留旧 Key）
+    if "llm" not in bound_caps:
+        reset_llm_gateway()
+    if "embedding" not in bound_caps:
+        reset_embedder()
+
+    if key_changed and provider.id in ("volcengine", "google"):
+        _sync_env_for_image_provider(provider)
+
+    return {"success": True, "provider": _serialize_provider(provider)}
+
+
+@router.delete("/model-providers/{provider_id}")
+async def delete_model_provider(
+    provider_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    await _ensure_hub_seeded(db)
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.id == provider_id))
+    ).scalar_one_or_none()
+    if provider is None:
+        raise HTTPException(status_code=404, detail="供应商不存在")
+
+    if provider.is_builtin:
+        raise HTTPException(
+            status_code=400,
+            detail="内置供应商不可删除，如需停用请关闭启用开关",
+        )
+
+    used_bindings = (
+        await db.execute(select(ModelBinding).where(ModelBinding.provider_id == provider_id))
+    ).scalars().all()
+    if used_bindings:
+        labels = "、".join(
+            _CAPABILITY_LABELS.get(b.capability, b.capability) for b in used_bindings
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"该供应商正被默认「{labels}」绑定使用，请先切换默认绑定后再删除",
+        )
+
+    await db.delete(provider)
+    await db.flush()
+    await reload_model_hub(db=db)
+    return {"success": True}
+
+
+@router.post("/model-providers/{provider_id}/fetch-models")
+async def fetch_provider_models(
+    provider_id: str,
+    req: ProviderFetchModelsRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    await _ensure_hub_seeded(db)
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.id == provider_id))
+    ).scalar_one_or_none()
+    if provider is None:
+        raise HTTPException(status_code=404, detail="供应商不存在")
+
+    current_models = normalize_models_dict(provider.models)
+    raw_base = (req.api_base or "").strip() or (provider.api_base or "").strip()
+    if provider.id == "builtin_free" or not raw_base:
+        return {
+            "success": False,
+            "models": current_models,
+            "raw_total": 0,
+            "error": "该供应商无需或未填写 API Base 地址，无法拉取远端模型列表",
+        }
+
+    if not raw_base.startswith(("http://", "https://")):
+        return {
+            "success": False,
+            "models": current_models,
+            "raw_total": 0,
+            "error": "API Base 地址无效，请以 http:// 或 https:// 开头",
+        }
+
+    protocol = (
+        normalize_llm_protocol(req.llm_protocol)
+        if (req.llm_protocol or "").strip()
+        else normalize_llm_protocol(provider.llm_protocol)
+    )
+    api_key = (req.api_key or "").strip()
+    if not api_key and (provider.api_key or "").strip() and _is_same_host(raw_base, provider.api_base):
+        api_key = provider.api_key.strip()
+
+    raw_models, err = await _fetch_remote_model_ids(
+        raw_base=raw_base,
+        api_key=api_key,
+        protocol=protocol,
+        provider_id=provider_id,
+    )
+    if raw_models is None:
+        return {
+            "success": False,
+            "models": current_models,
+            "raw_total": 0,
+            "error": err or "获取模型列表失败",
+        }
+
+    kind = (req.kind or "all").strip().lower()
+    if kind in CAPABILITIES:
+        filtered, _ = _filter_models_by_kind(raw_models, kind)
+        updated_models = dict(current_models)
+        updated_models[kind] = filtered
+    else:
+        updated_models = classify_models(raw_models)
+
+    provider.models = updated_models
+    provider.updated_at = datetime.now()
+    await db.flush()
+    await reload_model_hub(db=db)
+
+    return {
+        "success": True,
+        "models": updated_models,
+        "raw_total": len(raw_models),
+    }
+
+
+@router.put("/model-bindings/{capability}")
+async def update_model_binding(
+    capability: str,
+    req: ModelBindingUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    cap = (capability or "").strip().lower()
+    if cap not in CAPABILITIES:
+        raise HTTPException(status_code=400, detail=f"不支持的能力类型: {capability}")
+
+    await _ensure_hub_seeded(db)
+    pid = (req.provider_id or "").strip()
+    if pid.lower() == "fallback":
+        pid = "builtin_free"
+    if not pid:
+        raise HTTPException(status_code=400, detail="请选择模型供应商")
+
+    provider = (
+        await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
+    ).scalar_one_or_none()
+    if provider is None:
+        raise HTTPException(status_code=400, detail=f"指定的供应商不存在: {pid}")
+    if not provider.enabled:
+        raise HTTPException(status_code=400, detail=f"供应商「{provider.name}」已停用，请先启用后再绑定")
+
+    caps = normalize_capabilities(provider.capabilities)
+    if cap not in caps:
+        raise HTTPException(
+            status_code=400,
+            detail=f"供应商「{provider.name}」未启用「{_CAPABILITY_LABELS.get(cap, cap)}」能力",
+        )
+
+    model = (req.model or "").strip()
+    if cap in ("llm", "embedding") and not model:
+        raise HTTPException(status_code=400, detail="模型名称不能为空")
+
+    binding = (
+        await db.execute(select(ModelBinding).where(ModelBinding.capability == cap))
+    ).scalar_one_or_none()
+
+    merged_config: dict[str, Any] = dict(DEFAULT_IMAGE_BINDING_CONFIG) if cap == "image" else {}
+    if binding is not None and isinstance(binding.config, dict):
+        merged_config.update(binding.config)
+    if isinstance(req.config, dict):
+        merged_config.update(req.config)
+
+    if binding is None:
+        binding = ModelBinding(
+            capability=cap,
+            provider_id=provider.id,
+            model=model,
+            config=merged_config,
+        )
+        db.add(binding)
+    else:
+        binding.provider_id = provider.id
+        binding.model = model
+        binding.config = merged_config
+        binding.updated_at = datetime.now()
+
+    await db.flush()
+    await reload_model_hub(db=db)
+
+    if cap == "llm":
+        _sync_env_for_llm_binding(provider, model)
+    elif cap == "embedding":
+        _sync_env_for_embedding_binding(provider, model)
+    elif cap == "image" and provider.id in ("volcengine", "google") and (provider.api_key or "").strip():
+        _sync_env_for_image_provider(provider)
+
+    return {
+        "success": True,
+        "binding": _serialize_binding(cap, binding),
+    }
+
+
+@router.post("/model-bindings/test")
+async def test_model_binding(req: ModelBindingTestRequest):
+    cap = (req.capability or "").strip().lower()
+    if cap not in CAPABILITIES:
+        return {"success": False, "error": f"不支持的能力类型: {req.capability}"}
+
+    resolved = resolve_capability(
+        cap,
+        provider_id=req.provider_id,
+        model=req.model,
+    )
+    req_base = (req.api_base or "").strip()
+    effective_base = req_base or resolved.api_base
+    effective_key = (req.api_key or "").strip()
+    if not effective_key and resolved.api_key and (not req_base or _is_same_host(req_base, resolved.api_base)):
+        effective_key = resolved.api_key
+    effective_model = (req.model or "").strip() or resolved.model
+    effective_llm_proto = (
+        normalize_llm_protocol(req.llm_protocol)
+        if (req.llm_protocol or "").strip()
+        else resolved.llm_protocol
+    )
+    effective_img_proto = (
+        normalize_image_protocol(req.image_protocol)
+        if (req.image_protocol or "").strip()
+        else resolved.image_protocol
+    )
+
+    try:
+        if cap == "llm":
+            from core.llm_gateway import LLMGateway
+
+            if not effective_model:
+                return {"success": False, "error": "请先选择或填写对话模型名称"}
+            if not effective_base:
+                return {"success": False, "error": "请先填写 API Base 地址"}
+            if not _is_local_host(effective_base) and not effective_key:
+                return {"success": False, "error": "请先为该供应商配置 API Key"}
+
+            gateway = LLMGateway({
+                "protocol": effective_llm_proto,
+                "providers": [{
+                    "protocol": effective_llm_proto,
+                    "api_key": effective_key,
+                    "api_base": effective_base,
+                }],
+                "default_model": effective_model,
+                "fallback_models": [],
+                "max_retries": 1,
+            })
+            result = await gateway.chat(
+                messages=[{"role": "user", "content": "你好，请回复'连接成功'"}],
+                temperature=0.1,
+            )
+            return {
+                "success": True,
+                "message": "对话模型连通性测试成功",
+                "response": result,
+                "protocol": effective_llm_proto,
+            }
+
+        if cap == "embedding":
+            if not effective_model:
+                return {"success": False, "error": "请先选择或填写 Embedding 模型名称"}
+            if not effective_base:
+                return {"success": False, "error": "请先填写 Embedding API Base 地址"}
+            if not _is_local_host(effective_base) and not effective_key:
+                return {"success": False, "error": "请先为该供应商配置 API Key"}
+
+            embedder = Embedder({
+                "mode": "api",
+                "protocol": "openai",
+                "model": effective_model,
+                "api_base": _normalize_openai_base(effective_base),
+                "api_key": effective_key or "ollama",
+            })
+            vectors = await embedder.embed(["招投标知识库向量连通性测试"])
+            if not vectors or not vectors[0]:
+                return {"success": False, "error": "Embedding 服务返回空向量"}
+            dim = len(vectors[0])
+            return {
+                "success": True,
+                "dimension": dim,
+                "model": effective_model,
+                "protocol": "openai",
+                "message": f"向量化成功（维度: {dim}）",
+            }
+
+        # cap == "image"
+        from core.skill_engine.base import SkillContext
+        from services.generate.skills.ai_image_skill import AiImageSkill
+
+        params: dict[str, Any] = {
+            "prompt": "Simple clean geometric blue and white icon, minimal flat style",
+            "provider_id": resolved.provider_id,
+            "provider": resolved.provider_id,
+            "model": effective_model,
+            "api_base": effective_base,
+            "api_key": effective_key,
+            "image_protocol": effective_img_proto,
+            "image_size": "square",
+            "remove_watermark": False,
+            "allow_fallback": False,
+        }
+        ctx = SkillContext(project_id="", db=None, llm=None, parameters=params)
+        skill_res = await AiImageSkill().safe_execute(ctx)
+        if not skill_res.success:
+            return {"success": False, "error": skill_res.error or "AI 配图测试失败"}
+        data = skill_res.data or {}
+        return {
+            "success": True,
+            "message": "AI 配图测试生成成功",
+            "image_url": data.get("image_url", ""),
+            "base64": data.get("base64", ""),
+        }
+    except Exception as e:
+        return {"success": False, "error": _sanitize_error_text(str(e))}
+
+
+# ==================== 历史兼容路由（同步更新 model_hub） ====================
+
+async def _sync_legacy_llm_to_hub(
+    db: AsyncSession,
+    *,
+    model: str,
+    api_base: str,
+    api_key: str,
+    protocol: str,
+    clear_api_key: bool,
+) -> None:
+    await _ensure_hub_seeded(db)
+    all_providers = (
+        await db.execute(
+            select(ModelProvider).order_by(ModelProvider.is_builtin.desc(), ModelProvider.sort_order, ModelProvider.id)
+        )
+    ).scalars().all()
+    provider_map = {p.id: p for p in all_providers}
+
+    effective_base = api_base or get_settings().llm_api_base
+    matched_pid = match_host_to_provider_id(effective_base, list(all_providers))
+    if matched_pid and matched_pid in provider_map:
+        provider = provider_map[matched_pid]
+    else:
+        cid = "custom-llm"
+        provider = provider_map.get(cid)
+        if provider is None:
+            provider = ModelProvider(
+                id=cid,
+                name="自定义对话供应商",
+                api_base=effective_base,
+                api_key="",
+                llm_protocol=protocol,
+                image_protocol="",
+                capabilities=["llm"],
+                models={"llm": [], "embedding": [], "image": []},
+                is_builtin=False,
+                enabled=True,
+                sort_order=90,
+                extra={},
+            )
+            db.add(provider)
+
+    if effective_base:
+        provider.api_base = effective_base
+    if protocol:
+        provider.llm_protocol = normalize_llm_protocol(protocol)
+    if clear_api_key:
+        provider.api_key = ""
+    elif api_key:
+        provider.api_key = api_key
+    caps = normalize_capabilities(provider.capabilities)
+    if "llm" not in caps:
+        caps.append("llm")
+        provider.capabilities = caps
+    provider.updated_at = datetime.now()
+
+    binding = (
+        await db.execute(select(ModelBinding).where(ModelBinding.capability == "llm"))
+    ).scalar_one_or_none()
+    if binding is None:
+        db.add(ModelBinding(capability="llm", provider_id=provider.id, model=model, config={}))
+    else:
+        binding.provider_id = provider.id
+        binding.model = model
+        binding.updated_at = datetime.now()
+
+    await db.flush()
+    await reload_model_hub(db=db)
+
+
+async def _sync_legacy_embedding_to_hub(
+    db: AsyncSession,
+    *,
+    model: str,
+    api_base: str,
+    api_key: str,
+    clear_api_key: bool,
+) -> None:
+    await _ensure_hub_seeded(db)
+    all_providers = (
+        await db.execute(
+            select(ModelProvider).order_by(ModelProvider.is_builtin.desc(), ModelProvider.sort_order, ModelProvider.id)
+        )
+    ).scalars().all()
+    provider_map = {p.id: p for p in all_providers}
+
+    effective_base = api_base or get_settings().embedding_api_base
+    matched_pid = match_host_to_provider_id(effective_base, list(all_providers))
+    if matched_pid and matched_pid in provider_map:
+        provider = provider_map[matched_pid]
+    else:
+        cid = "custom-embedding"
+        provider = provider_map.get(cid)
+        if provider is None:
+            provider = ModelProvider(
+                id=cid,
+                name="自定义向量供应商",
+                api_base=effective_base,
+                api_key="",
+                llm_protocol="openai",
+                image_protocol="",
+                capabilities=["embedding"],
+                models={"llm": [], "embedding": [], "image": []},
+                is_builtin=False,
+                enabled=True,
+                sort_order=91,
+                extra={},
+            )
+            db.add(provider)
+
+    if effective_base:
+        provider.api_base = effective_base
+    if clear_api_key:
+        provider.api_key = ""
+    elif api_key:
+        provider.api_key = api_key
+    caps = normalize_capabilities(provider.capabilities)
+    if "embedding" not in caps:
+        caps.append("embedding")
+        provider.capabilities = caps
+    provider.updated_at = datetime.now()
+
+    binding = (
+        await db.execute(select(ModelBinding).where(ModelBinding.capability == "embedding"))
+    ).scalar_one_or_none()
+    if binding is None:
+        db.add(
+            ModelBinding(
+                capability="embedding",
+                provider_id=provider.id,
+                model=model,
+                config={"mode": "api", "protocol": "openai"},
+            )
+        )
+    else:
+        binding.provider_id = provider.id
+        binding.model = model
+        binding.config = {"mode": "api", "protocol": "openai"}
+        binding.updated_at = datetime.now()
+
+    await db.flush()
+    await reload_model_hub(db=db)
+
+
 @router.get("/providers")
 async def list_providers():
     settings = get_settings()
+    resolved = resolve_capability("llm")
+    api_key = resolved.api_key
     return {
         "protocols": PROTOCOLS,
         "providers": LLM_PROVIDERS,
         "current": {
-            "protocol": settings.llm_protocol,
-            "model": settings.llm_default_model,
-            "api_base": settings.llm_api_base,
-            "has_api_key": bool(settings.llm_api_key),
-            "api_key_masked": _mask_key(settings.llm_api_key),
+            "protocol": resolved.llm_protocol or settings.llm_protocol,
+            "model": resolved.model or settings.llm_default_model,
+            "api_base": resolved.api_base or settings.llm_api_base,
+            "has_api_key": bool(api_key),
+            "api_key_masked": _mask_key(api_key),
         },
     }
 
@@ -495,13 +1451,24 @@ async def list_providers():
 async def fetch_models(req: FetchModelsRequest):
     settings = get_settings()
     kind = (req.kind or "llm").strip().lower()
-    if kind not in ("llm", "embedding"):
+    if kind not in ("llm", "embedding", "image"):
         kind = "llm"
 
-    saved_base = settings.embedding_api_base if kind == "embedding" else settings.llm_api_base
-    saved_key = settings.embedding_api_key if kind == "embedding" else settings.llm_api_key
-    saved_protocol = settings.embedding_protocol if kind == "embedding" else settings.llm_protocol
-    preset = _find_preset(req.provider_id, kind)
+    resolved = resolve_capability(kind, provider_id=req.provider_id or None)
+    if kind == "embedding":
+        saved_base = resolved.api_base
+        saved_key = resolved.api_key
+        saved_protocol = settings.embedding_protocol
+    elif kind == "image":
+        saved_base = resolved.api_base
+        saved_key = resolved.api_key
+        saved_protocol = resolved.llm_protocol or "openai"
+    else:
+        saved_base = resolved.api_base
+        saved_key = resolved.api_key
+        saved_protocol = resolved.llm_protocol or settings.llm_protocol
+
+    preset = _find_preset(req.provider_id, kind) if kind in ("llm", "embedding") else None
 
     raw_protocol = (req.protocol or "").strip()
     if raw_protocol:
@@ -548,115 +1515,29 @@ async def fetch_models(req: FetchModelsRequest):
     if not api_key and saved_key and _is_same_host(raw_base, saved_base):
         api_key = saved_key
 
-    primary_error = ""
-
-    try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            if protocol == "anthropic":
-                anthropic_base = _normalize_anthropic_base(raw_base)
-                models_url = f"{anthropic_base}/v1/models"
-                headers: dict[str, str] = {"anthropic-version": "2023-06-01"}
-                if api_key:
-                    headers["x-api-key"] = api_key
-                try:
-                    resp = await client.get(models_url, headers=headers)
-                    # 部分兼容中转站要求 Authorization: Bearer，返回 401 时自动兜底重试一次
-                    if resp.status_code == 401 and api_key:
-                        bearer_headers = {
-                            "Authorization": f"Bearer {api_key}",
-                            "anthropic-version": "2023-06-01",
-                        }
-                        resp = await client.get(models_url, headers=bearer_headers)
-                    if resp.status_code == 200:
-                        raw_models = _extract_model_ids(resp.json())
-                        models, filtered = _filter_models_by_kind(raw_models, kind)
-                        return {
-                            "success": True,
-                            "models": models,
-                            "total": len(models),
-                            "protocol": protocol,
-                            "filtered": filtered,
-                        }
-                    primary_error = _http_error_message(resp)
-                except httpx.TimeoutException:
-                    primary_error = "请求超时，请检查 API Base 地址与网络连接"
-                except httpx.ConnectError:
-                    primary_error = "无法连接到模型服务，请检查 API Base 地址或网络连接"
-                except Exception as e:
-                    primary_error = f"获取模型列表失败: {e}"
-
-                return {
-                    "success": False,
-                    "models": [],
-                    "total": 0,
-                    "protocol": protocol,
-                    "error": primary_error or "获取模型列表失败",
-                }
-
-            # openai / openai_responses
-            normalized_base = _normalize_openai_base(raw_base)
-            models_url = f"{normalized_base}/models"
-            headers = {}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-
-            parsed = urlparse(normalized_base)
-            is_local_ollama = _is_local_host(normalized_base) and (
-                parsed.port == 11434 or (req.provider_id or "").strip().lower() == "ollama"
-            )
-            ollama_tags_url = f"{parsed.scheme}://{parsed.netloc}/api/tags" if is_local_ollama else ""
-
-            raw_models: list[str] | None = None
-            try:
-                resp = await client.get(models_url, headers=headers)
-                if resp.status_code == 200:
-                    extracted = _extract_model_ids(resp.json())
-                    if extracted or not ollama_tags_url:
-                        raw_models = extracted
-                    else:
-                        primary_error = "OpenAI 兼容接口返回空模型列表"
-                else:
-                    primary_error = _http_error_message(resp)
-            except httpx.TimeoutException:
-                primary_error = "请求超时，请检查 API Base 地址与网络连接"
-            except httpx.ConnectError:
-                primary_error = "无法连接到模型服务，请检查 API Base 地址或本地服务是否已启动"
-            except Exception as e:
-                primary_error = f"获取模型列表失败: {e}"
-
-            if raw_models is None and ollama_tags_url:
-                try:
-                    tags_resp = await client.get(ollama_tags_url)
-                    if tags_resp.status_code == 200:
-                        raw_models = _extract_model_ids(tags_resp.json())
-                except Exception:
-                    pass
-
-            if raw_models is None:
-                return {
-                    "success": False,
-                    "models": [],
-                    "total": 0,
-                    "protocol": protocol,
-                    "error": primary_error or "获取模型列表失败",
-                }
-
-            models, filtered = _filter_models_by_kind(raw_models, kind)
-            return {
-                "success": True,
-                "models": models,
-                "total": len(models),
-                "protocol": protocol,
-                "filtered": filtered,
-            }
-    except Exception as e:
+    raw_models, err = await _fetch_remote_model_ids(
+        raw_base=raw_base,
+        api_key=api_key,
+        protocol=protocol,
+        provider_id=req.provider_id,
+    )
+    if raw_models is None:
         return {
             "success": False,
             "models": [],
             "total": 0,
             "protocol": protocol,
-            "error": f"获取模型列表失败: {e}",
+            "error": err or "获取模型列表失败",
         }
+
+    models, filtered = _filter_models_by_kind(raw_models, kind)
+    return {
+        "success": True,
+        "models": models,
+        "total": len(models),
+        "protocol": protocol,
+        "filtered": filtered,
+    }
 
 
 @router.post("/test")
@@ -665,18 +1546,23 @@ async def test_connection(config: dict):
         from core.llm_gateway import LLMGateway
 
         settings = get_settings()
-        model = (config.get("model") or "").strip() or settings.llm_default_model or "deepseek/deepseek-chat"
+        resolved = resolve_capability("llm")
+        saved_base = resolved.api_base
+        saved_key = resolved.api_key
+        saved_protocol = resolved.llm_protocol or settings.llm_protocol
+
+        model = (config.get("model") or "").strip() or resolved.model or settings.llm_default_model or "deepseek/deepseek-chat"
         raw_api_base = (config.get("api_base") or "").strip()
-        api_base = raw_api_base or settings.llm_api_base
+        api_base = raw_api_base or saved_base
         api_key = (config.get("api_key") or "").strip()
-        if not api_key and settings.llm_api_key and _is_same_host(raw_api_base, settings.llm_api_base):
-            api_key = settings.llm_api_key
+        if not api_key and saved_key and _is_same_host(raw_api_base, saved_base):
+            api_key = saved_key
 
         raw_protocol = (config.get("protocol") or "").strip()
         if raw_protocol:
             protocol = normalize_llm_protocol(raw_protocol)
-        elif not raw_api_base or _is_same_host(raw_api_base, settings.llm_api_base):
-            protocol = settings.llm_protocol
+        elif not raw_api_base or _is_same_host(raw_api_base, saved_base):
+            protocol = saved_protocol
         else:
             protocol = "openai"
 
@@ -693,7 +1579,7 @@ async def test_connection(config: dict):
         )
         return {"success": True, "response": result, "protocol": protocol}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": _sanitize_error_text(str(e))}
 
 
 @router.get("/usage")
@@ -715,8 +1601,10 @@ async def set_default_model(config: dict, db: AsyncSession = Depends(get_db)):
 
     env_path = get_settings().get_env_file_path()
     updates: dict[str, str] = {"BMP_LLM_DEFAULT_MODEL": model}
+    effective_proto = ""
     if raw_protocol:
-        updates["BMP_LLM_PROTOCOL"] = normalize_llm_protocol(raw_protocol)
+        effective_proto = normalize_llm_protocol(raw_protocol)
+        updates["BMP_LLM_PROTOCOL"] = effective_proto
     if clear_api_key:
         updates["BMP_LLM_API_KEY"] = ""
     elif api_key:
@@ -728,31 +1616,47 @@ async def set_default_model(config: dict, db: AsyncSession = Depends(get_db)):
     reset_llm_gateway()
 
     new_settings = get_settings()
+    if db is not None and is_db_ready():
+        await _sync_legacy_llm_to_hub(
+            db,
+            model=model,
+            api_base=api_base or new_settings.llm_api_base,
+            api_key=api_key,
+            protocol=effective_proto or new_settings.llm_protocol,
+            clear_api_key=clear_api_key,
+        )
+
+    resolved = resolve_capability("llm")
     return {
         "success": True,
-        "protocol": new_settings.llm_protocol,
-        "model": new_settings.llm_default_model,
-        "api_base": new_settings.llm_api_base,
-        "has_api_key": bool(new_settings.llm_api_key),
+        "protocol": resolved.llm_protocol or new_settings.llm_protocol,
+        "model": resolved.model or new_settings.llm_default_model,
+        "api_base": resolved.api_base or new_settings.llm_api_base,
+        "has_api_key": bool(resolved.api_key if (db is not None and is_db_ready()) else new_settings.llm_api_key),
     }
 
 
 @router.get("/embedding-config")
 async def get_embedding_config():
     settings = get_settings()
+    resolved = resolve_capability("embedding")
+    api_key = resolved.api_key
     return {
         "mode": settings.embedding_mode,
         "protocol": settings.embedding_protocol,
-        "model": settings.embedding_model,
-        "api_base": settings.embedding_api_base,
-        "has_api_key": bool(settings.embedding_api_key),
-        "api_key_masked": _mask_key(settings.embedding_api_key),
+        "model": resolved.model or settings.embedding_model,
+        "api_base": resolved.api_base or settings.embedding_api_base,
+        "has_api_key": bool(api_key),
+        "api_key_masked": _mask_key(api_key),
         "presets": EMBEDDING_PRESETS,
     }
 
 
 @router.put("/embedding-config")
-async def update_embedding_config(req: EmbeddingConfigUpdate):
+async def update_embedding_config(
+    req: EmbeddingConfigUpdate,
+    db: AsyncSession = Depends(get_db),
+):
     mode = normalize_embedding_mode(req.mode)
 
     model = (req.model or "").strip()
@@ -782,14 +1686,25 @@ async def update_embedding_config(req: EmbeddingConfigUpdate):
     reset_embedder()
 
     new_settings = get_settings()
+    if db is not None and is_db_ready():
+        await _sync_legacy_embedding_to_hub(
+            db,
+            model=model,
+            api_base=api_base or new_settings.embedding_api_base,
+            api_key=api_key,
+            clear_api_key=req.clear_api_key,
+        )
+
+    resolved = resolve_capability("embedding")
+    effective_key = resolved.api_key if (db is not None and is_db_ready()) else new_settings.embedding_api_key
     return {
         "success": True,
         "mode": new_settings.embedding_mode,
         "protocol": new_settings.embedding_protocol,
-        "model": new_settings.embedding_model,
-        "api_base": new_settings.embedding_api_base,
-        "has_api_key": bool(new_settings.embedding_api_key),
-        "api_key_masked": _mask_key(new_settings.embedding_api_key),
+        "model": resolved.model or new_settings.embedding_model,
+        "api_base": resolved.api_base or new_settings.embedding_api_base,
+        "has_api_key": bool(effective_key),
+        "api_key_masked": _mask_key(effective_key),
     }
 
 
@@ -797,23 +1712,27 @@ async def update_embedding_config(req: EmbeddingConfigUpdate):
 async def test_embedding(req: EmbeddingTestRequest):
     try:
         settings = get_settings()
+        resolved = resolve_capability("embedding")
+        saved_base = resolved.api_base
+        saved_key = resolved.api_key
+
         mode = normalize_embedding_mode(req.mode or settings.embedding_mode)
 
-        model = (req.model or settings.embedding_model or "text-embedding-v3").strip()
+        model = (req.model or resolved.model or settings.embedding_model or "text-embedding-v3").strip()
         raw_api_base = (req.api_base or "").strip()
-        api_base = raw_api_base or settings.embedding_api_base
+        api_base = raw_api_base or saved_base
         api_key = (req.api_key or "").strip()
 
         raw_protocol = (req.protocol or "").strip()
         if raw_protocol:
             protocol = normalize_embedding_protocol(raw_protocol)
-        elif not raw_api_base or _is_same_host(raw_api_base, settings.embedding_api_base):
+        elif not raw_api_base or _is_same_host(raw_api_base, saved_base):
             protocol = settings.embedding_protocol
         else:
             protocol = "openai"
 
-        if not api_key and settings.embedding_api_key and _is_same_host(raw_api_base, settings.embedding_api_base):
-            api_key = settings.embedding_api_key
+        if not api_key and saved_key and _is_same_host(raw_api_base, saved_base):
+            api_key = saved_key
 
         if not api_base:
             return {"success": False, "error": "请先填写 Embedding API Base 地址"}
@@ -842,4 +1761,4 @@ async def test_embedding(req: EmbeddingTestRequest):
             "message": f"向量化成功（维度: {dim}）",
         }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": _sanitize_error_text(str(e))}

@@ -14,8 +14,9 @@ from services.database import get_db
 from services.middleware.rbac_middleware import get_current_user
 from services.models import KnowledgeBase as KnowledgeBaseModel
 from services.llm_factory import get_llm_gateway
+from services.model_hub import resolve_capability
 from core.rag_engine import Embedder, VectorStore, HybridRetriever
-from core.settings import get_settings
+from core.settings import get_settings, normalize_embedding_protocol
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,10 @@ def _normalize_api_base(api_base: str | None) -> str:
 
 
 def _ensure_embedding_configured() -> None:
-    settings = get_settings()
+    cfg = resolve_capability("embedding")
     if (
-        not _is_local_url(settings.embedding_api_base)
-        and not (settings.embedding_api_key or "").strip()
+        not _is_local_url(cfg.api_base)
+        and not (cfg.api_key or "").strip()
     ):
         raise HTTPException(
             status_code=400,
@@ -72,15 +73,19 @@ def _get_embedder() -> Embedder:
     global _embedder_instance
     if _embedder_instance is None:
         settings = get_settings()
-        protocol = settings.embedding_protocol
-        api_base = _normalize_api_base(settings.embedding_api_base) if settings.embedding_api_base else ""
-        api_key = settings.embedding_api_key
+        cfg = resolve_capability("embedding")
+        protocol = normalize_embedding_protocol(
+            cfg.binding_config.get("protocol") if isinstance(cfg.binding_config, dict) else settings.embedding_protocol
+        )
+        api_base = _normalize_api_base(cfg.api_base) if cfg.api_base else ""
+        api_key = cfg.api_key
         if not (api_key or "").strip() and _is_local_url(api_base):
             api_key = "ollama"
+        model = (cfg.model or "").strip() or settings.embedding_model or "text-embedding-v3"
         _embedder_instance = Embedder({
             "mode": "api",
             "protocol": protocol,
-            "model": settings.embedding_model,
+            "model": model,
             "api_key": api_key,
             "api_base": api_base,
         })
@@ -174,7 +179,12 @@ async def list_knowledge_bases(db: AsyncSession = Depends(get_db)):
 @router.post("/")
 async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depends(get_db)):
     collection_name = f"kb_{uuid.uuid4().hex[:12]}"
-    effective_embedding_model = (kb.embedding_model or "").strip() or get_settings().embedding_model
+    resolved_emb = resolve_capability("embedding")
+    effective_embedding_model = (
+        (kb.embedding_model or "").strip()
+        or (resolved_emb.model or "").strip()
+        or get_settings().embedding_model
+    )
     new_kb = KnowledgeBaseModel(
         name=kb.name,
         embedding_model=effective_embedding_model,

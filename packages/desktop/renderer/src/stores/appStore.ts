@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 import {
   getApiBase,
   isLocalApiBase,
+  projectApi,
   registerUnauthorizedHandler,
   type Project,
   type LoginUser,
@@ -28,6 +29,7 @@ interface AppState {
   _hydrated: boolean;
   setCurrentProject: (id: string | null) => void;
   setProjects: (projects: Project[]) => void;
+  refreshProjects: () => Promise<Project[]>;
   toggleSidebar: () => void;
   setUser: (user: LoginUser | null) => void;
   setToken: (token: string | null) => void;
@@ -52,6 +54,20 @@ export const useAppStore = create<AppState>()(
       _hydrated: false,
       setCurrentProject: (id) => set({ currentProjectId: id }),
       setProjects: (projects) => set({ projects }),
+      refreshProjects: async () => {
+        const res = await projectApi.list();
+        const list = res.data.projects || [];
+        set((state) => {
+          const exists = state.currentProjectId
+            ? list.some((p) => p.id === state.currentProjectId)
+            : false;
+          return {
+            projects: list,
+            currentProjectId: state.currentProjectId && !exists ? null : state.currentProjectId,
+          };
+        });
+        return list;
+      },
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setUser: (user) => set({ user }),
       setToken: (token) => set({ token }),

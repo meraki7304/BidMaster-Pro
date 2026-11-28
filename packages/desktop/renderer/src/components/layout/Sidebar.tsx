@@ -3,8 +3,9 @@ import {
   LayoutDashboard,
   FileSearch,
   PenTool,
+  Download,
   ShieldCheck,
-  FileText,
+  Wand2,
   BookOpen,
   Newspaper,
   Settings,
@@ -14,10 +15,14 @@ import logoImg from '../../assets/logo.png';
 import { useAppStore } from '../../stores/appStore';
 
 const pipelineSteps = [
-  { path: '/interpret', icon: FileSearch, label: '招标解读', step: 1, desc: '上传招标文件，AI智能解读', color: '#3b82f6' },
-  { path: '/generate', icon: PenTool, label: '投标生成', step: 2, desc: '大纲编辑，AI生成正文', color: '#059669' },
-  { path: '/check', icon: ShieldCheck, label: '投标检查', step: 3, desc: '21项检查，全面审核', color: '#d97706' },
-  { path: '/format', icon: FileText, label: '文档输出', step: 4, desc: '一键排版，模板配置', color: '#475569' },
+  { path: '/interpret', icon: FileSearch, label: '招标解读', step: 1, desc: '上传招标文件，提取实质要求与评分点', color: '#3b82f6' },
+  { path: '/generate', icon: PenTool, label: '投标生成', step: 2, desc: '大纲编排覆盖诊断，AI撰写与改写正文', color: '#059669' },
+  { path: '/export', icon: Download, label: '标书导出', step: 3, desc: '章节进度汇总，套用模板导出Word/PDF', color: '#0f766e' },
+];
+
+const standaloneTools = [
+  { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '外部标书对比 / 站内项目体检', color: '#d97706' },
+  { path: '/format', icon: Wand2, label: 'Word排版与模板', desc: '外部文档排版 / 样式模板配置', color: '#475569' },
 ];
 
 export default function Sidebar() {
@@ -195,7 +200,7 @@ export default function Sidebar() {
                     alignItems: 'center',
                     gap: '6px',
                   }}>
-                    {step.label}
+                    <span>{step.step}. {step.label}</span>
                     {status === 'active' && (
                       <span style={{
                         fontSize: '9px',
@@ -226,6 +231,38 @@ export default function Sidebar() {
           );
         })}
       </div>
+
+      <div style={{ padding: '14px 20px 6px', marginTop: '6px', borderTop: '1px solid #f1f5f9' }}>
+        <div style={{ fontSize: '10px', fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.1em' }}>
+          独立工具箱
+        </div>
+      </div>
+
+      {standaloneTools.map((item) => (
+        <NavLink
+          key={item.path}
+          to={item.path}
+          style={({ isActive }) => ({
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '9px 20px',
+            fontSize: '13px',
+            color: isActive ? item.color : '#475569',
+            background: isActive ? `${item.color}12` : 'transparent',
+            textDecoration: 'none',
+            borderLeft: isActive ? `3px solid ${item.color}` : '3px solid transparent',
+            transition: 'all 0.15s ease',
+            fontWeight: isActive ? 600 : 400,
+          })}
+        >
+          <item.icon size={17} color={currentPath === item.path ? item.color : '#64748b'} style={{ flexShrink: 0 }} />
+          <div>
+            <div>{item.label}</div>
+            <div style={{ fontSize: '10px', color: '#94a3b8' }}>{item.desc}</div>
+          </div>
+        </NavLink>
+      ))}
 
       <div style={{ padding: '14px 20px 6px', marginTop: '6px', borderTop: '1px solid #f1f5f9' }}>
         <div style={{ fontSize: '10px', fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.1em' }}>

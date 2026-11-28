@@ -4,7 +4,7 @@ import logging
 
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
 from core.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,78 @@ def is_db_ready() -> bool:
     return _db_ready
 
 
+# 既有库平滑增量补列清单：(列名, SQLite定义, PostgreSQL定义, MySQL定义, 是否创建索引)
+_SCHEMA_COLUMN_SPECS: dict[str, tuple[tuple[str, str, str, str, bool], ...]] = {
+    "monitoring_tasks": (
+        ("biz_nets", "JSON DEFAULT '[]'", "JSON DEFAULT '[]'", "JSON NULL", False),
+        ("lookback_hours", "INTEGER DEFAULT 72", "INTEGER DEFAULT 72", "INT DEFAULT 72", False),
+        ("max_pages", "INTEGER DEFAULT 2", "INTEGER DEFAULT 2", "INT DEFAULT 2", False),
+    ),
+    "crawl_results": (
+        ("content_id", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", True),
+        ("source_id", "VARCHAR(64) DEFAULT 'custom'", "VARCHAR(64) DEFAULT 'custom'", "VARCHAR(64) DEFAULT 'custom'", True),
+        ("biz_net", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", True),
+        ("industry", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", False),
+        ("notice_type", "VARCHAR(64) DEFAULT '招标公告'", "VARCHAR(64) DEFAULT '招标公告'", "VARCHAR(64) DEFAULT '招标公告'", True),
+        ("area", "VARCHAR(64) DEFAULT '全国'", "VARCHAR(64) DEFAULT '全国'", "VARCHAR(64) DEFAULT '全国'", True),
+        ("project_code", "VARCHAR(120)", "VARCHAR(120)", "VARCHAR(120) NULL", False),
+        ("budget", "VARCHAR(200)", "VARCHAR(200)", "VARCHAR(200) NULL", False),
+        ("budget_label", "VARCHAR(64)", "VARCHAR(64)", "VARCHAR(64) NULL", False),
+        ("tender_end_time", "VARCHAR(100)", "VARCHAR(100)", "VARCHAR(100) NULL", False),
+        ("purchaser", "VARCHAR(300)", "VARCHAR(300)", "VARCHAR(300) NULL", False),
+        ("agency", "VARCHAR(300)", "VARCHAR(300)", "VARCHAR(300) NULL", False),
+        ("purchase_method", "VARCHAR(100)", "VARCHAR(100)", "VARCHAR(100) NULL", False),
+        ("winning_bidder", "VARCHAR(300)", "VARCHAR(300)", "VARCHAR(300) NULL", False),
+        ("winning_amount", "VARCHAR(200)", "VARCHAR(200)", "VARCHAR(200) NULL", False),
+        ("contacts", "JSON DEFAULT '[]'", "JSON DEFAULT '[]'", "JSON NULL", False),
+        ("file_urls", "JSON DEFAULT '[]'", "JSON DEFAULT '[]'", "JSON NULL", False),
+        ("extra_meta", "JSON DEFAULT '{}'", "JSON DEFAULT '{}'", "JSON NULL", False),
+    ),
+}
+
+
+def _ensure_schema_columns(sync_conn) -> None:
+    """幂等补齐既有历史数据库中缺失的新增列与索引，兼容 SQLite / PostgreSQL / MySQL。"""
+    inspector = inspect(sync_conn)
+    existing_tables = set(inspector.get_table_names())
+    dialect_name = (sync_conn.dialect.name or "").lower()
+
+    for table_name, col_specs in _SCHEMA_COLUMN_SPECS.items():
+        if table_name not in existing_tables:
+            continue
+
+        existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+        existing_indexes = inspector.get_indexes(table_name)
+        indexed_names = {idx.get("name") for idx in existing_indexes if idx.get("name")}
+        indexed_single_cols = {
+            tuple(idx.get("column_names") or ())
+            for idx in existing_indexes
+            if idx.get("column_names")
+        }
+
+        for col_name, sqlite_def, pg_def, mysql_def, need_index in col_specs:
+            if col_name not in existing_cols:
+                if "postgresql" in dialect_name or "postgres" in dialect_name:
+                    ddl = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {pg_def}"
+                elif "mysql" in dialect_name or "mariadb" in dialect_name:
+                    ddl = f"ALTER TABLE {table_name} ADD COLUMN {col_name} {mysql_def}"
+                else:
+                    ddl = f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sqlite_def}"
+                sync_conn.execute(text(ddl))
+                logger.info(f"数据库增量补列: {table_name}.{col_name}")
+
+            if need_index:
+                idx_name = f"ix_{table_name}_{col_name}"
+                if idx_name not in indexed_names and (col_name,) not in indexed_single_cols:
+                    if "mysql" in dialect_name or "mariadb" in dialect_name:
+                        idx_ddl = f"CREATE INDEX {idx_name} ON {table_name} ({col_name})"
+                    else:
+                        idx_ddl = f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table_name} ({col_name})"
+                    sync_conn.execute(text(idx_ddl))
+                    indexed_names.add(idx_name)
+                    indexed_single_cols.add((col_name,))
+
+
 async def init_db():
     global _db_ready
     from services.models import Base
@@ -94,6 +166,7 @@ async def init_db():
         engine = get_engine()
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(_ensure_schema_columns)
         _db_ready = True
         logger.info("数据库初始化成功")
     except Exception as e:

@@ -205,6 +205,11 @@ def parse_list_rows_by_source(source_id: str, html: str, base_url: str) -> list[
         detail_codes = ("zbgg", "fzbgg", "zbhxrgs", "fbgg", "yjzjgg", "xygg")
         for li in soup.select("div.List2 li"):
             org = ""
+            blue_a = li.select_one("a.Blue")
+            if blue_a:
+                org_txt = " ".join(blue_a.get_text(" ", strip=True).split())
+                if org_txt.lower() not in ("[null]", "null"):
+                    org = org_txt
             target_link = None
             for a in li.find_all("a", href=True):
                 classes = a.get("class") or []
@@ -405,6 +410,155 @@ def parse_list_rows_by_source(source_id: str, html: str, base_url: str) -> list[
                 rows.append({"title": title, "url": href, "pub_date": date_str})
         return rows
 
+    if source_id == "sgcc_ecp":
+        sgcc_base = base_url or "https://ecp.sgcc.com.cn/ecp2.0/portal/#/"
+        for tr in soup.select("tbody tr"):
+            tds = tr.find_all("td")
+            if len(tds) < 4:
+                continue
+            title = " ".join(tds[0].get_text(" ", strip=True).split())
+            if not title:
+                span_t = tds[0].find("span", attrs={"title": True})
+                title = " ".join((span_t.get("title") or "").split()) if span_t else ""
+            if not title:
+                continue
+            project_code = " ".join(tds[1].get_text(" ", strip=True).split())
+            project_status = " ".join(tds[2].get_text(" ", strip=True).split())
+            date_str = normalize_pub_date(tds[-1].get_text(" ", strip=True))
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                date_str = normalize_pub_date(tr.get_text(" ", strip=True))
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                    date_str = ""
+
+            a = tds[0].find("a", href=True) or tr.find("a", href=True)
+            raw_href = (a.get("href") or "").strip() if a else ""
+            data_url = (
+                tr.get("data-url")
+                or tr.get("data-href")
+                or tds[0].get("data-url")
+                or tds[0].get("data-href")
+                or ""
+            ).strip()
+            data_id = (
+                tr.get("data-notice-id")
+                or tr.get("data-id")
+                or tds[0].get("data-notice-id")
+                or tds[0].get("data-id")
+                or ""
+            ).strip()
+            if raw_href and raw_href not in ("#", "#/") and not raw_href.lower().startswith("javascript:"):
+                full_url = urljoin(sgcc_base, raw_href)
+            elif data_url:
+                full_url = urljoin(sgcc_base, data_url)
+            elif data_id:
+                kind = (
+                    tr.get("data-kind")
+                    or tr.get("data-doc-type")
+                    or tds[0].get("data-kind")
+                    or "doci-bid"
+                ).strip()
+                menu_id = (tr.get("data-menu-id") or tds[0].get("data-menu-id") or "0").strip()
+                route_id = data_id if "_" in data_id else f"{data_id}_{menu_id}"
+                full_url = f"https://ecp.sgcc.com.cn/ecp2.0/portal/#/doc/{kind}/{route_id}"
+            else:
+                full_url = sgcc_base
+
+            rows.append({
+                "title": title,
+                "url": full_url,
+                "pub_date": date_str,
+                "project_code": project_code,
+                "project_status": project_status,
+            })
+        return rows
+
+    if source_id == "huaneng_ec":
+        for tr in soup.select("tr.ant-table-row"):
+            tds = tr.find_all("td")
+            if not tds:
+                continue
+            title = " ".join(tds[0].get_text(" ", strip=True).split())
+            if not title:
+                continue
+            date_str = normalize_pub_date(tds[-1].get_text(" ", strip=True))
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                date_str = normalize_pub_date(tr.get_text(" ", strip=True))
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                    date_str = ""
+            row_id = (tr.get("data-row-key") or "").strip()
+            a = tds[0].find("a", href=True) or tr.find("a", href=True)
+            raw_href = (a.get("href") or "").strip() if a else ""
+            if row_id:
+                full_url = f"https://ec.chng.com.cn/channel/home/#/detail?id={row_id}"
+            elif raw_href and raw_href not in ("#", "#/") and not raw_href.lower().startswith("javascript:"):
+                full_url = urljoin(base_url or "https://ec.chng.com.cn", raw_href)
+            else:
+                full_url = base_url or "https://ec.chng.com.cn/channel/home/#/purchase"
+            rows.append({"title": title, "url": full_url, "pub_date": date_str})
+        return rows
+
+    if source_id == "chinatelecom_sun":
+        for tr in soup.select("tr.el-table__row"):
+            tds = tr.find_all("td")
+            if len(tds) < 2:
+                continue
+            title_el = tr.select_one("div.noticeTitle") or tds[0]
+            text_title = " ".join(title_el.get_text(" ", strip=True).split())
+            attr_title = " ".join((title_el.get("title") or "").split())
+            title = attr_title if len(attr_title) > len(text_title) else text_title
+            if not title:
+                continue
+            date_str = normalize_pub_date(tds[-1].get_text(" ", strip=True))
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                date_str = normalize_pub_date(tr.get_text(" ", strip=True))
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                    date_str = ""
+            a = title_el.find("a", href=True) or tr.find("a", href=True)
+            raw_href = (a.get("href") or "").strip() if a else ""
+            data_url = (tr.get("data-url") or title_el.get("data-url") or "").strip()
+            data_id = (tr.get("data-id") or title_el.get("data-id") or "").strip()
+            if raw_href and raw_href not in ("#", "#/") and not raw_href.lower().startswith("javascript:"):
+                full_url = urljoin(base_url or "https://caigou.chinatelecom.com.cn", raw_href)
+            elif data_url:
+                full_url = urljoin(base_url or "https://caigou.chinatelecom.com.cn", data_url)
+            elif data_id:
+                full_url = f"https://caigou.chinatelecom.com.cn/DeclareDetails?id={data_id}"
+            else:
+                full_url = base_url or "https://caigou.chinatelecom.com.cn/search"
+            rows.append({"title": title, "url": full_url, "pub_date": date_str})
+        return rows
+
+    if source_id == "cnpc_bid":
+        for box in soup.select("div.box_data"):
+            title_el = box.select_one("div.contant")
+            if not title_el:
+                continue
+            title = " ".join(title_el.get_text(" ", strip=True).split())
+            if not title:
+                continue
+            direct_divs = box.find_all("div", recursive=False)
+            last_div = direct_divs[-1] if direct_divs else None
+            date_raw = last_div.get_text(" ", strip=True) if last_div else box.get_text(" ", strip=True)
+            date_str = normalize_pub_date(date_raw)
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                date_str = normalize_pub_date(box.get_text(" ", strip=True))
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                    date_str = ""
+            a = title_el.find("a", href=True) or box.find("a", href=True)
+            raw_href = (a.get("href") or "").strip() if a else ""
+            data_url = (box.get("data-url") or title_el.get("data-url") or "").strip()
+            data_id = (box.get("data-id") or title_el.get("data-id") or "").strip()
+            if raw_href and raw_href not in ("#", "#/") and not raw_href.lower().startswith("javascript:"):
+                full_url = urljoin(base_url or "https://www.cnpcbidding.com", raw_href)
+            elif data_url:
+                full_url = urljoin(base_url or "https://www.cnpcbidding.com", data_url)
+            elif data_id:
+                full_url = f"https://www.cnpcbidding.com/#/detail?id={data_id}"
+            else:
+                full_url = base_url or "https://www.cnpcbidding.com/#/tenders"
+            rows.append({"title": title, "url": full_url, "pub_date": date_str})
+        return rows
+
     return parse_generic_list_rows(html, base_url)
 
 
@@ -493,6 +647,19 @@ def extract_detail_and_files(
             pdf_url = urljoin(page_url, qs["file"][0])
             seen_urls.add(pdf_url)
             file_urls.append(pdf_url)
+
+    # 国家电网 app-downfile 附件区（真实链接写入 file_urls，纯文件名回填正文供 annex_names 提取）
+    for a in soup.select("app-downfile a"):
+        href = (a.get("href") or "").strip()
+        name = " ".join(a.get_text(" ", strip=True).split())
+        if href and href not in ("#", "#/") and not href.lower().startswith("javascript:"):
+            full_u = urljoin(base_for_files, href)
+            if full_u not in seen_urls:
+                seen_urls.add(full_u)
+                file_urls.append(full_u)
+        elif name:
+            if name not in cleaned_text:
+                cleaned_text = f"{cleaned_text}\n附件：{name}".strip()
 
     search_scope = soup if (spec and spec.id in ("ccgp_gov", "airchina_pur", "ggzy_gov", "cfcpn_fin")) else chosen_node
     for a in search_scope.find_all("a", href=True):
@@ -760,8 +927,12 @@ class TenderCrawlerEngine:
                         if d_resp.status_code == 200:
                             d_gate = detect_compliance_gate(d_resp.text, str(d_resp.url))
                             if d_gate:
-                                blocked_reason = d_gate
-                                break
+                                return {
+                                    "items": collected,
+                                    "duplicates": duplicates,
+                                    "blocked_reason": d_gate,
+                                    "error": "",
+                                }
                             detail_text, file_urls, d_title = extract_detail_and_files(d_resp.text, str(d_resp.url), spec)
                             if d_title and (full_title.endswith("...") or len(d_title) > len(full_title)):
                                 full_title = d_title
@@ -779,6 +950,7 @@ class TenderCrawlerEngine:
                                 file_urls.append(u)
 
                     known_fps.add(fp)
+                    row_extra = {"project_status": row["project_status"]} if row.get("project_status") else None
                     notice = build_structured_notice(
                         title=full_title,
                         url=detail_url,
@@ -797,6 +969,7 @@ class TenderCrawlerEngine:
                         area_hint=row.get("area", ""),
                         purchase_method_hint=row.get("purchase_method", ""),
                         tender_end_time_hint=row.get("tender_end_time", ""),
+                        extra_meta=row_extra,
                     )
                     collected.append(notice)
 
@@ -956,6 +1129,8 @@ class TenderCrawlerEngine:
     ) -> tuple[list[dict[str, Any]], int]:
         resp = await client.get(url)
         resp.raise_for_status()
+        if detect_compliance_gate(resp.text, str(resp.url)):
+            return [], 0
         rows = parse_generic_list_rows(resp.text, url)
         items: list[dict[str, Any]] = []
         dups = 0

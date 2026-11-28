@@ -4,6 +4,7 @@ import AppLayout from './components/layout/AppLayout';
 import DashboardPage from './pages/DashboardPage';
 import InterpretPage from './pages/InterpretPage';
 import GeneratePage from './pages/GeneratePage';
+import ExportPage from './pages/ExportPage';
 import CheckPage from './pages/CheckPage';
 import FormatPage from './pages/FormatPage';
 import KnowledgePage from './pages/KnowledgePage';
@@ -226,6 +227,7 @@ export default function App() {
         <Route path="/dashboard" element={<DashboardPage />} />
         <Route path="/interpret" element={<InterpretPage />} />
         <Route path="/generate" element={<GeneratePage />} />
+        <Route path="/export" element={<ExportPage />} />
         <Route path="/check" element={<CheckPage />} />
         <Route path="/format" element={<FormatPage />} />
         <Route path="/knowledge" element={<KnowledgePage />} />

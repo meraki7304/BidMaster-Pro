@@ -58,19 +58,24 @@ _END_TIME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(rf"{_DATE_TOKEN}[^\n]{{0,10}}?(?:前递交|截止)"),
 )
 
-# 50 字符邻近窗口防错配组合提取
+# 50 字符邻近窗口防错配组合提取（跨行兼容且避免跨越到下一个联系人标签）
+_CONTACT_LABEL_PREFIX = (
+    r"(?:项目联系人|采购人联系人|代理机构联系人|联[ \t]*系[ \t]*人|负责人|联系方式|技术咨询|商务咨询|异议联系人)"
+)
 _CONTACT_COMBO_RE = re.compile(
-    r"(项目联系人|采购人联系人|代理机构联系人|联系人|负责人|联系方式|技术咨询|商务咨询|异议联系人)"
-    r"\s*[：:]\s*([\u4e00-\u9fa5]{2,5}(?:先生|女士|老师|工)?)"
-    r".{0,50}?"
-    r"(联系电话|电话|手机|办公电话|座机)\s*[：:]\s*([0-9\-()（）\s]{7,22})"
+    r"(项目联系人|采购人联系人|代理机构联系人|联[ \t]*系[ \t]*人|负责人|联系方式|技术咨询|商务咨询|异议联系人)"
+    r"[ \t]*[：:][ \t]*([\u4e00-\u9fa5]{2,5}(?:先生|女士|老师|工)?)"
+    r"(?:(?!" + _CONTACT_LABEL_PREFIX + r"[ \t]*[：:]).){0,50}?"
+    r"(联[ \t]*系[ \t]*电[ \t]*话|电[ \t]*话|手[ \t]*机|办公电话|座机)[ \t]*[：:][ \t]*([0-9(（][0-9\-()（） \t]{5,20}\d)",
+    re.DOTALL,
 )
 _CONTACT_NAME_RE = re.compile(
-    r"(项目联系人|采购人联系人|代理机构联系人|联系人|负责人|技术咨询|商务咨询|异议联系人)"
-    r"\s*[：:]\s*([\u4e00-\u9fa5]{2,5}(?:先生|女士|老师|工)?)"
+    r"(项目联系人|采购人联系人|代理机构联系人|联[ \t]*系[ \t]*人|负责人|技术咨询|商务咨询|异议联系人)"
+    r"[ \t]*[：:][ \t]*([\u4e00-\u9fa5]{2,5}(?:先生|女士|老师|工)?)"
 )
 _CONTACT_PHONE_RE = re.compile(
-    r"(联系电话|电话|手机|联系方式)\s*[：:]\s*(\d[\d\-()（）]{6,20}\d)"
+    r"(联[ \t]*系[ \t]*电[ \t]*话|电[ \t]*话|手[ \t]*机|办公电话|座机|联[ \t]*系[ \t]*方[ \t]*式)"
+    r"[ \t]*[：:][ \t]*([0-9(（][0-9\-()（） \t]{5,20}\d)"
 )
 
 _AREA_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -198,7 +203,7 @@ def extract_contacts(content: str | None) -> list[dict[str, str]]:
     seen: set[tuple[str, str]] = set()
 
     for match in _CONTACT_COMBO_RE.finditer(text):
-        role = match.group(1).strip()
+        role = re.sub(r"\s+", "", match.group(1))
         name = match.group(2).strip()
         phone = re.sub(r"\s+", "", match.group(4).strip())
         key = (name, phone)
@@ -213,7 +218,7 @@ def extract_contacts(content: str | None) -> list[dict[str, str]]:
     phone_match = _CONTACT_PHONE_RE.search(text)
     fallback: dict[str, str] = {}
     if name_match:
-        fallback["role"] = name_match.group(1).strip()
+        fallback["role"] = re.sub(r"\s+", "", name_match.group(1))
         fallback["name"] = name_match.group(2).strip()
     if phone_match:
         fallback["phone"] = re.sub(r"\s+", "", phone_match.group(2).strip())
@@ -288,7 +293,17 @@ def extract_project_code(content: str | None) -> str | None:
         content,
         max_len=60,
     )
-    return found
+    if not found:
+        return None
+    bracket_pairs = (("】", "【"), ("]", "["), ("）", "（"), (")", "("))
+    changed = True
+    while changed and found:
+        changed = False
+        for close_ch, open_ch in bracket_pairs:
+            if found.endswith(close_ch) and found.count(close_ch) > found.count(open_ch):
+                found = found[:-1].strip()
+                changed = True
+    return found or None
 
 
 def extract_winning(content: str | None) -> tuple[str | None, str | None]:

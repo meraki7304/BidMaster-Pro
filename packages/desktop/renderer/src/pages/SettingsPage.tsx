@@ -559,6 +559,7 @@ export default function SettingsPage() {
   const [expandedAgent, setExpandedAgent] = useState<string>('');
 
   const [skills, setSkills] = useState<Array<Record<string, unknown>>>([]);
+  const [skillFilter, setSkillFilter] = useState('');
 
   const [rbacRoles, setRbacRoles] = useState<RbacRole[]>([]);
   const [rbacPermissions, setRbacPermissions] = useState<RbacPermission[]>([]);
@@ -1846,7 +1847,6 @@ export default function SettingsPage() {
       title: string;
       subtitle: string;
       icon: React.ReactNode;
-      accent: string;
       accentBg: string;
       accentBorder: string;
       testLabel: string;
@@ -1894,30 +1894,27 @@ export default function SettingsPage() {
         return opts.modelValue ? `${pName} · ${opts.modelValue}（当前）` : `${pName}（当前）`;
       })();
 
-      const statusPill = (() => {
+      const statusBadge = (() => {
         if (!activeProvider || (cap !== 'image' && !opts.modelValue)) {
-          return { text: '未配置', bg: '#f1f5f9', color: '#64748b', border: '#e2e8f0' };
+          return { text: '未配置', cls: 'bm-badge bm-badge-neutral' };
         }
         if (isFreeImg && activeProvider.enabled) {
-          return { text: '免 Key 体验', bg: '#f5f3ff', color: '#6d28d9', border: '#ddd6fe' };
+          return { text: '免 Key 体验', cls: 'bm-badge bm-badge-primary' };
         }
         if (activeProvider.enabled && activeProvider.configured) {
-          return { text: '已配置', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' };
+          return { text: '已配置', cls: 'bm-badge bm-badge-success' };
         }
-        return { text: '未配置', bg: '#fffbeb', color: '#b45309', border: '#fde68a' };
+        return { text: '待配置 Key', cls: 'bm-badge bm-badge-warning' };
       })();
 
       return (
         <div
+          className="bm-card"
           style={{
-            background: 'var(--color-surface)',
-            borderRadius: '12px',
             padding: '18px 20px',
-            border: '1px solid var(--color-border)',
             display: 'flex',
             flexDirection: 'column',
             height: '100%',
-            boxSizing: 'border-box',
           }}
         >
           {/* 卡片头部：三列严格同高单行对齐 */}
@@ -1934,9 +1931,9 @@ export default function SettingsPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
               <div
                 style={{
-                  width: '34px',
-                  height: '34px',
-                  borderRadius: '9px',
+                  width: '32px',
+                  height: '32px',
+                  borderRadius: 'var(--radius-md)',
                   background: opts.accentBg,
                   border: `1px solid ${opts.accentBorder}`,
                   display: 'flex',
@@ -1952,9 +1949,9 @@ export default function SettingsPage() {
                   style={{
                     fontSize: '14px',
                     fontWeight: 600,
-                    color: '#0f172a',
+                    color: 'var(--color-text)',
                     margin: 0,
-                    lineHeight: '20px',
+                    lineHeight: 1.35,
                     whiteSpace: 'nowrap',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -1964,10 +1961,10 @@ export default function SettingsPage() {
                 </h4>
                 <p
                   style={{
-                    fontSize: '11px',
+                    fontSize: '12px',
                     color: 'var(--color-text-secondary)',
                     margin: '2px 0 0 0',
-                    lineHeight: '16px',
+                    lineHeight: 1.35,
                     whiteSpace: 'nowrap',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -1978,20 +1975,8 @@ export default function SettingsPage() {
                 </p>
               </div>
             </div>
-            <span
-              style={{
-                fontSize: '11px',
-                padding: '2px 8px',
-                borderRadius: '999px',
-                background: statusPill.bg,
-                color: statusPill.color,
-                border: `1px solid ${statusPill.border}`,
-                fontWeight: 500,
-                whiteSpace: 'nowrap',
-                flexShrink: 0,
-              }}
-            >
-              {statusPill.text}
+            <span className={statusBadge.cls} style={{ flexShrink: 0 }}>
+              {statusBadge.text}
             </span>
           </div>
 
@@ -2002,26 +1987,16 @@ export default function SettingsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
-                height: '20px',
+                minHeight: '22px',
                 marginBottom: '6px',
                 gap: '8px',
               }}
             >
-              <label style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
+              <label className="bm-label" style={{ marginBottom: 0, fontSize: '12px' }}>
                 可用模型
               </label>
               {totalAvailableCount > 0 && (
-                <span
-                  style={{
-                    fontSize: '10px',
-                    padding: '1px 7px',
-                    borderRadius: '999px',
-                    background: opts.accentBg,
-                    color: opts.accent,
-                    fontWeight: 500,
-                    whiteSpace: 'nowrap',
-                  }}
-                >
+                <span className="bm-badge bm-badge-neutral">
                   {keyword ? `${filteredItemCount}/${totalAvailableCount}` : `${totalAvailableCount} 个可选`}
                 </span>
               )}
@@ -2030,17 +2005,7 @@ export default function SettingsPage() {
             <select
               value={selectedValue}
               onChange={(e) => handleBindingSelectionChange(cap, e.target.value)}
-              style={{
-                width: '100%',
-                height: '36px',
-                padding: '0 10px',
-                border: '1px solid var(--color-border)',
-                borderRadius: '7px',
-                fontSize: '13px',
-                background: 'white',
-                color: '#0f172a',
-                boxSizing: 'border-box',
-              }}
+              className="bm-select"
             >
               {!currentInFiltered && selectedValue && (
                 <option value={selectedValue}>{currentFallbackLabel}</option>
@@ -2080,33 +2045,16 @@ export default function SettingsPage() {
             }}
           >
             {totalAvailableCount > 5 && (
-              <div style={{ position: 'relative' }}>
-                <Search
-                  size={12}
-                  color="#94a3b8"
-                  style={{
-                    position: 'absolute',
-                    left: '9px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    pointerEvents: 'none',
-                  }}
-                />
+              <div className="bm-search-box" style={{ width: '100%' }}>
+                <span className="bm-search-icon">
+                  <Search size={13} />
+                </span>
                 <input
                   type="text"
                   value={bindModelFilter[cap]}
                   onChange={(e) => setBindModelFilter((prev) => ({ ...prev, [cap]: e.target.value }))}
                   placeholder={`按供应商或模型名筛选（${filteredItemCount}/${totalAvailableCount}）`}
-                  style={{
-                    width: '100%',
-                    height: '30px',
-                    padding: '0 8px 0 26px',
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '6px',
-                    fontSize: '12px',
-                    background: '#f8fafc',
-                    boxSizing: 'border-box',
-                  }}
+                  className="bm-input bm-input-sm"
                 />
               </div>
             )}
@@ -2114,72 +2062,35 @@ export default function SettingsPage() {
             {opts.middleExtra}
           </div>
 
-          {/* 底部按钮行 + 反馈 */}
+          {/* 底部按钮行 + 反馈（严格单一主按钮层级） */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <div style={{ display: 'flex', gap: '8px' }}>
               <button
                 type="button"
                 onClick={() => void handleTestBinding(cap)}
                 disabled={testingCap || savingCap}
-                style={{
-                  flex: 1,
-                  height: '36px',
-                  padding: '0 10px',
-                  background: 'white',
-                  color: opts.accent,
-                  border: `1px solid ${opts.accentBorder}`,
-                  borderRadius: '7px',
-                  cursor: testingCap || savingCap ? 'not-allowed' : 'pointer',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '5px',
-                }}
+                className="bm-btn bm-btn-secondary"
+                style={{ flex: 1 }}
               >
                 {testingCap ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
-                {testingCap ? '测试中...' : opts.testLabel}
+                <span>{testingCap ? '测试中...' : opts.testLabel}</span>
               </button>
               <button
                 type="button"
                 onClick={() => void handleSaveBinding(cap)}
                 disabled={savingCap || testingCap}
-                style={{
-                  flex: 1,
-                  height: '36px',
-                  padding: '0 10px',
-                  background: savingCap ? '#94a3b8' : opts.accent,
-                  color: 'white',
-                  border: 'none',
-                  borderRadius: '7px',
-                  cursor: savingCap || testingCap ? 'not-allowed' : 'pointer',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '5px',
-                }}
+                className="bm-btn bm-btn-primary"
+                style={{ flex: 1 }}
               >
                 {savingCap ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : <Save size={13} />}
-                {savingCap ? '保存中...' : '保存'}
+                <span>{savingCap ? '保存中...' : '保存配置'}</span>
               </button>
             </div>
 
             {feedback && (
               <div
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: '7px',
-                  background: feedback.success ? '#ecfdf5' : '#fef2f2',
-                  border: `1px solid ${feedback.success ? '#a7f3d0' : '#fecaca'}`,
-                  fontSize: '12px',
-                  color: feedback.success ? '#047857' : '#dc2626',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                }}
+                className={`bm-callout ${feedback.success ? 'bm-callout-success' : 'bm-callout-danger'}`}
+                style={{ padding: '8px 10px', fontSize: '12px', flexDirection: 'column', gap: '8px' }}
               >
                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
                   {feedback.success ? (
@@ -2198,12 +2109,12 @@ export default function SettingsPage() {
                         width: '96px',
                         height: '64px',
                         objectFit: 'cover',
-                        borderRadius: '6px',
-                        border: '1px solid #a7f3d0',
-                        background: 'white',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--color-success-border)',
+                        background: 'var(--color-surface)',
                       }}
                     />
-                    <span style={{ fontSize: '11px', color: '#065f46' }}>生图通道正常，已返回测试样图</span>
+                    <span style={{ fontSize: '12px' }}>生图通道正常，已返回测试样图</span>
                   </div>
                 )}
               </div>
@@ -2234,74 +2145,43 @@ export default function SettingsPage() {
       : providerCategoryModels;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '22px' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
         {hubError && (
           <div
-            style={{
-              padding: '10px 14px',
-              borderRadius: '8px',
-              background: '#fef2f2',
-              border: '1px solid #fecaca',
-              color: '#dc2626',
-              fontSize: '13px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px',
-            }}
+            className="bm-callout bm-callout-danger"
+            style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
           >
-            <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
               <AlertCircle size={15} /> {hubError}
             </span>
             <button
               type="button"
               onClick={() => void loadModelHub({ forceSyncBindings: true, syncEditorDraft: true })}
-              style={{
-                padding: '4px 10px',
-                background: 'white',
-                color: '#dc2626',
-                border: '1px solid #fecaca',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontSize: '12px',
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               重试
             </button>
           </div>
         )}
 
-        {/* 第一层：默认能力模型分配（3 列严格等高对齐卡片） */}
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px', gap: '10px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Layers size={16} color="#2563eb" />
-              <h3 style={{ fontSize: '15px', fontWeight: 600, color: '#0f172a', margin: 0 }}>默认能力模型分配</h3>
-              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                从下方已启用且已配置的供应商模型中直接指定默认模型
-              </span>
+        {/* 第一层：默认能力模型分配（3 列严格等高对齐纯白卡片） */}
+        <section>
+          <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">
+                <Layers size={15} color="var(--color-primary)" />
+                <span>默认能力模型分配</span>
+              </h3>
+              <span className="bm-section-meta">从下方已启用且已配置的供应商模型中指定系统默认路由</span>
             </div>
             <button
               type="button"
               onClick={() => void loadModelHub({ forceSyncBindings: false, syncEditorDraft: false })}
               disabled={hubLoading}
-              style={{
-                padding: '5px 10px',
-                background: 'white',
-                color: '#475569',
-                border: '1px solid var(--color-border)',
-                borderRadius: '6px',
-                cursor: hubLoading ? 'not-allowed' : 'pointer',
-                fontSize: '12px',
-                fontWeight: 500,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                whiteSpace: 'nowrap',
-              }}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               <RefreshCw size={12} style={hubLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-              {hubLoading ? '刷新中...' : '刷新状态'}
+              <span>{hubLoading ? '刷新中...' : '刷新状态'}</span>
             </button>
           </div>
 
@@ -2317,10 +2197,9 @@ export default function SettingsPage() {
               cap: 'llm',
               title: '对话大模型',
               subtitle: '招标解读、大纲、正文与合规审查',
-              icon: <Cpu size={17} color="#2563eb" />,
-              accent: '#2563eb',
-              accentBg: '#eff6ff',
-              accentBorder: '#bfdbfe',
+              icon: <Cpu size={16} color="var(--color-primary)" />,
+              accentBg: 'var(--color-primary-light)',
+              accentBorder: 'var(--color-primary-border)',
               testLabel: '测试连接',
               providerId: llmBindDraft.provider_id,
               modelValue: llmBindDraft.model,
@@ -2330,10 +2209,9 @@ export default function SettingsPage() {
               cap: 'embedding',
               title: '知识库向量',
               subtitle: '企业知识库文档向量化与 RAG 检索',
-              icon: <Database size={17} color="#059669" />,
-              accent: '#059669',
-              accentBg: '#ecfdf5',
-              accentBorder: '#a7f3d0',
+              icon: <Database size={16} color="var(--color-success)" />,
+              accentBg: 'var(--color-success-light)',
+              accentBorder: 'var(--color-success-border)',
               testLabel: '测试向量化',
               providerId: embBindDraft.provider_id,
               modelValue: embBindDraft.model,
@@ -2342,22 +2220,11 @@ export default function SettingsPage() {
                   <button
                     type="button"
                     onClick={() => navigate('/knowledge')}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      padding: 0,
-                      border: 'none',
-                      background: 'none',
-                      color: '#047857',
-                      fontSize: '12px',
-                      fontWeight: 500,
-                      cursor: 'pointer',
-                      whiteSpace: 'nowrap',
-                    }}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ height: '28px', padding: '0 8px', color: 'var(--color-primary)' }}
                   >
                     <BookOpen size={12} />
-                    前往知识库
+                    <span>前往知识库</span>
                     <ArrowRight size={11} />
                   </button>
                 </div>
@@ -2368,10 +2235,9 @@ export default function SettingsPage() {
               cap: 'image',
               title: 'AI 配图',
               subtitle: '正文章节自动插图与预览生图',
-              icon: <ImageIcon size={17} color="#7c3aed" />,
-              accent: '#7c3aed',
-              accentBg: '#f5f3ff',
-              accentBorder: '#ddd6fe',
+              icon: <ImageIcon size={16} color="var(--color-text-body)" />,
+              accentBg: 'var(--color-surface-muted)',
+              accentBorder: 'var(--color-border)',
               testLabel: '测试生图',
               providerId: imgBindDraft.provider_id,
               modelValue: imgBindDraft.model,
@@ -2388,17 +2254,8 @@ export default function SettingsPage() {
                     aria-label="默认配图尺寸"
                     value={imgBindDraft.default_size}
                     onChange={(e) => setImgBindDraft((prev) => ({ ...prev, default_size: e.target.value }))}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      height: '30px',
-                      padding: '0 8px',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '6px',
-                      fontSize: '12px',
-                      background: 'white',
-                      color: '#334155',
-                    }}
+                    className="bm-select bm-select-sm"
+                    style={{ flex: 1, minWidth: 0 }}
                   >
                     {IMAGE_SIZE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -2413,7 +2270,7 @@ export default function SettingsPage() {
                       gap: '5px',
                       cursor: 'pointer',
                       fontSize: '12px',
-                      color: '#334155',
+                      color: 'var(--color-text-body)',
                       whiteSpace: 'nowrap',
                       flexShrink: 0,
                     }}
@@ -2430,52 +2287,35 @@ export default function SettingsPage() {
               ),
             })}
           </div>
-        </div>
+        </section>
 
         {/* 第二层：模型供应商管理（左右分栏） */}
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <KeyRound size={16} color="#2563eb" />
-              <h3 style={{ fontSize: '15px', fontWeight: 600, color: '#0f172a', margin: 0 }}>模型供应商管理</h3>
-              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                统一管理各平台 API Key、协议与可用模型清单
-              </span>
+        <section>
+          <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">
+                <KeyRound size={15} color="var(--color-primary)" />
+                <span>模型供应商管理</span>
+              </h3>
+              <span className="bm-section-meta">统一管理各平台 API Key、接口协议与可用模型清单</span>
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '290px 1fr', gap: '20px', alignItems: 'start' }}>
-            {/* 左侧：供应商列表 + 添加自定义供应商 */}
-            <div
-              style={{
-                background: 'var(--color-surface)',
-                borderRadius: '12px',
-                padding: '16px',
-                border: '1px solid var(--color-border)',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>
-                  供应商列表 ({hubProviders.length})
+          <div style={{ display: 'grid', gridTemplateColumns: '296px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
+            {/* 左侧：供应商列表 + 新增自定义供应商 */}
+            <div className="bm-card bm-card-pad-sm">
+              <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+                <span className="bm-section-title" style={{ fontSize: '14px' }}>
+                  <span>供应商列表</span>
+                  <span className="bm-tab-count">{hubProviders.length}</span>
                 </span>
                 <button
                   type="button"
                   onClick={handleStartCreateProvider}
-                  style={{
-                    padding: '5px 10px',
-                    background: isCreatingProvider ? '#1d4ed8' : 'var(--color-primary)',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                    fontWeight: 500,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                  }}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
                 >
-                  <Plus size={13} /> 添加自定义供应商
+                  <Plus size={13} />
+                  <span>新增供应商</span>
                 </button>
               </div>
 
@@ -2485,7 +2325,11 @@ export default function SettingsPage() {
                   const isBoundLlm = hubBindings.llm.provider_id === p.id;
                   const isBoundEmb = hubBindings.embedding.provider_id === p.id;
                   const isBoundImg = hubBindings.image.provider_id === p.id;
-                  const dotColor = !p.enabled ? '#cbd5e1' : p.configured ? '#10b981' : '#94a3b8';
+                  const dotColor = !p.enabled
+                    ? 'var(--color-border-strong)'
+                    : p.configured
+                    ? 'var(--color-success)'
+                    : 'var(--color-text-muted)';
 
                   return (
                     <div
@@ -2493,12 +2337,15 @@ export default function SettingsPage() {
                       onClick={() => handleSelectProviderInPool(p.id)}
                       style={{
                         padding: '10px 12px',
-                        borderRadius: '8px',
+                        borderRadius: 'var(--radius-md)',
                         cursor: 'pointer',
-                        border: `1px solid ${isSelected ? 'var(--color-primary)' : 'var(--color-border)'}`,
-                        background: isSelected ? '#eff6ff' : 'white',
+                        border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
+                        borderLeft: isSelected
+                          ? '3px solid var(--color-primary)'
+                          : '1px solid var(--color-border)',
+                        background: isSelected ? '#f8fbff' : 'var(--color-surface)',
                         opacity: p.enabled ? 1 : 0.65,
-                        transition: 'all 0.15s',
+                        transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
@@ -2508,7 +2355,7 @@ export default function SettingsPage() {
                             style={{
                               fontSize: '13px',
                               fontWeight: 600,
-                              color: '#0f172a',
+                              color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
@@ -2519,41 +2366,30 @@ export default function SettingsPage() {
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0 }}>
                           {!p.is_builtin && (
-                            <span
-                              style={{
-                                fontSize: '10px',
-                                padding: '1px 5px',
-                                borderRadius: '4px',
-                                background: '#f1f5f9',
-                                color: '#475569',
-                              }}
-                            >
+                            <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
                               自定义
                             </span>
                           )}
-                          {!p.enabled && (
-                            <span
-                              style={{
-                                fontSize: '10px',
-                                padding: '1px 5px',
-                                borderRadius: '4px',
-                                background: '#fef2f2',
-                                color: '#dc2626',
-                              }}
-                            >
+                          {!p.enabled ? (
+                            <span className="bm-badge bm-badge-danger" style={{ height: '19px', fontSize: '11px' }}>
                               停用
                             </span>
+                          ) : p.configured ? (
+                            <span className="bm-badge bm-badge-success" style={{ height: '19px', fontSize: '11px' }}>
+                              已配置
+                            </span>
+                          ) : (
+                            <span
+                              title="未配置 Key"
+                              style={{
+                                width: '8px',
+                                height: '8px',
+                                borderRadius: '50%',
+                                background: dotColor,
+                                flexShrink: 0,
+                              }}
+                            />
                           )}
-                          <span
-                            title={!p.enabled ? '已停用' : p.configured ? '已配置' : '未配置 Key'}
-                            style={{
-                              width: '8px',
-                              height: '8px',
-                              borderRadius: '50%',
-                              background: dotColor,
-                              flexShrink: 0,
-                            }}
-                          />
                         </div>
                       </div>
 
@@ -2567,18 +2403,11 @@ export default function SettingsPage() {
                           return (
                             <span
                               key={cap}
-                              style={{
-                                fontSize: '10px',
-                                padding: '1px 6px',
-                                borderRadius: '999px',
-                                background: isDefaultBound ? meta.activeBg : meta.bg,
-                                color: isDefaultBound ? 'white' : meta.color,
-                                border: `1px solid ${isDefaultBound ? meta.activeBg : meta.border}`,
-                                fontWeight: isDefaultBound ? 600 : 500,
-                              }}
+                              className={`bm-badge ${isDefaultBound ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                              style={{ height: '20px', fontSize: '11px', padding: '0 7px' }}
                             >
                               {meta.shortLabel}
-                              {isDefaultBound ? '·默认' : ''}
+                              {isDefaultBound ? ' · 默认' : ''}
                             </span>
                           );
                         })}
@@ -2587,34 +2416,37 @@ export default function SettingsPage() {
                   );
                 })}
                 {hubProviders.length === 0 && !hubLoading && (
-                  <div style={{ padding: '24px 12px', textAlign: 'center', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    暂无供应商数据，请刷新或添加自定义供应商
+                  <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12px' }}>
+                    暂无供应商数据，请刷新或新增自定义供应商
                   </div>
                 )}
               </div>
             </div>
 
             {/* 右侧：当前选中供应商详情编辑区 / 新建自定义供应商 */}
-            <div
-              style={{
-                background: 'var(--color-surface)',
-                borderRadius: '12px',
-                padding: '24px',
-                border: '1px solid var(--color-border)',
-              }}
-            >
+            <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
               {!isCreatingProvider && !selectedProvider ? (
-                <div style={{ textAlign: 'center', padding: '56px 20px', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
-                  请从左侧选择一个供应商进行配置，或点击「添加自定义供应商」
+                <div className="bm-empty" style={{ padding: '56px 20px', fontSize: '13px' }}>
+                  请从左侧选择一个供应商进行配置，或点击「新增供应商」
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
                   {/* 顶部名称 + 启用开关 + 删除按钮 */}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', borderBottom: '1px solid #f1f5f9', paddingBottom: '14px' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'flex-start',
+                      gap: '12px',
+                      flexWrap: 'wrap',
+                      borderBottom: '1px solid var(--color-border)',
+                      paddingBottom: '14px',
+                    }}
+                  >
                     <div style={{ flex: 1, minWidth: '220px' }}>
                       {isCreatingProvider || !selectedProvider?.is_builtin ? (
                         <div>
-                          <label style={{ fontSize: '12px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '5px' }}>
+                          <label className="bm-label" style={{ fontSize: '12px' }}>
                             {isCreatingProvider ? '新建自定义供应商名称' : '供应商名称'}
                           </label>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', maxWidth: '420px' }}>
@@ -2628,15 +2460,8 @@ export default function SettingsPage() {
                               value={providerDraft.name}
                               onChange={(e) => setProviderDraft((prev) => ({ ...prev, name: e.target.value }))}
                               placeholder="例如：公司自建中转站 / OpenRouter / NewAPI"
-                              style={{
-                                flex: 1,
-                                padding: '8px 12px',
-                                border: '1px solid var(--color-border)',
-                                borderRadius: '7px',
-                                fontSize: '14px',
-                                fontWeight: 600,
-                                boxSizing: 'border-box',
-                              }}
+                              className="bm-input"
+                              style={{ fontWeight: 600 }}
                             />
                           </div>
                         </div>
@@ -2645,46 +2470,53 @@ export default function SettingsPage() {
                           <ProviderIcon providerId={selectedProvider.id} isBuiltin={true} size={32} />
                           <div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                              <h4 style={{ fontSize: '17px', fontWeight: 700, color: '#0f172a', margin: 0 }}>
+                              <h4 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
                                 {selectedProvider.name}
                               </h4>
-                              <span
+                              <span className="bm-badge bm-badge-neutral">内置预设</span>
+                              <code
                                 style={{
-                                  fontSize: '11px',
-                                  padding: '2px 8px',
-                                  borderRadius: '999px',
-                                  background: '#f1f5f9',
-                                  color: '#475569',
-                                  fontWeight: 500,
+                                  fontSize: '12px',
+                                  color: 'var(--color-text-secondary)',
+                                  background: 'var(--color-surface-subtle)',
+                                  padding: '1px 6px',
+                                  borderRadius: '4px',
+                                  fontFamily: 'var(--font-mono)',
                                 }}
                               >
-                                内置预设
-                              </span>
-                              <code style={{ fontSize: '11px', color: '#64748b', background: '#f8fafc', padding: '1px 6px', borderRadius: '4px' }}>
                                 {selectedProvider.id}
                               </code>
                             </div>
                             <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
-                              {selectedProvider.configured ? '已就绪，可在上方「默认能力模型分配」中直接选用' : '填写 API Key 并保存后即可用于已勾选的能力'}
+                              {selectedProvider.configured
+                                ? '已就绪，可在上方「默认能力模型分配」中直接选用'
+                                : '填写 API Key 并保存后即可用于已勾选的能力'}
                             </div>
                           </div>
                         </div>
                       )}
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
                       <label
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: '6px',
                           cursor: providerTogglingEnabled ? 'wait' : 'pointer',
-                          fontSize: '13px',
-                          padding: '5px 10px',
-                          borderRadius: '7px',
-                          border: '1px solid var(--color-border)',
-                          background: providerDraft.enabled ? '#ecfdf5' : '#f8fafc',
-                          color: providerDraft.enabled ? '#047857' : '#64748b',
+                          fontSize: '12px',
+                          height: 'var(--control-height-sm)',
+                          padding: '0 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: `1px solid ${
+                            providerDraft.enabled ? 'var(--color-success-border)' : 'var(--color-border)'
+                          }`,
+                          background: providerDraft.enabled
+                            ? 'var(--color-success-light)'
+                            : 'var(--color-surface-subtle)',
+                          color: providerDraft.enabled
+                            ? 'var(--color-success)'
+                            : 'var(--color-text-secondary)',
                           fontWeight: 500,
                           opacity: providerTogglingEnabled ? 0.7 : 1,
                         }}
@@ -2694,7 +2526,7 @@ export default function SettingsPage() {
                           checked={providerDraft.enabled}
                           disabled={providerTogglingEnabled}
                           onChange={(e) => void handleToggleProviderEnabled(e.target.checked)}
-                          style={{ width: '15px', height: '15px', cursor: providerTogglingEnabled ? 'wait' : 'pointer' }}
+                          style={{ width: '14px', height: '14px', cursor: providerTogglingEnabled ? 'wait' : 'pointer' }}
                         />
                         {providerTogglingEnabled ? '更新中...' : providerDraft.enabled ? '已启用' : '已停用'}
                       </label>
@@ -2714,15 +2546,7 @@ export default function SettingsPage() {
                               }
                             }
                           }}
-                          style={{
-                            padding: '6px 12px',
-                            background: '#f1f5f9',
-                            color: '#475569',
-                            border: '1px solid var(--color-border)',
-                            borderRadius: '7px',
-                            cursor: 'pointer',
-                            fontSize: '12px',
-                          }}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
                           取消新建
                         </button>
@@ -2735,31 +2559,14 @@ export default function SettingsPage() {
                               type="button"
                               onClick={() => void handleDeleteProvider(selectedProvider.id)}
                               disabled={providerDeleting}
-                              style={{
-                                padding: '6px 10px',
-                                background: '#dc2626',
-                                color: 'white',
-                                border: 'none',
-                                borderRadius: '6px',
-                                cursor: providerDeleting ? 'not-allowed' : 'pointer',
-                                fontSize: '12px',
-                                fontWeight: 500,
-                              }}
+                              className="bm-btn bm-btn-danger bm-btn-sm"
                             >
                               {providerDeleting ? '删除中...' : '确认删除'}
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteProviderId('')}
-                              style={{
-                                padding: '6px 10px',
-                                background: '#f1f5f9',
-                                color: '#64748b',
-                                border: '1px solid var(--color-border)',
-                                borderRadius: '6px',
-                                cursor: 'pointer',
-                                fontSize: '12px',
-                              }}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
                             >
                               取消
                             </button>
@@ -2768,20 +2575,10 @@ export default function SettingsPage() {
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteProviderId(selectedProvider.id)}
-                            style={{
-                              padding: '6px 10px',
-                              background: '#fef2f2',
-                              color: '#dc2626',
-                              border: '1px solid #fecaca',
-                              borderRadius: '7px',
-                              cursor: 'pointer',
-                              fontSize: '12px',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                            }}
+                            className="bm-btn bm-btn-danger bm-btn-sm"
                           >
-                            <Trash2 size={13} /> 删除
+                            <Trash2 size={13} />
+                            <span>删除</span>
                           </button>
                         )
                       )}
@@ -2790,9 +2587,7 @@ export default function SettingsPage() {
 
                   {/* 支持的能力多选 + 对应协议选择 */}
                   <div>
-                    <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', fontWeight: 500, display: 'block', marginBottom: '8px' }}>
-                      支持的能力（勾选后该供应商可出现在对应能力的默认路由中）
-                    </label>
+                    <label className="bm-label">支持的能力（勾选后该供应商将出现在对应默认路由选项中）</label>
                     <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                       {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
                         const checked = providerDraft.capabilities.includes(cap);
@@ -2804,22 +2599,26 @@ export default function SettingsPage() {
                               display: 'inline-flex',
                               alignItems: 'center',
                               gap: '7px',
-                              padding: '7px 12px',
-                              borderRadius: '8px',
+                              height: 'var(--control-height)',
+                              padding: '0 12px',
+                              borderRadius: 'var(--radius-md)',
                               cursor: 'pointer',
                               fontSize: '13px',
                               fontWeight: checked ? 600 : 500,
-                              border: `1.5px solid ${checked ? meta.activeBg : 'var(--color-border)'}`,
-                              background: checked ? meta.bg : '#f8fafc',
-                              color: checked ? meta.color : '#475569',
+                              border: `1px solid ${
+                                checked ? 'var(--color-primary-border)' : 'var(--color-border-strong)'
+                              }`,
+                              background: checked ? 'var(--color-primary-light)' : 'var(--color-surface)',
+                              color: checked ? 'var(--color-primary-hover)' : 'var(--color-text-body)',
                               userSelect: 'none',
+                              transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
                             }}
                           >
                             <input
                               type="checkbox"
                               checked={checked}
                               onChange={() => handleToggleProviderCapability(cap)}
-                              style={{ width: '15px', height: '15px', cursor: 'pointer' }}
+                              style={{ width: '14px', height: '14px', cursor: 'pointer' }}
                             />
                             {meta.label}
                           </label>
@@ -2836,13 +2635,13 @@ export default function SettingsPage() {
                             providerDraft.capabilities.includes('llm') && providerDraft.capabilities.includes('image')
                               ? '1fr 1fr'
                               : '1fr',
-                          gap: '12px',
-                          marginTop: '12px',
+                          gap: '14px',
+                          marginTop: '14px',
                         }}
                       >
                         {providerDraft.capabilities.includes('llm') && (
                           <div>
-                            <label style={{ fontSize: '12px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '5px' }}>
+                            <label className="bm-label" style={{ fontSize: '12px' }}>
                               对话接口协议（LLM Protocol）
                             </label>
                             <select
@@ -2853,14 +2652,7 @@ export default function SettingsPage() {
                                   llm_protocol: normalizeLlmProtocol(e.target.value),
                                 }))
                               }
-                              style={{
-                                width: '100%',
-                                padding: '8px 10px',
-                                border: '1px solid var(--color-border)',
-                                borderRadius: '7px',
-                                fontSize: '13px',
-                                background: 'white',
-                              }}
+                              className="bm-select"
                             >
                               {llmProtocols.map((proto) => (
                                 <option key={proto.id} value={proto.id}>
@@ -2873,7 +2665,7 @@ export default function SettingsPage() {
 
                         {providerDraft.capabilities.includes('image') && (
                           <div>
-                            <label style={{ fontSize: '12px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '5px' }}>
+                            <label className="bm-label" style={{ fontSize: '12px' }}>
                               配图接口协议（Image Protocol）
                             </label>
                             <select
@@ -2884,14 +2676,7 @@ export default function SettingsPage() {
                                   image_protocol: e.target.value,
                                 }))
                               }
-                              style={{
-                                width: '100%',
-                                padding: '8px 10px',
-                                border: '1px solid var(--color-border)',
-                                borderRadius: '7px',
-                                fontSize: '13px',
-                                background: 'white',
-                              }}
+                              className="bm-select"
                             >
                               {imageProtocols.map((proto) => (
                                 <option key={proto.id} value={proto.id}>
@@ -2905,33 +2690,17 @@ export default function SettingsPage() {
                     )}
                   </div>
 
-                  {/* 统一连接凭据：API Base URL + API Key（两列纯标签齐平，状态徽章与清空移至输入框下方） */}
+                  {/* 统一连接凭据：API Base URL + API Key */}
                   {isEditingBuiltinFree ? (
-                    <div
-                      style={{
-                        padding: '12px 14px',
-                        borderRadius: '8px',
-                        background: '#f5f3ff',
-                        border: '1px solid #ddd6fe',
-                        fontSize: '13px',
-                        color: '#5b21b6',
-                      }}
-                    >
-                      内置免费配图服务无需填写 API Base URL 与 API Key，可直接在上方「AI 配图」卡片中选用并测试生图。
+                    <div className="bm-callout bm-callout-info">
+                      <span>
+                        内置免费配图服务无需填写 API Base URL 与 API Key，可直接在上方「AI 配图」卡片中选用并测试生图。
+                      </span>
                     </div>
                   ) : (
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', alignItems: 'start' }}>
                       <div>
-                        <label
-                          style={{
-                            fontSize: '12px',
-                            lineHeight: '18px',
-                            color: 'var(--color-text-secondary)',
-                            display: 'block',
-                            marginBottom: '6px',
-                            fontWeight: 500,
-                          }}
-                        >
+                        <label className="bm-label" style={{ fontSize: '12px' }}>
                           API Base URL
                         </label>
                         <input
@@ -2939,29 +2708,12 @@ export default function SettingsPage() {
                           value={providerDraft.api_base}
                           onChange={(e) => setProviderDraft((prev) => ({ ...prev, api_base: e.target.value }))}
                           placeholder={activeLlmProtoInfo.default_base || 'https://api.openai.com/v1'}
-                          style={{
-                            width: '100%',
-                            height: '38px',
-                            padding: '0 12px',
-                            border: '1px solid var(--color-border)',
-                            borderRadius: '7px',
-                            fontSize: '13px',
-                            boxSizing: 'border-box',
-                          }}
+                          className="bm-input"
                         />
                       </div>
 
                       <div>
-                        <label
-                          style={{
-                            fontSize: '12px',
-                            lineHeight: '18px',
-                            color: 'var(--color-text-secondary)',
-                            display: 'block',
-                            marginBottom: '6px',
-                            fontWeight: 500,
-                          }}
-                        >
+                        <label className="bm-label" style={{ fontSize: '12px' }}>
                           API Key
                         </label>
                         <div style={{ position: 'relative' }}>
@@ -2985,34 +2737,24 @@ export default function SettingsPage() {
                                 ? 'sk-ant-...'
                                 : 'sk-...'
                             }
-                            style={{
-                              width: '100%',
-                              height: '38px',
-                              padding: '0 34px 0 12px',
-                              border: '1px solid var(--color-border)',
-                              borderRadius: '7px',
-                              fontSize: '13px',
-                              boxSizing: 'border-box',
-                            }}
+                            className="bm-input"
+                            style={{ paddingRight: '36px' }}
                           />
                           <button
                             type="button"
                             onClick={() => setShowProviderApiKey((prev) => !prev)}
                             title={showProviderApiKey ? '隐藏密钥' : '显示输入'}
+                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                             style={{
                               position: 'absolute',
-                              right: '8px',
+                              right: '4px',
                               top: '50%',
                               transform: 'translateY(-50%)',
-                              background: 'none',
-                              border: 'none',
-                              color: '#94a3b8',
-                              cursor: 'pointer',
-                              padding: '2px',
-                              display: 'flex',
+                              width: '28px',
+                              height: '28px',
                             }}
                           >
-                            {showProviderApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                            {showProviderApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
                           </button>
                         </div>
 
@@ -3023,23 +2765,13 @@ export default function SettingsPage() {
                             justifyContent: 'space-between',
                             alignItems: 'center',
                             marginTop: '6px',
-                            minHeight: '20px',
+                            minHeight: '22px',
                             gap: '8px',
                           }}
                         >
                           {!isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key ? (
                             <>
-                              <span
-                                style={{
-                                  fontSize: '11px',
-                                  padding: '1px 8px',
-                                  borderRadius: '999px',
-                                  background: '#ecfdf5',
-                                  color: '#047857',
-                                  fontWeight: 500,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
+                              <span className="bm-badge bm-badge-success">
                                 已配置 {selectedProvider.api_key_masked ? `(${selectedProvider.api_key_masked})` : ''}
                               </span>
                               <button
@@ -3048,8 +2780,8 @@ export default function SettingsPage() {
                                   setProviderDraft((prev) => ({ ...prev, api_key: '', clear_api_key: true }))
                                 }
                                 style={{
-                                  fontSize: '11px',
-                                  color: '#dc2626',
+                                  fontSize: '12px',
+                                  color: 'var(--color-danger)',
                                   background: 'none',
                                   border: 'none',
                                   cursor: 'pointer',
@@ -3062,24 +2794,12 @@ export default function SettingsPage() {
                             </>
                           ) : providerDraft.clear_api_key ? (
                             <>
-                              <span
-                                style={{
-                                  fontSize: '11px',
-                                  padding: '1px 8px',
-                                  borderRadius: '999px',
-                                  background: '#fffbeb',
-                                  color: '#b45309',
-                                  fontWeight: 500,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                保存后将清空已保存密钥
-                              </span>
+                              <span className="bm-badge bm-badge-warning">保存后将清空已保存密钥</span>
                               <button
                                 type="button"
                                 onClick={() => setProviderDraft((prev) => ({ ...prev, clear_api_key: false }))}
                                 style={{
-                                  fontSize: '11px',
+                                  fontSize: '12px',
                                   color: 'var(--color-primary)',
                                   background: 'none',
                                   border: 'none',
@@ -3092,60 +2812,53 @@ export default function SettingsPage() {
                               </button>
                             </>
                           ) : isEditingLocal ? (
-                            <span style={{ fontSize: '11px', color: '#64748b' }}>本机服务通常无需密钥</span>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                              本机服务通常无需密钥
+                            </span>
                           ) : (
-                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>填写一次即可复用于该供应商勾选的全部能力</span>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                              填写一次即可复用于该供应商勾选的全部能力
+                            </span>
                           )}
                         </div>
                       </div>
                     </div>
                   )}
 
-                  {/* 保存供应商按钮 + 状态反馈 */}
+                  {/* 保存供应商按钮 + 状态反馈（面板唯一主按钮） */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       onClick={() => void handleSaveProvider()}
                       disabled={providerSaving}
-                      style={{
-                        padding: '9px 18px',
-                        background: providerSaving ? '#94a3b8' : '#059669',
-                        color: 'white',
-                        border: 'none',
-                        borderRadius: '7px',
-                        cursor: providerSaving ? 'not-allowed' : 'pointer',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                      }}
+                      className="bm-btn bm-btn-primary"
                     >
-                      {providerSaving ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Save size={14} />}
-                      {providerSaving
-                        ? '保存中...'
-                        : isCreatingProvider
-                        ? '创建自定义供应商'
-                        : '保存供应商配置'}
+                      {providerSaving ? (
+                        <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <Save size={14} />
+                      )}
+                      <span>
+                        {providerSaving
+                          ? '保存中...'
+                          : isCreatingProvider
+                          ? '创建自定义供应商'
+                          : '保存配置'}
+                      </span>
                     </button>
 
                     {providerFeedback && (
                       <div
-                        style={{
-                          flex: 1,
-                          minWidth: '220px',
-                          padding: '7px 12px',
-                          borderRadius: '7px',
-                          fontSize: '12px',
-                          background: providerFeedback.type === 'success' ? '#ecfdf5' : '#fef2f2',
-                          border: `1px solid ${providerFeedback.type === 'success' ? '#a7f3d0' : '#fecaca'}`,
-                          color: providerFeedback.type === 'success' ? '#047857' : '#dc2626',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                        }}
+                        className={`bm-callout ${
+                          providerFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
+                        }`}
+                        style={{ flex: 1, minWidth: '220px', padding: '7px 12px', fontSize: '12px', alignItems: 'center' }}
                       >
-                        {providerFeedback.type === 'success' ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+                        {providerFeedback.type === 'success' ? (
+                          <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+                        ) : (
+                          <XCircle size={14} style={{ flexShrink: 0 }} />
+                        )}
                         <span>{providerFeedback.text}</span>
                       </div>
                     )}
@@ -3162,57 +2875,43 @@ export default function SettingsPage() {
                         gap: '12px',
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                      <div className="bm-toolbar">
                         <div>
-                          <div style={{ fontSize: '14px', fontWeight: 600, color: '#0f172a' }}>
+                          <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                             模型清单（按能力分类管理）
                           </div>
-                          <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-                            一键拉取远端 /models 并自动归类至对话 / 向量 / 配图，也可手动添加并直接设为默认
+                          <div className="bm-section-meta" style={{ marginTop: '2px' }}>
+                            拉取远端 /models 自动归类至对话 / 向量 / 配图，也可手动添加并设为默认
                           </div>
                         </div>
                         <button
                           type="button"
                           onClick={() => void handleFetchProviderModels()}
                           disabled={fetchingProviderModels}
-                          style={{
-                            padding: '8px 14px',
-                            background: fetchingProviderModels ? '#93c5fd' : '#2563eb',
-                            color: 'white',
-                            border: 'none',
-                            borderRadius: '7px',
-                            cursor: fetchingProviderModels ? 'not-allowed' : 'pointer',
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            whiteSpace: 'nowrap',
-                          }}
+                          className="bm-btn bm-btn-soft bm-btn-sm"
                         >
-                          <RefreshCw size={13} style={fetchingProviderModels ? { animation: 'spin 1s linear infinite' } : undefined} />
-                          {fetchingProviderModels ? '拉取并分类中...' : '拉取并分类模型'}
+                          <RefreshCw
+                            size={13}
+                            style={fetchingProviderModels ? { animation: 'spin 1s linear infinite' } : undefined}
+                          />
+                          <span>{fetchingProviderModels ? '拉取并分类中...' : '拉取并分类模型'}</span>
                         </button>
                       </div>
 
                       {providerFetchFeedback && (
                         <div
-                          style={{
-                            padding: '8px 12px',
-                            borderRadius: '7px',
-                            fontSize: '12px',
-                            background: providerFetchFeedback.type === 'success' ? '#eff6ff' : '#fef2f2',
-                            border: `1px solid ${providerFetchFeedback.type === 'success' ? '#bfdbfe' : '#fecaca'}`,
-                            color: providerFetchFeedback.type === 'success' ? '#1e40af' : '#dc2626',
-                          }}
+                          className={`bm-callout ${
+                            providerFetchFeedback.type === 'success' ? 'bm-callout-info' : 'bm-callout-danger'
+                          }`}
+                          style={{ padding: '8px 12px', fontSize: '12px' }}
                         >
-                          {providerFetchFeedback.text}
+                          <span>{providerFetchFeedback.text}</span>
                         </div>
                       )}
 
-                      {/* 分类子标签页：对话 / 向量 / 配图 */}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', gap: '6px' }}>
+                      {/* 分类子标签页：统一 .bm-segmented + 筛选框 */}
+                      <div className="bm-toolbar">
+                        <div className="bm-segmented" role="tablist" aria-label="模型能力分类">
                           {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
                             const active = providerModelTab === cap;
                             const meta = CAPABILITY_META[cap];
@@ -3221,47 +2920,31 @@ export default function SettingsPage() {
                               <button
                                 key={cap}
                                 type="button"
+                                role="tab"
+                                aria-selected={active}
                                 onClick={() => {
                                   setProviderModelTab(cap);
                                   setProviderModelFilter('');
                                 }}
-                                style={{
-                                  padding: '5px 12px',
-                                  borderRadius: '999px',
-                                  fontSize: '12px',
-                                  fontWeight: active ? 600 : 500,
-                                  cursor: 'pointer',
-                                  border: `1px solid ${active ? meta.activeBg : 'var(--color-border)'}`,
-                                  background: active ? meta.activeBg : 'white',
-                                  color: active ? 'white' : '#475569',
-                                }}
+                                className={`bm-segmented-item${active ? ' is-active' : ''}`}
                               >
-                                {meta.shortLabel} ({count})
+                                <span>{meta.shortLabel}</span>
+                                <span className="bm-tab-count">{count}</span>
                               </button>
                             );
                           })}
                         </div>
 
-                        <div style={{ position: 'relative', minWidth: '180px', flex: '0 1 240px' }}>
-                          <Search
-                            size={12}
-                            color="#94a3b8"
-                            style={{ position: 'absolute', left: '9px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
-                          />
+                        <div className="bm-search-box" style={{ minWidth: '180px', flex: '0 1 240px' }}>
+                          <span className="bm-search-icon">
+                            <Search size={13} />
+                          </span>
                           <input
                             type="text"
                             value={providerModelFilter}
                             onChange={(e) => setProviderModelFilter(e.target.value)}
                             placeholder={`筛选${CAPABILITY_META[providerModelTab].shortLabel}模型...`}
-                            style={{
-                              width: '100%',
-                              padding: '5px 10px 5px 27px',
-                              border: '1px solid var(--color-border)',
-                              borderRadius: '6px',
-                              fontSize: '12px',
-                              background: '#f8fafc',
-                              boxSizing: 'border-box',
-                            }}
+                            className="bm-input bm-input-sm"
                           />
                         </div>
                       </div>
@@ -3279,35 +2962,17 @@ export default function SettingsPage() {
                             }
                           }}
                           placeholder={`手动添加自定义模型 ID 到「${CAPABILITY_META[providerModelTab].shortLabel}」分类`}
-                          style={{
-                            flex: 1,
-                            padding: '7px 11px',
-                            border: '1px solid var(--color-border)',
-                            borderRadius: '7px',
-                            fontSize: '12px',
-                            boxSizing: 'border-box',
-                          }}
+                          className="bm-input bm-input-sm"
+                          style={{ flex: 1 }}
                         />
                         <button
                           type="button"
                           onClick={() => void handleAddManualModelToProvider()}
                           disabled={mutatingModelList || !newCustomModelInput.trim()}
-                          style={{
-                            padding: '7px 12px',
-                            background: mutatingModelList || !newCustomModelInput.trim() ? '#e2e8f0' : '#0f172a',
-                            color: mutatingModelList || !newCustomModelInput.trim() ? '#94a3b8' : 'white',
-                            border: 'none',
-                            borderRadius: '7px',
-                            cursor: mutatingModelList || !newCustomModelInput.trim() ? 'not-allowed' : 'pointer',
-                            fontSize: '12px',
-                            fontWeight: 500,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            whiteSpace: 'nowrap',
-                          }}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
-                          <Plus size={13} /> 添加模型
+                          <Plus size={13} />
+                          <span>添加模型</span>
                         </button>
                       </div>
 
@@ -3318,8 +2983,8 @@ export default function SettingsPage() {
                             maxHeight: '250px',
                             overflowY: 'auto',
                             border: '1px solid var(--color-border)',
-                            borderRadius: '8px',
-                            background: '#f8fafc',
+                            borderRadius: 'var(--radius-md)',
+                            background: 'var(--color-surface-subtle)',
                             padding: '6px',
                             display: 'flex',
                             flexDirection: 'column',
@@ -3331,7 +2996,6 @@ export default function SettingsPage() {
                             const isCurrentDefault =
                               currentBinding.provider_id === selectedProvider.id && currentBinding.model === modelId;
                             const isBindingThis = quickBindingKey === `${providerModelTab}:${modelId}`;
-                            const capMeta = CAPABILITY_META[providerModelTab];
 
                             return (
                               <div
@@ -3342,15 +3006,18 @@ export default function SettingsPage() {
                                   alignItems: 'center',
                                   gap: '8px',
                                   padding: '6px 10px',
-                                  borderRadius: '6px',
-                                  background: 'white',
-                                  border: `1px solid ${isCurrentDefault ? capMeta.border : '#eef2f6'}`,
+                                  borderRadius: 'var(--radius-sm)',
+                                  background: 'var(--color-surface)',
+                                  border: `1px solid ${
+                                    isCurrentDefault ? 'var(--color-primary-border)' : 'var(--color-border)'
+                                  }`,
                                 }}
                               >
                                 <code
                                   style={{
                                     fontSize: '12px',
-                                    color: '#0f172a',
+                                    color: 'var(--color-text)',
+                                    fontFamily: 'var(--font-mono)',
                                     overflow: 'hidden',
                                     textOverflow: 'ellipsis',
                                     whiteSpace: 'nowrap',
@@ -3363,20 +3030,7 @@ export default function SettingsPage() {
                                 </code>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
                                   {isCurrentDefault ? (
-                                    <span
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '3px',
-                                        fontSize: '11px',
-                                        padding: '2px 8px',
-                                        borderRadius: '999px',
-                                        background: capMeta.bg,
-                                        color: capMeta.color,
-                                        border: `1px solid ${capMeta.border}`,
-                                        fontWeight: 600,
-                                      }}
-                                    >
+                                    <span className="bm-badge bm-badge-primary">
                                       <Check size={11} /> 当前默认
                                     </span>
                                   ) : (
@@ -3384,22 +3038,11 @@ export default function SettingsPage() {
                                       type="button"
                                       onClick={() => void handleQuickBindModel(providerModelTab, modelId)}
                                       disabled={Boolean(quickBindingKey)}
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '3px',
-                                        padding: '2px 8px',
-                                        borderRadius: '6px',
-                                        border: `1px solid ${capMeta.border}`,
-                                        background: 'white',
-                                        color: capMeta.color,
-                                        fontSize: '11px',
-                                        fontWeight: 500,
-                                        cursor: quickBindingKey ? 'not-allowed' : 'pointer',
-                                      }}
+                                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                                      style={{ height: '26px', padding: '0 8px' }}
                                     >
-                                      <Star size={10} />
-                                      {isBindingThis ? '设置中...' : '设为默认'}
+                                      <Star size={11} />
+                                      <span>{isBindingThis ? '设置中...' : '设为默认'}</span>
                                     </button>
                                   )}
                                   <button
@@ -3407,14 +3050,8 @@ export default function SettingsPage() {
                                     title="从列表移除"
                                     onClick={() => void handleRemoveModelFromProvider(providerModelTab, modelId)}
                                     disabled={mutatingModelList}
-                                    style={{
-                                      background: 'none',
-                                      border: 'none',
-                                      color: '#94a3b8',
-                                      cursor: 'pointer',
-                                      padding: '2px',
-                                      display: 'flex',
-                                    }}
+                                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                                    style={{ width: '26px', height: '26px' }}
                                   >
                                     <X size={13} />
                                   </button>
@@ -3425,14 +3062,13 @@ export default function SettingsPage() {
                         </div>
                       ) : (
                         <div
+                          className="bm-empty"
                           style={{
                             padding: '22px 12px',
-                            textAlign: 'center',
-                            background: '#f8fafc',
-                            border: '1px dashed var(--color-border)',
-                            borderRadius: '8px',
+                            background: 'var(--color-surface-subtle)',
+                            border: '1px dashed var(--color-border-strong)',
+                            borderRadius: 'var(--radius-md)',
                             fontSize: '12px',
-                            color: 'var(--color-text-secondary)',
                           }}
                         >
                           {providerCategoryModels.length === 0
@@ -3446,18 +3082,11 @@ export default function SettingsPage() {
               )}
             </div>
           </div>
-        </div>
+        </section>
 
         {/* 底部折叠展示：Token 使用统计 */}
         {tokenUsage && (
-          <details
-            style={{
-              background: 'var(--color-surface)',
-              borderRadius: '12px',
-              padding: '14px 20px',
-              border: '1px solid var(--color-border)',
-            }}
-          >
+          <details className="bm-card bm-card-pad-sm">
             <summary
               style={{
                 fontSize: '13px',
@@ -3472,10 +3101,12 @@ export default function SettingsPage() {
             <pre
               style={{
                 fontSize: '12px',
+                fontFamily: 'var(--font-mono)',
                 margin: '12px 0 0 0',
                 padding: '12px',
-                background: '#f8fafc',
-                borderRadius: '8px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
                 overflow: 'auto',
               }}
             >
@@ -3493,41 +3124,54 @@ export default function SettingsPage() {
     const llmProviders = hubProviders.filter((p) => p.enabled && p.capabilities.includes('llm'));
 
     return (
-      <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-          <div>
-            <h3 style={{ fontSize: '16px', fontWeight: 600 }}>多智能体模型配置</h3>
-            <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-              为不同环节的 Agent 单独指定供应商与对话模型，或留空以跟随全局默认对话配置
-            </p>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div className="bm-toolbar">
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
+            <h3 className="bm-section-title">
+              <Bot size={15} color="var(--color-primary)" />
+              <span>多智能体模型配置</span>
+            </h3>
+            <span className="bm-section-meta">
+              为各业务环节 Agent 指定独立供应商与模型，留空时自动跟随全局默认对话模型
+            </span>
           </div>
           <button
+            type="button"
             onClick={handleResetAgents}
             disabled={agentsLoading}
-            style={{ padding: '6px 14px', background: '#fffbeb', color: '#d97706', border: '1px solid #fde68a', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
           >
-            <RotateCcw size={13} /> 重置全部
+            <RotateCcw size={13} />
+            <span>恢复默认</span>
           </button>
         </div>
 
         {agentsMessage && (
-          <div style={{
-            marginBottom: '12px',
-            padding: '8px 12px',
-            borderRadius: '6px',
-            fontSize: '13px',
-            background: agentsMessage.type === 'success' ? '#ecfdf5' : '#fef2f2',
-            color: agentsMessage.type === 'success' ? '#059669' : '#dc2626',
-          }}>
-            {agentsMessage.text}
+          <div
+            className={`bm-callout ${
+              agentsMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
+            }`}
+          >
+            {agentsMessage.type === 'success' ? (
+              <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            ) : (
+              <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            )}
+            <span>{agentsMessage.text}</span>
           </div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: '20px' }}>
-          <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '16px', border: '1px solid var(--color-border)' }}>
-            <h4 style={{ fontSize: '13px', fontWeight: 600, marginBottom: '10px', color: 'var(--color-text-secondary)' }}>Agent 列表</h4>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              {agents.map(agent => {
+        <div style={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
+          <div className="bm-card bm-card-pad-sm">
+            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
+              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
+                <span>Agent 列表</span>
+                <span className="bm-tab-count">{agents.length}</span>
+              </h4>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {agents.map((agent) => {
+                const isSelected = expandedAgent === agent.name;
                 const agentProvider = agent.provider_id
                   ? hubProviders.find((p) => p.id === agent.provider_id)
                   : null;
@@ -3536,19 +3180,63 @@ export default function SettingsPage() {
                     key={agent.name}
                     onClick={() => setExpandedAgent(agent.name)}
                     style={{
-                      padding: '8px 10px',
-                      borderRadius: '6px',
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-md)',
                       cursor: 'pointer',
-                      background: expandedAgent === agent.name ? '#eff6ff' : 'transparent',
-                      borderLeft: expandedAgent === agent.name ? '3px solid var(--color-primary)' : '3px solid transparent',
-                      opacity: agent.enabled ? 1 : 0.5,
+                      border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
+                      borderLeft: isSelected
+                        ? '3px solid var(--color-primary)'
+                        : '1px solid var(--color-border)',
+                      background: isSelected ? '#f8fbff' : 'var(--color-surface)',
+                      opacity: agent.enabled ? 1 : 0.6,
+                      transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
                     }}
                   >
-                    <div style={{ fontSize: '13px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <Bot size={13} color={agent.enabled ? 'var(--color-primary)' : '#9ca3af'} />
-                      {agent.display_name}
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontSize: '13px',
+                          fontWeight: 600,
+                          color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          minWidth: 0,
+                        }}
+                      >
+                        <Bot
+                          size={14}
+                          color={agent.enabled ? 'var(--color-primary)' : 'var(--color-text-muted)'}
+                          style={{ flexShrink: 0 }}
+                        />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {agent.display_name}
+                        </span>
+                      </div>
+                      {!agent.enabled && (
+                        <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
+                          停用
+                        </span>
+                      )}
                     </div>
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px', paddingLeft: '19px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <div
+                      style={{
+                        fontSize: '12px',
+                        color: 'var(--color-text-secondary)',
+                        marginTop: '4px',
+                        paddingLeft: '20px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
                       {agentProvider ? `${agentProvider.name} · ` : ''}
                       {agent.model || '跟随全局默认模型'}
                     </div>
@@ -3558,8 +3246,8 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-            {agents.filter(a => a.name === expandedAgent).map(agent => {
+          <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
+            {agents.filter((a) => a.name === expandedAgent).map((agent) => {
               const selectedAgentProviderId = agent.provider_id || '';
               const effectiveProvider = selectedAgentProviderId
                 ? hubProviders.find((p) => p.id === selectedAgentProviderId) || null
@@ -3572,55 +3260,96 @@ export default function SettingsPage() {
                   : llmProviders;
 
               return (
-                <div key={agent.name}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-                    <div>
-                      <h3 style={{ fontSize: '16px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <Bot size={20} color="var(--color-primary)" />
-                        {agent.display_name}
-                      </h3>
-                      <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>{agent.description}</p>
+                <div key={agent.name} style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'flex-start',
+                      gap: '12px',
+                      flexWrap: 'wrap',
+                      paddingBottom: '14px',
+                      borderBottom: '1px solid var(--color-border)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          width: '34px',
+                          height: '34px',
+                          borderRadius: 'var(--radius-md)',
+                          background: 'var(--color-primary-light)',
+                          border: '1px solid var(--color-primary-border)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Bot size={18} color="var(--color-primary)" />
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+                          {agent.display_name}
+                        </h3>
+                        <p className="bm-section-meta" style={{ marginTop: '2px' }}>
+                          {agent.description}
+                        </p>
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '13px' }}>
+
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexShrink: 0 }}>
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          cursor: 'pointer',
+                          fontSize: '12px',
+                          height: 'var(--control-height-sm)',
+                          padding: '0 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: `1px solid ${
+                            agent.enabled ? 'var(--color-success-border)' : 'var(--color-border)'
+                          }`,
+                          background: agent.enabled
+                            ? 'var(--color-success-light)'
+                            : 'var(--color-surface-subtle)',
+                          color: agent.enabled ? 'var(--color-success)' : 'var(--color-text-secondary)',
+                          fontWeight: 500,
+                        }}
+                      >
                         <input
                           type="checkbox"
                           checked={agent.enabled}
                           onChange={(e) => handleAgentChange(agent.name, 'enabled', e.target.checked)}
-                          style={{ width: '16px', height: '16px', cursor: 'pointer' }}
+                          style={{ width: '14px', height: '14px', cursor: 'pointer' }}
                         />
-                        启用
+                        {agent.enabled ? '已启用' : '已停用'}
                       </label>
                       <button
+                        type="button"
                         onClick={() => handleSaveAgent(agent)}
                         disabled={agentsSaving === agent.name}
-                        style={{
-                          padding: '6px 14px',
-                          background: agentsSaving === agent.name ? '#94a3b8' : '#059669',
-                          color: 'white',
-                          border: 'none',
-                          borderRadius: '6px',
-                          cursor: agentsSaving === agent.name ? 'not-allowed' : 'pointer',
-                          fontSize: '13px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                        }}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
                       >
-                        <Save size={13} /> {agentsSaving === agent.name ? '保存中...' : '保存'}
+                        {agentsSaving === agent.name ? (
+                          <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                        ) : (
+                          <Save size={13} />
+                        )}
+                        <span>{agentsSaving === agent.name ? '保存中...' : '保存配置'}</span>
                       </button>
                     </div>
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
                     <div>
-                      <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>
-                        供应商
-                      </label>
+                      <label className="bm-label">供应商</label>
                       <select
                         value={selectedAgentProviderId}
                         onChange={(e) => handleAgentProviderChange(agent, e.target.value)}
-                        style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', background: 'white' }}
+                        className="bm-select"
                       >
                         <option value="">
                           跟随全局默认对话供应商{defaultLlmProvider ? `（${defaultLlmProvider.name}）` : ''}
@@ -3631,7 +3360,7 @@ export default function SettingsPage() {
                           </option>
                         ))}
                       </select>
-                      <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '4px' }}>
+                      <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
                         {selectedAgentProviderId
                           ? `将使用「${effectiveProvider?.name || selectedAgentProviderId}」的接口与密钥`
                           : '留空时自动跟随「模型配置」中绑定的默认对话供应商'}
@@ -3639,8 +3368,18 @@ export default function SettingsPage() {
                     </div>
 
                     <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px' }}>
-                        <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>使用模型</label>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginBottom: '6px',
+                          gap: '8px',
+                        }}
+                      >
+                        <label className="bm-label" style={{ marginBottom: 0 }}>
+                          使用模型
+                        </label>
                         <button
                           type="button"
                           onClick={() => {
@@ -3651,7 +3390,14 @@ export default function SettingsPage() {
                               setAgentCustomModel(agent.model || '');
                             }
                           }}
-                          style={{ fontSize: '12px', color: 'var(--color-primary)', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+                          style={{
+                            fontSize: '12px',
+                            color: 'var(--color-primary)',
+                            background: 'none',
+                            border: 'none',
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
                         >
                           {agentUseCustom === agent.name ? '返回下拉选择' : '手动填写模型 ID'}
                         </button>
@@ -3674,7 +3420,8 @@ export default function SettingsPage() {
                               }
                             }}
                             placeholder="输入该供应商支持的完整模型 ID（留空则跟随默认）"
-                            style={{ flex: 1, padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
+                            className="bm-input"
+                            style={{ flex: 1 }}
                           />
                           <button
                             type="button"
@@ -3682,7 +3429,7 @@ export default function SettingsPage() {
                               handleAgentChange(agent.name, 'model', agentCustomModel.trim());
                               setAgentUseCustom('');
                             }}
-                            style={{ padding: '8px 14px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+                            className="bm-btn bm-btn-soft"
                           >
                             确认
                           </button>
@@ -3691,7 +3438,7 @@ export default function SettingsPage() {
                         <select
                           value={agent.model}
                           onChange={(e) => handleAgentChange(agent.name, 'model', e.target.value)}
-                          style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', background: 'white' }}
+                          className="bm-select"
                         >
                           <option value="">
                             {selectedAgentProviderId
@@ -3709,9 +3456,30 @@ export default function SettingsPage() {
                         </select>
                       )}
 
-                      <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '4px', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--color-text-muted)',
+                          marginTop: '5px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '8px',
+                        }}
+                      >
                         <span>
-                          当前: <code style={{ background: '#f1f5f9', padding: '1px 4px', borderRadius: '3px', color: '#334155' }}>{agent.model || '跟随默认'}</code>
+                          当前：
+                          <code
+                            style={{
+                              background: 'var(--color-surface-muted)',
+                              padding: '1px 5px',
+                              borderRadius: '4px',
+                              color: 'var(--color-text-body)',
+                              fontFamily: 'var(--font-mono)',
+                            }}
+                          >
+                            {agent.model || '跟随默认'}
+                          </code>
                         </span>
                         {agent.model && (
                           <button
@@ -3720,7 +3488,14 @@ export default function SettingsPage() {
                               handleAgentChange(agent.name, 'model', '');
                               if (agentUseCustom === agent.name) setAgentCustomModel('');
                             }}
-                            style={{ fontSize: '11px', color: '#dc2626', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+                            style={{
+                              fontSize: '12px',
+                              color: 'var(--color-danger)',
+                              background: 'none',
+                              border: 'none',
+                              cursor: 'pointer',
+                              padding: 0,
+                            }}
                           >
                             清除
                           </button>
@@ -3729,7 +3504,15 @@ export default function SettingsPage() {
                           <button
                             type="button"
                             onClick={() => handleSelectTab('llm')}
-                            style={{ fontSize: '11px', color: 'var(--color-primary)', background: 'none', border: 'none', cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
+                            style={{
+                              fontSize: '12px',
+                              color: 'var(--color-primary)',
+                              background: 'none',
+                              border: 'none',
+                              cursor: 'pointer',
+                              padding: 0,
+                              textDecoration: 'underline',
+                            }}
                           >
                             前往「模型配置」拉取该供应商模型
                           </button>
@@ -3738,8 +3521,19 @@ export default function SettingsPage() {
                     </div>
 
                     <div>
-                      <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>Temperature</label>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <label className="bm-label">Temperature</label>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '10px',
+                          height: 'var(--control-height)',
+                          padding: '0 12px',
+                          border: '1px solid var(--color-border-strong)',
+                          borderRadius: 'var(--radius-md)',
+                          background: 'var(--color-surface)',
+                        }}
+                      >
                         <input
                           type="range"
                           min="0"
@@ -3747,26 +3541,36 @@ export default function SettingsPage() {
                           step="0.1"
                           value={agent.temperature}
                           onChange={(e) => handleAgentChange(agent.name, 'temperature', parseFloat(e.target.value))}
-                          style={{ flex: 1 }}
+                          style={{ flex: 1, cursor: 'pointer' }}
                         />
-                        <span style={{ fontSize: '14px', fontWeight: 600, minWidth: '32px', textAlign: 'center' }}>{agent.temperature}</span>
+                        <span
+                          className="bm-badge bm-badge-neutral"
+                          style={{ minWidth: '38px', justifyContent: 'center', fontVariantNumeric: 'tabular-nums' }}
+                        >
+                          {agent.temperature}
+                        </span>
                       </div>
-                      <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                        低值=精确稳定，高值=创意多样
+                      <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                        低值更精确稳定，高值更具创意多样性
                       </div>
                     </div>
 
                     <div>
-                      <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>最大Token数</label>
+                      <label className="bm-label">最大 Token 数</label>
                       <div style={{ display: 'flex', gap: '8px' }}>
                         <select
-                          value={[1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens) ? agent.max_tokens : 'custom'}
+                          value={
+                            [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens)
+                              ? agent.max_tokens
+                              : 'custom'
+                          }
                           onChange={(e) => {
                             if (e.target.value !== 'custom') {
                               handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value));
                             }
                           }}
-                          style={{ flex: 1, padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', background: 'white' }}
+                          className="bm-select"
+                          style={{ flex: 1 }}
                         >
                           <option value={1024}>1,024</option>
                           <option value={2048}>2,048</option>
@@ -3785,29 +3589,30 @@ export default function SettingsPage() {
                             onChange={(e) => handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value) || 4096)}
                             min={256}
                             max={200000}
-                            style={{ width: '100px', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px' }}
+                            className="bm-input"
+                            style={{ width: '110px' }}
                           />
                         )}
                       </div>
-                      <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                        不同模型支持的最大值不同，超出会被自动截断
+                      <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                        不同模型支持上限不同，超出将被自动截断
                       </div>
                     </div>
 
                     <div style={{ gridColumn: '1 / -1' }}>
-                      <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>Agent名称</label>
+                      <label className="bm-label">Agent 显示名称</label>
                       <input
                         type="text"
                         value={agent.display_name}
                         onChange={(e) => handleAgentChange(agent.name, 'display_name', e.target.value)}
-                        style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
+                        className="bm-input"
                       />
                     </div>
                   </div>
 
-                  <div style={{ marginTop: '20px', padding: '12px', background: '#f8fafc', borderRadius: '8px', border: '1px solid var(--color-border)' }}>
-                    <h4 style={{ fontSize: '12px', fontWeight: 600, marginBottom: '6px', color: 'var(--color-text-secondary)' }}>配置建议</h4>
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', lineHeight: '1.8' }}>
+                  <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '10px 12px' }}>
+                    <div>
+                      <strong>配置建议：</strong>
                       {agent.name === 'interpret' && '招标解读需要精确提取信息，建议使用强推理/长上下文模型，Temperature 设为 0.1-0.3'}
                       {agent.name === 'outline' && '大纲生成需要结构化思维，建议使用中等 Temperature (0.4-0.6) 与综合能力较强的模型'}
                       {agent.name === 'content' && '内容生成需要丰富度与专业表达，建议使用较高 Temperature (0.6-0.8) 与长输出能力较强的模型'}
@@ -3827,71 +3632,91 @@ export default function SettingsPage() {
   };
 
   const renderRbacTab = () => (
-    <div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
       {rbacLoading && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-          <Loader2 size={14} className="animate-spin" /> 加载中...
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+          <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> 正在加载权限配置...
         </div>
       )}
 
       {rbacMessage && (
-        <div style={{
-          marginBottom: '12px',
-          padding: '8px 12px',
-          borderRadius: '6px',
-          fontSize: '13px',
-          background: rbacMessage.type === 'success' ? '#ecfdf5' : '#fef2f2',
-          color: rbacMessage.type === 'success' ? '#059669' : '#dc2626',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-        }}>
+        <div
+          className={`bm-callout ${rbacMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+          style={{ alignItems: 'center', justifyContent: 'space-between' }}
+        >
           <span>{rbacMessage.text}</span>
-          <button onClick={() => setRbacMessage(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '2px' }}>
+          <button
+            type="button"
+            onClick={() => setRbacMessage(null)}
+            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+            style={{ width: '24px', height: '24px' }}
+          >
             <X size={14} />
           </button>
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: '20px', marginBottom: '24px' }}>
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '16px', border: '1px solid var(--color-border)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-            <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>角色列表</h4>
+      <div style={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
+        <div className="bm-card bm-card-pad-sm">
+          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+            <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
+              <span>角色列表</span>
+              <span className="bm-tab-count">{rbacRoles.length}</span>
+            </h4>
             <button
+              type="button"
               onClick={() => setShowCreateRoleDialog(true)}
-              style={{ padding: '4px 10px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
+              className="bm-btn bm-btn-soft bm-btn-sm"
             >
-              <Plus size={12} /> 新建角色
+              <Plus size={12} />
+              <span>新建角色</span>
             </button>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-            {rbacRoles.map(role => (
-              <div
-                key={role.id}
-                onClick={() => setSelectedRoleId(role.id)}
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  background: selectedRoleId === role.id ? '#eff6ff' : 'transparent',
-                  borderLeft: selectedRoleId === role.id ? '3px solid var(--color-primary)' : '3px solid transparent',
-                }}
-              >
-                <div style={{ fontSize: '13px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Shield size={13} color={selectedRoleId === role.id ? 'var(--color-primary)' : '#64748b'} />
-                  {role.display_name}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            {rbacRoles.map((role) => {
+              const isSelected = selectedRoleId === role.id;
+              return (
+                <div
+                  key={role.id}
+                  onClick={() => setSelectedRoleId(role.id)}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    cursor: 'pointer',
+                    border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
+                    borderLeft: isSelected
+                      ? '3px solid var(--color-primary)'
+                      : '1px solid var(--color-border)',
+                    background: isSelected ? '#f8fbff' : 'var(--color-surface)',
+                    transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Shield size={13} color={isSelected ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
+                    <span>{role.display_name}</span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px', paddingLeft: '19px' }}>
+                    {role.description || '无描述'} · {(role.permissions || []).length} 项权限
+                  </div>
                 </div>
-                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px', paddingLeft: '19px' }}>
-                  {role.description || '无描述'} · {(role.permissions || []).length}项权限
-                </div>
-              </div>
-            ))}
+              );
+            })}
             {rbacRoles.length === 0 && (
-              <div style={{ textAlign: 'center', padding: '20px', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
-                暂无角色
+              <div className="bm-empty" style={{ padding: '24px 12px' }}>
+                <div style={{ fontSize: '13px', marginBottom: '10px' }}>暂无角色</div>
                 <button
+                  type="button"
                   onClick={handleInitRbac}
-                  style={{ display: 'block', margin: '8px auto 0', padding: '4px 12px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '12px' }}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
                 >
                   初始化默认角色
                 </button>
@@ -3900,97 +3725,146 @@ export default function SettingsPage() {
           </div>
         </div>
 
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
+        <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
           {selectedRole ? (
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '20px' }}>
-                <div style={{ flex: 1 }}>
-                  <div style={{ marginBottom: '12px' }}>
-                    <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>角色名称</label>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  gap: '14px',
+                  flexWrap: 'wrap',
+                  paddingBottom: '14px',
+                  borderBottom: '1px solid var(--color-border)',
+                }}
+              >
+                <div style={{ flex: 1, minWidth: '240px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                  <div>
+                    <label className="bm-label" style={{ fontSize: '12px' }}>
+                      角色名称
+                    </label>
                     <input
                       type="text"
                       value={selectedRole.display_name}
                       onChange={(e) => {
-                        setRbacRoles(prev => prev.map(r => r.id === selectedRole.id ? { ...r, display_name: e.target.value } : r));
+                        setRbacRoles((prev) =>
+                          prev.map((r) => (r.id === selectedRole.id ? { ...r, display_name: e.target.value } : r)),
+                        );
                       }}
-                      style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
+                      className="bm-input"
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>角色描述</label>
+                    <label className="bm-label" style={{ fontSize: '12px' }}>
+                      角色描述
+                    </label>
                     <input
                       type="text"
                       value={selectedRole.description}
                       onChange={(e) => {
-                        setRbacRoles(prev => prev.map(r => r.id === selectedRole.id ? { ...r, description: e.target.value } : r));
+                        setRbacRoles((prev) =>
+                          prev.map((r) => (r.id === selectedRole.id ? { ...r, description: e.target.value } : r)),
+                        );
                       }}
-                      style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
+                      className="bm-input"
                     />
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: '8px', marginLeft: '12px', flexShrink: 0 }}>
+                <div style={{ display: 'flex', gap: '8px', flexShrink: 0, paddingTop: '24px' }}>
                   <button
+                    type="button"
                     onClick={() => handleUpdateRole(selectedRole)}
-                    style={{ padding: '6px 14px', background: '#059669', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
                   >
-                    <Save size={13} /> 保存
+                    <Save size={13} />
+                    <span>保存配置</span>
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleDeleteRole(selectedRole.id)}
-                    style={{ padding: '6px 14px', background: '#dc2626', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                    className="bm-btn bm-btn-danger bm-btn-sm"
                   >
-                    <Trash2 size={13} /> 删除
+                    <Trash2 size={13} />
+                    <span>删除</span>
                   </button>
                 </div>
               </div>
 
-              <div style={{ marginBottom: '20px' }}>
-                <h4 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px' }}>权限配置</h4>
-                <div style={{ border: '1px solid var(--color-border)', borderRadius: '8px', overflow: 'hidden' }}>
+              <div>
+                <h4 className="bm-section-title" style={{ fontSize: '14px', marginBottom: '10px' }}>
+                  权限配置
+                </h4>
+                <div
+                  style={{
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-md)',
+                    overflow: 'hidden',
+                  }}
+                >
                   {Object.entries(permissionsByCategory).map(([category, perms]) => (
                     <div key={category}>
                       <div
                         onClick={() => toggleCategory(category)}
                         style={{
                           padding: '10px 12px',
-                          background: '#f8fafc',
+                          background: 'var(--color-surface-subtle)',
                           borderBottom: '1px solid var(--color-border)',
                           cursor: 'pointer',
                           display: 'flex',
                           alignItems: 'center',
+                          justifyContent: 'space-between',
                           gap: '8px',
                           fontSize: '13px',
                           fontWeight: 600,
+                          color: 'var(--color-text)',
                         }}
                       >
-                        {expandedCategories.has(category) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                        {category}
-                        <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 400 }}>
-                          ({perms.filter(p => selectedRolePermissionIds.has(p.id)).length}/{perms.length})
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                          {expandedCategories.has(category) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          {category}
+                        </span>
+                        <span className="bm-badge bm-badge-neutral">
+                          {perms.filter((p) => selectedRolePermissionIds.has(p.id)).length}/{perms.length}
                         </span>
                       </div>
                       {expandedCategories.has(category) && (
-                        <div style={{ padding: '8px 12px 8px 32px', borderBottom: '1px solid var(--color-border)' }}>
-                          {perms.map(perm => (
+                        <div
+                          style={{
+                            padding: '8px 14px 10px 32px',
+                            borderBottom: '1px solid var(--color-border)',
+                            background: 'var(--color-surface)',
+                          }}
+                        >
+                          {perms.map((perm) => (
                             <label
                               key={perm.id}
                               style={{
                                 display: 'flex',
                                 alignItems: 'center',
                                 gap: '8px',
-                                padding: '4px 0',
+                                padding: '5px 0',
                                 cursor: 'pointer',
                                 fontSize: '13px',
+                                color: 'var(--color-text-body)',
                               }}
                             >
                               <input
                                 type="checkbox"
                                 checked={selectedRolePermissionIds.has(perm.id)}
-                                onChange={() => handleTogglePermission(selectedRole.id, perm.id, selectedRolePermissionIds.has(perm.id))}
+                                onChange={() =>
+                                  handleTogglePermission(
+                                    selectedRole.id,
+                                    perm.id,
+                                    selectedRolePermissionIds.has(perm.id),
+                                  )
+                                }
                                 style={{ width: '15px', height: '15px', cursor: 'pointer' }}
                               />
-                              <span>{perm.name}</span>
-                              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>- {perm.description}</span>
+                              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{perm.name}</span>
+                              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                                · {perm.description}
+                              </span>
                             </label>
                           ))}
                         </div>
@@ -3998,7 +3872,7 @@ export default function SettingsPage() {
                     </div>
                   ))}
                   {Object.keys(permissionsByCategory).length === 0 && (
-                    <div style={{ padding: '20px', textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
+                    <div className="bm-empty" style={{ padding: '20px', fontSize: '13px' }}>
                       暂无权限数据
                     </div>
                   )}
@@ -4006,189 +3880,246 @@ export default function SettingsPage() {
               </div>
 
               <div>
-                <h4 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px' }}>
-                  <Users size={14} style={{ verticalAlign: 'middle', marginRight: '4px' }} />
-                  拥有此角色的用户 ({(selectedRole.users || []).length})
+                <h4 className="bm-section-title" style={{ fontSize: '14px', marginBottom: '10px' }}>
+                  <Users size={14} color="var(--color-primary)" />
+                  <span>拥有此角色的用户</span>
+                  <span className="bm-tab-count">{(selectedRole.users || []).length}</span>
                 </h4>
                 {(selectedRole.users || []).length > 0 ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    {(selectedRole.users || []).map(user => (
-                      <div
-                        key={user.id}
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          padding: '8px 12px',
-                          border: '1px solid var(--color-border)',
-                          borderRadius: '6px',
-                          fontSize: '13px',
-                        }}
-                      >
-                        <div>
-                          <span style={{ fontWeight: 500 }}>{user.name}</span>
-                          <span style={{ color: 'var(--color-text-secondary)', marginLeft: '8px', fontSize: '12px' }}>{user.email}</span>
-                        </div>
-                        <button
-                          onClick={() => handleRemoveRoleFromUser(user.id, selectedRole.id)}
-                          style={{ background: 'none', border: '1px solid #fca5a5', color: '#dc2626', borderRadius: '4px', cursor: 'pointer', padding: '2px 8px', fontSize: '12px' }}
-                        >
-                          移除
-                        </button>
-                      </div>
-                    ))}
+                  <div className="bm-table-wrap">
+                    <table className="bm-table">
+                      <thead>
+                        <tr>
+                          <th>姓名</th>
+                          <th>邮箱</th>
+                          <th style={{ textAlign: 'right', width: '100px' }}>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(selectedRole.users || []).map((user) => (
+                          <tr key={user.id}>
+                            <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
+                            <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
+                            <td style={{ textAlign: 'right' }}>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveRoleFromUser(user.id, selectedRole.id)}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
+                              >
+                                移除
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 ) : (
-                  <div style={{ textAlign: 'center', padding: '16px', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
+                  <div
+                    className="bm-empty"
+                    style={{
+                      padding: '18px',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--color-surface-subtle)',
+                      border: '1px dashed var(--color-border-strong)',
+                      fontSize: '13px',
+                    }}
+                  >
                     暂无用户拥有此角色
                   </div>
                 )}
               </div>
             </div>
           ) : (
-            <div style={{ textAlign: 'center', padding: '60px', color: 'var(--color-text-secondary)', fontSize: '14px' }}>
-              <Shield size={40} style={{ marginBottom: '12px', opacity: 0.3 }} />
-              <div>请从左侧选择一个角色查看详情</div>
+            <div className="bm-empty" style={{ padding: '56px 20px' }}>
+              <Shield size={36} color="var(--color-border-strong)" style={{ marginBottom: '10px' }} />
+              <div style={{ fontSize: '14px', fontWeight: 500 }}>请从左侧选择一个角色查看详情</div>
             </div>
           )}
         </div>
       </div>
 
-      <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-          <h3 style={{ fontSize: '16px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Users size={18} /> 用户管理
+      <section className="bm-card bm-card-pad">
+        <div className="bm-card-header">
+          <h3 className="bm-section-title">
+            <Users size={16} color="var(--color-primary)" />
+            <span>用户管理</span>
+            <span className="bm-tab-count">{rbacUsers.length}</span>
           </h3>
           <button
+            type="button"
             onClick={() => setShowCreateUserDialog(true)}
-            style={{ padding: '6px 14px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '4px' }}
+            className="bm-btn bm-btn-primary bm-btn-sm"
           >
-            <UserPlus size={14} /> 新建用户
+            <UserPlus size={13} />
+            <span>新建用户</span>
           </button>
         </div>
 
         {rbacUsers.length > 0 ? (
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-            <thead>
-              <tr style={{ borderBottom: '2px solid var(--color-border)' }}>
-                <th style={{ textAlign: 'left', padding: '8px 12px', fontWeight: 600, color: 'var(--color-text-secondary)', fontSize: '12px' }}>姓名</th>
-                <th style={{ textAlign: 'left', padding: '8px 12px', fontWeight: 600, color: 'var(--color-text-secondary)', fontSize: '12px' }}>邮箱</th>
-                <th style={{ textAlign: 'left', padding: '8px 12px', fontWeight: 600, color: 'var(--color-text-secondary)', fontSize: '12px' }}>角色</th>
-                <th style={{ textAlign: 'right', padding: '8px 12px', fontWeight: 600, color: 'var(--color-text-secondary)', fontSize: '12px' }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rbacUsers.map(user => (
-                <tr key={user.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
-                  <td style={{ padding: '10px 12px', fontWeight: 500 }}>{user.name}</td>
-                  <td style={{ padding: '10px 12px', color: 'var(--color-text-secondary)' }}>{user.email}</td>
-                  <td style={{ padding: '10px 12px' }}>
-                    <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                      {(user.roles || []).map(role => (
-                        <span key={role.id} style={{ padding: '2px 8px', background: '#eff6ff', color: '#1a56db', borderRadius: '10px', fontSize: '11px' }}>
-                          {role.display_name}
-                        </span>
-                      ))}
-                      {(user.roles || []).length === 0 && (
-                        <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>无角色</span>
-                      )}
-                    </div>
-                  </td>
-                  <td style={{ padding: '10px 12px', textAlign: 'right' }}>
-                    <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
-                      <button
-                        onClick={() => {
-                          setEditingUserId(user.id);
-                          setEditUserName(user.name);
-                          setEditUserEmail(user.email);
-                        }}
-                        style={{ padding: '4px 10px', background: '#f0f9ff', color: '#1a56db', border: '1px solid #bfdbfe', borderRadius: '4px', cursor: 'pointer', fontSize: '12px' }}
-                      >
-                        编辑
-                      </button>
-                      {deleteConfirmId === user.id ? (
-                        <div style={{ display: 'flex', gap: '4px' }}>
-                          <button
-                            onClick={() => handleDeleteUser(user.id)}
-                            style={{ padding: '4px 10px', background: '#dc2626', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '12px' }}
-                          >
-                            确认
-                          </button>
-                          <button
-                            onClick={() => setDeleteConfirmId('')}
-                            style={{ padding: '4px 10px', background: '#f1f5f9', color: '#64748b', border: '1px solid var(--color-border)', borderRadius: '4px', cursor: 'pointer', fontSize: '12px' }}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          onClick={() => setDeleteConfirmId(user.id)}
-                          style={{ padding: '4px 10px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '4px', cursor: 'pointer', fontSize: '12px' }}
-                        >
-                          删除
-                        </button>
-                      )}
-                    </div>
-                  </td>
+          <div className="bm-table-wrap">
+            <table className="bm-table">
+              <thead>
+                <tr>
+                  <th>姓名</th>
+                  <th>邮箱</th>
+                  <th>角色</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {rbacUsers.map((user) => (
+                  <tr key={user.id}>
+                    <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
+                    <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
+                    <td>
+                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                        {(user.roles || []).map((role) => (
+                          <span key={role.id} className="bm-badge bm-badge-primary">
+                            {role.display_name}
+                          </span>
+                        ))}
+                        {(user.roles || []).length === 0 && (
+                          <span className="bm-badge bm-badge-neutral">无角色</span>
+                        )}
+                      </div>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <div style={{ display: 'inline-flex', gap: '6px', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingUserId(user.id);
+                            setEditUserName(user.name);
+                            setEditUserEmail(user.email);
+                          }}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          编辑
+                        </button>
+                        {deleteConfirmId === user.id ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteUser(user.id)}
+                              className="bm-btn bm-btn-danger bm-btn-sm"
+                            >
+                              确认
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteConfirmId('')}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteConfirmId(user.id)}
+                            className="bm-btn bm-btn-danger bm-btn-sm"
+                          >
+                            删除
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
-          <div style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
+          <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
             暂无用户数据
           </div>
         )}
-      </div>
+      </section>
 
       {showCreateRoleDialog && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-          <div style={{ background: 'white', borderRadius: '12px', padding: '24px', width: '400px', maxWidth: '90vw' }}>
-            <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>新建角色</h3>
-            <div style={{ marginBottom: '12px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>角色标识 (name)</label>
-              <input
-                type="text"
-                value={newRoleName}
-                onChange={(e) => setNewRoleName(e.target.value)}
-                placeholder="如: editor"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.42)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+          }}
+        >
+          <div
+            className="bm-card bm-card-pad"
+            style={{ width: '420px', maxWidth: '90vw', boxShadow: 'var(--shadow-popover)' }}
+          >
+            <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+              <h3 className="bm-section-title">新建角色</h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreateRoleDialog(false);
+                  setNewRoleName('');
+                  setNewRoleDisplayName('');
+                  setNewRoleDescription('');
+                }}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              >
+                <X size={15} />
+              </button>
             </div>
-            <div style={{ marginBottom: '12px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>显示名称</label>
-              <input
-                type="text"
-                value={newRoleDisplayName}
-                onChange={(e) => setNewRoleDisplayName(e.target.value)}
-                placeholder="如: 编辑者"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
-            </div>
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>描述</label>
-              <input
-                type="text"
-                value={newRoleDescription}
-                onChange={(e) => setNewRoleDescription(e.target.value)}
-                placeholder="角色描述"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+              <div>
+                <label className="bm-label">角色标识 (name)</label>
+                <input
+                  type="text"
+                  value={newRoleName}
+                  onChange={(e) => setNewRoleName(e.target.value)}
+                  placeholder="如: editor"
+                  className="bm-input"
+                />
+              </div>
+              <div>
+                <label className="bm-label">显示名称</label>
+                <input
+                  type="text"
+                  value={newRoleDisplayName}
+                  onChange={(e) => setNewRoleDisplayName(e.target.value)}
+                  placeholder="如: 编辑者"
+                  className="bm-input"
+                />
+              </div>
+              <div>
+                <label className="bm-label">描述</label>
+                <input
+                  type="text"
+                  value={newRoleDescription}
+                  onChange={(e) => setNewRoleDescription(e.target.value)}
+                  placeholder="角色描述"
+                  className="bm-input"
+                />
+              </div>
             </div>
             <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
               <button
-                onClick={() => { setShowCreateRoleDialog(false); setNewRoleName(''); setNewRoleDisplayName(''); setNewRoleDescription(''); }}
-                style={{ padding: '6px 14px', background: '#f1f5f9', color: '#64748b', border: '1px solid var(--color-border)', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+                type="button"
+                onClick={() => {
+                  setShowCreateRoleDialog(false);
+                  setNewRoleName('');
+                  setNewRoleDisplayName('');
+                  setNewRoleDescription('');
+                }}
+                className="bm-btn bm-btn-secondary"
               >
                 取消
               </button>
               <button
+                type="button"
                 onClick={handleCreateRole}
                 disabled={!newRoleName || !newRoleDisplayName}
-                style={{ padding: '6px 14px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: !newRoleName || !newRoleDisplayName ? 'not-allowed' : 'pointer', fontSize: '13px' }}
+                className="bm-btn bm-btn-primary"
               >
-                创建
+                创建角色
               </button>
             </div>
           </div>
@@ -4196,52 +4127,88 @@ export default function SettingsPage() {
       )}
 
       {showCreateUserDialog && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-          <div style={{ background: 'white', borderRadius: '12px', padding: '24px', width: '400px', maxWidth: '90vw' }}>
-            <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>新建用户</h3>
-            <div style={{ marginBottom: '12px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>姓名</label>
-              <input
-                type="text"
-                value={newUserName}
-                onChange={(e) => setNewUserName(e.target.value)}
-                placeholder="用户姓名"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.42)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+          }}
+        >
+          <div
+            className="bm-card bm-card-pad"
+            style={{ width: '420px', maxWidth: '90vw', boxShadow: 'var(--shadow-popover)' }}
+          >
+            <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+              <h3 className="bm-section-title">新建用户</h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreateUserDialog(false);
+                  setNewUserName('');
+                  setNewUserEmail('');
+                  setNewUserPassword('');
+                }}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              >
+                <X size={15} />
+              </button>
             </div>
-            <div style={{ marginBottom: '12px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>邮箱</label>
-              <input
-                type="email"
-                value={newUserEmail}
-                onChange={(e) => setNewUserEmail(e.target.value)}
-                placeholder="user@example.com"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
-            </div>
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>密码</label>
-              <input
-                type="password"
-                value={newUserPassword}
-                onChange={(e) => setNewUserPassword(e.target.value)}
-                placeholder="设置密码"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+              <div>
+                <label className="bm-label">姓名</label>
+                <input
+                  type="text"
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  placeholder="用户姓名"
+                  className="bm-input"
+                />
+              </div>
+              <div>
+                <label className="bm-label">邮箱</label>
+                <input
+                  type="email"
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  placeholder="user@example.com"
+                  className="bm-input"
+                />
+              </div>
+              <div>
+                <label className="bm-label">密码</label>
+                <input
+                  type="password"
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  placeholder="设置密码"
+                  className="bm-input"
+                />
+              </div>
             </div>
             <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
               <button
-                onClick={() => { setShowCreateUserDialog(false); setNewUserName(''); setNewUserEmail(''); setNewUserPassword(''); }}
-                style={{ padding: '6px 14px', background: '#f1f5f9', color: '#64748b', border: '1px solid var(--color-border)', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+                type="button"
+                onClick={() => {
+                  setShowCreateUserDialog(false);
+                  setNewUserName('');
+                  setNewUserEmail('');
+                  setNewUserPassword('');
+                }}
+                className="bm-btn bm-btn-secondary"
               >
                 取消
               </button>
               <button
+                type="button"
                 onClick={handleCreateUser}
                 disabled={!newUserName || !newUserEmail || !newUserPassword}
-                style={{ padding: '6px 14px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: !newUserName || !newUserEmail || !newUserPassword ? 'not-allowed' : 'pointer', fontSize: '13px' }}
+                className="bm-btn bm-btn-primary"
               >
-                创建
+                创建用户
               </button>
             </div>
           </div>
@@ -4249,39 +4216,65 @@ export default function SettingsPage() {
       )}
 
       {editingUserId && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-          <div style={{ background: 'white', borderRadius: '12px', padding: '24px', width: '400px', maxWidth: '90vw' }}>
-            <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>编辑用户</h3>
-            <div style={{ marginBottom: '12px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>姓名</label>
-              <input
-                type="text"
-                value={editUserName}
-                onChange={(e) => setEditUserName(e.target.value)}
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.42)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+          }}
+        >
+          <div
+            className="bm-card bm-card-pad"
+            style={{ width: '420px', maxWidth: '90vw', boxShadow: 'var(--shadow-popover)' }}
+          >
+            <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+              <h3 className="bm-section-title">编辑用户</h3>
+              <button
+                type="button"
+                onClick={() => setEditingUserId('')}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              >
+                <X size={15} />
+              </button>
             </div>
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>邮箱</label>
-              <input
-                type="email"
-                value={editUserEmail}
-                onChange={(e) => setEditUserEmail(e.target.value)}
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
-              />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+              <div>
+                <label className="bm-label">姓名</label>
+                <input
+                  type="text"
+                  value={editUserName}
+                  onChange={(e) => setEditUserName(e.target.value)}
+                  className="bm-input"
+                />
+              </div>
+              <div>
+                <label className="bm-label">邮箱</label>
+                <input
+                  type="email"
+                  value={editUserEmail}
+                  onChange={(e) => setEditUserEmail(e.target.value)}
+                  className="bm-input"
+                />
+              </div>
             </div>
             <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
               <button
+                type="button"
                 onClick={() => setEditingUserId('')}
-                style={{ padding: '6px 14px', background: '#f1f5f9', color: '#64748b', border: '1px solid var(--color-border)', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+                className="bm-btn bm-btn-secondary"
               >
                 取消
               </button>
               <button
+                type="button"
                 onClick={handleUpdateUser}
-                style={{ padding: '6px 14px', background: 'var(--color-primary)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}
+                className="bm-btn bm-btn-primary"
               >
-                保存
+                保存配置
               </button>
             </div>
           </div>
@@ -4290,44 +4283,103 @@ export default function SettingsPage() {
     </div>
   );
 
-  const renderSkillsTab = () => (
-    <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-      <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>已注册 Skill ({skills.length})</h3>
-      {skills.length === 0 ? (
-        <p style={{ color: 'var(--color-text-secondary)', fontSize: '13px' }}>暂无注册的 Skill</p>
-      ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-          {skills.map((skill, i) => (
-            <div
-              key={i}
-              style={{
-                padding: '10px 12px',
-                border: '1px solid var(--color-border)',
-                borderRadius: '8px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              }}
-            >
-              <div>
-                <div style={{ fontSize: '13px', fontWeight: 600 }}>{(skill as Record<string, unknown>).name as string || '-'}</div>
-                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>{(skill as Record<string, unknown>).description as string || '-'}</div>
-              </div>
-              <span style={{
-                fontSize: '11px',
-                padding: '2px 8px',
-                borderRadius: '10px',
-                background: '#eff6ff',
-                color: '#1a56db',
-              }}>
-                {(skill as Record<string, unknown>).category as string || '-'}
+  const renderSkillsTab = () => {
+    const keyword = skillFilter.trim().toLowerCase();
+    const filteredSkills = keyword
+      ? skills.filter((skill) => {
+          const rec = skill as Record<string, unknown>;
+          const name = String(rec.name || '').toLowerCase();
+          const desc = String(rec.description || '').toLowerCase();
+          const cat = String(rec.category || '').toLowerCase();
+          return name.includes(keyword) || desc.includes(keyword) || cat.includes(keyword);
+        })
+      : skills;
+
+    return (
+      <section className="bm-card bm-card-pad">
+        <div className="bm-card-header">
+          <div>
+            <h3 className="bm-section-title">
+              <Settings size={15} color="var(--color-primary)" />
+              <span>已注册 Skill</span>
+              <span className="bm-tab-count">{skills.length}</span>
+            </h3>
+            <p className="bm-section-meta" style={{ marginTop: '3px' }}>
+              系统已加载的招投标专业技能模块与自动化处理能力
+            </p>
+          </div>
+          {skills.length > 0 && (
+            <div className="bm-search-box" style={{ width: '240px', maxWidth: '100%' }}>
+              <span className="bm-search-icon">
+                <Search size={13} />
               </span>
+              <input
+                type="text"
+                value={skillFilter}
+                onChange={(e) => setSkillFilter(e.target.value)}
+                placeholder="筛选 Skill 名称或分类..."
+                className="bm-input bm-input-sm"
+              />
             </div>
-          ))}
+          )}
         </div>
-      )}
-    </div>
-  );
+
+        {skills.length === 0 ? (
+          <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
+            暂无注册的 Skill
+          </div>
+        ) : filteredSkills.length === 0 ? (
+          <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
+            未找到匹配「{skillFilter}」的 Skill
+          </div>
+        ) : (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
+              gap: '12px',
+              alignItems: 'stretch',
+            }}
+          >
+            {filteredSkills.map((skill, i) => {
+              const rec = skill as Record<string, unknown>;
+              const name = (rec.name as string) || '-';
+              const desc = (rec.description as string) || '暂无说明';
+              const category = (rec.category as string) || '通用';
+              return (
+                <div
+                  key={`${name}-${i}`}
+                  style={{
+                    padding: '14px 16px',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: '10px',
+                    background: 'var(--color-surface)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    height: '100%',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                    <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.4 }}>
+                      {name}
+                    </div>
+                    <span className="bm-badge bm-badge-primary" style={{ flexShrink: 0 }}>
+                      {category}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                    {desc}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    );
+  };
 
   const renderConnectionTab = () => {
     const isLocalStarting = connActiveMode === 'local' && connBackendStatus?.state === 'starting';
@@ -4339,27 +4391,39 @@ export default function SettingsPage() {
 
     const statusBadge = (() => {
       if (isLocalStarting) {
-        return { color: '#d97706', bg: '#fef3c7', text: '本地服务启动中...' };
+        return { cls: 'bm-badge bm-badge-warning', text: '本地服务启动中...' };
       }
       if (connHealthChecking && !connHealth) {
-        return { color: '#64748b', bg: '#f1f5f9', text: '检测连接中...' };
+        return { cls: 'bm-badge bm-badge-neutral', text: '检测连接中...' };
       }
       if (connHealth) {
         if (connHealth.db_ready) {
-          return { color: '#15803d', bg: '#dcfce7', text: `已连接 · ${effectiveDbLabel}` };
+          return { cls: 'bm-badge bm-badge-success', text: `已连接 · ${effectiveDbLabel}` };
         }
-        return { color: '#b45309', bg: '#fef3c7', text: `数据库未就绪 · ${effectiveDbLabel}` };
+        return { cls: 'bm-badge bm-badge-warning', text: `数据库未就绪 · ${effectiveDbLabel}` };
       }
-      return { color: '#dc2626', bg: '#fee2e2', text: '未连接' };
+      return { cls: 'bm-badge bm-badge-danger', text: '未连接' };
     })();
 
     return (
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '6px' }}>服务连接模式切换</h3>
-          <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginBottom: '18px' }}>
-            个人使用推荐本地单机模式（SQLite 免登录直进工作台）；多人协作可随时切换至远程团队服务端。
-          </p>
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+          gap: '18px',
+          alignItems: 'start',
+        }}
+      >
+        <section className="bm-card bm-card-pad">
+          <div style={{ marginBottom: '16px' }}>
+            <h3 className="bm-section-title">
+              <Server size={15} color="var(--color-primary)" />
+              <span>服务连接模式切换</span>
+            </h3>
+            <p className="bm-section-meta" style={{ marginTop: '4px' }}>
+              个人推荐使用本地单机模式（SQLite 免登录直进），多人协作可切换至远程团队服务端
+            </p>
+          </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '16px' }}>
             <button
@@ -4371,18 +4435,38 @@ export default function SettingsPage() {
               }}
               style={{
                 textAlign: 'left',
-                padding: '12px',
+                padding: '12px 14px',
                 borderRadius: '10px',
-                border: connDraftMode === 'local' ? '1.5px solid #059669' : '1px solid var(--color-border)',
-                background: connDraftMode === 'local' ? '#ecfdf5' : '#f8fafc',
+                border:
+                  connDraftMode === 'local'
+                    ? '1.5px solid var(--color-primary)'
+                    : '1px solid var(--color-border)',
+                background: connDraftMode === 'local' ? '#f8fbff' : 'var(--color-surface)',
                 cursor: 'pointer',
+                transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600, color: '#0f172a' }}>
-                <Laptop size={15} color={connDraftMode === 'local' ? '#059669' : '#64748b'} />
-                本地单机模式
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '6px',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: 'var(--color-text)',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <Laptop
+                    size={15}
+                    color={connDraftMode === 'local' ? 'var(--color-primary)' : 'var(--color-text-secondary)'}
+                  />
+                  本地单机模式
+                </span>
+                {connDraftMode === 'local' && <span className="bm-badge bm-badge-primary">已选</span>}
               </div>
-              <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
                 SQLite 本地存储 · 免账号密码登录
               </div>
             </button>
@@ -4396,18 +4480,38 @@ export default function SettingsPage() {
               }}
               style={{
                 textAlign: 'left',
-                padding: '12px',
+                padding: '12px 14px',
                 borderRadius: '10px',
-                border: connDraftMode === 'remote' ? '1.5px solid #2563eb' : '1px solid var(--color-border)',
-                background: connDraftMode === 'remote' ? '#eff6ff' : '#f8fafc',
+                border:
+                  connDraftMode === 'remote'
+                    ? '1.5px solid var(--color-primary)'
+                    : '1px solid var(--color-border)',
+                background: connDraftMode === 'remote' ? '#f8fbff' : 'var(--color-surface)',
                 cursor: 'pointer',
+                transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600, color: '#0f172a' }}>
-                <Server size={15} color={connDraftMode === 'remote' ? '#2563eb' : '#64748b'} />
-                远程团队服务器
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '6px',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: 'var(--color-text)',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <Server
+                    size={15}
+                    color={connDraftMode === 'remote' ? 'var(--color-primary)' : 'var(--color-text-secondary)'}
+                  />
+                  远程团队服务器
+                </span>
+                {connDraftMode === 'remote' && <span className="bm-badge bm-badge-primary">已选</span>}
               </div>
-              <div style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
                 共享项目数据 · 账号登录与 RBAC 权限
               </div>
             </button>
@@ -4415,56 +4519,58 @@ export default function SettingsPage() {
 
           {connDraftMode === 'local' ? (
             <div style={{ marginBottom: '16px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>
-                本地服务端口
-              </label>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <label className="bm-label">本地服务端口</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <input
                   type="number"
                   min={1}
                   max={65535}
                   value={connDraftLocalPort}
                   onChange={(e) => setConnDraftLocalPort(e.target.value)}
-                  style={{ width: '120px', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px' }}
+                  className="bm-input"
+                  style={{ width: '128px' }}
                 />
-                <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', wordBreak: 'break-all' }}>
+                <code
+                  style={{
+                    fontSize: '12px',
+                    color: 'var(--color-text-secondary)',
+                    fontFamily: 'var(--font-mono)',
+                    wordBreak: 'break-all',
+                  }}
+                >
                   http://127.0.0.1:{connDraftLocalPort || '8000'}/api
-                </span>
+                </code>
               </div>
             </div>
           ) : (
             <div style={{ marginBottom: '16px' }}>
-              <label style={{ fontSize: '13px', color: 'var(--color-text-secondary)', display: 'block', marginBottom: '6px' }}>
-                远程服务器地址
-              </label>
+              <label className="bm-label">远程服务器地址</label>
               <input
                 type="text"
                 value={connDraftRemoteUrl}
                 onChange={(e) => setConnDraftRemoteUrl(e.target.value)}
                 placeholder="http://192.168.1.100:8000"
-                style={{ width: '100%', padding: '8px 12px', border: '1px solid var(--color-border)', borderRadius: '6px', fontSize: '14px', boxSizing: 'border-box' }}
+                className="bm-input"
               />
-              <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '4px', wordBreak: 'break-all' }}>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px', wordBreak: 'break-all' }}>
                 {normalizedRemotePreview
-                  ? `实际接口基址: ${normalizedRemotePreview}`
+                  ? `实际接口基址：${normalizedRemotePreview}`
                   : '可输入 http://IP:端口 或域名，保存时自动补全 /api 后缀'}
               </div>
             </div>
           )}
 
           {connTestResult && (
-            <div style={{
-              marginBottom: '14px',
-              padding: '10px 12px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: '8px',
-              background: connTestResult.ok ? '#f0fdf4' : connTestResult.degraded ? '#fffbeb' : '#fef2f2',
-              border: `1px solid ${connTestResult.ok ? '#bbf7d0' : connTestResult.degraded ? '#fde68a' : '#fecaca'}`,
-              color: connTestResult.ok ? '#166534' : connTestResult.degraded ? '#92400e' : '#b91c1c',
-            }}>
+            <div
+              className={`bm-callout ${
+                connTestResult.ok
+                  ? 'bm-callout-success'
+                  : connTestResult.degraded
+                  ? 'bm-callout-warning'
+                  : 'bm-callout-danger'
+              }`}
+              style={{ marginBottom: '14px', fontSize: '12px', padding: '9px 12px' }}
+            >
               {connTestResult.ok ? (
                 <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
               ) : (
@@ -4482,16 +4588,11 @@ export default function SettingsPage() {
           )}
 
           {connFeedback && (
-            <div style={{
-              marginBottom: '14px',
-              padding: '10px 12px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              background: connFeedback.type === 'success' ? '#eff6ff' : '#fef2f2',
-              border: `1px solid ${connFeedback.type === 'success' ? '#bfdbfe' : '#fecaca'}`,
-              color: connFeedback.type === 'success' ? '#1e40af' : '#b91c1c',
-            }}>
-              {connFeedback.text}
+            <div
+              className={`bm-callout ${connFeedback.type === 'success' ? 'bm-callout-info' : 'bm-callout-danger'}`}
+              style={{ marginBottom: '14px', fontSize: '12px', padding: '9px 12px' }}
+            >
+              <span>{connFeedback.text}</span>
             </div>
           )}
 
@@ -4500,141 +4601,132 @@ export default function SettingsPage() {
               type="button"
               onClick={handleTestServerConnection}
               disabled={connTesting || connSaving}
-              style={{
-                flex: 1,
-                padding: '9px 14px',
-                background: 'white',
-                color: '#334155',
-                border: '1px solid #cbd5e1',
-                borderRadius: '6px',
-                cursor: connTesting ? 'not-allowed' : 'pointer',
-                fontSize: '13px',
-                fontWeight: 500,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px',
-              }}
+              className="bm-btn bm-btn-secondary"
+              style={{ flex: 1 }}
             >
               {connTesting ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : null}
-              {connTesting ? '测试中...' : '测试连接'}
+              <span>{connTesting ? '测试中...' : '测试连接'}</span>
             </button>
             <button
               type="button"
               onClick={handleSaveServerConnection}
               disabled={connSaving || connTesting}
-              style={{
-                flex: 1,
-                padding: '9px 14px',
-                background: connSaving ? '#94a3b8' : 'var(--color-primary)',
-                color: 'white',
-                border: 'none',
-                borderRadius: '6px',
-                cursor: connSaving ? 'not-allowed' : 'pointer',
-                fontSize: '13px',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px',
-              }}
+              className="bm-btn bm-btn-primary"
+              style={{ flex: 1 }}
             >
               {connSaving ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Save size={14} />}
-              {connSaving ? '切换中...' : '保存并生效'}
+              <span>{connSaving ? '切换中...' : '保存并生效'}</span>
             </button>
           </div>
-        </div>
+        </section>
 
-        <div style={{ background: 'var(--color-surface)', borderRadius: '12px', padding: '24px', border: '1px solid var(--color-border)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-            <h3 style={{ fontSize: '16px', fontWeight: 600 }}>当前连接状态</h3>
+        <section className="bm-card bm-card-pad">
+          <div className="bm-card-header">
+            <h3 className="bm-section-title">当前连接状态</h3>
             <button
               type="button"
-              onClick={() => { void refreshConnectionHealth(connActiveApiBase); }}
-              disabled={connHealthChecking}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                padding: '5px 10px',
-                borderRadius: '6px',
-                border: '1px solid var(--color-border)',
-                background: '#f8fafc',
-                color: '#475569',
-                fontSize: '12px',
-                cursor: connHealthChecking ? 'not-allowed' : 'pointer',
+              onClick={() => {
+                void refreshConnectionHealth(connActiveApiBase);
               }}
+              disabled={connHealthChecking}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               <RefreshCw size={12} style={connHealthChecking ? { animation: 'spin 1s linear infinite' } : undefined} />
-              刷新状态
+              <span>刷新状态</span>
             </button>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '13px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px', background: '#f8fafc', borderRadius: '8px' }}>
-              <span style={{ color: 'var(--color-text-secondary)' }}>当前运行模式</span>
-              <span style={{
-                display: 'inline-flex',
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
                 alignItems: 'center',
-                gap: '5px',
-                padding: '2px 10px',
-                borderRadius: '999px',
-                fontSize: '12px',
-                fontWeight: 600,
-                background: authRequired ? '#eff6ff' : '#ecfdf5',
-                color: authRequired ? '#1d4ed8' : '#047857',
-              }}>
+                padding: '10px 12px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <span style={{ color: 'var(--color-text-secondary)' }}>当前运行模式</span>
+              <span className={`bm-badge ${authRequired ? 'bm-badge-primary' : 'bm-badge-success'}`}>
                 {authRequired ? <Server size={12} /> : <Laptop size={12} />}
                 {authRequired ? '远程团队服务端' : '本地单机（免登录）'}
               </span>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px', background: '#f8fafc', borderRadius: '8px' }}>
-              <span style={{ color: 'var(--color-text-secondary)' }}>服务健康状态</span>
-              <span style={{
-                display: 'inline-flex',
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
                 alignItems: 'center',
-                gap: '5px',
-                padding: '2px 10px',
-                borderRadius: '999px',
-                fontSize: '12px',
-                fontWeight: 500,
-                background: statusBadge.bg,
-                color: statusBadge.color,
-              }}>
-                {statusBadge.text}
-              </span>
+                padding: '10px 12px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <span style={{ color: 'var(--color-text-secondary)' }}>服务健康状态</span>
+              <span className={statusBadge.cls}>{statusBadge.text}</span>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px', background: '#f8fafc', borderRadius: '8px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: '10px 12px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
               <span style={{ color: 'var(--color-text-secondary)' }}>登录与权限机制</span>
-              <span style={{ fontWeight: 500 }}>
+              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>
                 {authRequired ? '需账号密码登录 · 启用 RBAC 权限' : '免登录直通工作台'}
               </span>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 12px', background: '#f8fafc', borderRadius: '8px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: '10px 12px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
               <span style={{ color: 'var(--color-text-secondary)' }}>数据库引擎</span>
-              <span style={{ fontWeight: 500 }}>{effectiveDbLabel}</span>
+              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{effectiveDbLabel}</span>
             </div>
 
-            <div style={{ padding: '10px 12px', background: '#f8fafc', borderRadius: '8px' }}>
-              <div style={{ color: 'var(--color-text-secondary)', marginBottom: '4px', fontSize: '12px' }}>当前生效接口基址</div>
-              <code style={{ fontSize: '12px', color: '#0f172a', wordBreak: 'break-all' }}>{connActiveApiBase}</code>
+            <div
+              style={{
+                padding: '10px 12px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <div style={{ color: 'var(--color-text-secondary)', marginBottom: '4px', fontSize: '12px' }}>
+                当前生效接口基址
+              </div>
+              <code
+                style={{
+                  fontSize: '12px',
+                  fontFamily: 'var(--font-mono)',
+                  color: 'var(--color-text)',
+                  wordBreak: 'break-all',
+                }}
+              >
+                {connActiveApiBase}
+              </code>
             </div>
 
             {(localBackendError || (!connHealth && !isLocalStarting && !connHealthChecking && connHealthError)) && (
-              <div style={{
-                padding: '10px 12px',
-                borderRadius: '8px',
-                background: '#fffbeb',
-                border: '1px solid #fde68a',
-                color: '#92400e',
-                fontSize: '12px',
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: '6px',
-              }}>
+              <div className="bm-callout bm-callout-warning" style={{ fontSize: '12px', padding: '9px 12px' }}>
                 <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
                 <span>{localBackendError || connHealthError}</span>
               </div>
@@ -4646,95 +4738,69 @@ export default function SettingsPage() {
                   type="button"
                   onClick={handleRestartLocalBackend}
                   disabled={connRestarting}
-                  style={{
-                    padding: '7px 12px',
-                    borderRadius: '6px',
-                    border: '1px solid var(--color-border)',
-                    background: 'white',
-                    color: '#334155',
-                    fontSize: '12px',
-                    fontWeight: 500,
-                    cursor: connRestarting ? 'not-allowed' : 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '5px',
-                  }}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   <RefreshCw size={12} style={connRestarting ? { animation: 'spin 1s linear infinite' } : undefined} />
-                  {connRestarting ? '重启中...' : '重启本地内置服务'}
+                  <span>{connRestarting ? '重启中...' : '重启本地内置服务'}</span>
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => navigate('/login?switch=1')}
-                style={{
-                  padding: '7px 12px',
-                  borderRadius: '6px',
-                  border: '1px solid #bfdbfe',
-                  background: '#eff6ff',
-                  color: '#1d4ed8',
-                  fontSize: '12px',
-                  fontWeight: 500,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                }}
+                className="bm-btn bm-btn-soft bm-btn-sm"
               >
                 <ExternalLink size={12} />
-                打开连接与登录引导页
+                <span>打开连接与登录引导页</span>
               </button>
             </div>
           </div>
-        </div>
+        </section>
       </div>
     );
   };
 
-  const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode }> = [
-    { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} /> },
-    { key: 'llm', label: '模型配置', icon: <Cpu size={14} /> },
+  const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
+    { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
+    { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
     { key: 'connection', label: '服务连接', icon: <Server size={14} /> },
     ...(authRequired
       ? [{ key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} /> }]
       : []),
-    { key: 'skills', label: 'Skill管理', icon: <Settings size={14} /> },
+    { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
   ];
 
   return (
-    <div>
-      <div style={{ marginBottom: '32px' }}>
-        <h2 style={{ fontSize: '24px', fontWeight: 700 }}>平台设置</h2>
-        <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-          {authRequired
-            ? '多智能体模型配置、供应商池与对话/向量/AI配图模型配置、服务连接、权限管理、Skill管理'
-            : '多智能体模型配置、供应商池与对话/向量/AI配图模型配置、服务连接、Skill管理'}
-        </p>
+    <div className="bm-page">
+      <div className="bm-page-header">
+        <div className="bm-page-header-main">
+          <h2 className="bm-page-title">平台设置</h2>
+          <p className="bm-page-subtitle">
+            {authRequired
+              ? '统一配置多智能体模型路由、供应商池与模型能力、服务连接、角色权限及 Skill 模块'
+              : '统一配置多智能体模型路由、供应商池与模型能力、服务连接及 Skill 模块'}
+          </p>
+        </div>
       </div>
 
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap' }}>
-        {tabs.map(tab => (
-          <button
-            key={tab.key}
-            onClick={() => handleSelectTab(tab.key)}
-            style={{
-              padding: '8px 16px',
-              background: activeTab === tab.key ? 'var(--color-primary)' : 'var(--color-surface)',
-              color: activeTab === tab.key ? 'white' : 'var(--color-text)',
-              border: `1px solid ${activeTab === tab.key ? 'var(--color-primary)' : 'var(--color-border)'}`,
-              borderRadius: '8px',
-              cursor: 'pointer',
-              fontSize: '13px',
-              fontWeight: 500,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-            }}
-          >
-            {tab.icon} {tab.label}
-          </button>
-        ))}
+      <div className="bm-segmented" role="tablist" aria-label="平台设置分类" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
+        {tabs.map((tab) => {
+          const isActive = activeTab === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => handleSelectTab(tab.key)}
+              className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
+            >
+              {tab.icon}
+              <span>{tab.label}</span>
+              {typeof tab.count === 'number' && <span className="bm-tab-count">{tab.count}</span>}
+            </button>
+          );
+        })}
       </div>
 
       {activeTab === 'llm' && renderLLMTab()}

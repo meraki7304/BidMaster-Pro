@@ -50,6 +50,7 @@
   "build": {
     "appId": "pro.bidmaster.desktop",
     "productName": "BidMaster Pro",
+    "artifactName": "BidMaster-Pro-${version}-${os}-${arch}.${ext}",
     "directories": {
       "output": "release"
     },
@@ -67,6 +68,10 @@
       "icon": "build/icon.ico"
     },
     "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
       "icon": "build/icon.png"
     },
     "linux": {

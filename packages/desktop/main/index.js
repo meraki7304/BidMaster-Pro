@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { BackendManager, isLocalUrl, normalizeApiBase } = require('./backendManager');
@@ -193,6 +193,15 @@ function registerIpcHandlers() {
       filePath: result.filePaths && result.filePaths.length > 0 ? result.filePaths[0] : null,
     };
   });
+
+  ipcMain.handle('shell:openExternal', async (_event, rawUrl) => {
+    const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!/^https?:\/\//i.test(url)) {
+      return { success: false, error: '仅支持打开 http/https 链接' };
+    }
+    await shell.openExternal(url);
+    return { success: true };
+  });
 }
 
 function createWindow() {
@@ -208,6 +217,13 @@ function createWindow() {
     },
     titleBarStyle: 'hidden',
     frame: process.platform === 'darwin',
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
   });
 
   if (!app.isPackaged) {

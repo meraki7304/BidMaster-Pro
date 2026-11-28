@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getBackendStatus: () => ipcRenderer.invoke('backend:status'),
   restartBackend: () => ipcRenderer.invoke('backend:restart'),
   selectFile: (options) => ipcRenderer.invoke('file:select', options),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   onMenuAction: (callback) => {
     const handler = (_, data) => callback(data);
     ipcRenderer.on('menu:action', handler);

@@ -56,6 +56,65 @@ DEFAULT_HEADERS = {
 }
 
 SGCC_CORE = "https://ecp.sgcc.com.cn/ecp2.0/ecpwcmcore/"
+SGCC_MENU_IDS: dict[str, str] = {
+    "tender": "2018032700291334",
+    "prequal": "2018032700290425",
+    "purchase": "2018032900295987",
+    "candidate": "2018060501171107",
+    "award": "2018060501171111",
+}
+CCGP_CQ_CHANNEL_TYPES: dict[str, str] = {
+    "procument-notice": "100,200,201,202,203,204,205,206,207,309,400,401,402,3091,4001",
+    "result-notice": "300,301,302,303,304,305,306,307,308",
+    "correction-notice": "400,401,402",
+}
+CNPC_MODULE_URLS: dict[str, str] = {
+    "zbgg": "https://www.cnpcbidding.com/#/tenders",
+    "zgys": "https://www.cnpcbidding.com/#/tenders",
+    "gk_hxr": "https://www.cnpcbidding.com/#/candidate",
+    "yq_hxr": "https://www.cnpcbidding.com/#/candidate",
+    "gk_jg": "https://www.cnpcbidding.com/#/candidate",
+    "yq_jg": "https://www.cnpcbidding.com/#/candidate",
+}
+
+_KEYWORD_SPLIT_RE = re.compile(r"[,，;；、\s]+")
+_BLOCKED_HTTP_CODES = {401, 403, 412}
+_GONE_HTTP_CODES = {404, 410}
+
+
+def format_crawl_error(exc: BaseException) -> str:
+    """将底层网络/HTTP 异常转译为可读中文，避免空串或冗长英文链接。"""
+    if isinstance(exc, httpx.ReadTimeout):
+        return "目标站点响应超时，请稍后重试或点击「网页端打开」查看"
+    if isinstance(exc, httpx.ConnectTimeout):
+        return "连接目标站点超时，请检查网络或点击「网页端打开」查看"
+    if isinstance(exc, httpx.TimeoutException):
+        return "请求目标站点超时，请稍后重试"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code if exc.response is not None else 0
+        if code in _BLOCKED_HTTP_CODES:
+            return f"站点启用动态安全防护（HTTP {code}），请点击「网页端打开」在浏览器查看"
+        if code in _GONE_HTTP_CODES:
+            return f"该平台栏目地址已改版迁移（HTTP {code}），请点击「网页端打开」直接查看"
+        if 500 <= code < 600:
+            return f"目标站点服务器繁忙（HTTP {code}），请稍后重试"
+        return f"目标站点返回异常状态（HTTP {code}）"
+    if isinstance(exc, httpx.ConnectError):
+        raw_low = str(exc).lower()
+        if any(k in raw_low for k in ("getaddrinfo", "11001", "name or service not known", "nodename nor servname")):
+            return "站点域名暂时无法解析，请点击「网页端打开」或检查网络"
+        if any(k in raw_low for k in ("ssl", "certificate", "tls")):
+            return "站点证书校验异常，请点击「网页端打开」查看"
+        return "无法连接到目标站点，请检查网络或稍后重试"
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.NetworkError)):
+        return "目标站点网络连接中断，请稍后重试"
+
+    raw = " ".join(str(exc).split())
+    if raw:
+        raw = re.sub(r"\s*For more information check:\s*https?://\S+", "", raw, flags=re.IGNORECASE).strip()
+    if raw:
+        return raw[:180]
+    return f"{type(exc).__name__}（网络请求异常）"
 
 
 def split_sgcc_route(url: str) -> tuple[str, str]:
@@ -701,6 +760,7 @@ class TenderCrawlerEngine:
         max_pages: int = 2,
         max_items_per_source: int = 25,
         existing_fingerprints: set[str] | None = None,
+        strict_filter: bool = True,
     ) -> dict[str, Any]:
         target_specs: list[TenderSourceSpec] = []
         extra_urls: list[str] = []
@@ -732,11 +792,12 @@ class TenderCrawlerEngine:
         all_items: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         blocked: list[dict[str, str]] = []
+        manual_portal_sites: list[dict[str, str]] = []
         duplicates_skipped = 0
 
         primary_kw = ""
         if keywords:
-            kw_parts = [k.strip() for k in re.split(r"[,，\s]+", keywords) if k.strip()]
+            kw_parts = [k.strip() for k in _KEYWORD_SPLIT_RE.split(keywords) if k.strip()]
             primary_kw = kw_parts[0] if kw_parts else ""
 
         async with httpx.AsyncClient(
@@ -745,11 +806,13 @@ class TenderCrawlerEngine:
             headers=DEFAULT_HEADERS,
         ) as client:
             for spec in target_specs:
+                spec_home = spec.home_url or spec.origin
                 if not GLOBAL_BREAKER.allow(spec.id):
                     st = GLOBAL_BREAKER.status_of(spec.id)
                     errors.append({
                         "site": spec.name,
                         "source_id": spec.id,
+                        "home_url": spec_home,
                         "error": f"源头处于连续失败冷却保护中（至 {st['open_until']}）",
                     })
                     continue
@@ -767,18 +830,41 @@ class TenderCrawlerEngine:
                     )
                     all_items.extend(src_res["items"])
                     duplicates_skipped += src_res["duplicates"]
-                    if src_res["blocked_reason"]:
-                        blocked.append({"source_id": spec.id, "site": spec.name, "reason": src_res["blocked_reason"]})
-                    if src_res["error"]:
-                        errors.append({"source_id": spec.id, "site": spec.name, "error": src_res["error"]})
+                    if src_res.get("blocked_reason"):
+                        blocked.append({
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "home_url": spec_home,
+                            "reason": src_res["blocked_reason"],
+                        })
+                    if src_res.get("manual_portal_reason"):
+                        manual_portal_sites.append({
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "home_url": spec_home,
+                            "reason": src_res["manual_portal_reason"],
+                        })
+                    if src_res.get("error"):
+                        errors.append({
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "home_url": spec_home,
+                            "error": src_res["error"],
+                        })
                         if not src_res["items"]:
                             GLOBAL_BREAKER.record_failure(spec.id, src_res["error"])
-                    else:
+                    elif not src_res.get("blocked_reason") and not src_res.get("manual_portal_reason"):
                         GLOBAL_BREAKER.record_success(spec.id)
                 except Exception as exc:
-                    GLOBAL_BREAKER.record_failure(spec.id, str(exc))
-                    errors.append({"source_id": spec.id, "site": spec.name, "error": str(exc)[:200]})
-                    logger.warning("采集源头 %s 异常: %s", spec.id, exc)
+                    err_msg = format_crawl_error(exc)
+                    GLOBAL_BREAKER.record_failure(spec.id, err_msg)
+                    errors.append({
+                        "source_id": spec.id,
+                        "site": spec.name,
+                        "home_url": spec_home,
+                        "error": err_msg,
+                    })
+                    logger.warning("采集源头 %s 异常: %s", spec.id, err_msg)
 
             for raw_url in extra_urls[:5]:
                 try:
@@ -791,22 +877,40 @@ class TenderCrawlerEngine:
                     all_items.extend(custom_items)
                     duplicates_skipped += custom_dups
                 except Exception as exc:
-                    errors.append({"source_id": "custom", "site": raw_url, "error": str(exc)[:200]})
+                    errors.append({
+                        "source_id": "custom",
+                        "site": raw_url,
+                        "home_url": raw_url,
+                        "error": format_crawl_error(exc),
+                    })
 
         filtered = filter_notices(
             all_items,
             keywords=keywords,
             exclude_keywords=exclude_keywords,
             must_contain_keywords=must_contain_keywords,
+            strict_filter=strict_filter,
         )
+        has_kw_query = bool(
+            [k for k in _KEYWORD_SPLIT_RE.split(keywords or "") if k.strip()]
+            or [k for k in _KEYWORD_SPLIT_RE.split(must_contain_keywords or "") if k.strip()]
+        )
+        if has_kw_query:
+            keyword_matched_count = sum(
+                1 for item in filtered if bool((item.get("extra_meta") or {}).get("keyword_hit", False))
+            )
+        else:
+            keyword_matched_count = len(filtered)
 
         return {
             "total_crawled": len(all_items),
             "after_filter": len(filtered),
+            "keyword_matched_count": keyword_matched_count,
             "duplicates_skipped": duplicates_skipped,
             "sources_used": [s.id for s in target_specs] + extra_urls[:5],
             "results": filtered,
             "blocked_sites": blocked,
+            "manual_portal_sites": manual_portal_sites,
             "errors": errors,
             "crawled_at": datetime.datetime.now().isoformat(),
         }
@@ -823,7 +927,16 @@ class TenderCrawlerEngine:
         max_items: int,
         known_fps: set[str],
     ) -> dict[str, Any]:
-        # 全国公共资源交易平台优先走公开 JSON 检索接口，速度与准确率远高于页面抓取
+        selected_channels: list[ChannelSpec] = [
+            ch for ch in spec.channels if (not channel_codes or ch.code in channel_codes)
+        ]
+        if not selected_channels:
+            selected_channels = list(spec.channels[:2])
+        elif not channel_codes:
+            # 默认单次任务每个源头取前 2 个核心采购栏目，兼顾覆盖面与响应延迟
+            selected_channels = selected_channels[:2]
+
+        # ==================== 第一层：官方公开 JSON 接口直连优先 ====================
         if spec.id == "ggzy_gov":
             ggzy_res = await self._crawl_ggzy_api(
                 client=client,
@@ -835,63 +948,120 @@ class TenderCrawlerEngine:
                 max_items=max_items,
                 known_fps=known_fps,
             )
-            if ggzy_res["items"] or not ggzy_res["error"]:
+            if ggzy_res["items"] or (ggzy_res["duplicates"] > 0 and not ggzy_res["error"]):
                 return ggzy_res
+        elif spec.id == "sgcc_ecp":
+            sgcc_res = await self._crawl_sgcc_api(
+                client=client,
+                spec=spec,
+                selected_channels=selected_channels,
+                keyword=keyword,
+                lookback_hours=lookback_hours,
+                max_pages=max_pages,
+                max_items=max_items,
+                known_fps=known_fps,
+            )
+            if sgcc_res["items"] or (sgcc_res["duplicates"] > 0 and not sgcc_res["error"]):
+                return sgcc_res
+        elif spec.id == "ccgp_chongqing":
+            cq_res = await self._crawl_ccgp_chongqing_api(
+                client=client,
+                spec=spec,
+                selected_channels=selected_channels,
+                keyword=keyword,
+                lookback_hours=lookback_hours,
+                max_pages=max_pages,
+                max_items=max_items,
+                known_fps=known_fps,
+            )
+            if cq_res["items"] or (cq_res["duplicates"] > 0 and not cq_res["error"]):
+                return cq_res
 
-        selected_channels: list[ChannelSpec] = [
-            ch for ch in spec.channels if (not channel_codes or ch.code in channel_codes)
-        ]
-        if not selected_channels:
-            selected_channels = list(spec.channels[:2])
-        elif not channel_codes:
-            # 默认单次任务每个源头取前 2 个核心采购栏目，兼顾覆盖面与响应延迟
-            selected_channels = selected_channels[:2]
-
+        # ==================== 第一层（续）：静态 HTTP 页面直采 ====================
         start_dt, end_dt = window_bounds(lookback_hours)
         collected: list[dict[str, Any]] = []
         duplicates = 0
         blocked_reason = ""
         last_err = ""
+        attempted_channels = 0
+        gone_channels = 0
+        spa_empty = False
+        is_hybrid = spec.engine_mode == "hybrid"
 
         for ch in selected_channels:
             if len(collected) >= max_items:
                 break
+            attempted_channels += 1
             for page_no in range(1, max(1, max_pages) + 1):
                 if len(collected) >= max_items:
                     break
                 list_url = build_channel_list_url(
                     spec, ch.code, page=page_no, keyword=keyword, start_dt=start_dt, end_dt=end_dt
                 )
+                req_url = list_url.split("#", 1)[0] or list_url
+                resp = None
+                for attempt in range(2):
+                    try:
+                        resp = await client.get(
+                            req_url,
+                            headers={**DEFAULT_HEADERS, "Referer": spec.origin + "/"},
+                        )
+                        break
+                    except httpx.TimeoutException as exc:
+                        if attempt == 0:
+                            await asyncio.sleep(0.5)
+                            continue
+                        last_err = f"{ch.name}列表请求失败：{format_crawl_error(exc)}"
+                    except Exception as exc:
+                        last_err = f"{ch.name}列表请求失败：{format_crawl_error(exc)}"
+                        break
+                if resp is None:
+                    break
+
+                status_code = int(getattr(resp, "status_code", 200) or 200)
+                if status_code in _BLOCKED_HTTP_CODES:
+                    blocked_reason = f"站点启用动态安全防护（HTTP {status_code}），请点击「网页端打开」在浏览器查看"
+                    if not is_hybrid:
+                        return {
+                            "items": collected,
+                            "duplicates": duplicates,
+                            "blocked_reason": blocked_reason,
+                            "manual_portal_reason": "",
+                            "error": "",
+                        }
+                    # 混合源裸 httpx 收到 401/403/412（如华能瑞数 412）不短路，交给第二层浏览器验证
+                    break
+                if status_code in _GONE_HTTP_CODES:
+                    if page_no == 1:
+                        gone_channels += 1
+                    break
+                if status_code >= 400:
+                    last_err = f"{ch.name}列表请求失败：{format_crawl_error(httpx.HTTPStatusError('', request=getattr(resp, 'request', None), response=resp))}"
+                    break
                 try:
-                    resp = await client.get(list_url, headers={**DEFAULT_HEADERS, "Referer": spec.origin + "/"})
                     resp.raise_for_status()
                     html = resp.text
                 except Exception as exc:
-                    last_err = f"{ch.name}列表请求失败: {exc}"
+                    last_err = f"{ch.name}列表请求失败：{format_crawl_error(exc)}"
                     break
 
                 gate = detect_compliance_gate(html, str(resp.url))
                 if gate:
                     blocked_reason = gate
-                    return {"items": collected, "duplicates": duplicates, "blocked_reason": blocked_reason, "error": ""}
+                    if not is_hybrid:
+                        return {
+                            "items": collected,
+                            "duplicates": duplicates,
+                            "blocked_reason": blocked_reason,
+                            "manual_portal_reason": "",
+                            "error": "",
+                        }
+                    break
 
                 rows = parse_list_rows_by_source(spec.id, html, list_url)
-                if not rows and spec.engine_mode == "hybrid" and page_no == 1:
-                    # 尝试可选受控本地浏览器渲染列表
-                    browser_info = is_browser_available()
-                    if browser_info["available"]:
-                        rows, b_gate, b_err = await asyncio.to_thread(
-                            self._fetch_hybrid_rows_sync, spec, list_url
-                        )
-                        if b_gate:
-                            return {"items": collected, "duplicates": duplicates, "blocked_reason": b_gate, "error": ""}
-                        if b_err:
-                            last_err = b_err
-                    else:
-                        last_err = (
-                            f"{spec.name}采用前端动态渲染，当前环境未安装可选浏览器驱动(selenium+Chrome)，已跳过动态列表"
-                        )
-                        break
+                if not rows and is_hybrid and page_no == 1:
+                    spa_empty = True
+                    break
 
                 if not rows:
                     break
@@ -921,16 +1091,27 @@ class TenderCrawlerEngine:
                     file_urls: list[str] = []
                     full_title = row["title"]
                     detail_url = row["url"]
+                    detail_req_url = detail_url.split("#", 1)[0] or detail_url
 
                     try:
-                        d_resp = await client.get(detail_url, headers={**DEFAULT_HEADERS, "Referer": list_url})
-                        if d_resp.status_code == 200:
+                        d_resp = await client.get(detail_req_url, headers={**DEFAULT_HEADERS, "Referer": req_url})
+                        d_status = int(getattr(d_resp, "status_code", 200) or 200)
+                        if d_status in _BLOCKED_HTTP_CODES:
+                            return {
+                                "items": collected,
+                                "duplicates": duplicates,
+                                "blocked_reason": f"站点启用动态安全防护（HTTP {d_status}），请点击「网页端打开」在浏览器查看",
+                                "manual_portal_reason": "",
+                                "error": "",
+                            }
+                        if d_status == 200:
                             d_gate = detect_compliance_gate(d_resp.text, str(d_resp.url))
                             if d_gate:
                                 return {
                                     "items": collected,
                                     "duplicates": duplicates,
                                     "blocked_reason": d_gate,
+                                    "manual_portal_reason": "",
                                     "error": "",
                                 }
                             detail_text, file_urls, d_title = extract_detail_and_files(d_resp.text, str(d_resp.url), spec)
@@ -941,7 +1122,7 @@ class TenderCrawlerEngine:
                                     duplicates += 1
                                     continue
                     except Exception as d_exc:
-                        logger.debug("详情请求失败 %s: %s", detail_url, d_exc)
+                        logger.debug("详情请求失败 %s: %s", detail_url, format_crawl_error(d_exc))
 
                     if spec.id == "sgcc_ecp":
                         sgcc_files = await resolve_sgcc_attachments(detail_url, client=client)
@@ -977,10 +1158,82 @@ class TenderCrawlerEngine:
                     break
                 await self.pacer.wait("page")
 
+            # 混合源一旦命中 412/空壳 SPA 且无收获，不必空跑其余栏目，直接进入第二层浏览器兜底
+            if is_hybrid and not collected and (blocked_reason or spa_empty):
+                break
+
+        # ==================== 第二层：站点感知的本机无头浏览器兜底 ====================
+        if is_hybrid and not collected and duplicates == 0:
+            browser_info = is_browser_available()
+            if browser_info["available"]:
+                browser_res = await asyncio.to_thread(
+                    self._crawl_spec_via_browser_sync,
+                    spec,
+                    selected_channels,
+                    keyword,
+                    lookback_hours,
+                    max_pages,
+                    min(max_items, 10),
+                    set(known_fps),
+                )
+                new_fps = browser_res.pop("new_fps", set())
+                known_fps.update(new_fps)
+
+                if spec.id == "sgcc_ecp" and browser_res.get("items"):
+                    for item in browser_res["items"]:
+                        sgcc_files = await resolve_sgcc_attachments(item.get("url", ""), client=client)
+                        extra_urls = sgcc_files.get("urls") or []
+                        if extra_urls:
+                            merged = list(item.get("file_urls") or [])
+                            for u in extra_urls:
+                                if u not in merged:
+                                    merged.append(u)
+                            item["file_urls"] = merged
+                            item["has_annex"] = True
+                return browser_res
+
+            # 本机无可用浏览器时的友好降级归类
+            if blocked_reason:
+                return {
+                    "items": [],
+                    "duplicates": duplicates,
+                    "blocked_reason": blocked_reason,
+                    "manual_portal_reason": "",
+                    "error": "",
+                }
+            if attempted_channels > 0 and gone_channels == attempted_channels:
+                return {
+                    "items": [],
+                    "duplicates": duplicates,
+                    "blocked_reason": "",
+                    "manual_portal_reason": "",
+                    "error": "该平台栏目地址已改版迁移，请点击「网页端打开」直接查看",
+                }
+            if last_err:
+                return {
+                    "items": [],
+                    "duplicates": duplicates,
+                    "blocked_reason": "",
+                    "manual_portal_reason": "",
+                    "error": last_err,
+                }
+            if spa_empty:
+                return {
+                    "items": [],
+                    "duplicates": duplicates,
+                    "blocked_reason": "",
+                    "manual_portal_reason": "该平台采用前端动态渲染，请点击右侧「网页端打开」直达查看",
+                    "error": "",
+                }
+
+        if not collected and attempted_channels > 0 and gone_channels == attempted_channels:
+            last_err = "该平台栏目地址已改版迁移，请点击「网页端打开」直接查看"
+
         return {
             "items": collected,
             "duplicates": duplicates,
             "blocked_reason": blocked_reason,
+            "manual_portal_reason": "",
             "error": last_err if not collected else "",
         }
 
@@ -997,7 +1250,7 @@ class TenderCrawlerEngine:
         known_fps: set[str],
     ) -> dict[str, Any]:
         """全国公共资源交易平台公开检索 JSON 接口（无需浏览器即可高速翻页与关键词搜索）。"""
-        api_url = "https://deal.ggzy.gov.cn/ds/deal/dealList_find.jsp"
+        api_url = "https://www.ggzy.gov.cn/ds/deal/dealList_find.jsp"
         start_dt, end_dt = window_bounds(max(lookback_hours, 24))
         deals = channel_codes or ["02", "01"]
         collected: list[dict[str, Any]] = []
@@ -1033,14 +1286,14 @@ class TenderCrawlerEngine:
                         data=form_data,
                         headers={
                             **DEFAULT_HEADERS,
-                            "Referer": "https://deal.ggzy.gov.cn/ds/deal/dealList.jsp",
+                            "Referer": "https://www.ggzy.gov.cn/deal/dealList.html",
                             "X-Requested-With": "XMLHttpRequest",
                         },
                     )
                     resp.raise_for_status()
                     payload = resp.json()
                 except Exception as exc:
-                    last_err = str(exc)
+                    last_err = format_crawl_error(exc)
                     break
 
                 data_rows = (payload or {}).get("data") or []
@@ -1057,6 +1310,7 @@ class TenderCrawlerEngine:
                     # 全国公资平台详情页 a 替换 b 为内嵌正文页
                     detail_url = urljoin("https://www.ggzy.gov.cn", raw_url)
                     inner_url = detail_url.replace("/a/", "/b/")
+                    inner_req_url = inner_url.split("#", 1)[0] or inner_url
                     pub_date = normalize_pub_date(str(r.get("timeShow") or ""))
                     area = str(r.get("districtShow") or "")
                     stage_show = str(r.get("stageShow") or ch_label)
@@ -1070,7 +1324,7 @@ class TenderCrawlerEngine:
                     file_urls: list[str] = []
                     await self.pacer.wait("detail")
                     try:
-                        d_resp = await client.get(inner_url, headers={**DEFAULT_HEADERS, "Referer": detail_url})
+                        d_resp = await client.get(inner_req_url, headers={**DEFAULT_HEADERS, "Referer": detail_url})
                         if d_resp.status_code == 200:
                             detail_text, file_urls, _ = extract_detail_and_files(d_resp.text, inner_url, spec)
                     except Exception:
@@ -1095,7 +1349,1271 @@ class TenderCrawlerEngine:
                     )
                 await self.pacer.wait("page")
 
-        return {"items": collected, "duplicates": duplicates, "blocked_reason": "", "error": last_err if not collected else ""}
+        return {
+            "items": collected,
+            "duplicates": duplicates,
+            "blocked_reason": "",
+            "manual_portal_reason": "",
+            "error": last_err if not collected else "",
+        }
+
+    async def _crawl_sgcc_api(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        spec: TenderSourceSpec,
+        selected_channels: list[ChannelSpec],
+        keyword: str,
+        lookback_hours: int,
+        max_pages: int,
+        max_items: int,
+        known_fps: set[str],
+    ) -> dict[str, Any]:
+        """第一层直连：国家电网新一代电子商务平台公开 JSON 列表/详情接口 + 官方附件推导。"""
+        api_url = f"{SGCC_CORE}/index/noteList"
+        sgcc_headers = {
+            **DEFAULT_HEADERS,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://ecp.sgcc.com.cn/ecp2.0/portal/",
+            "Origin": "https://ecp.sgcc.com.cn",
+        }
+        start_dt, end_dt = window_bounds(lookback_hours)
+        collected: list[dict[str, Any]] = []
+        duplicates = 0
+        last_err = ""
+
+        for ch in selected_channels:
+            if len(collected) >= max_items:
+                break
+            menu_id = SGCC_MENU_IDS.get(ch.code)
+            if not menu_id:
+                continue
+            for page_no in range(1, max(1, max_pages) + 1):
+                if len(collected) >= max_items:
+                    break
+                payload = {
+                    "index": page_no,
+                    "size": 20,
+                    "firstPageMenuId": menu_id,
+                    "title": keyword or "",
+                    "purOrgStatus": "",
+                    "purOrgCode": "",
+                    "purType": "",
+                    "noticeType": "",
+                    "orgId": "",
+                    "key": "",
+                    "orgName": "",
+                }
+                try:
+                    resp = await client.post(api_url, json=payload, headers=sgcc_headers)
+                    if int(getattr(resp, "status_code", 200) or 200) >= 400:
+                        last_err = format_crawl_error(
+                            httpx.HTTPStatusError("", request=getattr(resp, "request", None), response=resp)
+                        )
+                        break
+                    body = resp.json()
+                    if not isinstance(body, dict):
+                        last_err = "国网公开接口返回非 JSON 数据"
+                        break
+                    note_list = ((body.get("resultValue") or {}).get("noteList")) or []
+                except Exception as exc:
+                    last_err = format_crawl_error(exc)
+                    break
+
+                if not note_list:
+                    break
+
+                stop_paging = False
+                for row in note_list:
+                    if len(collected) >= max_items:
+                        break
+                    if not isinstance(row, dict):
+                        continue
+                    title = " ".join(str(row.get("title") or "").split())
+                    if not title:
+                        continue
+                    row_date = normalize_pub_date(str(row.get("noticePublishTime") or ""))
+                    if row_date:
+                        decision = judge_date(row_date, start_dt, end_dt)
+                        if decision == "stop":
+                            stop_paging = True
+                            break
+                        if decision != "take":
+                            continue
+
+                    fp = content_id(title)
+                    if not fp:
+                        continue
+                    if fp in known_fps:
+                        duplicates += 1
+                        continue
+
+                    doctype = str(row.get("doctype") or "doci-bid").strip()
+                    notice_id = str(row.get("noticeId") or "").strip()
+                    doc_id = str(row.get("firstPageDocId") or "").strip()
+                    row_menu = str(row.get("firstPageMenuId") or menu_id).strip()
+                    route_id = (
+                        doc_id if doctype in ("doc-spec", "doc-com") and doc_id else (notice_id or doc_id)
+                    )
+                    detail_url = (
+                        f"https://ecp.sgcc.com.cn/ecp2.0/portal/#/doc/{doctype}/{route_id}_{row_menu}"
+                        if route_id
+                        else spec.home_url
+                    )
+
+                    project_code = str(row.get("code") or "").strip()
+                    purchaser = str(row.get("publishOrgName") or "").strip()
+                    agency = ""
+                    method = ""
+                    end_time = ""
+                    detail_lines: list[str] = [f"项目名称：{title}"]
+                    if project_code:
+                        detail_lines.append(f"项目编号：{project_code}")
+                    if purchaser:
+                        detail_lines.append(f"采购人：{purchaser}")
+
+                    # 读取官方结构化详情接口，补齐代理机构、联系人、开标时间与正文
+                    await self.pacer.wait("detail")
+                    detail_ep_map = {
+                        "doci-bid": ("getNoticeBid", notice_id),
+                        "doci-change": ("getChangeBid", notice_id),
+                        "doci-delay": ("getDelayNoticeBid", notice_id),
+                        "doci-win": ("getNoticeWin", notice_id),
+                        "doc-spec": ("getDoc", doc_id or notice_id),
+                        "doc-com": ("getDoc", doc_id or notice_id),
+                    }
+                    ep_name, target_nid = detail_ep_map.get(doctype, ("getDoc", doc_id or notice_id))
+                    if target_nid:
+                        try:
+                            d_resp = await client.post(
+                                f"{SGCC_CORE}/index/{ep_name}",
+                                content=json.dumps(str(target_nid)),
+                                headers=sgcc_headers,
+                            )
+                            if int(getattr(d_resp, "status_code", 200) or 200) == 200:
+                                d_val = (d_resp.json() or {}).get("resultValue") or {}
+                                if isinstance(d_val, dict):
+                                    n_obj = (
+                                        d_val.get("chgNotice")
+                                        or d_val.get("delaynotice")
+                                        or d_val.get("notice")
+                                        or d_val.get("origNotice")
+                                        or d_val.get("doc")
+                                        or {}
+                                    )
+                                    if isinstance(n_obj, dict):
+                                        purchaser = str(
+                                            n_obj.get("PUBLISH_ORG_NAME")
+                                            or n_obj.get("publishOrgName")
+                                            or purchaser
+                                        ).strip()
+                                        agency = str(n_obj.get("BID_AGT") or "").strip()
+                                        method = str(
+                                            n_obj.get("PUR_TYPE_NAME")
+                                            or n_obj.get("NOTICE_TYPE_NAME")
+                                            or ""
+                                        ).strip()
+                                        end_time = str(
+                                            n_obj.get("BID_END_TIME")
+                                            or n_obj.get("OPENBID_TIME")
+                                            or n_obj.get("FILE_END_TIME")
+                                            or ""
+                                        ).strip()
+                                        if agency:
+                                            detail_lines.append(f"代理机构：{agency}")
+                                        if method:
+                                            detail_lines.append(f"采购方式：{method}")
+                                        if end_time:
+                                            detail_lines.append(f"投标截止时间：{end_time}")
+                                        open_addr = str(n_obj.get("OPENBID_ADDR") or "").strip()
+                                        if open_addr:
+                                            detail_lines.append(f"开标地点：{open_addr}")
+                                        contact = str(n_obj.get("CONTACT") or "").strip()
+                                        tel = str(n_obj.get("TEL") or n_obj.get("TAX") or "").strip()
+                                        if contact and contact != "详见招标公告":
+                                            c_line = f"联系人：{contact}"
+                                            if tel:
+                                                c_line += f"，联系电话：{tel}"
+                                            detail_lines.append(c_line)
+                                        elif tel:
+                                            detail_lines.append(f"联系电话：{tel}")
+                                        for body_key in (
+                                            "CHG_NOTICE_CONT",
+                                            "PRJ_INTRODUCE",
+                                            "NOTICE_CONT",
+                                            "cont",
+                                        ):
+                                            raw_body = str(n_obj.get(body_key) or "").strip()
+                                            if raw_body:
+                                                cleaned = html_to_text(raw_body)
+                                                if cleaned:
+                                                    detail_lines.append(cleaned)
+                        except Exception as d_exc:
+                            logger.debug("国网详情接口跳过 %s: %s", target_nid, d_exc)
+
+                    sgcc_files = await resolve_sgcc_attachments(detail_url, client=client)
+                    file_urls = list(sgcc_files.get("urls") or [])
+                    if not file_urls and len(detail_lines) <= 3:
+                        detail_lines.append("详见国家电网电子商务平台公告原文及附件。")
+
+                    known_fps.add(fp)
+                    collected.append(
+                        build_structured_notice(
+                            title=title,
+                            url=detail_url,
+                            source=spec.name,
+                            source_id=spec.id,
+                            biz_net=spec.net_name,
+                            industry=spec.industry,
+                            channel_code=ch.code,
+                            channel_label=ch.name,
+                            pub_date=row_date,
+                            detail_text="\n".join(detail_lines),
+                            file_urls=file_urls,
+                            project_code_hint=project_code,
+                            purchaser_hint=purchaser,
+                            agency_hint=agency,
+                            purchase_method_hint=method,
+                            tender_end_time_hint=end_time,
+                            extra_meta={"doctype": doctype, "sgcc_menu_id": row_menu},
+                        )
+                    )
+                if stop_paging:
+                    break
+                await self.pacer.wait("page")
+
+        return {
+            "items": collected,
+            "duplicates": duplicates,
+            "blocked_reason": "",
+            "manual_portal_reason": "",
+            "error": last_err if not collected else "",
+        }
+
+    async def _crawl_ccgp_chongqing_api(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        spec: TenderSourceSpec,
+        selected_channels: list[ChannelSpec],
+        keyword: str,
+        lookback_hours: int,
+        max_pages: int,
+        max_items: int,
+        known_fps: set[str],
+    ) -> dict[str, Any]:
+        """第一层直连：重庆市政府采购网官方公开接口（若接口返回加密密文或报错，自动回退第二层浏览器）。"""
+        api_base = "https://www.ccgp-chongqing.gov.cn/gwebsite/api/v1/notices/stable"
+        cq_headers = {
+            **DEFAULT_HEADERS,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.ccgp-chongqing.gov.cn/info-notice/procument-notice",
+        }
+        start_dt, end_dt = window_bounds(lookback_hours)
+        collected: list[dict[str, Any]] = []
+        duplicates = 0
+        last_err = ""
+
+        for ch in selected_channels:
+            if len(collected) >= max_items:
+                break
+            type_str = CCGP_CQ_CHANNEL_TYPES.get(ch.code, CCGP_CQ_CHANNEL_TYPES["procument-notice"])
+            for page_no in range(1, max(1, max_pages) + 1):
+                if len(collected) >= max_items:
+                    break
+                params: dict[str, Any] = {"pi": page_no, "ps": 20, "type": type_str}
+                if keyword:
+                    params["title"] = keyword
+                try:
+                    resp = await client.get(f"{api_base}/new", params=params, headers=cq_headers)
+                    if int(getattr(resp, "status_code", 200) or 200) >= 400:
+                        last_err = format_crawl_error(
+                            httpx.HTTPStatusError("", request=getattr(resp, "request", None), response=resp)
+                        )
+                        break
+                    raw_text = (resp.text or "").strip()
+                    if not raw_text.startswith("{"):
+                        # 站点启用接口密文载荷，不尝试破解，交给第二层浏览器渲染官方页面
+                        last_err = "重庆政采公开接口需前端环境渲染"
+                        break
+                    payload = resp.json()
+                    notices = payload.get("notices")
+                    if notices is None and isinstance(payload.get("data"), dict):
+                        notices = payload["data"].get("notices") or payload["data"].get("list")
+                    elif notices is None and isinstance(payload.get("data"), list):
+                        notices = payload["data"]
+                    if not isinstance(notices, list):
+                        last_err = "重庆政采接口返回结构变化"
+                        break
+                except Exception as exc:
+                    last_err = format_crawl_error(exc)
+                    break
+
+                if not notices:
+                    break
+
+                stop_paging = False
+                for item in notices:
+                    if len(collected) >= max_items:
+                        break
+                    if not isinstance(item, dict):
+                        continue
+                    title = " ".join(str(item.get("title") or "").split())
+                    nid = str(item.get("id") or "").strip()
+                    if not title or not nid:
+                        continue
+                    row_date = normalize_pub_date(str(item.get("issueTime") or item.get("publishTime") or ""))
+                    if row_date:
+                        decision = judge_date(row_date, start_dt, end_dt)
+                        if decision == "stop":
+                            stop_paging = True
+                            break
+                        if decision != "take":
+                            continue
+
+                    fp = content_id(title)
+                    if not fp:
+                        continue
+                    if fp in known_fps:
+                        duplicates += 1
+                        continue
+
+                    purchaser = str(item.get("buyerName") or "").strip()
+                    agency = str(item.get("agentName") or "").strip()
+                    area = str(item.get("districtName") or "重庆").strip() or "重庆"
+                    method = str(item.get("projectPurchaseWayName") or item.get("projectPurchaseWay") or "").strip()
+                    project_code = str(item.get("projectDirectoryCode") or item.get("projectCode") or "").strip()
+                    detail_url = f"https://www.ccgp-chongqing.gov.cn/notices/detail/{nid}"
+                    detail_text = ""
+                    file_urls: list[str] = []
+
+                    await self.pacer.wait("detail")
+                    try:
+                        d_resp = await client.get(f"{api_base}/{nid}", headers=cq_headers)
+                        if int(getattr(d_resp, "status_code", 200) or 200) == 200 and (d_resp.text or "").strip().startswith("{"):
+                            dj = d_resp.json()
+                            n_obj = dj.get("notice") if isinstance(dj, dict) and isinstance(dj.get("notice"), dict) else dj
+                            if isinstance(n_obj, dict):
+                                raw_html = str(n_obj.get("html") or n_obj.get("content") or "")
+                                if raw_html:
+                                    detail_text, file_urls, _ = extract_detail_and_files(raw_html, detail_url, spec)
+                                purchaser = str(n_obj.get("buyerName") or purchaser).strip()
+                                agency = str(n_obj.get("agentName") or agency).strip()
+                                area = str(n_obj.get("districtName") or area).strip() or "重庆"
+                                budget_val = n_obj.get("projectBudget")
+                                if budget_val and "预算" not in detail_text:
+                                    detail_text = f"预算金额：{budget_val}元\n{detail_text}".strip()
+                    except Exception as d_exc:
+                        logger.debug("重庆政采详情接口失败 %s: %s", nid, d_exc)
+
+                    known_fps.add(fp)
+                    collected.append(
+                        build_structured_notice(
+                            title=title,
+                            url=detail_url,
+                            source=spec.name,
+                            source_id=spec.id,
+                            biz_net=spec.net_name,
+                            industry=spec.industry,
+                            channel_code=ch.code,
+                            channel_label=ch.name,
+                            pub_date=row_date,
+                            detail_text=detail_text,
+                            file_urls=file_urls,
+                            project_code_hint=project_code,
+                            purchaser_hint=purchaser,
+                            agency_hint=agency,
+                            area_hint=area,
+                            purchase_method_hint=method,
+                        )
+                    )
+                if stop_paging:
+                    break
+                await self.pacer.wait("page")
+
+        return {
+            "items": collected,
+            "duplicates": duplicates,
+            "blocked_reason": "",
+            "manual_portal_reason": "",
+            "error": last_err if not collected else "",
+        }
+
+    @staticmethod
+    def _detect_browser_compliance_gate(driver: Any) -> str | None:
+        """在真实浏览器中第一时间检测验证码、滑块或登录门禁，命中立即合规中止。"""
+        from selenium.webdriver.common.by import By
+
+        html = ""
+        cur_url = ""
+        try:
+            html = driver.page_source or ""
+            cur_url = driver.current_url or ""
+            gate = detect_compliance_gate(html, cur_url)
+            if gate:
+                return gate
+        except Exception:
+            pass
+
+        try:
+            for inp in driver.find_elements(By.CSS_SELECTOR, "input[placeholder*='验证码']"):
+                if inp.is_displayed():
+                    return "站点要求输入验证码，请点击「网页端打开」在浏览器查看"
+        except Exception:
+            pass
+
+        # 常见前端弹窗内嵌验证码（如中石油 Element UI .el-dialog 文本“输入验证码”）
+        try:
+            for dlg in driver.find_elements(By.CSS_SELECTOR, ".el-dialog, .ant-modal, [role='dialog']"):
+                if not dlg.is_displayed():
+                    continue
+                dlg_txt = " ".join((dlg.text or "").split())
+                if any(k in dlg_txt for k in ("输入验证码", "图形验证码", "安全验证", "请完成验证", "滑动验证")):
+                    return "站点要求输入验证码，请点击「网页端打开」在浏览器查看"
+        except Exception:
+            pass
+
+        slider_css = (
+            "div[id*='slider'], div[class*='slider-verify'], div[class*='geetest'], "
+            "div[id*='nc_1'], iframe[src*='captcha'], iframe[src*='verify'], "
+            "div[class*='captcha-box'], div[id*='captcha']"
+        )
+        try:
+            for el in driver.find_elements(By.CSS_SELECTOR, slider_css):
+                if el.is_displayed():
+                    return "触发站点安全验证/滑块门禁，请点击「网页端打开」在浏览器查看"
+        except Exception:
+            pass
+
+        # 瑞数等前端动态 WAF 空响应拦截（返回极短空 HTML 且带随机校验 query 参数）
+        if len(html) < 250 and re.search(r"[?&][A-Za-z0-9]{8,}=\d{10,}", cur_url):
+            return "站点启用动态安全防护（WAF 门禁），请点击「网页端打开」在浏览器查看"
+
+        return None
+
+    @staticmethod
+    def _detect_browser_unavailable(driver: Any) -> str | None:
+        """识别 404 / nginx 维护错误页，避免静默返回空列表。"""
+        from selenium.webdriver.common.by import By
+
+        try:
+            title_low = (driver.title or "").strip().lower()
+            body_low = " ".join((driver.find_element(By.TAG_NAME, "body").text or "").split()).lower()
+        except Exception:
+            return None
+
+        if title_low in ("404 not found", "error", "502 bad gateway", "503 service temporarily unavailable"):
+            return "目标站点当前页面不可用或维护中，请点击「网页端打开」直接查看"
+        if len(body_low) < 400 and any(
+            k in body_low
+            for k in ("404 not found", "an error occurred", "currently unavailable", "502 bad gateway", "503 service")
+        ):
+            return "目标站点当前页面不可用或维护中，请点击「网页端打开」直接查看"
+        return None
+
+    def _crawl_spec_via_browser_sync(
+        self,
+        spec: TenderSourceSpec,
+        selected_channels: list[ChannelSpec],
+        keyword: str,
+        lookback_hours: int,
+        max_pages: int,
+        max_items: int,
+        known_fps: set[str],
+    ) -> dict[str, Any]:
+        """第二层：站点感知的本机无头浏览器兜底（单源复用同一 guarded_browser_session，严守合规红线）。"""
+        import time
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        start_dt, end_dt = window_bounds(lookback_hours)
+        collected: list[dict[str, Any]] = []
+        new_fps: set[str] = set()
+        duplicates = 0
+        blocked_reason = ""
+        last_err = ""
+
+        def _wait_css(drv: Any, css: str, timeout: float = 12.0) -> bool:
+            try:
+                WebDriverWait(drv, timeout).until(lambda d: len(d.find_elements(By.CSS_SELECTOR, css)) > 0)
+                return True
+            except Exception:
+                return False
+
+        def _close_extra_tabs(drv: Any, main_handle: str) -> None:
+            try:
+                for h in list(drv.window_handles):
+                    if h != main_handle:
+                        drv.switch_to.window(h)
+                        drv.close()
+                drv.switch_to.window(main_handle)
+            except Exception:
+                try:
+                    drv.switch_to.window(drv.window_handles[0])
+                except Exception:
+                    pass
+
+        def _open_tab_and_switch(drv: Any, target_url: str) -> bool:
+            before = set(drv.window_handles)
+            drv.execute_script("window.open(arguments[0], '_blank');", target_url)
+            time.sleep(0.8)
+            for h in drv.window_handles:
+                if h not in before:
+                    drv.switch_to.window(h)
+                    return True
+            return False
+
+        def _record_notice(
+            *,
+            title: str,
+            url: str,
+            ch: ChannelSpec,
+            pub_date: str,
+            detail_text: str,
+            file_urls: list[str],
+            project_code_hint: str = "",
+            purchaser_hint: str = "",
+            agency_hint: str = "",
+            area_hint: str = "",
+            purchase_method_hint: str = "",
+            extra_meta: dict[str, Any] | None = None,
+        ) -> bool:
+            nonlocal duplicates
+            fp = content_id(title)
+            if not fp:
+                return False
+            if fp in known_fps or fp in new_fps:
+                duplicates += 1
+                return False
+            new_fps.add(fp)
+            collected.append(
+                build_structured_notice(
+                    title=title,
+                    url=url,
+                    source=spec.name,
+                    source_id=spec.id,
+                    biz_net=spec.net_name,
+                    industry=spec.industry,
+                    channel_code=ch.code,
+                    channel_label=ch.name,
+                    pub_date=pub_date,
+                    detail_text=detail_text,
+                    file_urls=file_urls,
+                    project_code_hint=project_code_hint,
+                    purchaser_hint=purchaser_hint,
+                    agency_hint=agency_hint,
+                    area_hint=area_hint,
+                    purchase_method_hint=purchase_method_hint,
+                    extra_meta=extra_meta,
+                )
+            )
+            return True
+
+        try:
+            with guarded_browser_session(headless=True) as driver:
+                main_handle = driver.current_window_handle
+
+                # ---------- 1. 国家电网 sgcc_ecp ----------
+                if spec.id == "sgcc_ecp":
+                    driver.get("https://ecp.sgcc.com.cn/ecp2.0/portal/#/")
+                    time.sleep(2.5)
+                    gate = self._detect_browser_compliance_gate(driver)
+                    if gate:
+                        return {"items": [], "duplicates": 0, "new_fps": set(), "blocked_reason": gate, "manual_portal_reason": "", "error": ""}
+                    if _wait_css(driver, "span.yewuspan", 12):
+                        try:
+                            driver.execute_script("arguments[0].click();", driver.find_element(By.CSS_SELECTOR, "span.yewuspan"))
+                            time.sleep(2.0)
+                        except Exception:
+                            pass
+                    for ch in selected_channels:
+                        if len(collected) >= max_items:
+                            break
+                        menu_css = f"a[title='{ch.name}']"
+                        if _wait_css(driver, menu_css, 8):
+                            try:
+                                before_first = ""
+                                t_els = driver.find_elements(By.CSS_SELECTOR, "td.title")
+                                if t_els:
+                                    before_first = (t_els[0].text or "").strip()
+                                menu_el = driver.find_element(By.CSS_SELECTOR, menu_css)
+                                driver.execute_script("arguments[0].click();", menu_el)
+                                time.sleep(1.5)
+                                t_els2 = driver.find_elements(By.CSS_SELECTOR, "td.title")
+                                if before_first and t_els2 and (t_els2[0].text or "").strip() == before_first:
+                                    ActionChains(driver).double_click(menu_el).perform()
+                                    time.sleep(1.5)
+                            except Exception:
+                                pass
+                        if not _wait_css(driver, "tbody tr", 10):
+                            continue
+                        gate = self._detect_browser_compliance_gate(driver)
+                        if gate:
+                            blocked_reason = gate
+                            break
+                        row_count = len(driver.find_elements(By.CSS_SELECTOR, "tbody tr"))
+                        for idx in range(row_count):
+                            if len(collected) >= max_items:
+                                break
+                            trs = driver.find_elements(By.CSS_SELECTOR, "tbody tr")
+                            if idx >= len(trs):
+                                break
+                            tds = trs[idx].find_elements(By.TAG_NAME, "td")
+                            if len(tds) < 4:
+                                continue
+                            date_str = normalize_pub_date(tds[-1].text or "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            title = " ".join((tds[0].text or "").split())
+                            code = " ".join((tds[1].text or "").split())
+                            status_txt = " ".join((tds[2].text or "").split())
+                            fp = content_id(title)
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            before_handles = set(driver.window_handles)
+                            detail_url = driver.current_url or spec.home_url
+                            detail_text = ""
+                            file_urls: list[str] = []
+                            try:
+                                tds[0].click()
+                                time.sleep(2.0)
+                                for h in driver.window_handles:
+                                    if h not in before_handles:
+                                        driver.switch_to.window(h)
+                                        break
+                                _wait_css(driver, "#md, div.doc", 8)
+                                d_gate = self._detect_browser_compliance_gate(driver)
+                                if d_gate:
+                                    blocked_reason = d_gate
+                                    break
+                                detail_url = driver.current_url or detail_url
+                                detail_text, file_urls, _ = extract_detail_and_files(
+                                    driver.page_source or "", detail_url, spec
+                                )
+                            except Exception as exc:
+                                logger.debug("国网浏览器详情跳过: %s", exc)
+                            finally:
+                                _close_extra_tabs(driver, main_handle)
+                            _record_notice(
+                                title=title,
+                                url=detail_url,
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                                project_code_hint=code,
+                                extra_meta={"project_status": status_txt} if status_txt else None,
+                            )
+
+                # ---------- 2. 中国华能 huaneng_ec ----------
+                elif spec.id == "huaneng_ec":
+                    driver.get("https://ec.chng.com.cn/channel/home/#/purchase")
+                    time.sleep(3.0)
+                    gate = self._detect_browser_compliance_gate(driver)
+                    if gate:
+                        return {"items": [], "duplicates": 0, "new_fps": set(), "blocked_reason": gate, "manual_portal_reason": "", "error": ""}
+                    _wait_css(driver, "div.menu, tr.ant-table-row", 12)
+                    gate = self._detect_browser_compliance_gate(driver)
+                    if gate:
+                        return {"items": [], "duplicates": 0, "new_fps": set(), "blocked_reason": gate, "manual_portal_reason": "", "error": ""}
+                    for ch in selected_channels:
+                        if len(collected) >= max_items:
+                            break
+                        sec_idx = 1 if ch.code.startswith("fzb_") else 0
+                        menu_title = ch.name.split("-", 1)[-1]
+                        try:
+                            menus = driver.find_elements(By.CSS_SELECTOR, "div.menu")
+                            if len(menus) > sec_idx:
+                                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", menus[sec_idx])
+                                for item in menus[sec_idx].find_elements(By.CSS_SELECTOR, "div.menu-item, div.menu-checked"):
+                                    if menu_title in (item.text or ""):
+                                        if "menu-checked" not in (item.get_attribute("class") or ""):
+                                            driver.execute_script("arguments[0].click();", item)
+                                            time.sleep(1.8)
+                                        break
+                        except Exception:
+                            pass
+                        _wait_css(driver, "tr.ant-table-row", 10)
+                        tables = driver.find_elements(By.CSS_SELECTOR, "div.table")
+                        scope_html = (
+                            tables[sec_idx].get_attribute("outerHTML")
+                            if len(tables) > sec_idx
+                            else (driver.page_source or "")
+                        )
+                        rows = parse_list_rows_by_source("huaneng_ec", scope_html or "", driver.current_url or spec.home_url)
+                        for row in rows:
+                            if len(collected) >= max_items:
+                                break
+                            date_str = row.get("pub_date", "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            fp = content_id(row["title"])
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            detail_text = ""
+                            file_urls = []
+                            detail_url = row["url"]
+                            try:
+                                if _open_tab_and_switch(driver, detail_url):
+                                    _wait_css(driver, "div.content, div.detail-content", 10)
+                                    time.sleep(1.0)
+                                    d_gate = self._detect_browser_compliance_gate(driver)
+                                    if d_gate:
+                                        blocked_reason = d_gate
+                                        break
+                                    detail_text, file_urls, _ = extract_detail_and_files(
+                                        driver.page_source or "", driver.current_url or detail_url, spec
+                                    )
+                            except Exception as exc:
+                                logger.debug("华能浏览器详情跳过: %s", exc)
+                            finally:
+                                _close_extra_tabs(driver, main_handle)
+                            _record_notice(
+                                title=row["title"],
+                                url=detail_url,
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                            )
+
+                # ---------- 3. 中国电信 chinatelecom_sun ----------
+                elif spec.id == "chinatelecom_sun":
+                    list_page_url = "https://caigou.chinatelecom.com.cn/search"
+                    driver.get(list_page_url)
+                    _wait_css(driver, ".noticeNavbox, tr.el-table__row", 15)
+                    time.sleep(1.5)
+                    gate = self._detect_browser_compliance_gate(driver)
+                    if gate:
+                        return {"items": [], "duplicates": 0, "new_fps": set(), "blocked_reason": gate, "manual_portal_reason": "", "error": ""}
+                    for ch in selected_channels:
+                        if len(collected) >= max_items or blocked_reason:
+                            break
+
+                        def _select_ct_nav(drv: Any, label: str) -> None:
+                            try:
+                                for nav in drv.find_elements(By.CSS_SELECTOR, "div.noticeNavItem"):
+                                    if label in (nav.text or ""):
+                                        if "isActive" not in (nav.get_attribute("class") or ""):
+                                            drv.execute_script("arguments[0].click();", nav)
+                                            time.sleep(1.8)
+                                        break
+                            except Exception:
+                                pass
+
+                        _select_ct_nav(driver, ch.name)
+                        if not _wait_css(driver, "tr.el-table__row", 10):
+                            continue
+                        row_count = len(driver.find_elements(By.CSS_SELECTOR, "tr.el-table__row"))
+                        for idx in range(row_count):
+                            if len(collected) >= max_items or blocked_reason:
+                                break
+                            trs = driver.find_elements(By.CSS_SELECTOR, "tr.el-table__row")
+                            if idx >= len(trs):
+                                break
+                            tds = trs[idx].find_elements(By.TAG_NAME, "td")
+                            if len(tds) < 2:
+                                continue
+                            date_str = normalize_pub_date(tds[-1].text or "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            try:
+                                title_el = trs[idx].find_element(By.CSS_SELECTOR, "div.noticeTitle")
+                                title = " ".join((title_el.text or "").split())
+                            except Exception:
+                                continue
+                            fp = content_id(title)
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            before_handles = set(driver.window_handles)
+                            before_url = driver.current_url or list_page_url
+                            detail_url = before_url
+                            detail_text = ""
+                            file_urls = []
+                            annex_names: list[str] = []
+                            opened_new = False
+                            navigated_same = False
+                            try:
+                                driver.execute_script("arguments[0].click();", title_el)
+                                # 等待打开新标签或同页 SPA 路由跳转到 DeclareDetails
+                                try:
+                                    WebDriverWait(driver, 8).until(
+                                        lambda d: len(d.window_handles) > len(before_handles)
+                                        or (d.current_url and d.current_url != before_url)
+                                    )
+                                except Exception:
+                                    pass
+                                for h in driver.window_handles:
+                                    if h not in before_handles:
+                                        driver.switch_to.window(h)
+                                        opened_new = True
+                                        break
+                                if not opened_new and (driver.current_url or "") != before_url:
+                                    navigated_same = True
+                                time.sleep(1.5)
+                                _wait_css(driver, "div.a-main, div.main-content, div.detail-box, div.content", 8)
+                                d_gate = self._detect_browser_compliance_gate(driver)
+                                if d_gate:
+                                    blocked_reason = d_gate
+                                    break
+                                detail_url = driver.current_url or detail_url
+                                detail_text, file_urls, _ = extract_detail_and_files(
+                                    driver.page_source or "", detail_url, spec
+                                )
+                                for f_el in driver.find_elements(By.CSS_SELECTOR, "div.fileItem div.title div.el-tooltip"):
+                                    fname = " ".join((f_el.text or "").split())
+                                    if fname and fname not in annex_names:
+                                        annex_names.append(fname)
+                            except Exception as exc:
+                                logger.debug("中国电信浏览器详情跳过: %s", exc)
+                            finally:
+                                if opened_new:
+                                    _close_extra_tabs(driver, main_handle)
+                                elif navigated_same:
+                                    try:
+                                        driver.back()
+                                        _wait_css(driver, "tr.el-table__row", 10)
+                                        time.sleep(0.8)
+                                        _select_ct_nav(driver, ch.name)
+                                    except Exception:
+                                        driver.get(list_page_url)
+                                        _wait_css(driver, "tr.el-table__row", 10)
+                                        _select_ct_nav(driver, ch.name)
+                            _record_notice(
+                                title=title,
+                                url=detail_url,
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                                extra_meta={"annex_names": annex_names} if annex_names else None,
+                            )
+
+                # ---------- 4. 重庆政采 ccgp_chongqing ----------
+                elif spec.id == "ccgp_chongqing":
+                    for ch in selected_channels:
+                        if len(collected) >= max_items or blocked_reason:
+                            break
+                        list_page_url = build_channel_list_url(spec, ch.code)
+                        driver.get(list_page_url)
+                        time.sleep(2.0)
+                        unavail = self._detect_browser_unavailable(driver)
+                        if unavail:
+                            last_err = unavail
+                            break
+                        _wait_css(driver, ".notice-list-item", 12)
+                        gate = self._detect_browser_compliance_gate(driver)
+                        if gate:
+                            blocked_reason = gate
+                            break
+                        item_count = len(driver.find_elements(By.CSS_SELECTOR, ".notice-list-item"))
+                        for idx in range(item_count):
+                            if len(collected) >= max_items:
+                                break
+                            items = driver.find_elements(By.CSS_SELECTOR, ".notice-list-item")
+                            if idx >= len(items):
+                                break
+                            item_html = items[idx].get_attribute("outerHTML") or ""
+                            parsed_rows = parse_list_rows_by_source("ccgp_chongqing", item_html, driver.current_url or spec.home_url)
+                            if not parsed_rows:
+                                continue
+                            row = parsed_rows[0]
+                            date_str = row.get("pub_date", "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            fp = content_id(row["title"])
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            before_handles = set(driver.window_handles)
+                            before_url = driver.current_url or list_page_url
+                            detail_url = row["url"]
+                            detail_text = ""
+                            file_urls = []
+                            opened_new = False
+                            navigated_same = False
+                            try:
+                                heading = items[idx].find_element(By.CSS_SELECTOR, ".list-group-item-heading")
+                                driver.execute_script("arguments[0].click();", heading)
+                                time.sleep(2.0)
+                                for h in driver.window_handles:
+                                    if h not in before_handles:
+                                        driver.switch_to.window(h)
+                                        opened_new = True
+                                        break
+                                if not opened_new and (driver.current_url or "") != before_url:
+                                    navigated_same = True
+                                _wait_css(driver, "div.wrap-post, div.notice-detail, div.notice-content", 10)
+                                d_gate = self._detect_browser_compliance_gate(driver)
+                                if d_gate:
+                                    blocked_reason = d_gate
+                                    break
+                                detail_url = driver.current_url or detail_url
+                                detail_text, file_urls, _ = extract_detail_and_files(
+                                    driver.page_source or "", detail_url, spec
+                                )
+                            except Exception as exc:
+                                logger.debug("重庆政采浏览器详情跳过: %s", exc)
+                            finally:
+                                if opened_new:
+                                    _close_extra_tabs(driver, main_handle)
+                                elif navigated_same:
+                                    try:
+                                        driver.back()
+                                        _wait_css(driver, ".notice-list-item", 8)
+                                    except Exception:
+                                        pass
+                            _record_notice(
+                                title=row["title"],
+                                url=detail_url,
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                                purchaser_hint=row.get("purchaser", ""),
+                                agency_hint=row.get("agency", ""),
+                                area_hint=row.get("area", "重庆"),
+                                purchase_method_hint=row.get("purchase_method", ""),
+                            )
+
+                # ---------- 5. 中国石油 cnpc_bid ----------
+                elif spec.id == "cnpc_bid":
+                    for ch in selected_channels:
+                        if len(collected) >= max_items:
+                            break
+                        driver.get(CNPC_MODULE_URLS.get(ch.code, "https://www.cnpcbidding.com/#/tenders"))
+                        time.sleep(2.5)
+                        gate = self._detect_browser_compliance_gate(driver)
+                        if gate:
+                            blocked_reason = gate
+                            break
+                        try:
+                            for li in driver.find_elements(By.CSS_SELECTOR, "ul.el-menu li"):
+                                if ch.name in (li.text or ""):
+                                    if "is-active" not in (li.get_attribute("class") or ""):
+                                        driver.execute_script("arguments[0].click();", li)
+                                        time.sleep(1.8)
+                                    break
+                        except Exception:
+                            pass
+                        gate = self._detect_browser_compliance_gate(driver)
+                        if gate:
+                            blocked_reason = gate
+                            break
+                        if not _wait_css(driver, "div.box_data", 10):
+                            continue
+                        rows = parse_list_rows_by_source("cnpc_bid", driver.page_source or "", driver.current_url or spec.home_url)
+                        for row in rows:
+                            if len(collected) >= max_items:
+                                break
+                            date_str = row.get("pub_date", "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            fp = content_id(row["title"])
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            before_handles = set(driver.window_handles)
+                            detail_url = driver.current_url or row["url"]
+                            detail_text = ""
+                            file_urls = []
+                            annex_names = []
+                            opened_new = False
+                            try:
+                                target_el = None
+                                for cand in driver.find_elements(By.CSS_SELECTOR, "div.box_data div.contant"):
+                                    if row["title"] in " ".join((cand.text or "").split()):
+                                        target_el = cand
+                                        break
+                                if target_el is None:
+                                    continue
+                                driver.execute_script("arguments[0].click();", target_el)
+                                time.sleep(2.0)
+                                for h in driver.window_handles:
+                                    if h not in before_handles:
+                                        driver.switch_to.window(h)
+                                        opened_new = True
+                                        break
+                                _wait_css(driver, "div.details", 10)
+                                d_gate = self._detect_browser_compliance_gate(driver)
+                                if d_gate:
+                                    blocked_reason = d_gate
+                                    break
+                                detail_url = driver.current_url or detail_url
+                                detail_text, file_urls, _ = extract_detail_and_files(
+                                    driver.page_source or "", detail_url, spec
+                                )
+                                for div in driver.find_elements(By.CSS_SELECTOR, "div.cursor_style"):
+                                    fname = (div.text or "").replace("附件：", "").replace("附件:", "").strip()
+                                    if fname and fname not in annex_names:
+                                        annex_names.append(fname)
+                            except Exception as exc:
+                                logger.debug("中石油浏览器详情跳过: %s", exc)
+                            finally:
+                                if opened_new:
+                                    _close_extra_tabs(driver, main_handle)
+                                else:
+                                    try:
+                                        driver.back()
+                                        _wait_css(driver, "div.box_data", 8)
+                                    except Exception:
+                                        pass
+                            _record_notice(
+                                title=row["title"],
+                                url=detail_url,
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                                extra_meta={"annex_names": annex_names} if annex_names else None,
+                            )
+
+                # ---------- 6. 中国招标投标公共服务平台 cebpubservice ----------
+                elif spec.id == "cebpubservice":
+                    driver.get("https://bulletin.cebpubservice.com/")
+                    time.sleep(2.5)
+                    gate = self._detect_browser_compliance_gate(driver)
+                    if gate:
+                        return {"items": [], "duplicates": 0, "new_fps": set(), "blocked_reason": gate, "manual_portal_reason": "", "error": ""}
+                    ch = selected_channels[0]
+                    frames = driver.find_elements(By.TAG_NAME, "iframe")
+                    parsed_rows: list[dict[str, Any]] = []
+                    for frame in frames:
+                        try:
+                            driver.switch_to.frame(frame)
+                            f_gate = self._detect_browser_compliance_gate(driver)
+                            if f_gate:
+                                blocked_reason = f_gate
+                                driver.switch_to.default_content()
+                                break
+                            f_html = driver.page_source or ""
+                            cand_rows = parse_generic_list_rows(f_html, driver.current_url or spec.home_url)
+                            driver.switch_to.default_content()
+                            if cand_rows:
+                                parsed_rows = cand_rows
+                                break
+                        except Exception:
+                            try:
+                                driver.switch_to.default_content()
+                            except Exception:
+                                pass
+                    if not blocked_reason and not parsed_rows:
+                        parsed_rows = parse_generic_list_rows(driver.page_source or "", driver.current_url or spec.home_url)
+                    for row in parsed_rows:
+                        if len(collected) >= max_items or blocked_reason:
+                            break
+                        date_str = row.get("pub_date", "")
+                        if date_str and judge_date(date_str, start_dt, end_dt) == "stop":
+                            break
+                        detail_text = ""
+                        file_urls = []
+                        try:
+                            if _open_tab_and_switch(driver, row["url"]):
+                                time.sleep(1.5)
+                                d_gate = self._detect_browser_compliance_gate(driver)
+                                if d_gate:
+                                    blocked_reason = d_gate
+                                    break
+                                detail_text, file_urls, _ = extract_detail_and_files(
+                                    driver.page_source or "", driver.current_url or row["url"], spec
+                                )
+                        except Exception:
+                            pass
+                        finally:
+                            _close_extra_tabs(driver, main_handle)
+                        _record_notice(
+                            title=row["title"],
+                            url=row["url"],
+                            ch=ch,
+                            pub_date=date_str,
+                            detail_text=detail_text,
+                            file_urls=file_urls,
+                        )
+
+                # ---------- 7. 全国公资 ggzy_gov ----------
+                elif spec.id == "ggzy_gov":
+                    for ch in selected_channels:
+                        if len(collected) >= max_items or blocked_reason:
+                            break
+                        deal_url = f"https://www.ggzy.gov.cn/deal/dealList.html?HEADER_DEAL_TYPE={ch.code}"
+                        driver.get(deal_url)
+                        _wait_css(driver, ".publicont", 12)
+                        time.sleep(1.5)
+                        gate = self._detect_browser_compliance_gate(driver)
+                        if gate:
+                            blocked_reason = gate
+                            break
+                        rows = parse_list_rows_by_source("ggzy_gov", driver.page_source or "", driver.current_url or deal_url)
+                        for row in rows:
+                            if len(collected) >= max_items or blocked_reason:
+                                break
+                            date_str = row.get("pub_date", "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            fp = content_id(row["title"])
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            detail_text = ""
+                            file_urls = []
+                            try:
+                                if _open_tab_and_switch(driver, row["url"]):
+                                    _wait_css(driver, "div.detailShow, div#mycontent, div.detail_content, iframe", 10)
+                                    time.sleep(1.5)
+                                    d_gate = self._detect_browser_compliance_gate(driver)
+                                    if d_gate:
+                                        blocked_reason = d_gate
+                                        break
+                                    # 优先切入正文 iframe 提取内嵌公告内容
+                                    iframe_els = driver.find_elements(By.CSS_SELECTOR, "div.detailShow iframe, iframe")
+                                    for ifr in iframe_els:
+                                        try:
+                                            driver.switch_to.frame(ifr)
+                                            cand_txt, cand_files, _ = extract_detail_and_files(
+                                                driver.page_source or "", driver.current_url or row["url"], spec
+                                            )
+                                            driver.switch_to.default_content()
+                                            if len(cand_txt) > len(detail_text):
+                                                detail_text = cand_txt
+                                                file_urls = cand_files
+                                        except Exception:
+                                            try:
+                                                driver.switch_to.default_content()
+                                            except Exception:
+                                                pass
+                                    if not detail_text:
+                                        detail_text, file_urls, _ = extract_detail_and_files(
+                                            driver.page_source or "", driver.current_url or row["url"], spec
+                                        )
+                                    for a in driver.find_elements(By.CSS_SELECTOR, ".fjxx a"):
+                                        href = (a.get_attribute("href") or "").strip()
+                                        if href and not href.startswith("javascript:") and href not in file_urls:
+                                            file_urls.append(urljoin(spec.origin, href))
+                            except Exception as exc:
+                                logger.debug("全国公资浏览器详情跳过: %s", exc)
+                            finally:
+                                _close_extra_tabs(driver, main_handle)
+                            _record_notice(
+                                title=row["title"],
+                                url=row["url"],
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                                area_hint=row.get("area", ""),
+                            )
+
+                # ---------- 8. 中化商务 sinochem_ebid 及其他混合源通用兜底 ----------
+                else:
+                    candidate_urls = [build_channel_list_url(spec, ch.code) for ch in selected_channels]
+                    if spec.home_url not in candidate_urls:
+                        candidate_urls.append(spec.home_url)
+                    for idx_u, target_url in enumerate(candidate_urls):
+                        if len(collected) >= max_items or blocked_reason:
+                            break
+                        ch = selected_channels[min(idx_u, len(selected_channels) - 1)]
+                        driver.get(target_url)
+                        time.sleep(2.0)
+                        unavail = self._detect_browser_unavailable(driver)
+                        if unavail:
+                            last_err = unavail
+                            continue
+                        if spec.list_row_selector:
+                            _wait_css(driver, spec.list_row_selector, 8)
+                        gate = self._detect_browser_compliance_gate(driver)
+                        if gate:
+                            blocked_reason = gate
+                            break
+                        cur_url = driver.current_url or target_url
+                        html = driver.page_source or ""
+                        rows = parse_list_rows_by_source(spec.id, html, cur_url)
+                        if not rows:
+                            rows = parse_generic_list_rows(html, cur_url)
+                        for row in rows:
+                            if len(collected) >= max_items or blocked_reason:
+                                break
+                            date_str = row.get("pub_date", "")
+                            if date_str:
+                                dec = judge_date(date_str, start_dt, end_dt)
+                                if dec == "stop":
+                                    break
+                                if dec != "take":
+                                    continue
+                            fp = content_id(row["title"])
+                            if not fp or fp in known_fps or fp in new_fps:
+                                if fp:
+                                    duplicates += 1
+                                continue
+                            detail_text = ""
+                            file_urls = []
+                            try:
+                                if _open_tab_and_switch(driver, row["url"]):
+                                    time.sleep(1.5)
+                                    d_gate = self._detect_browser_compliance_gate(driver)
+                                    if d_gate:
+                                        blocked_reason = d_gate
+                                        break
+                                    detail_text, file_urls, _ = extract_detail_and_files(
+                                        driver.page_source or "", driver.current_url or row["url"], spec
+                                    )
+                            except Exception:
+                                pass
+                            finally:
+                                _close_extra_tabs(driver, main_handle)
+                            _record_notice(
+                                title=row["title"],
+                                url=row["url"],
+                                ch=ch,
+                                pub_date=date_str,
+                                detail_text=detail_text,
+                                file_urls=file_urls,
+                            )
+        except Exception as exc:
+            last_err = f"浏览器采集异常：{format_crawl_error(exc)}"
+
+        return {
+            "items": collected,
+            "duplicates": duplicates,
+            "new_fps": new_fps,
+            "blocked_reason": blocked_reason,
+            "manual_portal_reason": "",
+            "error": last_err if not collected and not blocked_reason else "",
+        }
 
     def _fetch_hybrid_rows_sync(
         self,
@@ -1127,7 +2645,8 @@ class TenderCrawlerEngine:
         max_items: int,
         known_fps: set[str],
     ) -> tuple[list[dict[str, Any]], int]:
-        resp = await client.get(url)
+        req_url = url.split("#", 1)[0] or url
+        resp = await client.get(req_url)
         resp.raise_for_status()
         if detect_compliance_gate(resp.text, str(resp.url)):
             return [], 0
@@ -1145,7 +2664,8 @@ class TenderCrawlerEngine:
             file_urls: list[str] = []
             await self.pacer.wait("detail")
             try:
-                d_resp = await client.get(row["url"], headers={**DEFAULT_HEADERS, "Referer": url})
+                d_req_url = row["url"].split("#", 1)[0] or row["url"]
+                d_resp = await client.get(d_req_url, headers={**DEFAULT_HEADERS, "Referer": req_url})
                 if d_resp.status_code == 200:
                     detail_text, file_urls, _ = extract_detail_and_files(d_resp.text, str(d_resp.url), None)
             except Exception:
@@ -1174,11 +2694,17 @@ def filter_notices(
     keywords: str = "",
     exclude_keywords: str = "",
     must_contain_keywords: str = "",
+    strict_filter: bool = True,
 ) -> list[dict[str, Any]]:
-    """对采集到的结构化标讯执行多关键词评分、必含词与排除词过滤。"""
-    kw_list = [k.strip() for k in re.split(r"[,，]+", keywords or "") if k.strip()]
-    ex_list = [k.strip() for k in re.split(r"[,，]+", exclude_keywords or "") if k.strip()]
-    must_list = [k.strip() for k in re.split(r"[,，]+", must_contain_keywords or "") if k.strip()]
+    """对采集到的结构化标讯执行多关键词评分、必含词与排除词过滤。
+
+    strict_filter=True（定时监控默认）：严格剔除未命中 keywords 或 must_contain_keywords 的公告；
+    strict_filter=False（交互式直采默认）：保留排除词之外的全部最新公告，命中项打高分并置顶，
+    未命中项保留并标记 keyword_hit=False、keyword_score=0.2。
+    """
+    kw_list = [k.strip() for k in _KEYWORD_SPLIT_RE.split(keywords or "") if k.strip()]
+    ex_list = [k.strip() for k in _KEYWORD_SPLIT_RE.split(exclude_keywords or "") if k.strip()]
+    must_list = [k.strip() for k in _KEYWORD_SPLIT_RE.split(must_contain_keywords or "") if k.strip()]
 
     filtered: list[dict[str, Any]] = []
     for item in items:
@@ -1189,25 +2715,44 @@ def filter_notices(
 
         if ex_list and any(ex.lower() in searchable for ex in ex_list):
             continue
-        if must_list and not all(m.lower() in searchable for m in must_list):
+
+        must_ok = (not must_list) or all(m.lower() in searchable for m in must_list)
+        matched = [kw for kw in kw_list if kw.lower() in searchable] if kw_list else []
+        has_kw_criteria = bool(kw_list or must_list)
+        keyword_hit = bool(must_ok and (not kw_list or matched)) if has_kw_criteria else True
+
+        if strict_filter and has_kw_criteria and not keyword_hit:
             continue
 
-        if kw_list:
-            matched = [kw for kw in kw_list if kw.lower() in searchable]
-            if not matched:
-                continue
-            # 标题命中权重更高，归一化到合理区间同时兼容原有评分展示
-            title_low = str(item.get("title") or "").lower()
-            title_hits = sum(1 for kw in matched if kw.lower() in title_low)
-            score = round(min(1.0, len(matched) * 0.35 + title_hits * 0.25), 2)
-            item["keyword_score"] = score
-            meta = dict(item.get("extra_meta") or {})
+        meta = dict(item.get("extra_meta") or {})
+        meta["keyword_hit"] = keyword_hit
+        if matched:
             meta["matched_keywords"] = matched
-            item["extra_meta"] = meta
+        elif has_kw_criteria:
+            meta["matched_keywords"] = []
+        item["extra_meta"] = meta
+
+        if keyword_hit:
+            if matched:
+                # 标题命中权重更高，归一化到合理区间同时兼容原有评分展示
+                title_low = str(item.get("title") or "").lower()
+                title_hits = sum(1 for kw in matched if kw.lower() in title_low)
+                item["keyword_score"] = round(min(1.0, len(matched) * 0.35 + title_hits * 0.25), 2)
+            elif must_list:
+                item["keyword_score"] = max(float(item.get("keyword_score") or 0.0), 0.6)
+            else:
+                item.setdefault("keyword_score", 0.5)
         else:
-            item.setdefault("keyword_score", 0.5)
+            item["keyword_score"] = 0.2
 
         filtered.append(item)
 
-    filtered.sort(key=lambda x: (x.get("keyword_score", 0), x.get("pub_date", "")), reverse=True)
+    filtered.sort(
+        key=lambda x: (
+            bool((x.get("extra_meta") or {}).get("keyword_hit", False)),
+            x.get("keyword_score", 0),
+            x.get("pub_date", ""),
+        ),
+        reverse=True,
+    )
     return filtered

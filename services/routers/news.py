@@ -102,11 +102,12 @@ class DirectCrawlRequest(BaseModel):
     max_pages: int = 2
     pace: str = "fast"
     task_id: str | None = None
+    strict_filter: bool = False
 
 
 class ManualNoticeCreate(BaseModel):
-    title: str
-    url: str
+    title: str = ""
+    url: str = ""
     source_id: str = "custom"
     source: str = ""
     pub_date: str = ""
@@ -965,6 +966,86 @@ async def reset_source_breaker(body: BreakerResetRequest | None = Body(default=N
     return {"success": True}
 
 
+def _ensure_site_home_urls(entries: Any) -> list[dict[str, Any]]:
+    if not isinstance(entries, list):
+        return []
+    enriched: list[dict[str, Any]] = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        entry = dict(raw)
+        if not entry.get("home_url"):
+            src_id = str(entry.get("source_id") or "").strip()
+            spec = get_source(src_id) if src_id else None
+            if spec:
+                entry["home_url"] = spec.home_url or spec.origin
+            else:
+                site_val = str(entry.get("site") or "").strip()
+                entry["home_url"] = site_val if site_val.startswith(("http://", "https://")) else ""
+        enriched.append(entry)
+    return enriched
+
+
+async def _resolve_persisted_results(
+    db: AsyncSession,
+    owner_user_id: str,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """按用户范围查回本次采集项对应的数据库 CrawlResult 记录并序列化（含真实 DB id）。"""
+    if not items:
+        return []
+
+    item_keys: list[tuple[str, str]] = []
+    urls: set[str] = set()
+    fps: set[str] = set()
+    for item in items:
+        item_url = str(item.get("url") or "").strip()[:1000]
+        item_title = str(item.get("title") or "").strip()[:500]
+        item_fp = (str(item.get("content_id") or "").strip() or content_id(item_title))[:64]
+        item_keys.append((item_url, item_fp))
+        if item_url:
+            urls.add(item_url)
+        if item_fp:
+            fps.add(item_fp)
+
+    lookup_conds: list[Any] = []
+    if urls:
+        lookup_conds.append(CrawlResult.url.in_(list(urls)))
+    if fps:
+        lookup_conds.append(CrawlResult.content_id.in_(list(fps)))
+    if not lookup_conds:
+        return []
+
+    rows = (
+        await db.execute(
+            select(CrawlResult)
+            .join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
+            .where(
+                MonitoringTask.user_id == owner_user_id,
+                or_(*lookup_conds),
+            )
+            .order_by(CrawlResult.created_at.desc())
+        )
+    ).scalars().all()
+
+    by_url: dict[str, CrawlResult] = {}
+    by_cid: dict[str, CrawlResult] = {}
+    for row in rows:
+        if row.url and row.url not in by_url:
+            by_url[row.url] = row
+        if row.content_id and row.content_id not in by_cid:
+            by_cid[row.content_id] = row
+
+    serialized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item_url, item_fp in item_keys:
+        row = (by_url.get(item_url) if item_url else None) or (by_cid.get(item_fp) if item_fp else None)
+        if row is not None and str(row.id) not in seen_ids:
+            seen_ids.add(str(row.id))
+            serialized.append(_serialize_notice(row, include_full_content=False))
+    return serialized
+
+
 @router.post("/crawl")
 async def direct_crawl_notices(
     req: DirectCrawlRequest,
@@ -1003,6 +1084,7 @@ async def direct_crawl_notices(
             "lookback_hours": max(1, min(int(req.lookback_hours or 72), 24 * 90)),
             "max_pages": max(1, min(int(req.max_pages or 2), 10)),
             "pace": req.pace or "fast",
+            "strict_filter": bool(req.strict_filter),
             "existing_fingerprints": existing_fps,
         },
     )
@@ -1020,6 +1102,10 @@ async def direct_crawl_notices(
     saved_count = await _save_crawl_results(db, used_task_id, items)
     task.last_run_at = datetime.now()
     await db.flush()
+
+    data["results"] = await _resolve_persisted_results(db, str(task.user_id), items)
+    for key in ("blocked_sites", "errors", "manual_portal_sites"):
+        data[key] = _ensure_site_home_urls(data.get(key))
 
     return {
         "success": True,
@@ -1167,10 +1253,16 @@ async def create_manual_notice(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    raw_content = body.content or ""
     title = (body.title or "").strip()
-    url = (body.url or "").strip()
-    if not title or not url:
-        raise HTTPException(status_code=400, detail="标讯标题和链接不能为空")
+    if not title and raw_content.strip():
+        for line in raw_content.splitlines():
+            cleaned_line = line.strip()
+            if cleaned_line:
+                title = cleaned_line[:120]
+                break
+    if not title:
+        raise HTTPException(status_code=400, detail="标讯标题或正文不能为空")
 
     spec = get_source(body.source_id)
     if spec:
@@ -1180,9 +1272,18 @@ async def create_manual_notice(
         industry = spec.industry
     else:
         src_id = (body.source_id or "custom").strip() or "custom"
-        src_name = body.source.strip() or "人工补录"
-        biz_net = "人工补录"
+        src_name = body.source.strip() or "网页粘贴导入"
+        biz_net = "网页粘贴导入"
         industry = "综合行业"
+
+    url = (body.url or "").strip()
+    if not url:
+        fp = content_id(title)
+        if spec:
+            fp_token = fp[:12] if fp else uuid.uuid4().hex[:12]
+            url = f"{spec.home_url or spec.origin}#paste-{fp_token}"
+        else:
+            url = f"https://manual.local/notice/{fp or uuid.uuid4().hex[:12]}"
 
     structured = build_structured_notice(
         title=title,
@@ -1192,7 +1293,7 @@ async def create_manual_notice(
         biz_net=biz_net,
         industry=industry,
         pub_date=(body.pub_date or "").strip(),
-        detail_text=body.content or "",
+        detail_text=raw_content,
         project_code_hint=(body.project_code or "").strip(),
     )
 

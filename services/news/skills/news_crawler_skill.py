@@ -29,6 +29,8 @@ class NewsCrawlerSkill(Skill):
         max_items_per_source = int(ctx.parameters.get("max_items_per_source") or 25)
         pace = str(ctx.parameters.get("pace") or "fast")
         existing_fps = set(ctx.parameters.get("existing_fingerprints") or [])
+        raw_strict = ctx.parameters.get("strict_filter")
+        strict_filter = True if raw_strict is None else bool(raw_strict)
 
         engine = TenderCrawlerEngine(pace=pace)
         data = await engine.crawl(
@@ -42,6 +44,7 @@ class NewsCrawlerSkill(Skill):
             max_pages=max_pages,
             max_items_per_source=max_items_per_source,
             existing_fingerprints=existing_fps,
+            strict_filter=strict_filter,
         )
         return SkillResult(success=True, data=data)
 

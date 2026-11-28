@@ -49,6 +49,7 @@ export interface ElectronAPI {
   getBackendStatus: () => Promise<BackendStatus>;
   restartBackend: () => Promise<BackendStatus>;
   selectFile: (options?: Record<string, unknown>) => Promise<SelectFileResult>;
+  openExternal?: (url: string) => Promise<{ success: boolean; error?: string }>;
   onMenuAction: (callback: (data: unknown) => void) => (() => void) | void;
 }
 
@@ -933,9 +934,9 @@ export const formatApi = {
     });
   },
   listTemplates: () => api.get('/format/templates'),
-  getTemplate: (name: string) => api.get(`/format/templates/${name}`),
-  saveTemplate: (name: string, config: Record<string, unknown>) => api.put(`/format/templates/${name}`, config),
-  deleteTemplate: (name: string) => api.delete(`/format/templates/${name}`),
+  getTemplate: (name: string) => api.get(`/format/templates/${encodeURIComponent(name)}`),
+  saveTemplate: (name: string, config: Record<string, unknown>) => api.put(`/format/templates/${encodeURIComponent(name)}`, config),
+  deleteTemplate: (name: string) => api.delete(`/format/templates/${encodeURIComponent(name)}`),
   downloadFile: (path: string) =>
     api.get(`/format/download?path=${encodeURIComponent(path)}`, { responseType: 'blob' }),
 };
@@ -1419,7 +1420,16 @@ export interface DirectCrawlRequest {
   lookback_hours?: number;
   max_pages?: number;
   pace?: string;
+  strict_filter?: boolean;
   task_id?: string;
+}
+
+export interface DirectCrawlSiteNotice {
+  source_id?: string;
+  site?: string;
+  home_url?: string;
+  reason?: string;
+  error?: string;
 }
 
 export interface DirectCrawlResponse {
@@ -1428,18 +1438,20 @@ export interface DirectCrawlResponse {
   saved_count?: number;
   total_crawled?: number;
   after_filter?: number;
+  keyword_matched_count?: number;
   duplicates_skipped?: number;
   sources_used?: string[];
   results?: TenderNoticeItem[];
-  blocked_sites?: Array<{ source_id?: string; site?: string; reason?: string }>;
-  errors?: Array<{ source_id?: string; site?: string; error?: string }>;
+  manual_portal_sites?: DirectCrawlSiteNotice[];
+  blocked_sites?: DirectCrawlSiteNotice[];
+  errors?: DirectCrawlSiteNotice[];
   crawled_at?: string;
   error?: string;
 }
 
 export interface CreateManualNoticeRequest {
   title: string;
-  url: string;
+  url?: string;
   source_id?: string;
   source?: string;
   pub_date?: string;

@@ -134,33 +134,60 @@ class CrawlPacer:
             await asyncio.sleep(seconds)
 
 
-def find_chrome_binary() -> str:
-    env_path = os.environ.get("CHROME_PATH", "").strip()
-    if env_path and os.path.isfile(env_path):
-        return env_path
-    candidates = [
+def _infer_browser_type(path: str) -> str:
+    low = (path or "").lower()
+    if "msedge" in low or "edge" in os.path.basename(low):
+        return "edge"
+    return "chrome"
+
+
+def find_browser_binary() -> tuple[str, str]:
+    """探测本机可用的 Chrome 或 Windows 自带 Edge 浏览器，返回 (browser_type, path)。"""
+    for env_name in ("BROWSER_PATH", "CHROME_PATH"):
+        env_path = os.environ.get(env_name, "").strip()
+        if env_path and os.path.isfile(env_path):
+            return _infer_browser_type(env_path), env_path
+
+    chrome_candidates = [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         "/usr/bin/google-chrome",
         "/usr/bin/chromium-browser",
         "/usr/bin/chromium",
     ]
-    for path in candidates:
+    for path in chrome_candidates:
         if path and os.path.isfile(path):
-            return path
-    return ""
+            return "chrome", path
+
+    edge_candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
+        "/usr/bin/microsoft-edge",
+    ]
+    for path in edge_candidates:
+        if path and os.path.isfile(path):
+            return "edge", path
+
+    return "", ""
+
+
+def find_chrome_binary() -> str:
+    """兼容旧签名：返回探测到的浏览器可执行文件路径（Chrome 优先，其次 Edge）。"""
+    _browser_type, path = find_browser_binary()
+    return path
 
 
 def is_browser_available() -> dict[str, Any]:
     has_selenium = importlib.util.find_spec("selenium") is not None
-    chrome_path = find_chrome_binary()
+    browser_type, browser_path = find_browser_binary()
     return {
-        "available": bool(has_selenium and chrome_path),
+        "available": bool(has_selenium and browser_path),
         "selenium_installed": has_selenium,
-        "chrome_found": bool(chrome_path),
-        "chrome_path": chrome_path,
+        "chrome_found": bool(browser_path),
+        "chrome_path": browser_path,
+        "browser_type": browser_type or "",
     }
 
 
@@ -244,39 +271,56 @@ def _bind_windows_job_object(pids: list[int]) -> int | None:
 
 @contextmanager
 def guarded_browser_session(headless: bool = True) -> Iterator[Any]:
-    """受进程树守卫保护的可选 Selenium Chrome 会话。"""
+    """受进程树守卫保护的可选 Selenium 浏览器会话（自动兼容 Chrome 与 Windows 自带 Edge）。"""
     from selenium import webdriver
-    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.chrome.options import Options as ChromeOptions
+    from selenium.webdriver.edge.options import Options as EdgeOptions
 
-    profile_dir = tempfile.mkdtemp(prefix="bmp-tender-chrome-")
-    options = Options()
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--window-size=1920,1080")
-    options.add_argument(f"--user-data-dir={profile_dir}")
-    if headless:
-        options.add_argument("--headless=new")
-    chrome_bin = find_chrome_binary()
-    if chrome_bin and chrome_bin.lower().endswith("chrome.exe"):
-        options.binary_location = chrome_bin
+    browser_type, browser_bin = find_browser_binary()
+    profile_dir = tempfile.mkdtemp(prefix="bmp-tender-browser-")
 
-    driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(35)
+    def _apply_common_options(opts: Any) -> None:
+        opts.add_argument("--disable-blink-features=AutomationControlled")
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--disable-gpu")
+        opts.add_argument("--window-size=1920,1080")
+        opts.add_argument(f"--user-data-dir={profile_dir}")
+        opts.add_argument("--lang=zh-CN")
+        opts.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
+        if headless:
+            opts.add_argument("--headless=new")
+
+    driver = None
     pids: list[int] = []
-    svc = getattr(driver, "service", None)
-    proc = getattr(svc, "process", None)
-    if proc and getattr(proc, "pid", None):
-        pids.append(int(proc.pid))
-    job_handle = _bind_windows_job_object(pids)
+    job_handle: int | None = None
     try:
+        if browser_type == "edge":
+            options = EdgeOptions()
+            _apply_common_options(options)
+            if browser_bin:
+                options.binary_location = browser_bin
+            driver = webdriver.Edge(options=options)
+        else:
+            options = ChromeOptions()
+            _apply_common_options(options)
+            if browser_bin:
+                options.binary_location = browser_bin
+            driver = webdriver.Chrome(options=options)
+
+        driver.set_page_load_timeout(35)
+        svc = getattr(driver, "service", None)
+        proc = getattr(svc, "process", None)
+        if proc and getattr(proc, "pid", None):
+            pids.append(int(proc.pid))
+        job_handle = _bind_windows_job_object(pids)
         yield driver
     finally:
-        try:
-            driver.quit()
-        except Exception:
-            pass
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
         for pid in pids:
             _kill_process_tree(pid)
         if job_handle and os.name == "nt":

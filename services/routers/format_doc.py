@@ -103,7 +103,7 @@ async def download_formatted_file(path: str = Query(...)):
 @router.post("/format")
 async def format_document(
     file: UploadFile = File(...),
-    template: str = "default",
+    template: str = "通用标准标书",
     mode: str = Query("format", description="format|check|diff|beautify"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -112,7 +112,7 @@ async def format_document(
     with open(temp_path, "wb") as f:
         f.write(content)
 
-    from services.format.skills.docx_format_skill import DocxFormatSkill
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     gateway = get_llm_gateway()
     skill = DocxFormatSkill()
@@ -122,7 +122,7 @@ async def format_document(
         llm=gateway,
         parameters={
             "file_path": str(temp_path),
-            "template": template,
+            "template": normalize_template_name(template),
             "mode": mode,
         },
     )
@@ -148,7 +148,7 @@ async def format_document(
 @router.post("/check-format")
 async def check_format(
     file: UploadFile = File(...),
-    template: str = "default",
+    template: str = "通用标准标书",
     db: AsyncSession = Depends(get_db),
 ):
     content = await file.read()
@@ -156,7 +156,7 @@ async def check_format(
     with open(temp_path, "wb") as f:
         f.write(content)
 
-    from services.format.skills.docx_format_skill import DocxFormatSkill
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     gateway = get_llm_gateway()
     skill = DocxFormatSkill()
@@ -166,7 +166,7 @@ async def check_format(
         llm=gateway,
         parameters={
             "file_path": str(temp_path),
-            "template": template,
+            "template": normalize_template_name(template),
             "mode": "check",
         },
     )
@@ -181,7 +181,7 @@ async def check_format(
 @router.post("/diff-format")
 async def diff_format(
     file: UploadFile = File(...),
-    template: str = "default",
+    template: str = "通用标准标书",
     db: AsyncSession = Depends(get_db),
 ):
     content = await file.read()
@@ -189,7 +189,7 @@ async def diff_format(
     with open(temp_path, "wb") as f:
         f.write(content)
 
-    from services.format.skills.docx_format_skill import DocxFormatSkill
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     gateway = get_llm_gateway()
     skill = DocxFormatSkill()
@@ -199,7 +199,7 @@ async def diff_format(
         llm=gateway,
         parameters={
             "file_path": str(temp_path),
-            "template": template,
+            "template": normalize_template_name(template),
             "mode": "diff",
         },
     )
@@ -245,19 +245,20 @@ async def beautify_document(
 @router.post("/export-pdf")
 async def export_uploaded_docx_to_pdf(
     file: UploadFile = File(...),
-    template: str = Query("default", description="排版模板；传 none 则保持原样直接转 PDF"),
+    template: str = Query("通用标准标书", description="排版模板；传 none 则保持原样直接转 PDF"),
     db: AsyncSession = Depends(get_db),
 ):
     """上传 .docx 文件，按模板排版后输出高保真 PDF（可通过 /format/download 下载）。"""
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+
     content = await file.read()
     temp_path = _safe_upload_path(file.filename or "upload.docx", prefix="pdf_")
     with open(temp_path, "wb") as f:
         f.write(content)
 
+    normalized_template = normalize_template_name(template)
     target_docx = str(temp_path)
-    if template and template != "none":
-        from services.format.skills.docx_format_skill import DocxFormatSkill
-
+    if normalized_template and normalized_template != "none":
         fmt_res = await DocxFormatSkill().safe_execute(
             SkillContext(
                 project_id="",
@@ -265,7 +266,7 @@ async def export_uploaded_docx_to_pdf(
                 llm=get_llm_gateway(),
                 parameters={
                     "file_path": str(temp_path),
-                    "template": template,
+                    "template": normalized_template,
                     "mode": "format",
                 },
             )
@@ -284,7 +285,7 @@ async def export_uploaded_docx_to_pdf(
             parameters={
                 "input_path": target_docx,
                 "output_dir": str(_get_export_dir(ensure=True)),
-                "template": template,
+                "template": normalized_template,
             },
         )
     )
@@ -301,32 +302,55 @@ async def export_uploaded_docx_to_pdf(
 
 @router.get("/templates")
 async def list_templates():
+    from services.format.skills.docx_format_skill import (
+        BUILTIN_TEMPLATE_NAMES,
+        LEGACY_TEMPLATE_ALIASES,
+    )
+
     templates = [
-        {"name": "default", "description": "默认标书排版模板(仿宋正文+黑体标题)"},
-        {"name": "government", "description": "政府采购标书模板(宋体大标题+黑体标题+仿宋正文)"},
-        {"name": "engineering", "description": "工程标书模板(宋体正文+黑体标题)"},
+        {"name": "通用标准标书", "description": "仿宋正文+黑体标题，通用商务与技术标规范"},
+        {"name": "政府采购标书", "description": "宋体大标题+黑体/楷体标题+仿宋正文，政府采购与公文规范"},
+        {"name": "工程建设标书", "description": "宋体紧凑正文+黑体标题，工程施工与技术方案规范"},
     ]
+    skip_names = set(BUILTIN_TEMPLATE_NAMES) | set(LEGACY_TEMPLATE_ALIASES.keys())
 
     for tpl_dir in (_get_builtin_template_dir(), _get_custom_template_dir()):
         if not tpl_dir.is_dir():
             continue
-        for tpl_file in tpl_dir.glob("*.yaml"):
+        for tpl_file in sorted(tpl_dir.glob("*.yaml")):
             name = tpl_file.stem
+            if name in skip_names:
+                continue
             if not any(t["name"] == name for t in templates):
-                templates.append({"name": name, "description": f"自定义模板: {name}"})
+                templates.append({"name": name, "description": "自定义排版样式模板"})
 
     return {"templates": templates}
 
 
 @router.get("/templates/{template_name}")
 async def get_template_detail(template_name: str):
-    from services.format.skills.docx_format_skill import DEFAULT_FORMAT_CONFIG
+    from services.format.skills.docx_format_skill import (
+        DEFAULT_FORMAT_CONFIG,
+        LEGACY_TEMPLATE_ALIASES,
+        normalize_template_name,
+    )
 
-    template_name = _clean_template_name(template_name)
-    custom_path = _get_custom_template_dir() / f"{template_name}.yaml"
-    builtin_path = _get_builtin_template_dir() / f"{template_name}.yaml"
-    template_path = custom_path if custom_path.exists() else builtin_path
-    if template_path.exists():
+    template_name = _clean_template_name(normalize_template_name(template_name))
+    custom_dir = _get_custom_template_dir()
+    builtin_dir = _get_builtin_template_dir()
+    candidates = [custom_dir / f"{template_name}.yaml"]
+    legacy_alias = next(
+        (alias for alias, canonical in LEGACY_TEMPLATE_ALIASES.items() if canonical == template_name),
+        None,
+    )
+    if legacy_alias:
+        candidates.append(custom_dir / f"{legacy_alias}.yaml")
+    candidates.append(builtin_dir / f"{template_name}.yaml")
+    if legacy_alias:
+        candidates.append(builtin_dir / f"{legacy_alias}.yaml")
+
+    template_path = next((p for p in candidates if p.exists()), None)
+    if template_path is not None:
         try:
             import yaml
             with open(template_path, encoding="utf-8") as f:
@@ -343,8 +367,9 @@ async def get_template_detail(template_name: str):
 @router.put("/templates/{template_name}")
 async def save_template(template_name: str, config: dict):
     import yaml
+    from services.format.skills.docx_format_skill import normalize_template_name
 
-    template_name = _clean_template_name(template_name)
+    template_name = _clean_template_name(normalize_template_name(template_name))
     template_path = _get_custom_template_dir(ensure=True) / f"{template_name}.yaml"
     with open(template_path, "w", encoding="utf-8") as f:
         yaml.dump(config, f, allow_unicode=True, default_flow_style=False)
@@ -354,8 +379,13 @@ async def save_template(template_name: str, config: dict):
 
 @router.delete("/templates/{template_name}")
 async def delete_template(template_name: str):
-    template_name = _clean_template_name(template_name)
-    if template_name in ("default", "government", "engineering"):
+    from services.format.skills.docx_format_skill import (
+        BUILTIN_TEMPLATE_NAMES,
+        normalize_template_name,
+    )
+
+    template_name = _clean_template_name(normalize_template_name(template_name))
+    if template_name in BUILTIN_TEMPLATE_NAMES:
         return {"success": False, "error": "内置模板不可删除"}
 
     template_path = _get_custom_template_dir() / f"{template_name}.yaml"

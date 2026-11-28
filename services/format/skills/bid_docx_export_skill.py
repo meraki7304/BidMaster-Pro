@@ -349,8 +349,10 @@ class BidDocxExportSkill(Skill):
 
         from sqlalchemy import select
 
+        from services.format.skills.docx_format_skill import normalize_template_name
+
         project_id = str(ctx.parameters.get("project_id") or ctx.project_id or "").strip()
-        template = str(ctx.parameters.get("template", "default") or "default")
+        template = normalize_template_name(ctx.parameters.get("template"))
         include_toc = bool(ctx.parameters.get("include_toc", True))
 
         if not ctx.db:

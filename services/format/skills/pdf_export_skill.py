@@ -72,9 +72,11 @@ class PdfExportSkill(Skill):
     triggers = ["PDF导出", "转PDF", "Word转PDF", "导出PDF"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
+        from services.format.skills.docx_format_skill import normalize_template_name
+
         input_path = str(ctx.parameters.get("input_path", "") or "").strip()
         output_dir = str(ctx.parameters.get("output_dir", "") or "").strip()
-        template = str(ctx.parameters.get("template", "default") or "default").strip()
+        template = normalize_template_name(ctx.parameters.get("template"))
         prefer_engine = str(ctx.parameters.get("prefer_engine", "") or "").strip().lower()
 
         if not input_path:

@@ -23,7 +23,8 @@ import {
 import { useAppStore } from '../stores/appStore';
 import StepHeader from '../components/common/StepHeader';
 
-const BUILTIN_TEMPLATE_NAMES = ['default', 'government', 'engineering'];
+const DEFAULT_TEMPLATE_NAME = '通用标准标书';
+const BUILTIN_TEMPLATE_NAMES = ['通用标准标书', '政府采购标书', '工程建设标书'];
 
 function isChapterGenerated(ch: ChapterInfo): boolean {
   return ch.status === 'generated' || ch.status === 'done' || (ch.word_count || 0) > 0;
@@ -47,7 +48,7 @@ export default function ExportPage() {
   const [chaptersLoaded, setChaptersLoaded] = useState(false);
 
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
-  const [exportTemplate, setExportTemplate] = useState<string>('default');
+  const [exportTemplate, setExportTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
   const [exportingType, setExportingType] = useState<'docx' | 'pdf' | 'zip' | null>(null);
   const [exportMsg, setExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -173,28 +174,30 @@ export default function ExportPage() {
 
   const templateOptions: TemplateCardOption[] = [
     {
-      value: 'default',
-      title: '默认标书模板',
+      value: '通用标准标书',
+      title: '通用标准标书',
       tag: '推荐',
-      desc: '通用商务与技术标规范，含自动目录、多级标题与页码',
+      desc: '仿宋正文+黑体标题，通用商务与技术标规范',
     },
     {
-      value: 'government',
+      value: '政府采购标书',
       title: '政府采购标书',
       tag: '政采',
-      desc: '贴合政府采购与公文版式标准，标题层级严谨规范',
+      desc: '宋体大标题+黑体/楷体标题+仿宋正文，政府采购与公文规范',
     },
     {
-      value: 'engineering',
-      title: '工程标书',
+      value: '工程建设标书',
+      title: '工程建设标书',
       tag: '工程',
-      desc: '适配施工组织与技术方案类大篇幅图文表格文档',
+      desc: '宋体紧凑正文+黑体标题，工程施工与技术方案规范',
     },
     ...customTemplates.map((t) => ({
       value: t.name,
-      title: t.description || t.name,
+      title: t.name,
       tag: '自定义',
-      desc: `自定义样式模板 · ${t.name}`,
+      desc: t.description && !t.description.startsWith('自定义模板:')
+        ? t.description
+        : '自定义排版样式模板',
     })),
     {
       value: 'none',

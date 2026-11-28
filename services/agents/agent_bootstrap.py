@@ -334,7 +334,7 @@ def register_all_skill_tools(registry: ToolRegistry):
                 },
                 "template": {
                     "type": "string",
-                    "description": "排版模板名称：default/government/engineering/none，默认 default",
+                    "description": "排版模板名称：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none，默认 通用标准标书",
                 },
                 "mode": {
                     "type": "string", "enum": ["format", "check"],
@@ -372,7 +372,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             "properties": {
                 "template": {
                     "type": "string",
-                    "description": "排版模板名称：default/government/engineering/none(不排版)，默认 default",
+                    "description": "排版模板名称：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none(不排版)，默认 通用标准标书",
                 },
             },
         },
@@ -404,7 +404,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             "properties": {
                 "template": {
                     "type": "string",
-                    "description": "排版模板名称（无导出文件时现场生成 Word 用），默认 default",
+                    "description": "排版模板名称（无导出文件时现场生成 Word 用），默认 通用标准标书",
                 },
                 "include_pdf": {
                     "type": "boolean",

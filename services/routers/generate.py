@@ -1430,7 +1430,7 @@ async def stream_generate_chapter_post(
 @router.get("/{project_id}/export/docx")
 async def export_bid_docx(
     project_id: str,
-    template: str = Query("default", description="排版模板：default/government/engineering/自定义模板名/none(不排版)"),
+    template: str = Query("通用标准标书", description="排版模板：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none(不排版)"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1479,7 +1479,7 @@ async def export_bid_docx(
 @router.get("/{project_id}/export/pdf")
 async def export_bid_pdf(
     project_id: str,
-    template: str = Query("default", description="排版模板：default/government/engineering/自定义模板名/none(不排版)"),
+    template: str = Query("通用标准标书", description="排版模板：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none(不排版)"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1551,7 +1551,7 @@ async def export_bid_pdf(
 @router.get("/{project_id}/export/package")
 async def export_bid_package(
     project_id: str,
-    template: str = Query("default", description="排版模板：default/government/engineering/自定义模板名/none"),
+    template: str = Query("通用标准标书", description="排版模板：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none"),
     include_pdf: bool = Query(True, description="是否同时转换并打包PDF"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),

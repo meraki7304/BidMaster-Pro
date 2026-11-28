@@ -148,6 +148,23 @@ DEFAULT_FORMAT_CONFIG = {
 }
 
 
+DEFAULT_TEMPLATE_NAME = "通用标准标书"
+BUILTIN_TEMPLATE_NAMES = ("通用标准标书", "政府采购标书", "工程建设标书")
+LEGACY_TEMPLATE_ALIASES = {
+    "default": "通用标准标书",
+    "government": "政府采购标书",
+    "engineering": "工程建设标书",
+}
+_CANONICAL_TO_LEGACY_ALIAS = {v: k for k, v in LEGACY_TEMPLATE_ALIASES.items()}
+
+
+def normalize_template_name(name: str | None) -> str:
+    raw = (name or "").strip()
+    if not raw:
+        return DEFAULT_TEMPLATE_NAME
+    return LEGACY_TEMPLATE_ALIASES.get(raw, raw)
+
+
 class DocxFormatSkill(Skill):
     name = "docx_format"
     description = "智能排版(集成Word-Formatter-Pro引擎)"
@@ -160,12 +177,23 @@ class DocxFormatSkill(Skill):
         """读取 templates/{name}.yaml（优先用户自定义目录，再回退打包/源码只读 templates/）。"""
         if not template_name or template_name == "none":
             return {}
+        canonical_name = normalize_template_name(template_name)
+        if canonical_name == "none":
+            return {}
         from core.settings import get_bundle_root, get_settings
 
+        uploads_tpl_dir = get_settings().get_uploads_dir() / "templates"
+        bundle_tpl_dir = get_bundle_root() / "templates"
         candidates = [
-            get_settings().get_uploads_dir() / "templates" / f"{template_name}.yaml",
-            get_bundle_root() / "templates" / f"{template_name}.yaml",
+            uploads_tpl_dir / f"{canonical_name}.yaml",
+            bundle_tpl_dir / f"{canonical_name}.yaml",
         ]
+        legacy_alias = _CANONICAL_TO_LEGACY_ALIAS.get(canonical_name)
+        if legacy_alias:
+            # 兼容历史版本在用户可写目录或旧打包目录遗留的英文名覆盖文件
+            candidates.insert(1, uploads_tpl_dir / f"{legacy_alias}.yaml")
+            candidates.append(bundle_tpl_dir / f"{legacy_alias}.yaml")
+
         path = next((p for p in candidates if p.exists()), None)
         if path is None:
             return {}
@@ -174,12 +202,12 @@ class DocxFormatSkill(Skill):
 
             return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except Exception as e:
-            logger.warning(f"模板加载失败 template={template_name}: {e}")
+            logger.warning(f"模板加载失败 template={canonical_name}: {e}")
             return {}
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         file_path = ctx.parameters.get("file_path", "")
-        template_name = ctx.parameters.get("template", "default")
+        template_name = normalize_template_name(ctx.parameters.get("template"))
         mode = ctx.parameters.get("mode", "format")
         custom_config = ctx.parameters.get("config", {}) or {}
 

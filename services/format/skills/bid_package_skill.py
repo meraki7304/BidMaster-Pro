@@ -27,10 +27,11 @@ class BidPackageSkill(Skill):
     async def execute(self, ctx: SkillContext) -> SkillResult:
         from sqlalchemy import select
 
+        from services.format.skills.docx_format_skill import normalize_template_name
         from services.models import Project
 
         project_id = str(ctx.parameters.get("project_id") or ctx.project_id or "").strip()
-        template = str(ctx.parameters.get("template", "default") or "default")
+        template = normalize_template_name(ctx.parameters.get("template"))
         include_pdf = bool(ctx.parameters.get("include_pdf", True))
         fresh_export = bool(ctx.parameters.get("fresh_export", False))
 
@@ -113,7 +114,7 @@ class BidPackageSkill(Skill):
         return max(candidates, key=lambda p: (p.stem, p.stat().st_mtime))
 
     @staticmethod
-    async def _try_convert_pdf(docx_path: str, output_dir: str, template: str = "default") -> str | None:
+    async def _try_convert_pdf(docx_path: str, output_dir: str, template: str = "通用标准标书") -> str | None:
         try:
             from services.format.skills.pdf_export_skill import PdfExportSkill
 

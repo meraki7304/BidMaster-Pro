@@ -95,6 +95,14 @@ const HEADING_NUMBER_FORMAT_LABELS: Record<string, string> = {
   none: '无编号（仅按样式识别）',
 };
 
+const DEFAULT_TEMPLATE_NAME = '通用标准标书';
+const BUILTIN_TEMPLATES = ['通用标准标书', '政府采购标书', '工程建设标书'];
+const FALLBACK_TEMPLATES: Array<{ name: string; description: string }> = [
+  { name: '通用标准标书', description: '仿宋正文+黑体标题，通用商务与技术标规范' },
+  { name: '政府采购标书', description: '宋体大标题+黑体/楷体标题+仿宋正文，政府采购与公文规范' },
+  { name: '工程建设标书', description: '宋体紧凑正文+黑体标题，工程施工与技术方案规范' },
+];
+
 const CONFIG_GROUPS: ConfigGroup[] = [
   {
     key: 'page_margins',
@@ -268,7 +276,7 @@ export default function FormatPage() {
   const [pageTab, setPageTab] = useState<PageTab>(initialTab);
   const [formatSubMode, setFormatSubMode] = useState<FormatSubMode>('format');
   const [file, setFile] = useState<File | null>(null);
-  const [template, setTemplate] = useState<string>('default');
+  const [template, setTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
   const [mode, setMode] = useState<FormatMode>(
     initialTab === 'check' ? 'check' : initialTab === 'diff' ? 'diff' : 'format'
   );
@@ -279,10 +287,10 @@ export default function FormatPage() {
   const [formatResult, setFormatResult] = useState<Record<string, unknown> | null>(null);
   const [pdfResult, setPdfResult] = useState<Record<string, unknown> | null>(null);
   const [beautifyResult, setBeautifyResult] = useState<Record<string, unknown> | null>(null);
-  const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
+  const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>(FALLBACK_TEMPLATES);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [configTemplate, setConfigTemplate] = useState<string>('default');
+  const [configTemplate, setConfigTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
   const [configData, setConfigData] = useState<Record<string, unknown>>({});
   const [configOriginal, setConfigOriginal] = useState<Record<string, unknown>>({});
   const [configSaving, setConfigSaving] = useState(false);
@@ -327,7 +335,8 @@ export default function FormatPage() {
   const loadTemplates = useCallback(async () => {
     try {
       const res = await formatApi.listTemplates();
-      setTemplates(res.data.templates || []);
+      const list = res.data.templates || [];
+      setTemplates(list.length > 0 ? list : FALLBACK_TEMPLATES);
     } catch (e) {
       console.error('加载模板列表失败', e);
     }
@@ -465,7 +474,7 @@ export default function FormatPage() {
   };
 
   const handleDuplicateTemplate = async () => {
-    const newName = `${configTemplate}_copy`;
+    const newName = `${configTemplate}_副本`;
     setConfigSaving(true);
     setConfigMessage(null);
     try {
@@ -481,7 +490,7 @@ export default function FormatPage() {
   };
 
   const handleDeleteTemplate = async () => {
-    if (configTemplate === 'default') {
+    if (BUILTIN_TEMPLATES.includes(configTemplate)) {
       setConfigMessage({ type: 'error', text: '内置模板不可删除' });
       return;
     }
@@ -492,7 +501,10 @@ export default function FormatPage() {
       if (res.data.success === false) {
         setConfigMessage({ type: 'error', text: res.data.error || '删除失败' });
       } else {
-        setConfigTemplate('default');
+        if (template === configTemplate) {
+          setTemplate(DEFAULT_TEMPLATE_NAME);
+        }
+        setConfigTemplate(DEFAULT_TEMPLATE_NAME);
         setConfigMessage({ type: 'success', text: '模板已删除' });
         await loadTemplates();
       }
@@ -511,8 +523,7 @@ export default function FormatPage() {
     k => JSON.stringify(configData[k]) !== JSON.stringify(configOriginal[k])
   );
 
-  const isBuiltinTemplate =
-    configTemplate === 'default' || configTemplate === 'government' || configTemplate === 'engineering';
+  const isBuiltinTemplate = BUILTIN_TEMPLATES.includes(configTemplate);
 
   const formatSubOptions: Array<{ key: FormatSubMode; label: string; icon: React.ReactNode; desc: string }> = [
     { key: 'format', label: '一键排版 (.docx)', icon: <Wand2 size={14} />, desc: '按选定样式模板自动重排 Word' },
@@ -1086,8 +1097,10 @@ export default function FormatPage() {
               onChange={(e) => setTemplate(e.target.value)}
               className="bm-select"
             >
-              {templates.map(t => (
-                <option key={t.name} value={t.name}>{t.name} - {t.description}</option>
+              {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
+                <option key={t.name} value={t.name}>
+                  {t.description ? `${t.name}（${t.description}）` : t.name}
+                </option>
               ))}
             </select>
           </div>
@@ -1257,8 +1270,10 @@ export default function FormatPage() {
               onChange={(e) => setConfigTemplate(e.target.value)}
               className="bm-select"
             >
-              {templates.map(t => (
-                <option key={t.name} value={t.name}>{t.name}</option>
+              {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
+                <option key={t.name} value={t.name}>
+                  {BUILTIN_TEMPLATES.includes(t.name) ? `${t.name}（内置）` : t.name}
+                </option>
               ))}
             </select>
           </div>
@@ -1311,7 +1326,7 @@ export default function FormatPage() {
                 type="text"
                 value={newTemplateName}
                 onChange={(e) => setNewTemplateName(e.target.value)}
-                placeholder="如：my_template"
+                placeholder="如：集团商务标标准版"
                 className="bm-input bm-input-sm"
                 style={{ background: 'var(--color-surface)' }}
               />

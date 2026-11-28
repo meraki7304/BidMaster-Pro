@@ -503,10 +503,32 @@ const FIELD_LABELS: Record<string, string> = {
   technical_contact_info: '技术联系方式',
   name: '名称',
   description: '描述',
+  desc: '描述',
   score: '分数',
   type: '类型',
+  risk_type: '风险类型',
+  category: '类别',
+  severity: '严重程度',
+  level: '级别',
+  title: '标题',
+  topic: '主题',
+  item: '评分项',
+  module: '模块/设备',
+  requirement: '具体要求',
+  content: '内容',
+  detail: '详细说明',
+  value: '数值/结论',
+  criteria: '评判标准',
+  evidence_required: '所需证明材料',
+  consequence: '不满足后果',
+  analysis: '分析说明',
+  suggestion: '应对建议',
+  remark: '备注',
+  note: '备注',
   clause: '条款号',
+  clause_no: '条款号',
   clause_number: '条款号',
+  other_fields: '其他信息',
   项目名称: '项目名称',
   项目编号: '项目编号',
   采购方式: '采购方式',
@@ -652,6 +674,7 @@ export default function InterpretPage() {
   };
 
   const resetAnalysisStates = useCallback(() => {
+    setDocuments([]);
     setParseResult(null);
     setInterpretResult(null);
     setDimensions(null);
@@ -1066,11 +1089,42 @@ export default function InterpretPage() {
     }
   };
 
+  const hasInterpretResult = Boolean(interpretResult);
+  const hasParsedDocs = Boolean(parseResult || documents.some((d) => d.parsed));
+
+  // 根据项目已有数据计算可访问的最高步骤，确保完成后查看前面步骤仍可随时返回「完成」页
+  const maxReachableStepIndex = useMemo(() => {
+    if (hasInterpretResult) return 3;
+    if (hasParsedDocs) return 2;
+    if (documents.length > 0) return 1;
+    return 0;
+  }, [hasInterpretResult, hasParsedDocs, documents.length]);
+
+  const isStepCompleted = useCallback(
+    (stepKey: Step) => {
+      switch (stepKey) {
+        case 'upload':
+          return documents.length > 0 || hasParsedDocs || hasInterpretResult;
+        case 'parse':
+          return hasParsedDocs || hasInterpretResult;
+        case 'interpret':
+          return Boolean(interpretResult?.success);
+        case 'done':
+          return Boolean(interpretResult?.success);
+        default:
+          return false;
+      }
+    },
+    [documents.length, hasParsedDocs, hasInterpretResult, interpretResult?.success],
+  );
+
   const goToStep = (step: Step) => {
+    if (loading || restoring) return;
     const stepOrder: Step[] = ['upload', 'parse', 'interpret', 'done'];
     const currentIdx = stepOrder.indexOf(currentStep);
     const targetIdx = stepOrder.indexOf(step);
-    if (targetIdx < currentIdx) {
+    const reachableMax = Math.max(currentIdx, maxReachableStepIndex);
+    if (targetIdx >= 0 && targetIdx !== currentIdx && targetIdx <= reachableMax) {
       setCurrentStep(step);
       setError('');
     }
@@ -1341,7 +1395,15 @@ export default function InterpretPage() {
                   {Object.entries(item as Record<string, unknown>).map(([k, v]) => (
                     <span key={k}>
                       <strong style={{ color: '#475569' }}>{FIELD_LABELS[k] || k}:</strong>{' '}
-                      {v === null ? <span style={{ color: '#94a3b8' }}>-</span> : String(v)}
+                      {v === null || v === undefined ? (
+                        <span style={{ color: '#94a3b8' }}>-</span>
+                      ) : typeof v === 'object' ? (
+                        renderValue(v)
+                      ) : typeof v === 'boolean' ? (
+                        v ? '是' : '否'
+                      ) : (
+                        String(v)
+                      )}
                     </span>
                   ))}
                 </div>
@@ -3958,13 +4020,33 @@ export default function InterpretPage() {
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
         {STEP_CONFIG.map((step, i) => {
-          const isCompleted = i < stepIndex;
           const isCurrent = i === stepIndex;
+          const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
+          const isReachable = !loading && !restoring && i <= reachableMax;
+          const isDone = isStepCompleted(step.key);
+          const canClick = isReachable && !isCurrent;
           const Icon = step.icon;
           return (
             <div
               key={step.key}
               onClick={() => goToStep(step.key)}
+              role="button"
+              tabIndex={canClick ? 0 : -1}
+              title={
+                isCurrent
+                  ? `当前步骤：${step.label}`
+                  : canClick
+                    ? `点击切换到「${step.label}」`
+                    : loading || restoring
+                      ? '正在处理中，请稍候'
+                      : '请先完成前置步骤'
+              }
+              onKeyDown={(e) => {
+                if (canClick && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  goToStep(step.key);
+                }
+              }}
               style={{
                 flex: 1,
                 padding: '10px 12px',
@@ -3978,20 +4060,20 @@ export default function InterpretPage() {
                 gap: '6px',
                 background: isCurrent
                   ? 'var(--color-primary)'
-                  : isCompleted
+                  : isDone || isReachable
                     ? '#eff6ff'
                     : 'var(--color-surface)',
                 color: isCurrent
                   ? 'white'
-                  : isCompleted
+                  : isDone || isReachable
                     ? 'var(--color-primary)'
                     : 'var(--color-text-secondary)',
-                border: `1px solid ${isCurrent ? 'var(--color-primary)' : isCompleted ? '#bfdbfe' : 'var(--color-border)'}`,
-                cursor: isCompleted ? 'pointer' : 'default',
+                border: `1px solid ${isCurrent ? 'var(--color-primary)' : isDone || isReachable ? '#bfdbfe' : 'var(--color-border)'}`,
+                cursor: canClick ? 'pointer' : 'default',
                 transition: 'all 0.2s',
               }}
             >
-              {isCompleted ? <CheckCircle2 size={14} /> : <Icon size={14} />}
+              {!isCurrent && isDone ? <CheckCircle2 size={14} /> : <Icon size={14} />}
               {step.label}
             </div>
           );
@@ -4180,6 +4262,46 @@ export default function InterpretPage() {
                       {d.parsed ? '✓ 已解析' : ''}
                     </div>
                   ))}
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' }}>
+                    <button
+                      onClick={() => goToStep('parse')}
+                      style={{
+                        padding: '6px 14px',
+                        background: 'white',
+                        color: '#334155',
+                        border: '1px solid var(--color-border)',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        fontSize: '12px',
+                        fontWeight: 500,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                      }}
+                    >
+                      前往解析文件 <ChevronRight size={14} />
+                    </button>
+                    {hasInterpretResult && (
+                      <button
+                        onClick={() => goToStep('done')}
+                        style={{
+                          padding: '6px 14px',
+                          background: 'var(--color-primary)',
+                          color: 'white',
+                          border: 'none',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          fontSize: '12px',
+                          fontWeight: 500,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                        }}
+                      >
+                        <CheckCircle2 size={14} /> 返回解读结果
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </>
@@ -4327,7 +4449,7 @@ export default function InterpretPage() {
                   </div>
                 )}
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px', flexWrap: 'wrap' }}>
                   <button
                     onClick={() => goToStep('upload')}
                     style={{
@@ -4347,10 +4469,10 @@ export default function InterpretPage() {
                   <button
                     onClick={handleParse}
                     style={{
-                      padding: '8px 24px',
-                      background: 'var(--color-primary)',
-                      color: 'white',
-                      border: 'none',
+                      padding: '8px 20px',
+                      background: 'white',
+                      color: 'var(--color-primary)',
+                      border: '1px solid #93c5fd',
                       borderRadius: '6px',
                       cursor: 'pointer',
                       fontSize: '13px',
@@ -4359,6 +4481,44 @@ export default function InterpretPage() {
                   >
                     重新解析
                   </button>
+                  <button
+                    onClick={() => goToStep('interpret')}
+                    style={{
+                      padding: '8px 20px',
+                      background: hasInterpretResult ? 'white' : 'var(--color-primary)',
+                      color: hasInterpretResult ? '#334155' : 'white',
+                      border: hasInterpretResult ? '1px solid var(--color-border)' : 'none',
+                      borderRadius: '6px',
+                      cursor: 'pointer',
+                      fontSize: '13px',
+                      fontWeight: 500,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                    }}
+                  >
+                    前往 AI 解读 <ChevronRight size={14} />
+                  </button>
+                  {hasInterpretResult && (
+                    <button
+                      onClick={() => goToStep('done')}
+                      style={{
+                        padding: '8px 24px',
+                        background: 'var(--color-primary)',
+                        color: 'white',
+                        border: 'none',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        fontSize: '13px',
+                        fontWeight: 500,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                      }}
+                    >
+                      <CheckCircle2 size={14} /> 返回解读结果
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -4509,7 +4669,7 @@ export default function InterpretPage() {
                 <p style={{ fontSize: '14px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
                   文件解析完成，点击下方按钮执行全书深度 AI 重点解读
                 </p>
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
                     onClick={() => goToStep('parse')}
                     style={{
@@ -4529,10 +4689,10 @@ export default function InterpretPage() {
                   <button
                     onClick={handleInterpret}
                     style={{
-                      padding: '10px 32px',
-                      background: 'var(--color-primary)',
-                      color: 'white',
-                      border: 'none',
+                      padding: '10px 28px',
+                      background: hasInterpretResult ? 'white' : 'var(--color-primary)',
+                      color: hasInterpretResult ? 'var(--color-primary)' : 'white',
+                      border: hasInterpretResult ? '1px solid #93c5fd' : 'none',
                       borderRadius: '8px',
                       cursor: 'pointer',
                       fontSize: '14px',
@@ -4542,8 +4702,28 @@ export default function InterpretPage() {
                       gap: '6px',
                     }}
                   >
-                    <FileSearch size={16} /> 开始全量 AI 解读
+                    <FileSearch size={16} /> {hasInterpretResult ? '重新全量 AI 解读' : '开始全量 AI 解读'}
                   </button>
+                  {hasInterpretResult && (
+                    <button
+                      onClick={() => goToStep('done')}
+                      style={{
+                        padding: '10px 28px',
+                        background: 'var(--color-primary)',
+                        color: 'white',
+                        border: 'none',
+                        borderRadius: '8px',
+                        cursor: 'pointer',
+                        fontSize: '14px',
+                        fontWeight: 500,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <CheckCircle2 size={16} /> 返回完成页（查看解读结果）
+                    </button>
+                  )}
                 </div>
               </div>
             )}

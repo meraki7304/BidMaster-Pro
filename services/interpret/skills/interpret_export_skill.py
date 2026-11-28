@@ -8,15 +8,494 @@ from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
+_CAMEL_TO_SNAKE_RE = re.compile(r"(?<!^)(?=[A-Z])")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_ESCAPED_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")
 
-def _md_cell(value: Any) -> str:
-    """安全转义 Markdown 表格单元格内容。"""
+_SEVERITY_LABELS: dict[str, str] = {
+    "critical": "致命风险",
+    "high": "高风险",
+    "medium": "中风险",
+    "low": "低风险",
+}
+
+_SEVERITY_SHORT_LABELS: dict[str, str] = {
+    "critical": "致命",
+    "high": "高",
+    "medium": "中",
+    "low": "低",
+}
+
+_RISK_CATEGORY_LABELS: dict[str, str] = {
+    "exclusionary": "排他性条款",
+    "biased_scoring": "倾向性评分",
+    "unreasonable": "不合理要求",
+    "compliance": "合规性风险",
+}
+
+# 嵌套对象字段排序权重：先定位/分类/标题/数值，后长描述/分析/建议
+_FIELD_SORT_PRIORITY: dict[str, int] = {
+    "seq": 0,
+    "index": 0,
+    "id": 0,
+    "no": 0,
+    "code": 0,
+    "clause_number": 1,
+    "clause_no": 1,
+    "clause": 1,
+    "section": 1,
+    "chapter": 1,
+    "location": 1,
+    "type": 2,
+    "risk_type": 2,
+    "category": 2,
+    "severity": 2,
+    "risk_level": 2,
+    "level": 2,
+    "marker": 2,
+    "name": 3,
+    "title": 3,
+    "topic": 3,
+    "item": 3,
+    "module": 3,
+    "parameter": 3,
+    "param": 3,
+    "indicator": 3,
+    "score": 4,
+    "max_score": 4,
+    "points": 4,
+    "weight": 4,
+    "value": 4,
+    "amount": 4,
+    "price": 4,
+    "quantity": 4,
+    "unit": 4,
+    "description": 5,
+    "desc": 5,
+    "requirement": 5,
+    "requirements": 5,
+    "content": 5,
+    "clause_content": 5,
+    "criteria": 5,
+    "scoring_criteria": 5,
+    "full_score_criteria": 5,
+    "standard": 5,
+    "detail": 5,
+    "details": 5,
+    "specification": 5,
+    "spec": 5,
+    "condition": 5,
+    "conditions": 5,
+    "rule": 5,
+    "rules": 5,
+    "scope": 5,
+    "is_disqualification": 6,
+    "is_redline": 6,
+    "mandatory": 6,
+    "is_mandatory": 6,
+    "required": 6,
+    "status": 6,
+    "evidence": 7,
+    "evidence_required": 7,
+    "evidence_or_focus": 7,
+    "proof": 7,
+    "materials": 7,
+    "deadline": 7,
+    "deadline_or_location": 7,
+    "date": 7,
+    "time": 7,
+    "period": 7,
+    "duration": 7,
+    "analysis": 8,
+    "reason": 8,
+    "impact": 8,
+    "consequence": 8,
+    "legal_basis": 8,
+    "basis": 8,
+    "suggestion": 9,
+    "action_suggestion": 9,
+    "recommendation": 9,
+    "mitigation": 9,
+    "negotiation_points": 9,
+    "response_section": 9,
+    "suggested_section": 9,
+    "remark": 10,
+    "remarks": 10,
+    "note": 10,
+    "notes": 10,
+    "source": 10,
+    "source_quote": 10,
+    "quote": 10,
+    "reference": 10,
+}
+
+# 针对特定父字段的子列语义化表头
+_CONTEXT_KEY_LABELS: dict[str, dict[str, str]] = {
+    "potential_risks": {
+        "type": "风险类型",
+        "risk_type": "风险类型",
+        "description": "风险描述",
+        "desc": "风险描述",
+    },
+    "disqualification_clauses": {
+        "clause_number": "条款号",
+        "clause_no": "条款号",
+        "clause": "条款号",
+        "description": "废标情形描述",
+        "desc": "废标情形描述",
+    },
+    "scoring_items": {
+        "name": "评分项",
+        "description": "评分标准说明",
+        "desc": "评分标准说明",
+        "score": "分值",
+        "category": "类别",
+    },
+}
+
+_CN_LABELS: dict[str, str] = {
+    # 15 维度顶层字段
+    "project_name": "项目名称",
+    "project_code": "项目编号",
+    "procurement_method": "采购方式",
+    "budget_amount": "预算金额",
+    "procurement_unit": "采购单位",
+    "project_overview": "项目概况",
+    "unit_name": "单位名称",
+    "address": "单位地址",
+    "contact_person": "联系人",
+    "contact_phone": "联系电话",
+    "supervisor_dept": "主管部门",
+    "qualification_level": "资质等级",
+    "registered_capital": "注册资金",
+    "performance_requirement": "业绩要求",
+    "personnel_requirement": "人员要求",
+    "equipment_requirement": "设备要求",
+    "other_requirements": "其他资格要求",
+    "technical_parameters": "主要技术参数",
+    "technical_standards": "技术标准/规范",
+    "service_requirements": "服务要求",
+    "acceptance_criteria": "验收标准",
+    "mandatory_params": "★▲强制性参数",
+    "evaluation_method": "评标方法",
+    "business_weight": "商务分权重",
+    "technical_weight": "技术分权重",
+    "price_weight": "价格分权重",
+    "scoring_items": "评分细则",
+    "substantive_requirements": "实质性要求",
+    "mandatory_conditions": "强制性条件",
+    "disqualification_clauses": "废标条款",
+    "amount": "保证金金额",
+    "payment_method": "缴纳形式",
+    "deadline": "截止时间",
+    "refund_conditions": "退还条件",
+    "opening_time": "开标时间",
+    "opening_location": "开标地点",
+    "sealing_requirements": "密封要求",
+    "submission_method": "递交方式",
+    "submission_deadline": "投标截止时间",
+    "method": "评标方法",
+    "committee_composition": "评标委员会组成",
+    "evaluation_process": "评标流程",
+    "qualification_score": "企业资质评分",
+    "performance_score": "业绩评分",
+    "financial_score": "财务状况评分",
+    "reputation_score": "信誉评分",
+    "other_items": "其他商务评分项",
+    "payment_terms": "付款方式",
+    "breach_liability": "违约责任",
+    "warranty_period": "质保期",
+    "acceptance_standard": "验收标准",
+    "dispute_resolution": "争议解决方式",
+    "exclusivity_clauses": "排他性条款",
+    "biased_scoring": "倾向性评分",
+    "unreasonable_requirements": "不合理要求",
+    "potential_risks": "潜在风险",
+    "potential_competitors": "潜在竞争对手",
+    "market_pattern": "市场格局",
+    "competitive_advantages": "竞争优势点",
+    "announcement_date": "公告日期",
+    "clarification_deadline": "答疑/澄清截止日期",
+    "bid_deadline": "投标截止日期",
+    "opening_date": "开标日期",
+    "contract_signing_date": "合同签订日期",
+    "buyer_contact_person": "采购人联系人",
+    "buyer_contact_info": "采购人联系方式",
+    "agency_contact_person": "代理机构联系人",
+    "agency_contact_info": "代理机构联系方式",
+    "technical_contact_person": "技术联系人",
+    "technical_contact_info": "技术联系方式",
+    # 历史 / LLM 常见变体顶层字段
+    "other_fields": "其他信息",
+    "procurement_unit_name": "采购单位名称",
+    "procurement_unit_address": "采购单位地址",
+    "contact_information": "联系电话",
+    "principal_department": "主管部门",
+    "bid_bond_amount": "保证金金额",
+    "bid_bond_payment_form": "缴纳形式",
+    "bid_bond_deadline": "缴纳截止时间",
+    "bid_bond_refund_conditions": "退还条件",
+    "bid_opening_time": "开标时间",
+    "bid_opening_location": "开标地点",
+    "ca_certificate": "CA证书要求",
+    "non_compliance_will_be_disqualified": "废标条款",
+    "market_market_pattern": "市场格局",
+    "procuring_entity_contact_person": "采购人联系人",
+    "procuring_entity_contact_info": "采购人联系方式",
+    # 通用嵌套对象子字段
+    "id": "编号",
+    "seq": "序号",
+    "index": "序号",
+    "no": "编号",
+    "code": "编号",
+    "clause": "条款号",
+    "clause_no": "条款号",
+    "clause_number": "条款号",
+    "section": "章节",
+    "chapter": "章节",
+    "location": "条款位置",
+    "page": "页码",
+    "source": "来源",
+    "reference": "参考依据",
+    "module": "模块/设备",
+    "item": "项目/条款",
+    "type": "类型",
+    "risk_type": "风险类型",
+    "category": "类别",
+    "level": "级别",
+    "severity": "严重程度",
+    "risk_level": "风险等级",
+    "overall_risk_level": "综合风险等级",
+    "priority": "优先级",
+    "marker": "标记",
+    "tag": "标签",
+    "status": "状态",
+    "mandatory": "是否强制",
+    "is_mandatory": "是否强制",
+    "is_disqualification": "是否废标",
+    "is_redline": "是否红线",
+    "required": "是否必需",
+    "name": "名称",
+    "title": "标题",
+    "topic": "主题",
+    "label": "标签",
+    "subject": "主题",
+    "key": "项目",
+    "parameter": "参数",
+    "param": "参数",
+    "indicator": "指标",
+    "metric": "指标",
+    "score": "分值",
+    "max_score": "满分",
+    "points": "分值",
+    "weight": "权重",
+    "value": "数值/结论",
+    "price": "价格",
+    "budget": "预算",
+    "quantity": "数量",
+    "count": "数量",
+    "unit": "单位",
+    "ratio": "比例",
+    "rate": "比例/费率",
+    "percentage": "百分比",
+    "formula": "计算公式",
+    "total_score": "总分",
+    "description": "描述",
+    "desc": "描述",
+    "detail": "详细说明",
+    "details": "详细说明",
+    "content": "内容",
+    "clause_content": "条款原文",
+    "requirement": "具体要求",
+    "requirements": "具体要求",
+    "specification": "规格要求",
+    "spec": "规格",
+    "standard": "标准",
+    "criteria": "评判标准",
+    "scoring_criteria": "评分标准",
+    "full_score_criteria": "满分评判细则",
+    "condition": "条件",
+    "conditions": "条件",
+    "scope": "范围",
+    "rule": "规则",
+    "rules": "规则",
+    "source_quote": "原文摘录",
+    "quote": "原文摘录",
+    "evidence": "证明材料",
+    "evidence_required": "所需证明材料",
+    "evidence_or_focus": "得分抓手/佐证",
+    "proof": "证明材料",
+    "document": "材料要求",
+    "materials": "材料要求",
+    "analysis": "分析说明",
+    "reason": "原因",
+    "impact": "影响",
+    "consequence": "不满足后果",
+    "legal_basis": "法律依据",
+    "basis": "依据",
+    "suggestion": "应对建议",
+    "action_suggestion": "应对建议",
+    "recommendation": "建议",
+    "mitigation": "缓解措施",
+    "negotiation_points": "质疑/澄清要点",
+    "response_section": "建议应答章节",
+    "suggested_section": "建议应答章节",
+    "remark": "备注",
+    "remarks": "备注",
+    "note": "备注",
+    "notes": "备注",
+    "date": "日期",
+    "time": "时间",
+    "deadline_or_location": "时间节点/地点",
+    "period": "期限",
+    "duration": "周期",
+    "step": "步骤",
+    "stage": "阶段",
+    "phase": "阶段",
+    "process": "流程",
+    "role": "角色",
+    "person": "人员",
+    "contact": "联系人",
+    "phone": "联系电话",
+    "email": "电子邮箱",
+    "department": "部门",
+    "organization": "单位/机构",
+    "company": "单位/企业",
+    "other": "其他",
+}
+
+
+def _to_snake_key(key: str) -> str:
+    cleaned = str(key).strip()
+    if not cleaned:
+        return ""
+    snake = _CAMEL_TO_SNAKE_RE.sub("_", cleaned)
+    snake = re.sub(r"[\s\-]+", "_", snake)
+    snake = re.sub(r"_+", "_", snake).strip("_").lower()
+    return snake
+
+
+def _is_empty_val(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ""
+    if isinstance(value, (list, dict, tuple, set)):
+        return len(value) == 0
+    return False
+
+
+def _severity_label(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    return _SEVERITY_LABELS.get(raw.lower(), raw)
+
+
+def _severity_short_label(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    return _SEVERITY_SHORT_LABELS.get(raw.lower(), raw)
+
+
+def _risk_category_label(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    return _RISK_CATEGORY_LABELS.get(raw.lower(), raw)
+
+
+def _order_dict_keys(keys: list[str]) -> list[str]:
+    indexed = list(enumerate(keys))
+    indexed.sort(key=lambda pair: (_FIELD_SORT_PRIORITY.get(_to_snake_key(pair[1]), 50), pair[0]))
+    return [k for _, k in indexed]
+
+
+def _key_display_name(key: str, context_key: str | None = None) -> str:
+    raw = str(key).strip()
+    if not raw:
+        return raw
+
+    snake = _to_snake_key(raw)
+    if context_key:
+        ctx_map = _CONTEXT_KEY_LABELS.get(_to_snake_key(context_key), {})
+        if raw in ctx_map:
+            return ctx_map[raw]
+        if snake in ctx_map:
+            return ctx_map[snake]
+
+    if raw in _CN_LABELS:
+        return _CN_LABELS[raw]
+    if snake in _CN_LABELS:
+        return _CN_LABELS[snake]
+    if raw.lower() in _CN_LABELS:
+        return _CN_LABELS[raw.lower()]
+    if _CJK_RE.search(raw):
+        return raw
+    return raw
+
+
+def _format_scalar_value(value: Any, key_hint: str | None = None) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
         return "是" if value else "否"
-    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
+    text = str(value).strip()
+    if not text:
+        return ""
+    if key_hint:
+        norm_hint = _to_snake_key(key_hint)
+        if norm_hint in ("severity", "risk_level", "overall_risk_level"):
+            return _severity_label(text)
+        if norm_hint in ("category", "risk_category"):
+            return _risk_category_label(text)
     return text
+
+
+def _format_inline_value(value: Any, key_hint: str | None = None, context_key: str | None = None) -> str:
+    """将任意标量/嵌套列表/嵌套字典格式化为自然中文单行文本，避免输出英文键或 Python repr。"""
+    if _is_empty_val(value):
+        return ""
+    if isinstance(value, dict):
+        visible_items = [
+            (k, v)
+            for k, v in value.items()
+            if not str(k).startswith("_") and not _is_empty_val(v)
+        ]
+        if not visible_items:
+            return ""
+        ordered_keys = _order_dict_keys([k for k, _ in visible_items])
+        item_map = dict(visible_items)
+        if len(ordered_keys) == 1:
+            only_k = ordered_keys[0]
+            return _format_inline_value(item_map[only_k], key_hint=only_k, context_key=context_key)
+        parts: list[str] = []
+        for k in ordered_keys:
+            formatted = _format_inline_value(item_map[k], key_hint=k, context_key=context_key)
+            if formatted:
+                parts.append(f"{_key_display_name(k, context_key=context_key)}：{formatted}")
+        return "；".join(parts)
+    if isinstance(value, list):
+        parts = [
+            _format_inline_value(item, key_hint=key_hint, context_key=context_key)
+            for item in value
+            if not _is_empty_val(item)
+        ]
+        parts = [p for p in parts if p]
+        return "；".join(parts)
+    return _format_scalar_value(value, key_hint=key_hint)
+
+
+def _md_cell(value: Any, key_hint: str | None = None, context_key: str | None = None) -> str:
+    """安全转义 Markdown 表格单元格内容。"""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        text = _format_inline_value(value, key_hint=key_hint, context_key=context_key)
+    else:
+        text = _format_scalar_value(value, key_hint=key_hint)
+    return text.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
 
 
 def _build_md_table(headers: list[str], rows: list[list[Any]]) -> list[str]:
@@ -33,7 +512,7 @@ class InterpretExportSkill(Skill):
     name = "interpret_export"
     description = "解读报告导出(I-08): 生成结构化解读报告(Markdown/HTML/JSON)"
     category = "interpret"
-    version = "2.0.0"
+    version = "2.1.0"
     triggers = ["解读导出", "解读报告", "导出解读"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -101,6 +580,92 @@ class InterpretExportSkill(Skill):
             "risk_flags": risk_flags,
         }
 
+    def _render_dimension_list(
+        self,
+        lines: list[str],
+        items: list[Any],
+        *,
+        display_key: str | None = None,
+        context_key: str | None = None,
+    ) -> bool:
+        """渲染 15 维度中的列表字段；同构对象数组转 Markdown 表格，其他转中文化列表。"""
+        non_empty = [item for item in items if not _is_empty_val(item)]
+        if not non_empty:
+            return False
+
+        # 检测是否为结构化对象数组，优先用中文表头表格展示，避免出现 "description: ... | type: ..."
+        dict_items: list[dict[str, Any]] = []
+        all_dicts = True
+        for item in non_empty:
+            if not isinstance(item, dict):
+                all_dicts = False
+                break
+            cleaned = {
+                k: v for k, v in item.items()
+                if not str(k).startswith("_") and not _is_empty_val(v)
+            }
+            if cleaned:
+                dict_items.append(cleaned)
+
+        if all_dicts and dict_items:
+            seen_cols: list[str] = []
+            for d in dict_items:
+                for k in d.keys():
+                    if k not in seen_cols:
+                        seen_cols.append(k)
+            ordered_cols = _order_dict_keys(seen_cols)
+
+            if 2 <= len(ordered_cols) <= 6:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                if display_key:
+                    lines.append(f"#### {display_key}")
+                    lines.append("")
+                headers = ["序号"] + [self._key_display_name(c, context_key=context_key) for c in ordered_cols]
+                rows = [
+                    [idx] + [
+                        _format_inline_value(d.get(c), key_hint=c, context_key=context_key)
+                        for c in ordered_cols
+                    ]
+                    for idx, d in enumerate(dict_items, 1)
+                ]
+                lines.extend(_build_md_table(headers, rows))
+                lines.append("")
+                return True
+
+        # 普通列表或单字段/宽对象列表
+        if display_key:
+            lines.append(f"- **{display_key}**:")
+        indent = "  " if display_key else ""
+        for item in non_empty:
+            if isinstance(item, dict):
+                visible = {
+                    k: v for k, v in item.items()
+                    if not str(k).startswith("_") and not _is_empty_val(v)
+                }
+                if not visible:
+                    continue
+                ordered = _order_dict_keys(list(visible.keys()))
+                if len(ordered) == 1:
+                    only_k = ordered[0]
+                    val_str = _format_inline_value(visible[only_k], key_hint=only_k, context_key=context_key)
+                    if val_str:
+                        lines.append(f"{indent}- {val_str}")
+                else:
+                    parts = []
+                    for k in ordered:
+                        val_str = _format_inline_value(visible[k], key_hint=k, context_key=context_key)
+                        if val_str:
+                            label = self._key_display_name(k, context_key=context_key)
+                            parts.append(f"**{label}**：{val_str}")
+                    if parts:
+                        lines.append(f"{indent}- " + "；".join(parts))
+            else:
+                val_str = _format_inline_value(item, key_hint=context_key, context_key=context_key)
+                if val_str:
+                    lines.append(f"{indent}- {val_str}")
+        return True
+
     def _to_markdown(self, data: dict, project_name: str) -> str:
         # 兼容直接传入未解包 dict 的单元测试调用
         unpacked = (
@@ -150,7 +715,7 @@ class InterpretExportSkill(Skill):
                 rows = [
                     [
                         item.get("id", ""),
-                        level_label.get(item.get("level", "normal"), item.get("marker", "")),
+                        level_label.get(str(item.get("level", "normal")).lower(), item.get("marker", "")),
                         item.get("clause_no", ""),
                         item.get("module", ""),
                         item.get("requirement", ""),
@@ -249,13 +814,12 @@ class InterpretExportSkill(Skill):
             if rc:
                 lines.append("### 1.6 排他倾向风险与质疑澄清要点")
                 lines.append("")
-                sev_map = {"critical": "致命", "high": "高", "medium": "中", "low": "低"}
                 rows = [
                     [
                         item.get("id", ""),
                         item.get("clause_no", ""),
-                        item.get("category", ""),
-                        sev_map.get(item.get("severity", "medium"), item.get("severity", "")),
+                        _risk_category_label(item.get("category", "")),
+                        _severity_short_label(item.get("severity", "medium")),
                         item.get("clause_content", ""),
                         item.get("analysis", ""),
                         item.get("action_suggestion", ""),
@@ -309,34 +873,38 @@ class InterpretExportSkill(Skill):
         if risk_list:
             overall = risk_flags.get("overall_risk_level") if isinstance(risk_flags, dict) else None
             if overall:
-                lines.append(f"- **综合风险等级**: {overall}（共 {len(risk_list)} 项风险条款）")
+                lines.append(f"- **综合风险等级**: {_severity_label(overall)}（共 {len(risk_list)} 项风险条款）")
             recs = risk_flags.get("actionable_recommendations") if isinstance(risk_flags, dict) else None
             if isinstance(recs, list) and recs:
                 lines.append("- **核心应对建议**:")
                 for rec in recs:
-                    lines.append(f"  - {rec}")
+                    rec_text = _format_inline_value(rec)
+                    if rec_text:
+                        lines.append(f"  - {rec_text}")
             lines.append("")
             for risk in risk_list:
                 if not isinstance(risk, dict):
                     continue
-                severity = risk.get("severity", "medium")
+                severity = str(risk.get("severity", "medium")).lower()
                 severity_icon = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🟢"}.get(severity, "⚪")
                 lines.append(f"### {severity_icon} {risk.get('title', '风险项')}")
                 lines.append("")
+                if risk.get("severity"):
+                    lines.append(f"- **风险等级**: {_severity_label(risk.get('severity'))}")
                 if risk.get("category"):
-                    lines.append(f"- **类别**: {risk.get('category')}")
+                    lines.append(f"- **类别**: {_risk_category_label(risk.get('category'))}")
                 if risk.get("location"):
-                    lines.append(f"- **位置**: {risk.get('location')}")
+                    lines.append(f"- **位置**: {_format_inline_value(risk.get('location'))}")
                 if risk.get("content"):
-                    lines.append(f"- **原文**: {risk.get('content')}")
+                    lines.append(f"- **原文**: {_format_inline_value(risk.get('content'))}")
                 if risk.get("analysis"):
-                    lines.append(f"- **分析**: {risk.get('analysis')}")
+                    lines.append(f"- **分析**: {_format_inline_value(risk.get('analysis'))}")
                 if risk.get("legal_basis"):
-                    lines.append(f"- **依据**: {risk.get('legal_basis')}")
+                    lines.append(f"- **依据**: {_format_inline_value(risk.get('legal_basis'))}")
                 if risk.get("suggestion"):
-                    lines.append(f"- **应对建议**: {risk.get('suggestion')}")
+                    lines.append(f"- **应对建议**: {_format_inline_value(risk.get('suggestion'))}")
                 if risk.get("negotiation_points"):
-                    lines.append(f"- **质疑/澄清要点**: {risk.get('negotiation_points')}")
+                    lines.append(f"- **质疑/澄清要点**: {_format_inline_value(risk.get('negotiation_points'))}")
                 lines.append("")
         else:
             lines.append("> 暂未发现显著排他或违规风险预警项。")
@@ -362,39 +930,45 @@ class InterpretExportSkill(Skill):
                         continue
                     has_any = False
                     for key, value in dim_data.items():
-                        if str(key).startswith("_") or value is None or value == "" or value == [] or value == {}:
+                        if str(key).startswith("_") or _is_empty_val(value):
                             continue
-                        has_any = True
                         display_key = self._key_display_name(key)
                         if isinstance(value, list):
-                            lines.append(f"- **{display_key}**:")
-                            for i, item in enumerate(value, 1):
-                                if isinstance(item, dict):
-                                    item_str = " | ".join(
-                                        f"{self._key_display_name(k)}: {v}" for k, v in item.items() if v is not None
-                                    )
-                                    lines.append(f"  - {i}. {item_str}")
-                                else:
-                                    lines.append(f"  - {item}")
+                            if self._render_dimension_list(
+                                lines,
+                                value,
+                                display_key=display_key,
+                                context_key=key,
+                            ):
+                                has_any = True
                         elif isinstance(value, dict):
+                            visible_sub = [
+                                (k, v) for k, v in value.items()
+                                if not str(k).startswith("_") and not _is_empty_val(v)
+                            ]
+                            if not visible_sub:
+                                continue
+                            has_any = True
                             lines.append(f"- **{display_key}**:")
-                            for k, v in value.items():
-                                if v is not None:
-                                    lines.append(f"  - {self._key_display_name(k)}: {v}")
+                            for k in _order_dict_keys([sk for sk, _ in visible_sub]):
+                                sub_val = dict(visible_sub)[k]
+                                formatted = _format_inline_value(sub_val, key_hint=k, context_key=key)
+                                if formatted:
+                                    lines.append(f"  - **{self._key_display_name(k, context_key=key)}**: {formatted}")
                         else:
-                            lines.append(f"- **{display_key}**: {value}")
+                            formatted = _format_scalar_value(value, key_hint=key)
+                            if formatted:
+                                has_any = True
+                                lines.append(f"- **{display_key}**: {formatted}")
                     if not has_any:
                         lines.append("- （未提及）")
-                    lines.append("")
+                    if lines and lines[-1] != "":
+                        lines.append("")
                 elif isinstance(dim_data, list):
-                    for item in dim_data:
-                        if isinstance(item, dict):
-                            lines.append("- " + " | ".join(
-                                f"{k}: {v}" for k, v in item.items() if v is not None
-                            ))
-                        else:
-                            lines.append(f"- {item}")
-                    lines.append("")
+                    if not self._render_dimension_list(lines, dim_data, context_key=dim_id):
+                        lines.append("- （未提及）")
+                    if lines and lines[-1] != "":
+                        lines.append("")
         else:
             lines.append("> 暂无 15 维度全景信息。")
             lines.append("")
@@ -410,6 +984,15 @@ class InterpretExportSkill(Skill):
         escaped = re.sub(r"\*(.+?)\*", r"<em>\1</em>", escaped)
         return escaped
 
+    @staticmethod
+    def _split_md_table_row(row_text: str) -> list[str]:
+        inner = row_text.strip()
+        if inner.startswith("|"):
+            inner = inner[1:]
+        if inner.endswith("|"):
+            inner = inner[:-1]
+        return [c.strip().replace("\\|", "|") for c in _ESCAPED_PIPE_SPLIT_RE.split(inner)]
+
     def _to_html(self, data: dict, project_name: str) -> str:
         md_content = self._to_markdown(data, project_name)
         safe_title = html.escape(project_name)
@@ -423,12 +1006,14 @@ class InterpretExportSkill(Skill):
             "h1 { color: #1a56db; border-bottom: 2px solid #1a56db; padding-bottom: 10px; }",
             "h2 { color: #111827; margin-top: 28px; border-left: 4px solid #1a56db; padding-left: 12px; background: #f8fafc; padding-top: 6px; padding-bottom: 6px; }",
             "h3 { color: #374151; margin-top: 18px; }",
+            "h4 { color: #1e40af; margin-top: 14px; margin-bottom: 6px; font-size: 14px; }",
             "table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 13px; }",
             "th, td { border: 1px solid #d1d5db; padding: 8px 10px; text-align: left; vertical-align: top; word-break: break-word; }",
             "th { background: #eff6ff; color: #1e3a8a; font-weight: 600; }",
             "tr:nth-child(even) td { background: #fafafa; }",
             "blockquote { border-left: 4px solid #f59e0b; background: #fffbeb; padding: 8px 16px; margin: 8px 0; color: #92400e; }",
             "ul { margin: 6px 0 12px 0; padding-left: 22px; }",
+            "ul ul { margin: 4px 0 6px 0; }",
             "li { margin: 3px 0; }",
             "hr { border: none; border-top: 1px solid #e5e7eb; margin: 24px 0; }",
             "</style></head><body>",
@@ -437,13 +1022,20 @@ class InterpretExportSkill(Skill):
         raw_lines = md_content.split("\n")
         i = 0
         n = len(raw_lines)
-        in_ul = False
+        ul_depth = 0
+        li_open_at_depth: list[bool] = []
 
-        def _close_ul() -> None:
-            nonlocal in_ul
-            if in_ul:
+        def _set_ul_depth(target: int) -> None:
+            nonlocal ul_depth
+            while ul_depth < target:
+                html_parts.append("<ul>")
+                li_open_at_depth.append(False)
+                ul_depth += 1
+            while ul_depth > target:
+                if li_open_at_depth.pop():
+                    html_parts.append("</li>")
                 html_parts.append("</ul>")
-                in_ul = False
+                ul_depth -= 1
 
         while i < n:
             line = raw_lines[i]
@@ -453,8 +1045,8 @@ class InterpretExportSkill(Skill):
             if stripped.startswith("|") and stripped.endswith("|") and i + 1 < n:
                 next_s = raw_lines[i + 1].strip()
                 if next_s.startswith("|") and re.match(r"^\|[\s:\-|]+\|$", next_s):
-                    _close_ul()
-                    headers = [c.strip().replace("\\|", "|") for c in stripped.strip("|").split("|")]
+                    _set_ul_depth(0)
+                    headers = self._split_md_table_row(stripped)
                     html_parts.append("<table><thead><tr>" + "".join(
                         f"<th>{self._inline_md_to_html(h)}</th>" for h in headers
                     ) + "</tr></thead><tbody>")
@@ -463,7 +1055,7 @@ class InterpretExportSkill(Skill):
                         row_s = raw_lines[i].strip()
                         if not (row_s.startswith("|") and row_s.endswith("|")):
                             break
-                        cells = [c.strip().replace("\\|", "|") for c in row_s.strip("|").split("|")]
+                        cells = self._split_md_table_row(row_s)
                         html_parts.append("<tr>" + "".join(
                             f"<td>{self._inline_md_to_html(c)}</td>" for c in cells
                         ) + "</tr>")
@@ -472,33 +1064,39 @@ class InterpretExportSkill(Skill):
                     continue
 
             if stripped.startswith("# "):
-                _close_ul()
+                _set_ul_depth(0)
                 html_parts.append(f"<h1>{self._inline_md_to_html(stripped[2:])}</h1>")
             elif stripped.startswith("## "):
-                _close_ul()
+                _set_ul_depth(0)
                 html_parts.append(f"<h2>{self._inline_md_to_html(stripped[3:])}</h2>")
             elif stripped.startswith("### "):
-                _close_ul()
+                _set_ul_depth(0)
                 html_parts.append(f"<h3>{self._inline_md_to_html(stripped[4:])}</h3>")
+            elif stripped.startswith("#### "):
+                _set_ul_depth(0)
+                html_parts.append(f"<h4>{self._inline_md_to_html(stripped[5:])}</h4>")
             elif stripped.startswith("> "):
-                _close_ul()
+                _set_ul_depth(0)
                 html_parts.append(f"<blockquote>{self._inline_md_to_html(stripped[2:])}</blockquote>")
             elif stripped.startswith("- "):
-                if not in_ul:
-                    html_parts.append("<ul>")
-                    in_ul = True
-                html_parts.append(f"<li>{self._inline_md_to_html(stripped[2:])}</li>")
+                leading_spaces = len(line) - len(line.lstrip(" "))
+                target_depth = min(leading_spaces // 2 + 1, ul_depth + 1)
+                _set_ul_depth(target_depth)
+                if li_open_at_depth[-1]:
+                    html_parts.append("</li>")
+                html_parts.append(f"<li>{self._inline_md_to_html(stripped[2:])}")
+                li_open_at_depth[-1] = True
             elif stripped.startswith("---"):
-                _close_ul()
+                _set_ul_depth(0)
                 html_parts.append("<hr>")
             elif stripped:
-                _close_ul()
+                _set_ul_depth(0)
                 html_parts.append(f"<p>{self._inline_md_to_html(stripped)}</p>")
             else:
-                _close_ul()
+                _set_ul_depth(0)
             i += 1
 
-        _close_ul()
+        _set_ul_depth(0)
         html_parts.append("</body></html>")
         return "\n".join(html_parts)
 
@@ -522,82 +1120,5 @@ class InterpretExportSkill(Skill):
         }
         return name_map.get(dim_id, dim_id)
 
-    def _key_display_name(self, key: str) -> str:
-        cn_labels = {
-            "project_name": "项目名称",
-            "project_code": "项目编号",
-            "procurement_method": "采购方式",
-            "budget_amount": "预算金额",
-            "procurement_unit": "采购单位",
-            "project_overview": "项目概况",
-            "unit_name": "单位名称",
-            "address": "单位地址",
-            "contact_person": "联系人",
-            "contact_phone": "联系电话",
-            "supervisor_dept": "主管部门",
-            "qualification_level": "资质等级",
-            "registered_capital": "注册资金",
-            "performance_requirement": "业绩要求",
-            "personnel_requirement": "人员要求",
-            "equipment_requirement": "设备要求",
-            "other_requirements": "其他资格要求",
-            "technical_parameters": "主要技术参数",
-            "technical_standards": "技术标准/规范",
-            "service_requirements": "服务要求",
-            "acceptance_criteria": "验收标准",
-            "mandatory_params": "★▲强制性参数",
-            "evaluation_method": "评标方法",
-            "business_weight": "商务分权重",
-            "technical_weight": "技术分权重",
-            "price_weight": "价格分权重",
-            "scoring_items": "评分细则",
-            "substantive_requirements": "实质性要求",
-            "mandatory_conditions": "强制性条件",
-            "disqualification_clauses": "废标条款",
-            "amount": "保证金金额",
-            "payment_method": "缴纳形式",
-            "deadline": "截止时间",
-            "refund_conditions": "退还条件",
-            "opening_time": "开标时间",
-            "opening_location": "开标地点",
-            "sealing_requirements": "密封要求",
-            "submission_method": "递交方式",
-            "submission_deadline": "投标截止时间",
-            "method": "评标方法",
-            "committee_composition": "评标委员会组成",
-            "evaluation_process": "评标流程",
-            "qualification_score": "企业资质评分",
-            "performance_score": "业绩评分",
-            "financial_score": "财务状况评分",
-            "reputation_score": "信誉评分",
-            "other_items": "其他商务评分项",
-            "payment_terms": "付款方式",
-            "breach_liability": "违约责任",
-            "warranty_period": "质保期",
-            "acceptance_standard": "验收标准",
-            "dispute_resolution": "争议解决方式",
-            "exclusivity_clauses": "排他性条款",
-            "biased_scoring": "倾向性评分",
-            "unreasonable_requirements": "不合理要求",
-            "potential_risks": "潜在风险",
-            "potential_competitors": "潜在竞争对手",
-            "market_pattern": "市场格局",
-            "competitive_advantages": "竞争优势点",
-            "announcement_date": "公告日期",
-            "clarification_deadline": "答疑/澄清截止日期",
-            "bid_deadline": "投标截止日期",
-            "opening_date": "开标日期",
-            "contract_signing_date": "合同签订日期",
-            "buyer_contact_person": "采购人联系人",
-            "buyer_contact_info": "采购人联系方式",
-            "agency_contact_person": "代理机构联系人",
-            "agency_contact_info": "代理机构联系方式",
-            "technical_contact_person": "技术联系人",
-            "technical_contact_info": "技术联系方式",
-        }
-        if key in cn_labels:
-            return cn_labels[key]
-        if "_" in key:
-            parts = key.split("_")
-            return "".join(p.capitalize() for p in parts)
-        return key
+    def _key_display_name(self, key: str, context_key: str | None = None) -> str:
+        return _key_display_name(key, context_key=context_key)

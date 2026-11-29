@@ -247,21 +247,85 @@ class MultiAgentPipelineSkill(Skill):
             logger.exception(f"[流水线] 闸门 {gate_name} 检查异常，按未通过处理")
             return False
 
+    async def _resolve_stage_llm(self, stage_id: str, ctx: SkillContext):
+        """按阶段职责解析对应 AgentScopedLLM（C1）：
+        - 可选阶段（check/final_check/format）停用时由调用方记 skipped_disabled；
+        - 必需阶段（interpret/outline/content）停用时向上抛出 AgentDisabledError 中止。
+        """
+        from services.llm_factory import get_agent_llm, get_llm_gateway
+
+        stage_to_agent = {
+            "interpret": "interpret",
+            "outline": "outline",
+            "content": "content",
+            "check": "check",
+            "format": "format",
+            "final_check": "final_check",
+            "export": "export",
+        }
+        agent_key = stage_to_agent.get(stage_id, "content")
+        fallback_gw = (
+            getattr(ctx.llm, "_gateway", None)
+            or ctx.llm
+            or get_llm_gateway()
+        )
+        # export 阶段属确定性组装导出，不受停用拦截
+        require_enabled = stage_id != "export"
+        return await get_agent_llm(
+            agent_key,
+            ctx.db,
+            require_enabled=require_enabled,
+            fallback_gateway=fallback_gw,
+        )
+
     async def _execute_stage(
         self, stage: dict, ctx: SkillContext, prev_results: dict
     ) -> dict:
         from core.skill_engine.registry import SkillRegistry
+        from services.llm_factory import AgentDisabledError
 
         registry = SkillRegistry.instance()
         project_id = ctx.parameters.get("project_id") or ctx.project_id or ""
+        commit_each_stage = bool(ctx.parameters.get("commit_each_stage", True))
+        optional_stages = {"check", "final_check", "format"}
 
         try:
-            # 第 3 阶段 content：若已有大纲章节，逐章生成并落库，拼装完整 bid_text 供后续检查和导出
+            stage_llm = await self._resolve_stage_llm(stage["id"], ctx)
+        except AgentDisabledError as disabled_err:
+            if stage["id"] in optional_stages:
+                logger.info(f"[流水线] 可选阶段 {stage['id']} 已停用，自动跳过: {disabled_err}")
+                return {
+                    "success": True,
+                    "skipped_disabled": True,
+                    "data": {
+                        "status": "skipped_disabled",
+                        "agent": disabled_err.agent_key,
+                        "reason": str(disabled_err),
+                    },
+                    "error": None,
+                    "warnings": [str(disabled_err)],
+                }
+            return {
+                "success": False,
+                "disabled": True,
+                "agent": disabled_err.agent_key,
+                "error": str(disabled_err),
+            }
+
+        try:
+            # 第 3 阶段 content：若已有大纲章节，逐章生成并落库（每章单独 commit，绝不跨 LLM 持 SQLite 写锁）
             if stage["id"] == "content" and ctx.db is not None and not ctx.parameters.get("chapter_title"):
                 from sqlalchemy import select
-                from services.models import Chapter, Outline
-                from services.routers.generate import _sync_chapters_from_outline
+                from services.generate.persistence import save_chapter_content, upsert_outline
+                from services.models import Chapter, Outline, Project
+                from services.routers.generate import (
+                    _build_chapter_tender_context_bundle,
+                    _extract_chapter_outline,
+                )
 
+                proj_obj = (
+                    await ctx.db.execute(select(Project).where(Project.id == project_id))
+                ).scalar_one_or_none()
                 outline_obj = (
                     await ctx.db.execute(select(Outline).where(Outline.project_id == project_id))
                 ).scalar_one_or_none()
@@ -271,11 +335,17 @@ class MultiAgentPipelineSkill(Skill):
                     or {}
                 )
                 if outline_tree and isinstance(outline_tree, dict) and outline_tree.get("chapters"):
-                    if outline_obj is None:
-                        outline_obj = Outline(project_id=project_id, mode="aligned", tree=outline_tree)
-                        ctx.db.add(outline_obj)
-                        await ctx.db.flush()
-                    await _sync_chapters_from_outline(ctx.db, project_id, outline_obj, outline_tree)
+                    outline_obj = await upsert_outline(
+                        ctx.db,
+                        project_id,
+                        outline_tree,
+                        mode=ctx.parameters.get("outline_mode", "aligned"),
+                        score_mapping=outline_tree.get("score_mapping")
+                        if isinstance(outline_tree.get("score_mapping"), dict)
+                        else None,
+                    )
+                    if commit_each_stage:
+                        await ctx.db.commit()
 
                 chapters = list(
                     (
@@ -286,29 +356,64 @@ class MultiAgentPipelineSkill(Skill):
                 )
                 if chapters:
                     content_cls = registry.get("content_gen")
+                    gen_mode = ctx.parameters.get("mode", "A")
                     generated_parts: list[str] = []
                     for ch in chapters:
                         if ch.content and ch.content.strip():
                             generated_parts.append(f"## {ch.title}\n{ch.content}")
                             continue
+                        ch_outline_text = _extract_chapter_outline(outline_obj, ch.title)
+                        if proj_obj is not None:
+                            ctx_bundle = await _build_chapter_tender_context_bundle(
+                                ctx.db,
+                                proj_obj,
+                                ch.title,
+                                ch_outline_text,
+                                chapter_id=ch.id,
+                                outline=outline_obj,
+                                budget=10000,
+                            )
+                        else:
+                            ctx_bundle = {
+                                "text": ctx.parameters.get("tender_text", "")[:10000],
+                                "score_items": [],
+                                "star_items": [],
+                                "chapter_type": None,
+                                "target_words": 3000,
+                            }
                         ch_ctx = SkillContext(
                             project_id=project_id,
                             db=ctx.db,
-                            llm=ctx.llm,
+                            llm=stage_llm,
                             parameters={
-                                "mode": ctx.parameters.get("mode", "A"),
+                                "mode": gen_mode,
                                 "chapter_title": ch.title,
-                                "chapter_outline": json.dumps(outline_tree, ensure_ascii=False)[:3000],
-                                "tender_context": ctx.parameters.get("tender_text", "")[:4000],
+                                "chapter_outline": ch_outline_text,
+                                "tender_context": ctx_bundle["text"],
+                                "score_items": ctx_bundle.get("score_items") or [],
+                                "star_items": ctx_bundle.get("star_items") or [],
+                                "chapter_type": ctx_bundle.get("chapter_type"),
+                                "word_count": ctx_bundle.get("target_words", 3000),
                             },
                         )
+                        # 先完成本章 LLM 生成，再写入并立即 commit 释放写锁
                         ch_res = await content_cls().safe_execute(ch_ctx)
                         if ch_res.success and isinstance(ch_res.data, dict) and ch_res.data.get("content"):
-                            ch.content = ch_res.data["content"]
-                            ch.status = "generated"
-                            ch.word_count = len(ch.content)
-                            generated_parts.append(f"## {ch.title}\n{ch.content}")
-                    await ctx.db.flush()
+                            body = str(ch_res.data["content"])
+                            await save_chapter_content(
+                                ctx.db,
+                                project_id,
+                                ch.id,
+                                body,
+                                mode=gen_mode,
+                                status="generated",
+                                source="ai_generate",
+                            )
+                            if commit_each_stage:
+                                await ctx.db.commit()
+                            generated_parts.append(f"## {ch.title}\n{body}")
+                    if not commit_each_stage:
+                        await ctx.db.flush()
                     ctx.parameters["bid_text"] = "\n\n".join(generated_parts)
                     return {
                         "success": len(generated_parts) > 0,
@@ -324,7 +429,7 @@ class MultiAgentPipelineSkill(Skill):
                     SkillContext(
                         project_id=project_id,
                         db=ctx.db,
-                        llm=ctx.llm,
+                        llm=stage_llm,
                         parameters={
                             "project_id": project_id,
                             "template": ctx.parameters.get("template", "default"),
@@ -353,35 +458,50 @@ class MultiAgentPipelineSkill(Skill):
             stage_ctx = SkillContext(
                 project_id=project_id,
                 db=ctx.db,
-                llm=ctx.llm,
+                llm=stage_llm,
                 parameters=self._build_stage_params(stage, prev_results, ctx),
             )
 
             result = await skill.safe_execute(stage_ctx)
-            # outline 产出同步落库，保证后续阶段可读
-            if stage["id"] == "outline" and result.success and ctx.db is not None:
+            # interpret 产出同步落库并立即 commit，避免持锁跨越后续大纲/正文 LLM 调用
+            if stage["id"] == "interpret" and result.success and ctx.db is not None and isinstance(result.data, dict):
+                from services.interpret.persistence import upsert_analysis
+                from services.interpret.skills.scoring_matrix_skill import build_matrix_from_dimensions
+
+                dims = result.data.get("dimensions")
+                s_mat = result.data.get("scoring_matrix") or (
+                    build_matrix_from_dimensions(dims) if isinstance(dims, dict) else None
+                )
+                await upsert_analysis(
+                    ctx.db,
+                    project_id,
+                    dimensions=dims if isinstance(dims, dict) else None,
+                    scoring_matrix=s_mat if isinstance(s_mat, dict) and s_mat else None,
+                    risk_flags=result.data.get("risk_flags") if isinstance(result.data.get("risk_flags"), dict) else None,
+                    sections=result.data.get("sections") if isinstance(result.data.get("sections"), list) else None,
+                    merge=True,
+                )
+                if commit_each_stage:
+                    await ctx.db.commit()
+            # outline 产出同步落库并立即 commit
+            elif stage["id"] == "outline" and result.success and ctx.db is not None:
                 outline_data = (result.data or {}).get("outline")
                 if isinstance(outline_data, dict) and outline_data.get("chapters"):
-                    from sqlalchemy import select
-                    from services.models import Outline
-                    from services.routers.generate import _sync_chapters_from_outline
+                    from services.generate.persistence import upsert_outline
 
-                    existing = (
-                        await ctx.db.execute(select(Outline).where(Outline.project_id == project_id))
-                    ).scalar_one_or_none()
-                    if existing:
-                        existing.tree = outline_data
-                        existing.score_mapping = outline_data.get("score_mapping", {})
-                    else:
-                        existing = Outline(
-                            project_id=project_id,
-                            mode="aligned",
-                            tree=outline_data,
-                            score_mapping=outline_data.get("score_mapping", {}),
-                        )
-                        ctx.db.add(existing)
-                    await ctx.db.flush()
-                    await _sync_chapters_from_outline(ctx.db, project_id, existing, outline_data)
+                    await upsert_outline(
+                        ctx.db,
+                        project_id,
+                        outline_data,
+                        mode=str((result.data or {}).get("mode") or "aligned"),
+                        score_mapping=outline_data.get("score_mapping")
+                        if isinstance(outline_data.get("score_mapping"), dict)
+                        else {},
+                    )
+                    if commit_each_stage:
+                        await ctx.db.commit()
+            elif result.success and ctx.db is not None and commit_each_stage:
+                await ctx.db.commit()
             return {
                 "success": result.success,
                 "data": result.data,
@@ -389,6 +509,11 @@ class MultiAgentPipelineSkill(Skill):
                 "warnings": result.warnings,
             }
         except Exception as e:
+            if ctx.db is not None and commit_each_stage:
+                try:
+                    await ctx.db.rollback()
+                except Exception:
+                    pass
             return {"success": False, "error": str(e)}
 
     def _build_stage_params(

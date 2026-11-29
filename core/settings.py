@@ -139,12 +139,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster"
     sqlite_path: str = "./data/bidmaster.db"
 
-    redis_url: str = "redis://localhost:6379/0"
     chroma_dir: str = "./chroma_db"
-    minio_endpoint: str = "localhost:9000"
-    minio_access_key: str = "minioadmin"
-    minio_secret_key: str = "minioadmin"
-    minio_bucket: str = "bidmaster"
     projects_root: str = "./projects"
     uploads_dir: str = "./uploads"
     exports_dir: str = "./exports"

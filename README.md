@@ -113,13 +113,13 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│                  Desktop Client                      │
-│         React + Electron + TypeScript                │
+│        Web Browser / Electron Desktop Client         │
+│         React + TypeScript (+ Electron)              │
 └──────────────────┬──────────────────────────────────┘
-                   │ REST API
+                   │ REST API (/api)
 ┌──────────────────▼──────────────────────────────────┐
 │                 FastAPI Server                       │
-│              (Python 3.12+)                          │
+│     (Python 3.12+ · 同源托管 Web 端静态页面)         │
 ├─────────────────────────────────────────────────────┤
 │  Router Layer                                        │
 │  ├── Projects  ├── Interpret  ├── Generate          │
@@ -132,16 +132,14 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 │  │ Agent Engine │ │ Skill Engine │ │  RAG Engine  ││
 │  │  LangGraph   │ │  Plugin Sys  │ │  ChromaDB    ││
 │  └──────────────┘ └──────────────┘ └──────────────┘│
-│  ┌──────────────┐ ┌──────────────┐                  │
-│  │  LLM Gateway │ │ Doc Engine   │                  │
-│  │  LiteLLM     │ │ Multi-Parser │                  │
-│  └──────────────┘ └──────────────┘                  │
+│  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐│
+│  │  LLM Gateway │ │ Doc Engine   │ │ News Monitor ││
+│  │  LiteLLM     │ │ Multi-Parser │ │ In-Process   ││
+│  └──────────────┘ └──────────────┘ └──────────────┘│
 ├─────────────────────────────────────────────────────┤
-│  Infrastructure                                      │
-│  ├── PostgreSQL (AsyncPG)                           │
-│  ├── Redis (Celery Broker)                          │
-│  ├── MinIO (Object Storage)                         │
-│  └── Celery Worker (Async Tasks)                    │
+│  Storage                                             │
+│  ├── SQLite (单机桌面版默认，零外部依赖)             │
+│  └── PostgreSQL 16 (团队服务端 Docker 部署)          │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -150,14 +148,11 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 #### 后端 (Backend)
 | 技术 | 用途 | 版本 |
 |------|------|------|
-| **FastAPI** | Web 框架 | >=0.115 |
+| **FastAPI** | Web / API 框架与 Web 端静态托管 | >=0.115 |
 | **Python** | 编程语言 | >=3.12 |
 | **SQLAlchemy** | ORM 框架 | >=2.0 |
-| **PostgreSQL** | 关系数据库 | 16 |
-| **AsyncPG** | 异步数据库驱动 | >=0.30 |
-| **Redis** | 缓存/消息队列 | 7 |
-| **Celery** | 异步任务队列 | >=5.3 |
-| **MinIO** | 对象存储 | Latest |
+| **SQLite / aiosqlite** | 单机版默认数据库 | >=0.20 |
+| **PostgreSQL / AsyncPG** | 团队服务端数据库 | 16 / >=0.30 |
 
 #### AI & LLM
 | 技术 | 用途 | 版本 |
@@ -195,26 +190,26 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 
 ## 🚀 快速开始
 
-BidMaster Pro 支持 **个人/单机桌面模式（SQLite，零外部依赖）** 与 **团队集中服务端部署（PostgreSQL + Docker 分层编排 + Electron 远程连接）** 两种部署架构，且可在 Electron 登录页随时切换连接模式：
+BidMaster Pro 提供 **个人单机桌面版** 与 **团队服务端 + Web 端（Docker 一键部署）** 两种形态：
 
-| 对比维度 | 模式一：个人 / 单机桌面模式 | 模式二：团队集中服务端部署 |
+| 对比维度 | 形态一：个人单机桌面版 | 形态二：团队服务端 + Web 端 |
 | :--- | :--- | :--- |
-| **适用场景** | 个人试用、单机离线办公、轻量快速评估 | 多人协作、权限隔离、团队共享知识库与项目 |
+| **适用场景** | 个人办公、单机离线使用、开箱即用 | 多人协作、RBAC 权限隔离、团队共享知识库与项目 |
+| **使用入口** | 安装桌面客户端双击即用（免登录直进工作台） | 浏览器直接访问 `http://<server>:8000`（桌面版也可在「平台设置 → 服务连接」切过去） |
 | **数据库** | SQLite（WAL 模式，自动建表，默认 `./data/bidmaster.db`） | PostgreSQL 16（AsyncPG，支持高并发读写） |
-| **外部中间件** | **无需** PostgreSQL / Redis / MinIO / Docker | Docker Compose 分层按需启动（核心仅需 `postgres` + `api`） |
-| **桌面端连接** | 默认本地单机模式（自动复用或拉起本地后端） | 登录页切换为远程服务器模式，或通过 `BMP_API_URL` 注入 |
-| **安装包构建** | 一键全内置单机安装包（`build_standalone.bat` / `scripts/build_standalone.py`） | 轻量客户端壳（`electron:build`，不含 Python 运行时） |
+| **外部中间件** | **无**（零依赖） | 仅 `postgres` + `api` 两个 Docker 容器（内置定时巡检，无需 Redis / MinIO） |
+| **构建方式** | `build_standalone.bat` / `scripts/build_standalone.py` | `docker compose up -d --build`（自动构建后端与 Web 端静态页面） |
 
 ### 环境要求
 
-- **模式一（个人/单机）**：Python 3.12+；源码运行或打包桌面端另需 Node.js 18+（无需 Docker / PostgreSQL / Redis）
-- **模式二（团队服务端）**：Docker & Docker Compose（推荐），或手动部署 PostgreSQL 16+（可选 Redis 7+ / MinIO）
+- **个人单机（源码运行/打包）**：Python 3.12+、Node.js 18+（无需 Docker / PostgreSQL）
+- **团队服务端 + Web 端**：Docker & Docker Compose（推荐），或手动部署 PostgreSQL 16+
 
 ---
 
-### 模式一：个人 / 单机桌面模式（SQLite 免 Docker）
+### 形态一：个人单机桌面版（SQLite 零依赖）
 
-#### 1. 源码一键启动（开箱即用）
+#### 1. 源码一键启动
 
 ```bash
 # 1. 克隆项目
@@ -226,28 +221,18 @@ python -m venv venv
 source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -e .
 
-# 3. 生成配置文件（默认已启用 BMP_DB_TYPE=sqlite，免装 PG/Docker）
-cp .env.example .env
-# 编辑 .env，填写 BMP_LLM_API_KEY（也可启动后在界面设置中配置）
-
-# 4. 启动本地后端（自动创建 ./data 目录并初始化 SQLite 库与默认管理员）
+# 3. 启动开发全栈（默认同时启动本地 SQLite FastAPI + Vite + Electron）
 python start.py
-# Windows 也可直接双击 start.bat，或显式传参：start.bat --db sqlite --port 8000
+# Windows 也可直接双击 start.bat
+# 仅浏览器调试 Web 端：python start.py --web-only
+# 仅启动后端服务：      python start.py --backend-only
 ```
 
-另开终端启动桌面端（开发模式）：
+> 桌面端默认处于 **本地单机模式**（免登录直进工作台）；若本机已有后端运行会自动复用，未运行则自动拉起本地 SQLite 后端子进程。需要连接团队服务端时，可在「平台设置 → 服务连接」切换，切过去后会自动停掉本地后端。
 
-```bash
-cd packages/desktop
-npm install
-npm run electron:dev
-```
+#### 2. 一键构建单机桌面安装包（推荐）
 
-> 桌面端默认处于 **本地单机模式**：若本机已有 `start.py` / Docker 后端运行，将自动复用而不重复拉起；若未运行，会自动启动本地 SQLite 后端子进程。
-
-#### 2. 一键构建全内置单机桌面安装包（推荐）
-
-如需打包给非技术用户双击安装、开箱即用的完整单机安装包（内置 PyInstaller 后端与 SQLite 驱动，安装向导支持自定义安装目录并自动创建桌面/开始菜单快捷方式），只需运行一条命令：
+双击安装包即可开箱使用（内置 PyInstaller 后端与 SQLite 驱动，支持安装向导与桌面/开始菜单快捷方式）：
 
 ```bash
 # Windows：直接双击根目录 build_standalone.bat，或在终端执行：
@@ -273,75 +258,47 @@ python scripts/build_standalone.py
 # 1. 在仓库根目录构建内置后端（产物输出至 packages/desktop/backend-dist/）
 python scripts/build_backend.py
 
-# 2. 打包全内置单机桌面安装包（或使用 electron:build:standalone:dir 生成免安装目录版）
+# 2. 打包桌面安装包（或使用 electron:build:dir 生成免安装目录版）
 cd packages/desktop
 npm run build
-npm run electron:build:standalone
+npm run electron:build
 ```
 
 > 打包态运行期数据（`data/bidmaster.db`、`.env`、`chroma_db/`、`projects/`）会自动保存在操作系统应用数据目录（Electron `userData`）下，避免写入只读安装目录。
 
 ---
 
-### 模式二：团队集中服务端部署（PostgreSQL + Docker 分层部署 + Electron 远程连接）
+### 形态二：团队服务端 + Web 端（Docker 一键部署）
 
-#### 1. 服务端 Docker 分层部署（推荐）
+#### 1. Docker 一体化部署（推荐）
 
-`docker-compose.yml` 采用按需分层编排，且容器内已显式固定 `BMP_DB_TYPE=postgresql`（即使宿主机本地 `.env` 配了 `BMP_DB_TYPE=sqlite` 用于本地开发，也不会互相干扰）：
+`docker-compose.yml` 仅包含 **`postgres` + `api`** 两个核心服务，构建镜像时会自动编译 Web 端并由 FastAPI 同源托管；容器内固定 `BMP_DB_TYPE=postgresql`（自动开启团队账号登录与 RBAC 权限）：
 
 ```bash
 # 1. 克隆项目并准备环境变量
 git clone <repository-url>
 cd BidMaster-Pro
 cp .env.example .env
-# 编辑 .env，填写 BMP_LLM_API_KEY、BMP_ADMIN_PASSWORD 等配置
+# 编辑 .env，填写 BMP_LLM_API_KEY、BMP_ADMIN_PASSWORD 等配置（也可部署后在网页设置页配置模型）
 
-# 2. 按需选择启动档位：
-# (A) 核心模式（默认，最低资源开销，仅启动 postgres + api）
-docker compose up -d
-
-# (B) 含商机监控 / 异步队列模式（追加启动 redis + celery-worker + celery-beat）
-docker compose --profile monitor up -d
-
-# (C) 全量模式（启动全部服务，追加对象存储 minio）
-docker compose --profile full up -d
+# 2. 构建并启动服务端 + Web 端
+docker compose up -d --build
 ```
 
-服务端口与地址：
-- FastAPI 服务 / 文档：`http://<server>:8000` / `http://<server>:8000/docs`
-- PostgreSQL：宿主 `15432` → 容器 `5432`
-- Redis（`--profile monitor` / `full`）：宿主 `16379` → 容器 `6379`
-- MinIO（`--profile storage` / `full`）：API `9000` / 控制台 `http://<server>:9001`
+部署完成后：
+- **Web 端界面（团队成员直接浏览器打开）**：`http://<server>:8000`
+- **API 文档 / 健康检查**：`http://<server>:8000/docs` / `http://<server>:8000/api/health`
+- **桌面端连接团队服务端**：打开单机桌面版，在「平台设置 → 服务连接」切到**远程团队服务器**，填入 `http://<server>:8000` 保存即可（本地 FastAPI 会自动停止，后续启动直接连远程服务端）。
+- **PostgreSQL 映射端口**：宿主 `15432` → 容器 `5432`
 
 #### 2. 服务端源码运行（连接已有 PostgreSQL）
 
-如需在宿主机直接以源码方式连接 PostgreSQL（例如连接 Docker 映射的 `15432` 端口或外部 PG 实例）：
-
 ```bash
-# 编辑 .env 启用 PostgreSQL 配置（注释 BMP_DB_TYPE=sqlite，取消 PostgreSQL 段注释）：
-#   BMP_DB_TYPE=postgresql
-#   BMP_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:15432/bidmaster
+# 1. （可选）构建 Web 端静态产物，使后端同时托管 Web 端
+cd packages/desktop && npm install && npm run build && cd ../..
 
-# 启动后端（自动解析 BMP_DATABASE_URL 检查并创建数据库；Redis 未启动不阻塞核心 API）
-python start.py --db postgresql
-
-# （可选）需要商机定时监控/异步任务时另开终端启动 Celery：
-celery -A services.celery_app worker --loglevel=info
-celery -A services.celery_app beat --loglevel=info
-```
-
-#### 3. Electron 桌面端远程连接与轻量客户端打包
-
-团队成员只需安装轻量桌面客户端，连接到集中服务端即可协作：
-
-- **可视化切换（推荐）**：打开桌面端，在登录页点击 **「服务连接模式」**，切换为 **远程服务器模式**，输入服务端地址（如 `http://<server>:8000` 或 `http://<server>:8000/api`），点击 **测试连接** 确认健康状态与数据库类型后保存即可生效。
-- **环境变量注入**：启动桌面端前设置 `BMP_API_URL=http://<server>:8000/api`（须含 `/api` 前缀），应用将自动以远程模式连接该地址。
-- **构建轻量远程客户端安装包**（不内置后端，体积极小）：
-
-```bash
-cd packages/desktop
-npm install
-npm run electron:build
+# 2. 编辑 .env 启用 PostgreSQL 连接串后启动纯后端服务：
+python start.py --backend-only --db postgresql
 ```
 
 ---
@@ -352,15 +309,14 @@ npm run electron:build
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `BMP_DEBUG` | 调试模式 | `true` |
+| `BMP_DEBUG` | 调试模式 | `true`（Docker 默认 `false`） |
 | `BMP_HOST` | 服务监听地址 | `0.0.0.0` |
 | `BMP_PORT` | 服务端口 | `8000` |
-| `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql`） | `.env.example` 默认 `sqlite`（Docker 固定 `postgresql`） |
+| `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql`） | `sqlite`（Docker 固定 `postgresql`） |
 | `BMP_SQLITE_PATH` | SQLite 数据库文件路径（`BMP_DB_TYPE=sqlite` 时生效） | `./data/bidmaster.db` |
 | `BMP_DATABASE_URL` | PostgreSQL 连接串（`BMP_DB_TYPE=postgresql` 时生效） | `postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster` |
-| `BMP_ENV_FILE` | 可选：自定义运行期 `.env` 文件路径（供单机打包态写入 `userData/.env`） | `.env` |
-| `BMP_API_URL` | 可选：Electron 客户端连接的后端 API 地址（须含 `/api`） | `http://127.0.0.1:8000/api` |
-| `BMP_REDIS_URL` | Redis 连接串（可选，仅监控/Celery 队列需要） | `redis://localhost:6379/0` |
+| `BMP_WEB_DIST_DIR` | 可选：服务端托管的 Web 端静态产物目录 | 自动探测 `web_dist` / `packages/desktop/dist` |
+| `BMP_ENV_FILE` | 可选：自定义运行期 `.env` 文件路径（单机打包态自动指向 `userData/.env`） | `.env` |
 | `BMP_CHROMA_DIR` | ChromaDB 存储路径 | `./chroma_db` |
 | `BMP_PROJECTS_ROOT` | 项目文件存储根目录 | `./projects` |
 | `BMP_LLM_DEFAULT_MODEL` | 默认 LLM 模型 | `deepseek/deepseek-chat` |

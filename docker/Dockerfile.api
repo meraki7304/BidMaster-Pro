@@ -1,3 +1,17 @@
+# Stage 1: 编译 Web 前端静态产物
+FROM node:20-alpine AS web-builder
+
+WORKDIR /web
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
+
+COPY packages/desktop/package.json packages/desktop/package-lock.json ./
+RUN npm ci
+
+COPY packages/desktop/tsconfig.json packages/desktop/vite.config.ts ./
+COPY packages/desktop/renderer/ renderer/
+RUN npm run build
+
+# Stage 2: 构建 FastAPI 服务端 + 同源托管 Web 端
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -15,7 +29,13 @@ COPY core/ core/
 COPY services/ services/
 RUN pip install --no-cache-dir -e .
 
-COPY . .
+COPY skills/ skills/
+COPY templates/ templates/
+COPY db/ db/
+COPY alembic.ini ./
+COPY --from=web-builder /web/dist /app/web_dist
+
+ENV BMP_WEB_DIST_DIR=/app/web_dist
 
 EXPOSE 8000
 

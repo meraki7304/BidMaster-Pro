@@ -2,9 +2,8 @@
 """
 BidMaster Pro 开发端全栈启动脚本
 默认一次编排拉起：FastAPI 服务端后台 + Vite 前端开发服 + Electron 桌面客户端。
-默认直接使用本地 SQLite 单机模式（./data/bidmaster.db），零外部数据库探测、无需修改 .env；
-同时支持 --db auto（按环境变量/.env 自动识别并在 PostgreSQL 不可达时回退 SQLite）
-及 --db postgresql 服务端模式，并支持纯后端 / 纯 Web / 纯客户端模式。
+默认直接使用本地 SQLite 单机模式（./data/bidmaster.db），零外部数据库依赖；
+同时支持 --db postgresql 连接服务端 PostgreSQL，以及 --web-only（浏览器 Web 端调试）/ --backend-only（纯后端）。
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ BASE_DIR = Path(__file__).resolve().parent
 DESKTOP_DIR = BASE_DIR / "packages" / "desktop"
 DEFAULT_SQLITE_PATH = "./data/bidmaster.db"
 DEFAULT_PG_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster"
-DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 BACKEND_READY_TIMEOUT = 25.0
 VITE_READY_TIMEOUT = 30.0
 POLL_INTERVAL = 0.5
@@ -41,7 +39,7 @@ POLL_INTERVAL = 0.5
 
 @dataclass(frozen=True)
 class LaunchMode:
-    name: str  # "fullstack" | "backend-only" | "web-only" | "client-only"
+    name: str  # "fullstack" | "backend-only" | "web-only"
     start_backend: bool
     start_vite: bool
     start_electron: bool
@@ -51,7 +49,6 @@ class LaunchMode:
 class DatabaseResolution:
     db_mode: str  # "sqlite" | "postgresql"
     env_overrides: dict[str, str] = field(default_factory=dict)
-    fallback_triggered: bool = False
     pg_ready: bool = True
     sqlite_display_path: str = DEFAULT_SQLITE_PATH
 
@@ -92,27 +89,14 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--web-only",
         action="store_true",
-        help="启动 FastAPI 后端 + Vite Web 开发服（不拉起 Electron 窗口）",
-    )
-    mode_group.add_argument(
-        "--client-only",
-        action="store_true",
-        help="仅启动 Vite + Electron 桌面客户端（连接已有后端）",
+        help="启动 FastAPI 后端 + Vite Web 开发服（浏览器直接调试 Web 端，不拉起 Electron 窗口）",
     )
 
     parser.add_argument(
         "--db",
-        choices=["sqlite", "auto", "postgresql"],
+        choices=["sqlite", "postgresql"],
         default="sqlite",
-        help=(
-            "数据库模式（默认 sqlite：直接使用本地 ./data/bidmaster.db，不探测 PostgreSQL；"
-            "可选 auto 按环境变量/.env 自动识别并在 PG 不可达时回退，或显式指定 postgresql）"
-        ),
-    )
-    parser.add_argument(
-        "--no-sqlite-fallback",
-        action="store_true",
-        help="禁用 --db auto 下 PostgreSQL 不可达时自动回退本地 SQLite",
+        help="数据库模式（默认 sqlite 本地单机；团队服务端源码调试可指定 postgresql）",
     )
     parser.add_argument(
         "--host",
@@ -170,13 +154,6 @@ def resolve_launch_mode(args: argparse.Namespace) -> LaunchMode:
             start_backend=True,
             start_vite=True,
             start_electron=False,
-        )
-    if getattr(args, "client_only", False):
-        return LaunchMode(
-            name="client-only",
-            start_backend=False,
-            start_vite=True,
-            start_electron=True,
         )
     return LaunchMode(
         name="fullstack",
@@ -266,29 +243,9 @@ def get_config_value(key: str, env_values: dict[str, str], default: str = "") ->
     return default
 
 
-def resolve_db_mode(cli_db: str, env_values: dict[str, str]) -> str:
-    """解析初始目标数据库模式。
-
-    - 默认或显式指定 --db sqlite / postgresql 时直接返回对应模式；
-    - --db auto 按 进程环境变量 > .env 自动推断，未配置任何数据库项时默认 sqlite。
-    """
-    if cli_db != "auto":
-        return cli_db
-
-    raw_type = get_config_value("BMP_DB_TYPE", env_values).lower()
-    raw_url = get_config_value("BMP_DATABASE_URL", env_values).lower()
-
-    if raw_type in ("sqlite", "sqlite3"):
-        return "sqlite"
-    if raw_type in ("postgresql", "postgres"):
-        return "postgresql"
-
-    if raw_url.startswith("sqlite"):
-        return "sqlite"
-    if raw_url:
-        return "postgresql"
-
-    return "sqlite"
+def resolve_db_mode(cli_db: str) -> str:
+    """解析目标数据库模式（仅支持 sqlite 或 postgresql）。"""
+    return "postgresql" if cli_db == "postgresql" else "sqlite"
 
 
 def resolve_sqlite_path(env_values: dict[str, str]) -> Path | None:
@@ -435,7 +392,6 @@ def resolve_database_runtime(
     cli_db: str,
     env_values: dict[str, str],
     *,
-    allow_sqlite_fallback: bool = True,
     pg_checker: Callable[[dict[str, str]], bool] | None = None,
 ) -> DatabaseResolution:
     """解析运行期实际使用的数据库模式与子进程环境变量覆盖项。
@@ -443,94 +399,34 @@ def resolve_database_runtime(
     - 默认 `--db sqlite` 直接走本地 SQLite 单机模式（不探测 PostgreSQL），在不修改用户
       `.env` 的前提下向后端子进程注入 `BMP_DB_TYPE=sqlite`，并在存在非 SQLite 的
       `BMP_DATABASE_URL` 时覆盖注入 `BMP_DATABASE_URL=""`。
-    - 当 `--db auto` 且允许自动回退时，按环境变量与 `.env` 识别；若解析为 PostgreSQL
-      但连接失败，则向子进程注入 `BMP_DB_TYPE=sqlite` 与 `BMP_DATABASE_URL=""` 回退。
-    - 若用户显式传入 `--db postgresql` 或 `--no-sqlite-fallback`，则不回退并如实报错。
+    - 显式传入 `--db postgresql` 时检查 PostgreSQL 连通性并建库，不可达则报错退出。
     """
-    initial_mode = resolve_db_mode(cli_db, env_values)
+    target_mode = resolve_db_mode(cli_db)
     sqlite_display = get_config_value("BMP_SQLITE_PATH", env_values, DEFAULT_SQLITE_PATH)
 
-    if initial_mode == "sqlite":
-        env_overrides: dict[str, str] = {}
-        if cli_db == "sqlite":
-            env_overrides["BMP_DB_TYPE"] = "sqlite"
-            raw_url = get_config_value("BMP_DATABASE_URL", env_values)
-            if raw_url and not raw_url.lower().startswith("sqlite"):
-                env_overrides["BMP_DATABASE_URL"] = ""
+    if target_mode == "sqlite":
+        env_overrides: dict[str, str] = {"BMP_DB_TYPE": "sqlite"}
+        raw_url = get_config_value("BMP_DATABASE_URL", env_values)
+        if raw_url and not raw_url.lower().startswith("sqlite"):
+            env_overrides["BMP_DATABASE_URL"] = ""
         return DatabaseResolution(
             db_mode="sqlite",
             env_overrides=env_overrides,
-            fallback_triggered=False,
             pg_ready=True,
             sqlite_display_path=sqlite_display,
         )
 
-    # initial_mode == "postgresql"
     checker = check_and_prepare_postgres if pg_checker is None else pg_checker
     pg_ok = checker(env_values)
-    raw_type = get_config_value("BMP_DB_TYPE", env_values).lower()
-    if pg_ok:
-        env_overrides = (
-            {"BMP_DB_TYPE": "postgresql"}
-            if (cli_db == "postgresql" or raw_type not in ("postgresql", "postgres"))
-            else {}
-        )
-        return DatabaseResolution(
-            db_mode="postgresql",
-            env_overrides=env_overrides,
-            fallback_triggered=False,
-            pg_ready=True,
-            sqlite_display_path=sqlite_display,
-        )
+    if not pg_ok:
+        print("❌ PostgreSQL 未就绪，请先启动 PostgreSQL（例如 docker compose up -d postgres）或改用默认 --db sqlite")
 
-    if cli_db == "auto" and allow_sqlite_fallback:
-        print(
-            f"⚠️ PostgreSQL 未就绪，已自动回退至本地 SQLite 单机模式 ({sqlite_display})"
-        )
-        return DatabaseResolution(
-            db_mode="sqlite",
-            env_overrides={
-                "BMP_DB_TYPE": "sqlite",
-                "BMP_DATABASE_URL": "",
-            },
-            fallback_triggered=True,
-            pg_ready=False,
-            sqlite_display_path=sqlite_display,
-        )
-
-    if cli_db == "postgresql":
-        print("❌ 已显式指定 --db postgresql，PostgreSQL 未就绪且不会自动回退至 SQLite")
-        print("   请先启动 PostgreSQL（例如 docker compose up -d postgres），或改用 --db auto / --db sqlite")
-    else:
-        print("❌ PostgreSQL 未就绪，且已指定 --no-sqlite-fallback，不会自动回退至 SQLite")
-
-    env_overrides = {"BMP_DB_TYPE": "postgresql"} if cli_db == "postgresql" else {}
     return DatabaseResolution(
         db_mode="postgresql",
-        env_overrides=env_overrides,
-        fallback_triggered=False,
-        pg_ready=False,
+        env_overrides={"BMP_DB_TYPE": "postgresql"},
+        pg_ready=pg_ok,
         sqlite_display_path=sqlite_display,
     )
-
-
-def check_redis_optional(env_values: dict[str, str]) -> bool:
-    """可选检查 Redis 连通性，不可用时不阻塞核心服务启动"""
-    redis_url = get_config_value("BMP_REDIS_URL", env_values, DEFAULT_REDIS_URL)
-    parsed = urlparse(redis_url)
-    host = parsed.hostname or "localhost"
-    port = parsed.port or 6379
-    try:
-        import redis
-
-        client = redis.Redis(host=host, port=port, socket_connect_timeout=2)
-        client.ping()
-        print(f"✅ Redis 连接成功 ({host}:{port})")
-        return True
-    except Exception as e:
-        print(f"ℹ️ Redis 未连接 ({host}:{port}): {e}")
-        print("   Redis 仅用于商机定时监控 / Celery 队列，不影响核心 API 启动")
-        return False
 
 
 def check_dependencies(db_mode: str) -> bool:
@@ -717,7 +613,6 @@ def build_launch_plan(
                 cmd=electron_cmd,
                 cwd=desktop_dir,
                 env_overrides={
-                    "BMP_API_URL": f"http://127.0.0.1:{port}/api",
                     "BMP_NO_AUTO_BACKEND": "1",
                 },
                 env_unset=("ELECTRON_RUN_AS_NODE",),
@@ -757,8 +652,7 @@ def print_dry_run_plan(
     print("=" * 60)
     print(f"启动模式: {mode.name}")
     if db_resolution is not None:
-        fallback_note = " (由 PostgreSQL 自动回退)" if db_resolution.fallback_triggered else ""
-        print(f"数据库模式: {db_resolution.db_mode}{fallback_note}")
+        print(f"数据库模式: {db_resolution.db_mode}")
 
     for idx, spec in enumerate(specs, start=1):
         print(f"\n[{idx}] {spec.label} ({spec.name})")
@@ -1039,17 +933,6 @@ def launch_stack(
                 print(f"健康检查: http://{display_host}:{port}/api/health")
                 print("=" * 56)
                 print("\n按 Ctrl+C 停止服务\n")
-        elif mode.name == "client-only":
-            ok, _status, body, _err = _probe_http(f"http://127.0.0.1:{port}/api/health", timeout=1.5)
-            if ok:
-                db_type = "unknown"
-                try:
-                    db_type = json.loads(body.decode("utf-8", errors="replace")).get("db_type", "unknown")
-                except Exception:
-                    pass
-                print(f"✅ 检测到已有后端服务运行中 (http://127.0.0.1:{port}/api, db_type={db_type})")
-            else:
-                print(f"⚠️ 未检测到 http://127.0.0.1:{port}/api/health，客户端仍将尝试连接该地址")
 
         # 2. 启动 Vite 前端开发服
         if "vite" in spec_map:
@@ -1169,7 +1052,6 @@ def main(argv: list[str] | None = None) -> int:
         db_resolution = resolve_database_runtime(
             args.db,
             env_values,
-            allow_sqlite_fallback=not args.no_sqlite_fallback,
         )
 
         print()
@@ -1195,11 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
             effective_env.update(db_resolution.env_overrides)
             prepare_sqlite(effective_env, create_dir=not args.dry_run)
         elif db_resolution.db_mode == "postgresql":
-            if not db_resolution.pg_ready:
-                if not args.dry_run:
-                    sys.exit(1)
-            else:
-                check_redis_optional(env_values)
+            if not db_resolution.pg_ready and not args.dry_run:
+                sys.exit(1)
 
     if mode.start_vite or mode.start_electron:
         print()

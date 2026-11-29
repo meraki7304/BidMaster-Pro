@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-// 同步读取主进程持久化连接配置（desktop-config.json / 环境变量回退），
+// 同步读取主进程持久化连接配置（desktop-config.json，默认本地单机模式），
 // 确保打包产物（file://）与开发态在页面首次渲染前就拿到正确的 effectiveApiBase。
 let initialConfig = null;
 try {
@@ -9,13 +9,8 @@ try {
   initialConfig = null;
 }
 
-const envFallback =
-  typeof process !== 'undefined' && process.env && process.env.BMP_API_URL
-    ? process.env.BMP_API_URL
-    : '';
 const apiBase =
   (initialConfig && typeof initialConfig.effectiveApiBase === 'string' && initialConfig.effectiveApiBase) ||
-  envFallback ||
   'http://127.0.0.1:8000/api';
 
 contextBridge.exposeInMainWorld('__BMP_API_BASE__', apiBase);

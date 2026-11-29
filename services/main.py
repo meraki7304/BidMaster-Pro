@@ -4,10 +4,11 @@ import logging
 import os
 import traceback
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from core.settings import get_settings
 
@@ -251,3 +252,40 @@ async def cancel_task(task_id: str):
         raise HTTPException(status_code=404, detail="任务不存在")
     ok = tm.cancel_task(task_id)
     return {"task_id": task_id, "cancelled": ok, "status": task.status.value}
+
+
+def _resolve_web_dist_dir() -> Path | None:
+    """解析 Web 前端静态产物目录（用于服务端同源托管 Web 端）。"""
+    candidates: list[Path] = []
+    env_dir = (os.getenv("BMP_WEB_DIST_DIR") or "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    else:
+        bundle_root = get_settings().get_bundle_root()
+        candidates.append(bundle_root / "web_dist")
+        candidates.append(bundle_root / "packages" / "desktop" / "dist")
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if (resolved / "index.html").is_file():
+            return resolved
+    return None
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_web_app(full_path: str = ""):
+    """同源托管 Web 端静态资源；/api/* 路径永不回退到前端页面。"""
+    normalized = full_path.lstrip("/")
+    if normalized == "api" or normalized.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    web_dist = _resolve_web_dist_dir()
+    if web_dist is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if normalized:
+        candidate = (web_dist / normalized).resolve()
+        if candidate.is_relative_to(web_dist) and candidate.is_file():
+            return FileResponse(candidate)
+
+    return FileResponse(web_dist / "index.html")

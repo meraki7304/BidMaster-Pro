@@ -4,7 +4,7 @@ BidMaster Pro 单机桌面版后端打包脚本（PyInstaller）。
 
 将 FastAPI 后端服务（services.main:app）及其核心依赖、templates、skills
 打包为独立可执行程序，输出到 packages/desktop/backend-dist/，供 Electron
-单机安装包（electron:build:standalone）通过 extraResources 打包至 resources/backend/。
+安装包（electron:build）通过 package.json 中的 extraResources 打包至 resources/backend/。
 
 用法示例:
     python scripts/build_backend.py --help
@@ -419,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     if total_size_mb >= NSIS_SIZE_WARN_MB:
         print(
             f"[build_backend] 警告: 后端产物体积已达 {total_size_mb:.1f} MB，接近 Windows NSIS 2GB 单包上限！\n"
-            "  建议使用免安装目录模式（--dir-only / electron:build:standalone:dir）。",
+            "  建议使用免安装目录模式（--dir-only / electron:build:dir）。",
             file=sys.stderr,
         )
     return 0

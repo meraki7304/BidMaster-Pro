@@ -22,6 +22,7 @@ import {
   formatDbType,
   getApiBase,
   getApiErrorMessage,
+  isElectronApp,
   projectApi,
   subscribeApiBase,
 } from '../../services/api';
@@ -87,6 +88,7 @@ export default function Header() {
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [apiBaseKey, setApiBaseKey] = useState<string>(() => getApiBase());
 
+  const isElectron = isElectronApp();
   const headerRef = useRef<HTMLElement>(null);
   const dbLabel = formatDbType(dbType);
 
@@ -641,56 +643,60 @@ export default function Header() {
         )}
       </div>
 
-      {/* Right: Connection Status, Notifications & User Menu */}
+      {/* Right: Connection Status (Electron only), Notifications & User Menu */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
-        <button
-          type="button"
-          onClick={() => {
-            setShowProjectMenu(false);
-            setShowNotif(false);
-            setShowUserMenu(false);
-            navigate('/settings?tab=connection');
-          }}
-          title={
-            authRequired
-              ? `当前为团队服务端模式（${dbLabel} · ${getApiBase()}），点击管理服务连接`
-              : `当前为本地单机免登录模式（${dbLabel}），点击管理服务连接或切换远程团队服务器`
-          }
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            height: '32px',
-            padding: '0 11px',
-            borderRadius: 'var(--radius-pill)',
-            fontSize: '12px',
-            fontWeight: 600,
-            cursor: 'pointer',
-            border: authRequired
-              ? '1px solid var(--color-primary-border)'
-              : '1px solid var(--color-success-border)',
-            background: authRequired ? 'var(--color-primary-light)' : 'var(--color-success-light)',
-            color: authRequired ? 'var(--color-primary-hover)' : 'var(--color-success-hover)',
-            whiteSpace: 'nowrap',
-            transition: 'all var(--transition-fast)',
-          }}
-        >
-          <span
-            style={{
-              width: '6px',
-              height: '6px',
-              borderRadius: '50%',
-              background: authRequired ? 'var(--color-primary)' : 'var(--color-success)',
-            }}
-          />
-          {authRequired ? <Server size={13} /> : <Laptop size={13} />}
-          <span>{authRequired ? '团队服务端' : `本地单机 · ${dbLabel}`}</span>
-        </button>
+        {isElectron && (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setShowProjectMenu(false);
+                setShowNotif(false);
+                setShowUserMenu(false);
+                navigate('/settings?tab=connection');
+              }}
+              title={
+                authRequired
+                  ? `当前为团队服务端模式（${dbLabel} · ${getApiBase()}），点击管理服务连接`
+                  : `当前为本地单机免登录模式（${dbLabel}），点击管理服务连接或切换远程团队服务器`
+              }
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                height: '32px',
+                padding: '0 11px',
+                borderRadius: 'var(--radius-pill)',
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer',
+                border: authRequired
+                  ? '1px solid var(--color-primary-border)'
+                  : '1px solid var(--color-success-border)',
+                background: authRequired ? 'var(--color-primary-light)' : 'var(--color-success-light)',
+                color: authRequired ? 'var(--color-primary-hover)' : 'var(--color-success-hover)',
+                whiteSpace: 'nowrap',
+                transition: 'all var(--transition-fast)',
+              }}
+            >
+              <span
+                style={{
+                  width: '6px',
+                  height: '6px',
+                  borderRadius: '50%',
+                  background: authRequired ? 'var(--color-primary)' : 'var(--color-success)',
+                }}
+              />
+              {authRequired ? <Server size={13} /> : <Laptop size={13} />}
+              <span>{authRequired ? '团队服务端' : `本地单机 · ${dbLabel}`}</span>
+            </button>
 
-        <span
-          aria-hidden="true"
-          style={{ width: '1px', height: '18px', background: 'var(--color-border)' }}
-        />
+            <span
+              aria-hidden="true"
+              style={{ width: '1px', height: '18px', background: 'var(--color-border)' }}
+            />
+          </>
+        )}
 
         {/* Notifications */}
         <div style={{ position: 'relative' }}>
@@ -851,18 +857,20 @@ export default function Header() {
                       <Settings size={14} />
                       <span>平台设置</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigate('/login?switch=1');
-                        setShowUserMenu(false);
-                      }}
-                      className="bm-menu-item"
-                      style={{ color: 'var(--color-primary)' }}
-                    >
-                      <Server size={14} />
-                      <span>切换远程团队服务器</span>
-                    </button>
+                    {isElectron && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigate('/settings?tab=connection');
+                          setShowUserMenu(false);
+                        }}
+                        className="bm-menu-item"
+                        style={{ color: 'var(--color-primary)' }}
+                      >
+                        <Server size={14} />
+                        <span>切换远程团队服务器</span>
+                      </button>
+                    )}
                   </div>
                 </>
               ) : user ? (
@@ -902,17 +910,19 @@ export default function Header() {
                       <User size={14} />
                       <span>个人设置</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigate('/settings?tab=connection');
-                        setShowUserMenu(false);
-                      }}
-                      className="bm-menu-item"
-                    >
-                      <Server size={14} />
-                      <span>服务连接</span>
-                    </button>
+                    {isElectron && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigate('/settings?tab=connection');
+                          setShowUserMenu(false);
+                        }}
+                        className="bm-menu-item"
+                      >
+                        <Server size={14} />
+                        <span>服务连接</span>
+                      </button>
+                    )}
                   </div>
                   <div style={{ padding: '6px', borderTop: '1px solid var(--color-border)' }}>
                     <button

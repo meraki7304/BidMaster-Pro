@@ -21,7 +21,6 @@ import {
   Laptop,
   RefreshCw,
   AlertCircle,
-  ExternalLink,
   Search,
   Database,
   BookOpen,
@@ -46,6 +45,7 @@ import {
   getApiBase,
   getApiErrorMessage,
   inferLocalPortFromBase,
+  isElectronApp,
   isLocalApiBase,
   normalizeApiBase,
   setApiBase as setServerApiBase,
@@ -65,8 +65,6 @@ import {
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
 
 type SettingsTab = 'agents' | 'llm' | 'connection' | 'rbac' | 'skills';
-
-const CONNECTION_MODE_STORAGE_KEY = 'bidmaster_connection_mode';
 
 const DEFAULT_LLM_PROTOCOLS: LlmProtocolInfo[] = [
   {
@@ -453,9 +451,12 @@ function createDraftFromProvider(p: ModelProviderItem): ProviderEditorDraft {
   };
 }
 
-function resolveTabParam(param: string | null, authRequired: boolean): SettingsTab | null {
-  if (param === 'agents' || param === 'llm' || param === 'connection' || param === 'skills') {
+function resolveTabParam(param: string | null, authRequired: boolean, isElectron: boolean): SettingsTab | null {
+  if (param === 'agents' || param === 'llm' || param === 'skills') {
     return param;
+  }
+  if (param === 'connection') {
+    return isElectron ? 'connection' : 'agents';
   }
   if (param === 'rbac') {
     return authRequired ? 'rbac' : 'agents';
@@ -504,12 +505,11 @@ export default function SettingsPage() {
     logout,
   } = useAppStore();
 
+  // 服务连接页签状态（仅 Electron 桌面端可见）
+  const isElectron = isElectronApp();
   const [activeTab, setActiveTab] = useState<SettingsTab>(
-    () => resolveTabParam(searchParams.get('tab'), authRequired) || 'agents'
+    () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || 'agents'
   );
-
-  // 服务连接页签状态
-  const isElectron = typeof window !== 'undefined' && Boolean(window.electronAPI);
   const [connActiveMode, setConnActiveMode] = useState<ConnectionMode>(() =>
     isLocalApiBase(getApiBase()) ? 'local' : 'remote'
   );
@@ -744,55 +744,37 @@ export default function SettingsPage() {
   );
 
   const loadConnectionState = useCallback(async () => {
-    if (window.electronAPI?.getConfig) {
-      try {
-        const cfg = await window.electronAPI.getConfig();
-        setConnActiveMode(cfg.mode);
-        setConnDraftMode(cfg.mode);
-        setConnDraftRemoteUrl(cfg.remoteApiUrl || '');
-        setConnDraftLocalPort(String(cfg.localPort || 8000));
-        const applied = setServerApiBase(cfg.effectiveApiBase);
-        setConnActiveApiBase(applied);
+    if (!window.electronAPI?.getConfig) {
+      return;
+    }
+    try {
+      const cfg = await window.electronAPI.getConfig();
+      setConnActiveMode(cfg.mode);
+      setConnDraftMode(cfg.mode);
+      setConnDraftRemoteUrl(cfg.remoteApiUrl || '');
+      setConnDraftLocalPort(String(cfg.localPort || 8000));
+      const applied = setServerApiBase(cfg.effectiveApiBase);
+      setConnActiveApiBase(applied);
 
-        const status = await window.electronAPI.getBackendStatus();
-        setConnBackendStatus(status);
+      const status = await window.electronAPI.getBackendStatus();
+      setConnBackendStatus(status);
 
-        if (cfg.mode === 'local' && status.state === 'starting') {
-          startConnBackendPolling(applied);
-        } else if (
-          status.health &&
-          typeof status.health.auth_required === 'boolean' &&
-          (status.state === 'running' || status.state === 'external')
-        ) {
-          setConnHealth(status.health);
-          setConnHealthError(null);
-          syncStoreFromConnHealth(status.health, applied);
-        } else {
-          await refreshConnectionHealth(applied);
-        }
-        return;
-      } catch {
-        // 回退到浏览器默认探测
+      if (cfg.mode === 'local' && status.state === 'starting') {
+        startConnBackendPolling(applied);
+      } else if (
+        status.health &&
+        typeof status.health.auth_required === 'boolean' &&
+        (status.state === 'running' || status.state === 'external')
+      ) {
+        setConnHealth(status.health);
+        setConnHealthError(null);
+        syncStoreFromConnHealth(status.health, applied);
+      } else {
+        await refreshConnectionHealth(applied);
       }
-    } else {
-      const currentBase = getApiBase();
-      const inferredMode: ConnectionMode = isLocalApiBase(currentBase) ? 'local' : 'remote';
-      let mode = inferredMode;
-      try {
-        const storedMode = localStorage.getItem(CONNECTION_MODE_STORAGE_KEY);
-        if (storedMode === 'local' || storedMode === 'remote') {
-          mode = storedMode;
-        }
-      } catch {
-        // ignore
-      }
-      setConnActiveMode(mode);
-      setConnDraftMode(mode);
-      setConnActiveApiBase(currentBase);
-      if (!isLocalApiBase(currentBase)) {
-        setConnDraftRemoteUrl(currentBase);
-      }
-      setConnDraftLocalPort(String(inferLocalPortFromBase(currentBase)));
+      return;
+    } catch {
+      // 回退到直接探测
     }
 
     await refreshConnectionHealth(getApiBase());
@@ -962,17 +944,17 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    const requested = resolveTabParam(searchParams.get('tab'), authRequired);
+    const requested = resolveTabParam(searchParams.get('tab'), authRequired, isElectron);
     if (requested) {
       setActiveTab(requested);
     }
-  }, [searchParams, authRequired]);
+  }, [searchParams, authRequired, isElectron]);
 
   useEffect(() => {
-    if (!authRequired && activeTab === 'rbac') {
+    if ((!authRequired && activeTab === 'rbac') || (!isElectron && activeTab === 'connection')) {
       setActiveTab('agents');
     }
-  }, [authRequired, activeTab]);
+  }, [authRequired, isElectron, activeTab]);
 
   useEffect(() => {
     loadData();
@@ -985,13 +967,13 @@ export default function SettingsPage() {
   }, [activeTab, authRequired, loadRbacData]);
 
   useEffect(() => {
-    if (activeTab === 'connection') {
+    if (isElectron && activeTab === 'connection') {
       void loadConnectionState();
     }
     return () => {
       clearConnPollTimer();
     };
-  }, [activeTab, loadConnectionState, clearConnPollTimer]);
+  }, [isElectron, activeTab, loadConnectionState, clearConnPollTimer]);
 
   const handleSelectTab = (tab: SettingsTab) => {
     setActiveTab(tab);
@@ -1069,6 +1051,7 @@ export default function SettingsPage() {
   };
 
   const handleSaveServerConnection = async () => {
+    if (!window.electronAPI?.saveConfig) return;
     setConnFeedback(null);
     const target = computeConnDraftTarget();
     if (!target.ok) {
@@ -1080,47 +1063,33 @@ export default function SettingsPage() {
     setConnSaving(true);
     clearConnPollTimer();
     try {
-      let applied: string;
-      let savedMode: ConnectionMode = connDraftMode;
+      const saved = await window.electronAPI.saveConfig({
+        mode: connDraftMode,
+        remoteApiUrl: connDraftRemoteUrl.trim(),
+        localPort: target.port,
+      });
+      const applied = setServerApiBase(saved.effectiveApiBase);
+      const savedMode: ConnectionMode = saved.mode;
+      setConnActiveMode(saved.mode);
+      setConnActiveApiBase(applied);
+      setConnDraftRemoteUrl(saved.remoteApiUrl || '');
+      setConnDraftLocalPort(String(saved.localPort));
 
-      if (window.electronAPI?.saveConfig) {
-        const saved = await window.electronAPI.saveConfig({
-          mode: connDraftMode,
-          remoteApiUrl: connDraftRemoteUrl.trim(),
-          localPort: target.port,
-        });
-        applied = setServerApiBase(saved.effectiveApiBase);
-        savedMode = saved.mode;
-        setConnActiveMode(saved.mode);
-        setConnActiveApiBase(applied);
-        setConnDraftRemoteUrl(saved.remoteApiUrl || '');
-        setConnDraftLocalPort(String(saved.localPort));
+      const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
+      setConnBackendStatus(status);
 
-        const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
-        setConnBackendStatus(status);
-
-        if (saved.mode === 'local' && status.state === 'starting') {
-          if (applied !== prevBase) {
-            logout();
-          }
-          setAuthRequired(false);
-          setDbType('sqlite');
-          setUser(DEFAULT_LOCAL_USER);
-          setConnHealth(null);
-          setConnHealthError(null);
-          startConnBackendPolling(applied);
-          setConnFeedback({ type: 'success', text: '已切换到本地单机模式，正在启动内置服务并免登录留在工作台...' });
-          return;
+      if (saved.mode === 'local' && status.state === 'starting') {
+        if (applied !== prevBase) {
+          logout();
         }
-      } else {
-        applied = setServerApiBase(target.base);
-        try {
-          localStorage.setItem(CONNECTION_MODE_STORAGE_KEY, connDraftMode);
-        } catch {
-          // ignore
-        }
-        setConnActiveMode(connDraftMode);
-        setConnActiveApiBase(applied);
+        setAuthRequired(false);
+        setDbType('sqlite');
+        setUser(DEFAULT_LOCAL_USER);
+        setConnHealth(null);
+        setConnHealthError(null);
+        startConnBackendPolling(applied);
+        setConnFeedback({ type: 'success', text: '已切换到本地单机模式，正在启动内置服务并免登录留在工作台...' });
+        return;
       }
 
       const baseChanged = applied !== prevBase;
@@ -1182,7 +1151,7 @@ export default function SettingsPage() {
         }
         setAuthRequired(true);
         if (baseChanged || !useAppStore.getState().token) {
-          navigate('/login?switch=1', { replace: true });
+          navigate('/login', { replace: true });
           return;
         }
         setConnFeedback({ type: 'error', text: '已保存远程地址，但目标服务暂时不可达，请检查网络或服务状态' });
@@ -5270,8 +5239,8 @@ export default function SettingsPage() {
               </div>
             )}
 
-            <div style={{ display: 'flex', gap: '8px', marginTop: '4px', flexWrap: 'wrap' }}>
-              {isElectron && connActiveMode === 'local' && (
+            {isElectron && connActiveMode === 'local' && (
+              <div style={{ display: 'flex', gap: '8px', marginTop: '4px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   onClick={handleRestartLocalBackend}
@@ -5281,17 +5250,8 @@ export default function SettingsPage() {
                   <RefreshCw size={12} style={connRestarting ? { animation: 'spin 1s linear infinite' } : undefined} />
                   <span>{connRestarting ? '重启中...' : '重启本地内置服务'}</span>
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => navigate('/login?switch=1')}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-              >
-                <ExternalLink size={12} />
-                <span>打开连接与登录引导页</span>
-              </button>
-            </div>
+              </div>
+            )}
           </div>
         </section>
       </div>
@@ -5301,11 +5261,20 @@ export default function SettingsPage() {
   const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
     { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
     { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
-    { key: 'connection', label: '服务连接', icon: <Server size={14} /> },
+    ...(isElectron
+      ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server size={14} /> }]
+      : []),
     ...(authRequired
       ? [{ key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} /> }]
       : []),
     { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
+  ];
+
+  const subtitleParts = [
+    '多智能体模型路由',
+    '供应商池与模型能力',
+    ...(isElectron ? ['服务连接'] : []),
+    ...(authRequired ? ['角色权限'] : []),
   ];
 
   return (
@@ -5314,9 +5283,7 @@ export default function SettingsPage() {
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">平台设置</h2>
           <p className="bm-page-subtitle">
-            {authRequired
-              ? '统一配置多智能体模型路由、供应商池与模型能力、服务连接、角色权限及 Skill 模块'
-              : '统一配置多智能体模型路由、供应商池与模型能力、服务连接及 Skill 模块'}
+            {`统一配置${subtitleParts.join('、')}及 Skill 模块`}
           </p>
         </div>
       </div>
@@ -5343,7 +5310,7 @@ export default function SettingsPage() {
 
       {activeTab === 'llm' && renderLLMTab()}
       {activeTab === 'agents' && renderAgentsTab()}
-      {activeTab === 'connection' && renderConnectionTab()}
+      {activeTab === 'connection' && isElectron && renderConnectionTab()}
       {activeTab === 'rbac' && authRequired && renderRbacTab()}
       {activeTab === 'skills' && renderSkillsTab()}
     </div>

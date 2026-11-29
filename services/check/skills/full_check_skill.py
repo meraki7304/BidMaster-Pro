@@ -26,7 +26,7 @@ from services.models import Analysis, CheckType, Project
 class FullCheckSkill(Skill):
     """终审：以历史最新报告打底，补跑缺失核心/自动自查项，输出自查清单与 5 维风险评分闭环。
 
-    供 multi_agent_pipeline 的 final_check 阶段、FinalCheckAgent、Celery 及 /api/skills 调用。
+    供 multi_agent_pipeline 的 final_check 阶段、FinalCheckAgent 及 /api/skills 调用。
     """
 
     name = "full_check"

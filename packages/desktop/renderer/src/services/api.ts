@@ -65,7 +65,10 @@ declare global {
   }
 }
 
-const API_BASE_STORAGE_KEY = 'bidmaster_api_base';
+/** 判断当前是否运行在 Electron 桌面客户端环境中（否则为浏览器 Web 端） */
+export function isElectronApp(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.electronAPI);
+}
 
 /** 规范化 API 基址：确保带协议前缀且以 /api 结尾（相对路径 /api 原样保留） */
 export function normalizeApiBase(rawUrl: string): string {
@@ -163,24 +166,13 @@ export function registerUnauthorizedHandler(handler: () => void): void {
   unauthorizedHandler = handler;
 }
 
-// API 基址四级回退：
-// 1) preload 注入的 window.__BMP_API_BASE__（Electron 主进程持久化配置 desktop-config.json / BMP_API_URL）
-// 2) localStorage 持久化的自定义地址（非 Electron 浏览器场景兜底）
-// 3) 构建期 VITE_API_BASE（自定义部署）
-// 4) '/api'（开发模式，走 Vite proxy）
+// API 基址解析策略：
+// 1) Electron 桌面端：读取 preload 注入的 window.__BMP_API_BASE__（来自主进程 desktop-config.json，默认本地单机）
+// 2) 浏览器 Web 端：始终连接当前同源服务端 '/api'（或构建期 VITE_API_BASE）
 function resolveInitialApiBase(): string {
-  const injectedBase = typeof window !== 'undefined' ? (window.__BMP_API_BASE__ || '').trim() : '';
-  if (injectedBase) {
-    return normalizeApiBase(injectedBase);
-  }
-  try {
-    const savedBase =
-      typeof localStorage !== 'undefined' ? (localStorage.getItem(API_BASE_STORAGE_KEY) || '').trim() : '';
-    if (savedBase) {
-      return normalizeApiBase(savedBase);
-    }
-  } catch {
-    // 忽略受限存储环境错误
+  if (isElectronApp()) {
+    const injectedBase = (window.__BMP_API_BASE__ || '').trim();
+    return injectedBase ? normalizeApiBase(injectedBase) : 'http://127.0.0.1:8000/api';
   }
   const envBase = (import.meta.env.VITE_API_BASE as string | undefined)?.trim();
   if (envBase) {
@@ -208,13 +200,6 @@ export function setApiBase(url: string): string {
   const changed = API_BASE !== normalized;
   API_BASE = normalized;
   api.defaults.baseURL = normalized;
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
-    }
-  } catch {
-    // 忽略受限存储环境错误
-  }
   if (changed) {
     apiBaseListeners.forEach((listener) => {
       try {

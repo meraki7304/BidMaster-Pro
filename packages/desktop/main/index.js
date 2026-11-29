@@ -1,7 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, Notification } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const { BackendManager, isLocalUrl, normalizeApiBase } = require('./backendManager');
+const { BackendManager, normalizeApiBase } = require('./backendManager');
 
 let mainWindow = null;
 let ipcRegistered = false;
@@ -22,14 +22,6 @@ function sanitizePort(port, fallback = 8000) {
 }
 
 function getDefaultConfig() {
-  const envApiUrl = (process.env.BMP_API_URL || '').trim();
-  if (envApiUrl && !isLocalUrl(envApiUrl)) {
-    return {
-      mode: 'remote',
-      remoteApiUrl: normalizeApiBase(envApiUrl),
-      localPort: 8000,
-    };
-  }
   return {
     mode: 'local',
     remoteApiUrl: '',
@@ -39,20 +31,8 @@ function getDefaultConfig() {
 
 function computeEffectiveApiBase(config) {
   const localPort = sanitizePort(config.localPort, 8000);
-  if (config.mode === 'remote') {
-    if (config.remoteApiUrl && config.remoteApiUrl.trim()) {
-      return normalizeApiBase(config.remoteApiUrl);
-    }
-    const envApiUrl = (process.env.BMP_API_URL || '').trim();
-    if (envApiUrl) {
-      return normalizeApiBase(envApiUrl);
-    }
-    return `http://127.0.0.1:${localPort}/api`;
-  }
-
-  const envApiUrl = (process.env.BMP_API_URL || '').trim();
-  if (envApiUrl && isLocalUrl(envApiUrl)) {
-    return normalizeApiBase(envApiUrl);
+  if (config.mode === 'remote' && config.remoteApiUrl && config.remoteApiUrl.trim()) {
+    return normalizeApiBase(config.remoteApiUrl);
   }
   return `http://127.0.0.1:${localPort}/api`;
 }
@@ -257,9 +237,8 @@ function createWindow() {
   });
 
   if (!app.isPackaged) {
-    // 开发模式（electron . 直接运行）：加载 Vite 开发服务器
+    // 开发模式（electron . 直接运行）：加载 Vite 开发服务器（按需使用 Ctrl+Shift+I 打开 DevTools）
     mainWindow.loadURL('http://localhost:5173');
-    mainWindow.webContents.openDevTools();
   } else {
     // 打包模式：以 file:// 加载静态产物。API 地址由 preload 通过 config:getSync 同步注入
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));

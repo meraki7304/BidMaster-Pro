@@ -1,22 +1,21 @@
-# BidMaster Pro Docker Compose 分层编排配置
+# BidMaster Pro 团队服务端 + Web 端 Docker Compose 编排配置
 #
-# 三种推荐启动方式：
-#   1. 核心模式（默认，最低资源开销，仅启动 postgres + api）：
-#        docker compose up -d
-#   2. 含商机监控 / 异步队列模式（启动 postgres + api + redis + celery-worker + celery-beat）：
-#        docker compose --profile monitor up -d
-#   3. 全量模式（启动全部服务，含对象存储 minio）：
-#        docker compose --profile full up -d
+# 一键构建并启动（PostgreSQL + FastAPI 服务端 + 同源 Web 端）：
+#   docker compose up -d --build
 #
-# （按需仅启用 MinIO 对象存储时也可使用：docker compose --profile storage up -d）
+# 启动后访问：
+#   Web 端界面：http://<server>:8000
+#   API 文档：  http://<server>:8000/docs
+#   桌面端远程连接地址：http://<server>:8000
 
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: bidmaster
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
       - "15432:5432"
     volumes:
@@ -27,47 +26,23 @@ services:
       timeout: 5s
       retries: 5
 
-  redis:
-    image: redis:7-alpine
-    profiles: ["monitor", "full"]
-    ports:
-      - "16379:6379"
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  minio:
-    image: minio/minio:latest
-    profiles: ["storage", "full"]
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    volumes:
-      - miniodata:/data
-
   api:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
     ports:
       - "8000:8000"
     environment:
       BMP_DB_TYPE: postgresql
-      BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
-      BMP_REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      BMP_DEBUG: ${BMP_DEBUG:-true}
+      BMP_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/bidmaster
+      BMP_DEBUG: ${BMP_DEBUG:-false}
+      BMP_ADMIN_PASSWORD: ${BMP_ADMIN_PASSWORD:-admin123}
       BMP_CHROMA_DIR: /app/chroma_db
       BMP_PROJECTS_ROOT: /app/projects
+      BMP_UPLOADS_DIR: /app/uploads
+      BMP_EXPORTS_DIR: /app/exports
+      BMP_CHECKPOINTS_DIR: /app/checkpoints
       BMP_LLM_DEFAULT_MODEL: ${BMP_LLM_DEFAULT_MODEL:-${LLM_MODEL:-deepseek/deepseek-chat}}
       BMP_LLM_API_KEY: ${BMP_LLM_API_KEY:-${LLM_API_KEY:-}}
       BMP_LLM_API_BASE: ${BMP_LLM_API_BASE:-${LLM_API_BASE:-https://api.deepseek.com}}
@@ -87,88 +62,11 @@ services:
       retries: 3
       start_period: 30s
     volumes:
-      - ./services:/app/services
-      - ./core:/app/core
       - ./projects:/app/projects
       - ./chroma_db:/app/chroma_db
-      - ./skills:/app/skills
-      - ./templates:/app/templates
       - ./exports:/app/exports
       - ./uploads:/app/uploads
       - ./checkpoints:/app/checkpoints
-
-  celery-worker:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.api
-    profiles: ["monitor", "full"]
-    command: celery -A services.celery_app worker --loglevel=info
-    environment:
-      BMP_DB_TYPE: postgresql
-      BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
-      BMP_REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      BMP_DEBUG: ${BMP_DEBUG:-true}
-      BMP_CHROMA_DIR: /app/chroma_db
-      BMP_PROJECTS_ROOT: /app/projects
-      BMP_LLM_DEFAULT_MODEL: ${BMP_LLM_DEFAULT_MODEL:-${LLM_MODEL:-deepseek/deepseek-chat}}
-      BMP_LLM_API_KEY: ${BMP_LLM_API_KEY:-${LLM_API_KEY:-}}
-      BMP_LLM_API_BASE: ${BMP_LLM_API_BASE:-${LLM_API_BASE:-https://api.deepseek.com}}
-      BMP_LLM_FALLBACK_MODES: ${BMP_LLM_FALLBACK_MODES:-}
-      BMP_LLM_MAX_RETRIES: ${BMP_LLM_MAX_RETRIES:-3}
-      BMP_EMBEDDING_MODEL: ${BMP_EMBEDDING_MODEL:-text-embedding-v3}
-      BMP_EMBEDDING_API_KEY: ${BMP_EMBEDDING_API_KEY:-}
-      BMP_EMBEDDING_API_BASE: ${BMP_EMBEDDING_API_BASE:-https://dashscope.aliyuncs.com/compatible-mode/v1}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    volumes:
-      - ./services:/app/services
-      - ./core:/app/core
-      - ./projects:/app/projects
-      - ./templates:/app/templates
-      - ./exports:/app/exports
-      - ./uploads:/app/uploads
-      - ./checkpoints:/app/checkpoints
-
-  # beat 调度器：缺了它 celery_app 里的 beat_schedule（商机监控定时任务）永不执行
-  celery-beat:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.api
-    profiles: ["monitor", "full"]
-    command: celery -A services.celery_app beat --loglevel=info
-    environment:
-      BMP_DB_TYPE: postgresql
-      BMP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/bidmaster
-      BMP_REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      BMP_DEBUG: ${BMP_DEBUG:-true}
-      BMP_CHROMA_DIR: /app/chroma_db
-      BMP_PROJECTS_ROOT: /app/projects
-      BMP_LLM_DEFAULT_MODEL: ${BMP_LLM_DEFAULT_MODEL:-${LLM_MODEL:-deepseek/deepseek-chat}}
-      BMP_LLM_API_KEY: ${BMP_LLM_API_KEY:-${LLM_API_KEY:-}}
-      BMP_LLM_API_BASE: ${BMP_LLM_API_BASE:-${LLM_API_BASE:-https://api.deepseek.com}}
-      BMP_LLM_FALLBACK_MODES: ${BMP_LLM_FALLBACK_MODES:-}
-      BMP_LLM_MAX_RETRIES: ${BMP_LLM_MAX_RETRIES:-3}
-      BMP_EMBEDDING_MODEL: ${BMP_EMBEDDING_MODEL:-text-embedding-v3}
-      BMP_EMBEDDING_API_KEY: ${BMP_EMBEDDING_API_KEY:-}
-      BMP_EMBEDDING_API_BASE: ${BMP_EMBEDDING_API_BASE:-https://dashscope.aliyuncs.com/compatible-mode/v1}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    volumes:
-      - ./services:/app/services
-      - ./core:/app/core
-      - ./projects:/app/projects
 
 volumes:
   pgdata:
-  redisdata:
-  miniodata:

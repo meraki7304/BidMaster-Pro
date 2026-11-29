@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import AppLayout from './components/layout/AppLayout';
 import DashboardPage from './pages/DashboardPage';
 import InterpretPage from './pages/InterpretPage';
@@ -16,6 +16,7 @@ import {
   authApi,
   checkHealth,
   getApiBase,
+  isElectronApp,
   isLocalApiBase,
   setApiBase,
   subscribeApiBase,
@@ -50,7 +51,8 @@ function useBackendAuthSync() {
 
     const applyHealthResult = (data: HealthCheckResponse, targetBase: string) => {
       if (cancelled) return;
-      const resolvedDbType = data.db_type || (isLocalApiBase(targetBase) ? 'sqlite' : 'postgresql');
+      const isLocalDesktop = isElectronApp() && isLocalApiBase(targetBase);
+      const resolvedDbType = data.db_type || (isLocalDesktop ? 'sqlite' : 'postgresql');
       const required =
         typeof data.auth_required === 'boolean'
           ? data.auth_required
@@ -168,6 +170,7 @@ function useBackendAuthSync() {
         }
       }
 
+      const isLocalDesktop = isElectronApp() && isLocalApiBase(targetBase);
       const tryCheckHealth = async (retriesLeft: number): Promise<void> => {
         if (cancelled) return;
         try {
@@ -175,17 +178,17 @@ function useBackendAuthSync() {
           applyHealthResult(data, targetBase);
         } catch {
           if (cancelled) return;
-          if (retriesLeft > 0 && isLocalApiBase(targetBase)) {
+          if (retriesLeft > 0 && isLocalDesktop) {
             timeoutId = window.setTimeout(() => {
               void tryCheckHealth(retriesLeft - 1);
             }, 1500);
-          } else if (!isLocalApiBase(targetBase)) {
+          } else if (!isLocalDesktop) {
             useAppStore.getState().setAuthRequired(true);
           }
         }
       };
 
-      await tryCheckHealth(isLocalApiBase(targetBase) ? 4 : 0);
+      await tryCheckHealth(isLocalDesktop ? 4 : 0);
     };
 
     void probe();
@@ -198,15 +201,9 @@ function useBackendAuthSync() {
 }
 
 function PublicOnlyRoute({ children }: { children: React.ReactNode }) {
-  const location = useLocation();
   const token = useAppStore((s) => s.token);
   const hydrated = useAppStore((s) => s._hydrated);
   const authRequired = useAppStore((s) => s.authRequired);
-
-  const isSwitchMode = new URLSearchParams(location.search).get('switch') === '1';
-  if (isSwitchMode) {
-    return <>{children}</>;
-  }
 
   const hasToken = hydrated ? Boolean(token) : Boolean(localStorage.getItem('bidmaster_token'));
   if (!authRequired || hasToken) {

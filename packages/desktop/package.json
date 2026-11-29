@@ -8,8 +8,7 @@
     "build": "tsc && vite build",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
     "electron:build": "vite build && electron-builder",
-    "electron:build:standalone": "vite build && electron-builder --config.extraResources.from=backend-dist --config.extraResources.to=backend",
-    "electron:build:standalone:dir": "vite build && electron-builder --dir --config.extraResources.from=backend-dist --config.extraResources.to=backend"
+    "electron:build:dir": "vite build && electron-builder --dir"
   },
   "dependencies": {
     "react": "^19.0.0",
@@ -60,6 +59,12 @@
       "preload/**/*",
       "logo.png",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "backend-dist",
+        "to": "backend"
+      }
     ],
     "win": {
       "target": [

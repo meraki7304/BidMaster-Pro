@@ -538,12 +538,6 @@ def build_electron_step_commands(
     eb_cmd = list(resolve_electron_builder_command(desktop_dir))
     if dir_only:
         eb_cmd.append("--dir")
-    eb_cmd.extend(
-        [
-            "--config.extraResources.from=backend-dist",
-            "--config.extraResources.to=backend",
-        ]
-    )
     return frontend_cmd, eb_cmd
 
 

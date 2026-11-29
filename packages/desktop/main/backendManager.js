@@ -405,7 +405,7 @@ class BackendManager {
         this.pid = null;
         this.source = 'none';
         this.health = null;
-        this.error = '未检测到内置本地服务，请切换到远程服务器模式，或使用完整单机版安装包';
+        this.error = '未检测到内置本地服务，请检查安装目录或切换到远程服务器模式';
         return this.getStatus();
       }
 

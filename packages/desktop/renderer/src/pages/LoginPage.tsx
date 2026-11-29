@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -20,6 +20,7 @@ import {
   getApiBase,
   getApiErrorMessage,
   inferLocalPortFromBase,
+  isElectronApp,
   isLocalApiBase,
   normalizeApiBase,
   setApiBase,
@@ -28,8 +29,6 @@ import {
   type HealthCheckResponse,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
-
-const CONNECTION_MODE_STORAGE_KEY = 'bidmaster_connection_mode';
 
 interface TestConnectionResult {
   ok: boolean;
@@ -42,36 +41,36 @@ interface TestConnectionResult {
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const location = useLocation();
   const {
     setUser,
     setToken,
     setAuthRequired,
     setDbType,
     authRequired,
-    token,
     logout,
   } = useAppStore();
-  const isSwitchMode = new URLSearchParams(location.search).get('switch') === '1';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('BidMaster@2026');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // 服务连接模式与健康检查状态
-  const isElectron = typeof window !== 'undefined' && Boolean(window.electronAPI);
-  const [configOpen, setConfigOpen] = useState(() => isSwitchMode);
+  // 服务连接模式与健康检查状态（仅 Electron 桌面端展示连接切换面板，Web 端固定连接当前同源服务端）
+  const isElectron = isElectronApp();
+  const [configOpen, setConfigOpen] = useState(false);
   const [activeMode, setActiveMode] = useState<ConnectionMode>(() => {
+    if (!isElectron) return 'remote';
     const initialBase = getApiBase();
     return isLocalApiBase(initialBase) ? 'local' : 'remote';
   });
   const [activeApiBase, setActiveApiBase] = useState<string>(() => getApiBase());
   const [draftMode, setDraftMode] = useState<ConnectionMode>(() => {
+    if (!isElectron) return 'remote';
     const initialBase = getApiBase();
     return isLocalApiBase(initialBase) ? 'local' : 'remote';
   });
   const [draftRemoteUrl, setDraftRemoteUrl] = useState<string>(() => {
+    if (!isElectron) return '';
     const initialBase = getApiBase();
     return isLocalApiBase(initialBase) ? '' : initialBase;
   });
@@ -101,7 +100,8 @@ export default function LoginPage() {
 
   const syncStoreWithHealth = useCallback(
     (data: HealthCheckResponse, base: string) => {
-      const resolvedDbType = data.db_type || (isLocalApiBase(base) ? 'sqlite' : 'postgresql');
+      const isLocalDesktop = isElectron && isLocalApiBase(base);
+      const resolvedDbType = data.db_type || (isLocalDesktop ? 'sqlite' : 'postgresql');
       const required =
         typeof data.auth_required === 'boolean'
           ? data.auth_required
@@ -122,7 +122,7 @@ export default function LoginPage() {
           .catch(() => undefined);
       }
     },
-    [setAuthRequired, setDbType, setUser]
+    [isElectron, setAuthRequired, setDbType, setUser]
   );
 
   const refreshHealth = useCallback(
@@ -219,16 +219,6 @@ export default function LoginPage() {
         } catch {
           // 回退到默认探测
         }
-      } else {
-        try {
-          const storedMode = localStorage.getItem(CONNECTION_MODE_STORAGE_KEY);
-          if (storedMode === 'local' || storedMode === 'remote') {
-            setActiveMode(storedMode);
-            setDraftMode(storedMode);
-          }
-        } catch {
-          // ignore
-        }
       }
 
       if (mounted) {
@@ -314,6 +304,7 @@ export default function LoginPage() {
   };
 
   const handleSaveConfig = async () => {
+    if (!window.electronAPI?.saveConfig) return;
     setSaveFeedback(null);
     setError('');
     const target = computeDraftTarget();
@@ -326,64 +317,39 @@ export default function LoginPage() {
     setSavingConfig(true);
     clearPollTimer();
     try {
-      let applied: string;
-      let nextMode: ConnectionMode = draftMode;
+      const saved = await window.electronAPI.saveConfig({
+        mode: draftMode,
+        remoteApiUrl: draftRemoteUrl.trim(),
+        localPort: target.port,
+      });
+      const applied = setApiBase(saved.effectiveApiBase);
+      const nextMode: ConnectionMode = saved.mode;
+      setActiveMode(saved.mode);
+      setActiveApiBase(applied);
+      setDraftRemoteUrl(saved.remoteApiUrl || '');
+      setDraftLocalPort(String(saved.localPort));
 
-      if (window.electronAPI?.saveConfig) {
-        const saved = await window.electronAPI.saveConfig({
-          mode: draftMode,
-          remoteApiUrl: draftRemoteUrl.trim(),
-          localPort: target.port,
-        });
-        applied = setApiBase(saved.effectiveApiBase);
-        nextMode = saved.mode;
-        setActiveMode(saved.mode);
-        setActiveApiBase(applied);
-        setDraftRemoteUrl(saved.remoteApiUrl || '');
-        setDraftLocalPort(String(saved.localPort));
+      if (applied !== prevBase) {
+        logout();
+      }
+      setAuthRequired(nextMode === 'remote');
 
-        if (applied !== prevBase) {
-          logout();
-        }
-        setAuthRequired(nextMode === 'remote');
+      const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
+      setBackendStatus(status);
 
-        const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
-        setBackendStatus(status);
-
-        if (saved.mode === 'local' && status.state === 'starting') {
-          setHealth(null);
-          setHealthError(null);
-          setDbType('sqlite');
-          setUser(DEFAULT_LOCAL_USER);
-          startBackendPolling(applied);
-          setSaveFeedback({ type: 'success', text: '已切换到本地单机模式，正在启动内置服务...' });
-        } else {
-          const data = await refreshHealth(applied);
-          if (!data && nextMode === 'remote') {
-            setAuthRequired(true);
-          }
-          setSaveFeedback({ type: 'success', text: '连接配置已保存并立即生效' });
-        }
+      if (saved.mode === 'local' && status.state === 'starting') {
+        setHealth(null);
+        setHealthError(null);
+        setDbType('sqlite');
+        setUser(DEFAULT_LOCAL_USER);
+        startBackendPolling(applied);
+        setSaveFeedback({ type: 'success', text: '已切换到本地单机模式，正在启动内置服务...' });
       } else {
-        applied = setApiBase(target.base);
-        try {
-          localStorage.setItem(CONNECTION_MODE_STORAGE_KEY, draftMode);
-        } catch {
-          // ignore
-        }
-        setActiveMode(draftMode);
-        setActiveApiBase(applied);
-
-        if (applied !== prevBase) {
-          logout();
-        }
-        setAuthRequired(draftMode === 'remote');
-
         const data = await refreshHealth(applied);
-        if (!data && draftMode === 'remote') {
+        if (!data && nextMode === 'remote') {
           setAuthRequired(true);
         }
-        setSaveFeedback({ type: 'success', text: '连接地址已更新并立即生效' });
+        setSaveFeedback({ type: 'success', text: '连接配置已保存并立即生效' });
       }
     } catch (err: unknown) {
       setSaveFeedback({
@@ -586,7 +552,8 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* Service Connection Status & Expandable Config */}
+        {/* Service Connection Status & Expandable Config (Electron desktop only) */}
+        {isElectron && (
         <div
           style={{
             marginBottom: '20px',
@@ -915,6 +882,7 @@ export default function LoginPage() {
             </div>
           )}
         </div>
+        )}
 
         {/* Auth Body: Local Mode Entry vs Team Login Form */}
         {!effectiveAuthRequired ? (
@@ -935,13 +903,15 @@ export default function LoginPage() {
               >
                 <CheckCircle2 size={16} color="var(--color-success)" />
                 <span>
-                  {activeMode === 'local' ? '本地单机免登录已启用' : '当前服务端已启用免登录模式'}
+                  {isElectron && activeMode === 'local' ? '本地单机免登录已启用' : '当前服务端已启用免登录模式'}
                 </span>
               </div>
               <p style={{ fontSize: '12.5px', color: '#047857', lineHeight: 1.6, margin: 0 }}>
-                {draftMode === 'remote' && activeMode === 'local'
+                {isElectron && draftMode === 'remote' && activeMode === 'local'
                   ? '点击上方「保存并应用」切换到远程团队服务器后，将自动展示团队账号密码登录表单。'
-                  : '单机个人模式数据存储在本机 SQLite，无需输入账号密码即可直接使用全部功能；如需多人协作，可在上方切换远程团队服务器。'}
+                  : isElectron
+                    ? '单机个人模式数据存储在本机 SQLite，无需输入账号密码即可直接使用全部功能；如需多人协作，可在上方切换远程团队服务器。'
+                    : '当前服务端未开启账号鉴权，点击下方按钮即可直接进入工作台。'}
               </p>
             </div>
 
@@ -951,11 +921,11 @@ export default function LoginPage() {
               className="bm-btn bm-btn-primary bm-btn-lg"
               style={{ width: '100%' }}
             >
-              <span>{isSwitchMode ? '返回工作台' : '进入工作台'}</span>
+              <span>进入工作台</span>
               <ArrowRight size={16} />
             </button>
 
-            {!configOpen && (
+            {isElectron && !configOpen && (
               <button
                 type="button"
                 onClick={() => {
@@ -1022,17 +992,6 @@ export default function LoginPage() {
                 <span>{loading ? '登录中...' : '登 录'}</span>
               </button>
             </form>
-
-            {isSwitchMode && Boolean(token) && (
-              <button
-                type="button"
-                onClick={() => navigate('/dashboard', { replace: true })}
-                className="bm-btn bm-btn-secondary"
-                style={{ width: '100%', marginTop: '10px', height: '38px' }}
-              >
-                返回工作台
-              </button>
-            )}
 
             <div
               style={{

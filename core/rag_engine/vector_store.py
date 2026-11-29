@@ -4,6 +4,8 @@ from typing import List
 
 import chromadb
 
+DEFAULT_CHROMA_ADD_BATCH_SIZE = 500
+
 
 class VectorStore:
     def __init__(self, persist_dir: str = "./chroma_db"):
@@ -23,13 +25,27 @@ class VectorStore:
         embeddings: List[List[float]],
         metadatas: List[dict] | None = None,
     ):
+        if not ids:
+            return
         collection = self.get_or_create_collection(collection_name)
-        collection.add(
-            ids=ids,
-            documents=texts,
-            embeddings=embeddings,
-            metadatas=metadatas,
-        )
+        batch_size = DEFAULT_CHROMA_ADD_BATCH_SIZE
+        get_max_batch = getattr(self.client, "get_max_batch_size", None)
+        if callable(get_max_batch):
+            try:
+                client_limit = int(get_max_batch())
+                if client_limit > 0:
+                    batch_size = min(batch_size, client_limit)
+            except Exception:
+                pass
+
+        for start in range(0, len(ids), batch_size):
+            end = start + batch_size
+            collection.add(
+                ids=ids[start:end],
+                documents=texts[start:end],
+                embeddings=embeddings[start:end],
+                metadatas=metadatas[start:end] if metadatas is not None else None,
+            )
 
     async def query(
         self,

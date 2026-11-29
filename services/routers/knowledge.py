@@ -96,50 +96,98 @@ class KnowledgeBaseCreate(BaseModel):
     embedding_model: str = ""
 
 
+def _hard_split(text: str, chunk_size: int, overlap: int) -> list[str]:
+    """对无标点/超长连续文本按固定步长硬切分，确保每块不超过 chunk_size。"""
+    step = max(1, chunk_size - overlap)
+    parts: list[str] = []
+    start = 0
+    total = len(text)
+    while start < total:
+        end = min(total, start + chunk_size)
+        piece = text[start:end].strip()
+        if piece:
+            parts.append(piece)
+        if end >= total:
+            break
+        start += step
+    return parts
+
+
+def _split_oversized_unit(text: str, chunk_size: int, overlap: int) -> list[tuple[str, bool]]:
+    """将超过 chunk_size 的单个段落优先按句末/分号切分，超长单句再硬切分。
+
+    返回 `(片段文本, 是否允许在块首补充前文 overlap)`。
+    """
+    sentence_endings = re.compile(r"(?<=[。！？.!?；;])")
+    sentences = [s.strip() for s in sentence_endings.split(text) if s.strip()]
+    pieces: list[tuple[str, bool]] = []
+    for sent in sentences:
+        if len(sent) > chunk_size:
+            for idx, part in enumerate(_hard_split(sent, chunk_size, overlap)):
+                pieces.append((part, idx == 0))
+        else:
+            pieces.append((sent, True))
+    return pieces
+
+
 def _smart_chunk(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
-    if not text.strip():
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
         return []
 
-    sentence_endings = re.compile(r"(?<=[。！？.!?])")
+    chunk_size = max(1, int(chunk_size))
+    overlap = max(0, min(int(overlap), chunk_size - 1))
 
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    # 1. 先按空行拆段；对单换行长文档（如 DocxParser 输出的段落与 Markdown 表格）继续按行展开
+    raw_blocks = [b.strip() for b in re.split(r"\n{2,}", normalized) if b.strip()]
+    units: list[tuple[str, str]] = []
+    for block in raw_blocks:
+        if len(block) > chunk_size and "\n" in block:
+            for line in block.split("\n"):
+                cleaned = line.strip()
+                if cleaned:
+                    units.append((cleaned, "\n"))
+        else:
+            units.append((block, "\n\n"))
 
+    # 2. 拆分仍超过 chunk_size 的单元，确保所有原子单元均 <= chunk_size
+    atomic_units: list[tuple[str, str, bool]] = []
+    for unit_text, sep in units:
+        if len(unit_text) > chunk_size:
+            for sub_text, allow_overlap in _split_oversized_unit(unit_text, chunk_size, overlap):
+                atomic_units.append((sub_text, "", allow_overlap))
+        else:
+            atomic_units.append((unit_text, sep, True))
+
+    # 3. 贪心装桶并保留块间 overlap 上下文，严格保证任意分块长度 <= chunk_size
     chunks: list[str] = []
     current_chunk = ""
-    overlap_text = ""
 
-    for para in paragraphs:
-        if len(para) > chunk_size:
-            if current_chunk:
-                chunks.append(current_chunk)
-                overlap_text = current_chunk[-overlap:] if len(current_chunk) >= overlap else current_chunk
-                current_chunk = ""
+    def _carry_overlap(prev_chunk: str, next_text: str, sep: str, allow_overlap: bool) -> str:
+        if not allow_overlap or overlap <= 0 or not prev_chunk:
+            return next_text
+        max_prefix = chunk_size - len(next_text) - len(sep)
+        if max_prefix <= 0:
+            return next_text
+        prefix = prev_chunk[-min(overlap, max_prefix):].strip()
+        if not prefix:
+            return next_text
+        candidate = f"{prefix}{sep}{next_text}" if sep else f"{prefix}{next_text}"
+        return candidate if len(candidate) <= chunk_size else next_text
 
-            sentences = sentence_endings.split(para)
-            sentences = [s for s in sentences if s.strip()]
-
-            sub_chunk = overlap_text
-            for sent in sentences:
-                if len(sub_chunk) + len(sent) > chunk_size and len(sub_chunk) > len(overlap_text):
-                    chunks.append(sub_chunk)
-                    overlap_text = sub_chunk[-overlap:] if len(sub_chunk) >= overlap else sub_chunk
-                    sub_chunk = overlap_text
-                sub_chunk += sent
-
-            if sub_chunk.strip():
-                current_chunk = sub_chunk
-                overlap_text = ""
+    for unit_text, sep, allow_overlap in atomic_units:
+        if not current_chunk:
+            current_chunk = unit_text
+            continue
+        candidate = f"{current_chunk}{sep}{unit_text}" if sep else f"{current_chunk}{unit_text}"
+        if len(candidate) <= chunk_size:
+            current_chunk = candidate
         else:
-            candidate = (current_chunk + "\n\n" + para).strip() if current_chunk else para
-            if len(candidate) > chunk_size and current_chunk:
-                chunks.append(current_chunk)
-                overlap_text = current_chunk[-overlap:] if len(current_chunk) >= overlap else current_chunk
-                current_chunk = overlap_text + "\n\n" + para if overlap_text else para
-            else:
-                current_chunk = candidate
+            chunks.append(current_chunk)
+            current_chunk = _carry_overlap(current_chunk, unit_text, sep, allow_overlap)
 
     if current_chunk.strip():
-        chunks.append(current_chunk)
+        chunks.append(current_chunk.strip())
 
     return [c for c in chunks if c.strip()]
 
@@ -240,10 +288,10 @@ async def upload_documents(
         tmp_path = tmp.name
 
     try:
-        from core.doc_engine import get_parser
+        from core.doc_engine import get_parser, strip_page_anchors
         parser = get_parser(file_ext)
         parsed = parser.parse(tmp_path)
-        text = parsed.text
+        text = strip_page_anchors(parsed.text)
     except Exception as e:
         parse_error = str(e)
         logger.error(f"文档解析失败 [{file.filename}]: {e}", exc_info=True)

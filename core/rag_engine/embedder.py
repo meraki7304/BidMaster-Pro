@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 from typing import List
 
@@ -9,6 +10,16 @@ from core.settings import normalize_custom_headers, normalize_embedding_protocol
 DEFAULT_EMBEDDING_PROTOCOL = "openai"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-v3"
 DEFAULT_EMBEDDING_API_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# 兼容主流供应商单次请求条数上限（阿里百炼 text-embedding-v3 为 10，硅基流动常见 32/64）
+DEFAULT_EMBEDDING_BATCH_SIZE = 10
+
+
+def _resolve_batch_size(raw: object) -> int:
+    try:
+        size = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_EMBEDDING_BATCH_SIZE
+    return size if size >= 1 else DEFAULT_EMBEDDING_BATCH_SIZE
 
 
 class Embedder:
@@ -27,6 +38,7 @@ class Embedder:
         self.api_key = config.get("api_key", "")
         self.api_base = config.get("api_base", DEFAULT_EMBEDDING_API_BASE)
         self.custom_headers = normalize_custom_headers(config.get("custom_headers"))
+        self.batch_size = _resolve_batch_size(config.get("batch_size"))
 
     async def embed(self, texts: List[str]) -> List[List[float]]:
         if not texts:
@@ -48,5 +60,26 @@ class Embedder:
         if self.custom_headers:
             client_kwargs["default_headers"] = self.custom_headers
         client = AsyncOpenAI(**client_kwargs)
-        response = await client.embeddings.create(model=self.model_name, input=texts)
-        return [item.embedding for item in response.data]
+
+        all_embeddings: List[List[float]] = []
+        try:
+            for start in range(0, len(texts), self.batch_size):
+                batch = texts[start : start + self.batch_size]
+                response = await client.embeddings.create(model=self.model_name, input=batch)
+                items = list(response.data)
+                if items and all(getattr(item, "index", None) is not None for item in items):
+                    items.sort(key=lambda item: item.index)
+                batch_vectors = [item.embedding for item in items]
+                if len(batch_vectors) != len(batch):
+                    raise ValueError(
+                        f"Embedding 接口返回向量数 ({len(batch_vectors)}) 与输入文本数 ({len(batch)}) 不一致"
+                    )
+                all_embeddings.extend(batch_vectors)
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+        return all_embeddings

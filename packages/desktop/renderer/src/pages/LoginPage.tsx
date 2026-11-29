@@ -13,7 +13,7 @@ import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const { setUser, setToken, setAuthRequired, setDbType, logout } = useAppStore();
+  const { setUser, setToken, setAuthRequired, setDbType, resetProjects, logout } = useAppStore();
 
   const isElectron = isElectronApp();
   const [email, setEmail] = useState('');
@@ -30,6 +30,7 @@ export default function LoginPage() {
     try {
       const res = await authApi.login(email.trim(), password);
       const { token: nextToken, user: nextUser } = res.data;
+      resetProjects();
       localStorage.setItem('bidmaster_token', nextToken);
       localStorage.setItem('bidmaster_user', JSON.stringify(nextUser));
       setToken(nextToken);

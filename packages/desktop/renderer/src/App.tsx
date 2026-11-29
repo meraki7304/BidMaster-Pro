@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import AppLayout from './components/layout/AppLayout';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import DashboardPage from './pages/DashboardPage';
 import InterpretPage from './pages/InterpretPage';
 import GeneratePage from './pages/GeneratePage';
@@ -17,6 +18,7 @@ import {
   authApi,
   checkHealth,
   getApiBase,
+  getValidStoredToken,
   isElectronApp,
   isLocalApiBase,
   setApiBase,
@@ -83,8 +85,17 @@ function useBackendAuthSync() {
               latest.setUser(DEFAULT_LOCAL_USER);
             }
           });
-      } else if (!store.token && !localStorage.getItem('bidmaster_token') && store.user) {
+      } else if (!store.token && !getValidStoredToken() && store.user) {
         store.setUser(null);
+      }
+
+      const latest = useAppStore.getState();
+      const hasValidToken = Boolean(latest.token || getValidStoredToken());
+      if (
+        (!required || hasValidToken) &&
+        (!latest.projectsLoaded || Boolean(latest.projectsError))
+      ) {
+        void latest.refreshProjects().catch(() => undefined);
       }
     };
 
@@ -221,7 +232,7 @@ function PublicOnlyRoute({ children }: { children: React.ReactNode }) {
   const hydrated = useAppStore((s) => s._hydrated);
   const authRequired = useAppStore((s) => s.authRequired);
 
-  const hasToken = hydrated ? Boolean(token) : Boolean(localStorage.getItem('bidmaster_token'));
+  const hasToken = hydrated ? Boolean(token) : Boolean(getValidStoredToken());
   if (!authRequired || hasToken) {
     return <Navigate to="/dashboard" replace />;
   }
@@ -236,12 +247,55 @@ function WorkflowStepGuard({
   requiredStep: WorkflowStepNumber;
   children: React.ReactNode;
 }) {
+  const navigate = useNavigate();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
   const projectsLoaded = useAppStore((s) => s.projectsLoaded);
+  const projectsLoading = useAppStore((s) => s.projectsLoading);
+  const projectsError = useAppStore((s) => s.projectsError);
+  const refreshProjects = useAppStore((s) => s.refreshProjects);
 
   // 首屏项目列表尚未拉取完成且已有本地选中项目时先等待，避免误将已完成前置步骤的项目重定向
   if (!projectsLoaded && currentProjectId) {
+    if (projectsError && !projectsLoading) {
+      return (
+        <div className="bm-page">
+          <div className="bm-card bm-empty" style={{ padding: '48px 20px' }}>
+            <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+              项目列表加载失败，暂无法校验流程进度
+            </div>
+            <p
+              style={{
+                fontSize: '13px',
+                color: 'var(--color-danger)',
+                margin: '0 0 18px',
+                maxWidth: '480px',
+                lineHeight: 1.6,
+              }}
+            >
+              {projectsError}
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => void refreshProjects().catch(() => undefined)}
+                className="bm-btn bm-btn-primary"
+              >
+                重试加载
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/dashboard')}
+                className="bm-btn bm-btn-secondary"
+              >
+                返回工作台
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="bm-page">
         <div className="bm-card bm-empty" style={{ padding: '48px 20px' }}>
@@ -268,41 +322,44 @@ export default function App() {
   useBackendAuthSync();
 
   return (
-    <Routes>
-      <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
-      <Route element={<AppLayout />}>
-        <Route path="/" element={<Navigate to="/dashboard" replace />} />
-        <Route path="/dashboard" element={<DashboardPage />} />
-        <Route
-          path="/interpret"
-          element={
-            <WorkflowStepGuard requiredStep={1}>
-              <InterpretPage />
-            </WorkflowStepGuard>
-          }
-        />
-        <Route
-          path="/generate"
-          element={
-            <WorkflowStepGuard requiredStep={2}>
-              <GeneratePage />
-            </WorkflowStepGuard>
-          }
-        />
-        <Route
-          path="/export"
-          element={
-            <WorkflowStepGuard requiredStep={3}>
-              <ExportPage />
-            </WorkflowStepGuard>
-          }
-        />
-        <Route path="/check" element={<CheckPage />} />
-        <Route path="/format" element={<FormatPage />} />
-        <Route path="/knowledge" element={<KnowledgePage />} />
-        <Route path="/news" element={<NewsPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-      </Route>
-    </Routes>
+    <TooltipProvider delayDuration={150} skipDelayDuration={250}>
+      <Routes>
+        <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
+        <Route element={<AppLayout />}>
+          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/dashboard" element={<DashboardPage />} />
+          <Route
+            path="/interpret"
+            element={
+              <WorkflowStepGuard requiredStep={1}>
+                <InterpretPage />
+              </WorkflowStepGuard>
+            }
+          />
+          <Route
+            path="/generate"
+            element={
+              <WorkflowStepGuard requiredStep={2}>
+                <GeneratePage />
+              </WorkflowStepGuard>
+            }
+          />
+          <Route
+            path="/export"
+            element={
+              <WorkflowStepGuard requiredStep={3}>
+                <ExportPage />
+              </WorkflowStepGuard>
+            }
+          />
+          <Route path="/check" element={<CheckPage />} />
+          <Route path="/format" element={<FormatPage />} />
+          <Route path="/knowledge" element={<KnowledgePage />} />
+          <Route path="/news" element={<NewsPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+      </Routes>
+    </TooltipProvider>
   );
 }

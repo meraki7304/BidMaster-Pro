@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
+import { Fragment, useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Newspaper,
@@ -48,9 +48,10 @@ import {
 } from 'lucide-react';
 import {
   newsApi,
-  projectApi,
+  tasksApi,
   getApiErrorMessage,
   showDesktopNotification,
+  type BackgroundTaskResponse,
   type TenderCatalogResponse,
   type TenderNoticeItem,
   type TenderSourceSpec,
@@ -63,6 +64,9 @@ import {
   type UpdateNoticeRequest,
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
+import { useTaskStore } from '../stores/taskStore';
+import PageHelpGuide from '../components/common/PageHelpGuide';
+import Tooltip from '../components/common/Tooltip';
 
 type NewsTab = 'notices' | 'crawler' | 'today-hot' | 'tasks';
 type HotCategory = 'all' | 'hot' | 'business';
@@ -105,6 +109,127 @@ interface CrawlProgressState {
   totalSources: number;
   completedSources: number;
   items: CrawlProgressItem[];
+}
+
+interface AiPickProgressState {
+  taskId: string;
+  progress: number;
+  message: string;
+  elapsedSeconds: number;
+}
+
+interface ConvertProgressState {
+  taskId: string;
+  noticeId: string;
+  title: string;
+  progress: number;
+  message: string;
+  elapsedSeconds: number;
+}
+
+interface MonitorTaskProgressState {
+  taskId: string;
+  monitorTaskId: string;
+  taskType: 'news_task_run' | 'news_semantic_filter';
+  taskName: string;
+  progress: number;
+  message: string;
+  elapsedSeconds: number;
+  threshold?: number;
+}
+
+interface HotRefreshProgressState {
+  taskId: string;
+  progress: number;
+  message: string;
+  elapsedSeconds: number;
+}
+
+interface CompletedConvertProjectState {
+  projectId: string;
+  name: string;
+  warnings?: string[];
+  alreadyExists?: boolean;
+}
+
+const NEWS_SNAPSHOT_KEY = 'news:workspace';
+
+interface NewsWorkspaceSnapshot {
+  activeTab?: NewsTab;
+  crawlTaskId?: string | null;
+  crawlingTarget?: string;
+  crawlTargetLabel?: string;
+  crawlUsedKeywords?: string;
+  crawlProgress?: CrawlProgressState | null;
+  crawlReport?: CrawlReportState | null;
+  showAiPickPanel?: boolean;
+  aiPickLoading?: boolean;
+  aiPickTaskId?: string | null;
+  aiPickProgress?: AiPickProgressState | null;
+  aiPickResult?: NoticeAIPickResponse | null;
+  hotRefreshing?: boolean;
+  hotRefreshTaskId?: string | null;
+  hotRefreshProgress?: HotRefreshProgressState | null;
+  runningTaskId?: string;
+  taskActionLabel?: string;
+  monitorTaskProgressMap?: Record<string, MonitorTaskProgressState>;
+  taskPreviewTitle?: string;
+  taskPreviewTaskId?: string;
+  taskPreviewItems?: TenderNoticeItem[];
+  convertingNoticeId?: string | null;
+  convertTaskId?: string | null;
+  convertProgress?: ConvertProgressState | null;
+  completedConvertProject?: CompletedConvertProjectState | null;
+}
+
+function buildCrawlProgressFromTask(
+  task: BackgroundTaskResponse,
+  fallbackLabel: string,
+): CrawlProgressState {
+  const meta = (task.meta || {}) as Record<string, unknown>;
+  const totalSources = Math.max(1, Number(meta.total_sources || 1));
+  const completedSources = Math.max(0, Number(meta.completed_sources || 0));
+  const rawStatuses = Array.isArray(meta.source_statuses) ? meta.source_statuses : [];
+  const items: CrawlProgressItem[] = rawStatuses.map((raw, idx) => {
+    const st = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const statusRaw = String(st.status || 'ok');
+    const normalizedStatus: CrawlProgressItem['status'] =
+      statusRaw === 'blocked'
+        ? 'blocked'
+        : statusRaw === 'manual'
+          ? 'manual'
+          : statusRaw === 'error'
+            ? 'error'
+            : statusRaw === 'running'
+              ? 'running'
+              : 'ok';
+    return {
+      source_id: String(st.source_id || `src_${idx}`),
+      site: String(st.site || st.source_id || '采集源'),
+      status: normalizedStatus,
+      crawled_count: typeof st.crawled_count === 'number' ? st.crawled_count : undefined,
+      duplicates: typeof st.duplicates === 'number' ? st.duplicates : undefined,
+      message: typeof st.message === 'string' ? st.message : undefined,
+    };
+  });
+  const currentSite = typeof meta.current_site === 'string' ? meta.current_site.trim() : '';
+  if (
+    currentSite &&
+    (task.status === 'pending' || task.status === 'running') &&
+    !items.some((it) => it.site === currentSite)
+  ) {
+    items.push({
+      source_id: `running:${currentSite}`,
+      site: currentSite,
+      status: 'running',
+    });
+  }
+  return {
+    targetLabel: fallbackLabel || '六张网定向直采',
+    totalSources,
+    completedSources,
+    items,
+  };
 }
 
 const COMPANY_PROFILE_STORAGE_KEY = 'bidmaster_news_company_profile';
@@ -399,11 +524,18 @@ function renderCleanedNoticeContent(content: string): ReactNode {
 
 export default function NewsPage() {
   const navigate = useNavigate();
-  const setProjects = useAppStore((s) => s.setProjects);
   const setCurrentProject = useAppStore((s) => s.setCurrentProject);
 
+  const initialNewsSnap = useTaskStore
+    .getState()
+    .getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY);
+
   // 导航与全局反馈
-  const [activeTab, setActiveTab] = useState<NewsTab>('notices');
+  const [activeTab, setActiveTabState] = useState<NewsTab>(initialNewsSnap?.activeTab ?? 'notices');
+  const setActiveTab = useCallback((nextTab: NewsTab) => {
+    setActiveTabState(nextTab);
+    useTaskStore.getState().setPageSnapshot(NEWS_SNAPSHOT_KEY, { activeTab: nextTab });
+  }, []);
   const [error, setError] = useState<string>('');
   const [toastMsg, setToastMsg] = useState<string>('');
 
@@ -429,14 +561,37 @@ export default function NewsPage() {
   const [noticesTotal, setNoticesTotal] = useState(0);
   const [noticesLoading, setNoticesLoading] = useState(false);
   const [exportingExcel, setExportingExcel] = useState(false);
-  const [showAiPickPanel, setShowAiPickPanel] = useState(false);
+  const [showAiPickPanel, setShowAiPickPanelState] = useState<boolean>(
+    Boolean(initialNewsSnap?.showAiPickPanel || initialNewsSnap?.aiPickResult || initialNewsSnap?.aiPickLoading),
+  );
+  const setShowAiPickPanel = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setShowAiPickPanelState((prev) => {
+      const val = typeof next === 'function' ? next(prev) : next;
+      useTaskStore.getState().setPageSnapshot(NEWS_SNAPSHOT_KEY, { showAiPickPanel: val });
+      return val;
+    });
+  }, []);
   const [aiPickThreshold, setAiPickThreshold] = useState<number>(0.6);
   const [aiPickLimit, setAiPickLimit] = useState<number>(30);
-  const [aiPickLoading, setAiPickLoading] = useState(false);
-  const [aiPickResult, setAiPickResult] = useState<NoticeAIPickResponse | null>(null);
+  const [aiPickLoading, setAiPickLoading] = useState<boolean>(Boolean(initialNewsSnap?.aiPickLoading));
+  const [aiPickProgress, setAiPickProgress] = useState<AiPickProgressState | null>(
+    initialNewsSnap?.aiPickProgress ?? null,
+  );
+  const [aiPickResult, setAiPickResult] = useState<NoticeAIPickResponse | null>(
+    initialNewsSnap?.aiPickResult ?? null,
+  );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingNoticeId, setDeletingNoticeId] = useState<string | null>(null);
-  const [convertingId, setConvertingId] = useState<string | null>(null);
+  const [convertingId, setConvertingId] = useState<string | null>(
+    initialNewsSnap?.convertingNoticeId ?? null,
+  );
+  const [convertProgress, setConvertProgress] = useState<ConvertProgressState | null>(
+    initialNewsSnap?.convertProgress ?? null,
+  );
+  const [completedConvertProject, setCompletedConvertProject] =
+    useState<CompletedConvertProjectState | null>(
+      initialNewsSnap?.completedConvertProject ?? null,
+    );
 
   // ========== Tab 2: 六张网采集台 ==========
   const [crawlerNetFilter, setCrawlerNetFilter] = useState<string>('all');
@@ -447,17 +602,48 @@ export default function NewsPage() {
   const [crawlMaxPages, setCrawlMaxPages] = useState<number>(2);
   const [crawlPace, setCrawlPace] = useState<string>('fast');
   const [crawlStrictFilter, setCrawlStrictFilter] = useState<boolean>(false);
-  const [crawlingTarget, setCrawlingTarget] = useState<string>(''); // '' | 'net:...' | source.id
-  const [crawlProgress, setCrawlProgress] = useState<CrawlProgressState | null>(null);
-  const [crawlReport, setCrawlReport] = useState<CrawlReportState | null>(null);
+  const [crawlTaskId, setCrawlTaskId] = useState<string | null>(initialNewsSnap?.crawlTaskId ?? null);
+  const [crawlingTarget, setCrawlingTarget] = useState<string>(initialNewsSnap?.crawlingTarget || ''); // '' | 'net:...' | source.id
+  const [crawlProgress, setCrawlProgress] = useState<CrawlProgressState | null>(
+    initialNewsSnap?.crawlProgress ?? null,
+  );
+  const [crawlReport, setCrawlReport] = useState<CrawlReportState | null>(
+    initialNewsSnap?.crawlReport ?? null,
+  );
   const [resettingBreakerId, setResettingBreakerId] = useState<string>('');
   const crawlAbortRef = useRef<AbortController | null>(null);
+  const crawlPollTokenRef = useRef(0);
+  const aiPickPollTokenRef = useRef(0);
+  const convertPollTokenRef = useRef(0);
+  const hotRefreshPollTokenRef = useRef(0);
+  const monitorTaskPollTokensRef = useRef<Record<string, number>>({});
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const patchNewsSnapshot = useCallback((patch: Partial<NewsWorkspaceSnapshot>) => {
+    useTaskStore.getState().setPageSnapshot(NEWS_SNAPSHOT_KEY, patch);
+  }, []);
+
+  const newsSnapshot = useTaskStore(
+    (s) => s.pageSnapshots[NEWS_SNAPSHOT_KEY] as NewsWorkspaceSnapshot | undefined,
+  );
 
   // ========== Tab 3: 今日热点/商机 ==========
   const [hotItems, setHotItems] = useState<HotItem[]>([]);
   const [hotCategory, setHotCategory] = useState<HotCategory>('all');
   const [hotLoading, setHotLoading] = useState(false);
-  const [hotRefreshing, setHotRefreshing] = useState(false);
+  const [hotRefreshing, setHotRefreshing] = useState<boolean>(
+    Boolean(initialNewsSnap?.hotRefreshing || initialNewsSnap?.hotRefreshProgress),
+  );
+  const [hotRefreshProgress, setHotRefreshProgress] = useState<HotRefreshProgressState | null>(
+    initialNewsSnap?.hotRefreshProgress ?? null,
+  );
   const [hotStats, setHotStats] = useState({ total: 0, hot_count: 0, business_count: 0, date: '' });
 
   // ========== Tab 4: 定时监控任务 ==========
@@ -476,8 +662,16 @@ export default function NewsPage() {
   const [newTaskMaxPages, setNewTaskMaxPages] = useState<number>(2);
   const [newTaskInterval, setNewTaskInterval] = useState<number>(60);
   const [creatingTask, setCreatingTask] = useState(false);
-  const [runningTaskId, setRunningTaskId] = useState<string>('');
-  const [taskActionLabel, setTaskActionLabel] = useState<string>('');
+  const [runningTaskId, setRunningTaskId] = useState<string>(initialNewsSnap?.runningTaskId || '');
+  const [taskActionLabel, setTaskActionLabel] = useState<string>(initialNewsSnap?.taskActionLabel || '');
+  const [monitorTaskProgressMap, setMonitorTaskProgressMap] = useState<
+    Record<string, MonitorTaskProgressState>
+  >(() =>
+    initialNewsSnap?.monitorTaskProgressMap &&
+    typeof initialNewsSnap.monitorTaskProgressMap === 'object'
+      ? initialNewsSnap.monitorTaskProgressMap
+      : {},
+  );
   const [companyProfile, setCompanyProfile] = useState<string>(() => {
     try {
       return localStorage.getItem(COMPANY_PROFILE_STORAGE_KEY) || '';
@@ -486,9 +680,46 @@ export default function NewsPage() {
     }
   });
   const [semanticThreshold, setSemanticThreshold] = useState<number>(0.6);
-  const [taskPreviewTitle, setTaskPreviewTitle] = useState<string>('');
-  const [taskPreviewTaskId, setTaskPreviewTaskId] = useState<string>('');
-  const [taskPreviewItems, setTaskPreviewItems] = useState<TenderNoticeItem[]>([]);
+  const [taskPreviewTitle, setTaskPreviewTitle] = useState<string>(initialNewsSnap?.taskPreviewTitle || '');
+  const [taskPreviewTaskId, setTaskPreviewTaskId] = useState<string>(initialNewsSnap?.taskPreviewTaskId || '');
+  const [taskPreviewItems, setTaskPreviewItems] = useState<TenderNoticeItem[]>(
+    Array.isArray(initialNewsSnap?.taskPreviewItems) ? initialNewsSnap.taskPreviewItems : [],
+  );
+
+  // 卸载后在后台结束的长请求更新快照时，自动同步到重新挂载的页面
+  useEffect(() => {
+    if (!newsSnapshot) return;
+    if ('crawlTaskId' in newsSnapshot) setCrawlTaskId(newsSnapshot.crawlTaskId ?? null);
+    if ('crawlingTarget' in newsSnapshot) setCrawlingTarget(newsSnapshot.crawlingTarget || '');
+    if ('crawlProgress' in newsSnapshot) setCrawlProgress(newsSnapshot.crawlProgress ?? null);
+    if ('crawlReport' in newsSnapshot) setCrawlReport(newsSnapshot.crawlReport ?? null);
+    if ('aiPickLoading' in newsSnapshot) setAiPickLoading(Boolean(newsSnapshot.aiPickLoading));
+    if ('aiPickProgress' in newsSnapshot) setAiPickProgress(newsSnapshot.aiPickProgress ?? null);
+    if ('aiPickResult' in newsSnapshot) setAiPickResult(newsSnapshot.aiPickResult ?? null);
+    if ('hotRefreshing' in newsSnapshot) setHotRefreshing(Boolean(newsSnapshot.hotRefreshing));
+    if ('hotRefreshProgress' in newsSnapshot) {
+      setHotRefreshProgress(newsSnapshot.hotRefreshProgress ?? null);
+    }
+    if ('runningTaskId' in newsSnapshot) setRunningTaskId(newsSnapshot.runningTaskId || '');
+    if ('taskActionLabel' in newsSnapshot) setTaskActionLabel(newsSnapshot.taskActionLabel || '');
+    if ('monitorTaskProgressMap' in newsSnapshot) {
+      setMonitorTaskProgressMap(
+        newsSnapshot.monitorTaskProgressMap && typeof newsSnapshot.monitorTaskProgressMap === 'object'
+          ? newsSnapshot.monitorTaskProgressMap
+          : {},
+      );
+    }
+    if ('taskPreviewTitle' in newsSnapshot) setTaskPreviewTitle(newsSnapshot.taskPreviewTitle || '');
+    if ('taskPreviewTaskId' in newsSnapshot) setTaskPreviewTaskId(newsSnapshot.taskPreviewTaskId || '');
+    if ('taskPreviewItems' in newsSnapshot) {
+      setTaskPreviewItems(Array.isArray(newsSnapshot.taskPreviewItems) ? newsSnapshot.taskPreviewItems : []);
+    }
+    if ('convertingNoticeId' in newsSnapshot) setConvertingId(newsSnapshot.convertingNoticeId ?? null);
+    if ('convertProgress' in newsSnapshot) setConvertProgress(newsSnapshot.convertProgress ?? null);
+    if ('completedConvertProject' in newsSnapshot) {
+      setCompletedConvertProject(newsSnapshot.completedConvertProject ?? null);
+    }
+  }, [newsSnapshot]);
   const prevTaskRunMapRef = useRef<Map<string, string>>(new Map());
   const prevTotalCountRef = useRef<number | null>(null);
   const taskPollBootedRef = useRef(false);
@@ -692,15 +923,1415 @@ export default function NewsPage() {
     }
   }, [hotCategory]);
 
+  const pollCrawlTask = useCallback(
+    async (taskId: string, targetLabel: string, usedKeywords: string) => {
+      const token = ++crawlPollTokenRef.current;
+
+      while (mountedRef.current && crawlPollTokenRef.current === token) {
+        try {
+          const res = await tasksApi.get(taskId);
+          if (!mountedRef.current || crawlPollTokenRef.current !== token) return;
+          const task = res.data;
+
+          if (task.status === 'pending' || task.status === 'running') {
+            const nextProgress = buildCrawlProgressFromTask(task, targetLabel);
+            setCrawlProgress(nextProgress);
+            patchNewsSnapshot({
+              crawlTaskId: taskId,
+              crawlProgress: nextProgress,
+            });
+            await new Promise((r) => window.setTimeout(r, 1200));
+            continue;
+          }
+
+          useTaskStore.getState().markTaskConsumed(taskId);
+          if (task.status === 'completed') {
+            const reportData = (task.result || {}) as DirectCrawlResponse;
+            const nextReport: CrawlReportState = {
+              targetLabel,
+              usedKeywords,
+              data: reportData,
+            };
+            setCrawlTaskId(null);
+            setCrawlingTarget('');
+            setCrawlProgress(null);
+            setCrawlReport(nextReport);
+            patchNewsSnapshot({
+              crawlTaskId: null,
+              crawlingTarget: '',
+              crawlProgress: null,
+              crawlReport: nextReport,
+            });
+            const savedCount = reportData.saved_count ?? 0;
+            showToast(`「${targetLabel}」采集完成，新增入库 ${savedCount} 条`);
+            if (savedCount > 0) {
+              const firstTitle = reportData.results?.[0]?.title || '';
+              void showDesktopNotification(
+                `采集完成：新增 ${savedCount} 条招投标商机`,
+                firstTitle ? `来源「${targetLabel}」：${firstTitle}` : `「${targetLabel}」已新增入库 ${savedCount} 条标讯`,
+              );
+            }
+            void loadCatalog();
+            void loadNotices({ page: 1 });
+            return;
+          }
+
+          if (task.status === 'cancelled') {
+            setCrawlTaskId(null);
+            setCrawlingTarget('');
+            setCrawlProgress(null);
+            patchNewsSnapshot({
+              crawlTaskId: null,
+              crawlingTarget: '',
+              crawlProgress: null,
+            });
+            void loadCatalog();
+            void loadNotices({ page: 1 });
+            return;
+          }
+
+          // failed
+          const errMsg = task.error || `采集「${targetLabel}」失败`;
+          setCrawlTaskId(null);
+          setCrawlingTarget('');
+          setCrawlProgress(null);
+          patchNewsSnapshot({
+            crawlTaskId: null,
+            crawlingTarget: '',
+            crawlProgress: null,
+          });
+          setError(errMsg);
+          return;
+        } catch (e) {
+          if (!mountedRef.current || crawlPollTokenRef.current !== token) return;
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            setCrawlTaskId(null);
+            setCrawlingTarget('');
+            setCrawlProgress(null);
+            patchNewsSnapshot({
+              crawlTaskId: null,
+              crawlingTarget: '',
+              crawlProgress: null,
+            });
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
+      }
+    },
+    [loadCatalog, loadNotices, patchNewsSnapshot, showToast],
+  );
+
+  const pollAiPickTask = useCallback(
+    async (taskId: string) => {
+      const token = ++aiPickPollTokenRef.current;
+
+      while (mountedRef.current && aiPickPollTokenRef.current === token) {
+        try {
+          const res = await tasksApi.get(taskId);
+          if (!mountedRef.current || aiPickPollTokenRef.current !== token) return;
+          const task = res.data;
+
+          if (task.status === 'pending' || task.status === 'running') {
+            const nextProgress: AiPickProgressState = {
+              taskId,
+              progress: Math.max(0.05, Math.min(0.99, task.progress || 0.1)),
+              message: task.progress_message || '正在使用 AI 逐条评估标讯...',
+              elapsedSeconds: Math.max(0, Math.round(task.elapsed_seconds || 0)),
+            };
+            setAiPickLoading(true);
+            setAiPickProgress(nextProgress);
+            patchNewsSnapshot({
+              aiPickLoading: true,
+              aiPickTaskId: taskId,
+              aiPickProgress: nextProgress,
+              showAiPickPanel: true,
+            });
+            await new Promise((r) => window.setTimeout(r, 900));
+            continue;
+          }
+
+          useTaskStore.getState().markTaskConsumed(taskId);
+          setAiPickLoading(false);
+          setAiPickProgress(null);
+
+          if (task.status === 'completed') {
+            const resultData = (task.result || {}) as NoticeAIPickResponse;
+            if (resultData.success === false) {
+              patchNewsSnapshot({
+                aiPickLoading: false,
+                aiPickTaskId: null,
+                aiPickProgress: null,
+              });
+              setError(resultData.error || 'AI 智能挑标失败，请检查模型配置');
+              return;
+            }
+            setAiPickResult(resultData);
+            setShowAiPickPanel(true);
+            patchNewsSnapshot({
+              aiPickLoading: false,
+              aiPickTaskId: null,
+              aiPickProgress: null,
+              aiPickResult: resultData,
+              showAiPickPanel: true,
+            });
+            const matched = resultData.matched_count ?? (resultData.items?.length || 0);
+            const scanned = resultData.scanned_count ?? 0;
+            showToast(`AI 智能挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+            void loadNotices();
+            return;
+          }
+
+          patchNewsSnapshot({
+            aiPickLoading: false,
+            aiPickTaskId: null,
+            aiPickProgress: null,
+          });
+          if (task.status === 'cancelled') {
+            showToast('AI 智能挑标任务已取消');
+          } else {
+            setError(task.error || 'AI 智能挑标失败');
+          }
+          return;
+        } catch (e) {
+          if (!mountedRef.current || aiPickPollTokenRef.current !== token) return;
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            setAiPickLoading(false);
+            setAiPickProgress(null);
+            patchNewsSnapshot({
+              aiPickLoading: false,
+              aiPickTaskId: null,
+              aiPickProgress: null,
+            });
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
+      }
+    },
+    [loadNotices, patchNewsSnapshot, setShowAiPickPanel, showToast],
+  );
+
+  const pollConvertToProjectTask = useCallback(
+    async (
+      taskId: string,
+      noticeId: string,
+      noticeTitle: string,
+      autoNavigateOnComplete: boolean,
+    ) => {
+      const token = ++convertPollTokenRef.current;
+
+      while (mountedRef.current && convertPollTokenRef.current === token) {
+        try {
+          const res = await tasksApi.get(taskId);
+          if (!mountedRef.current || convertPollTokenRef.current !== token) return;
+          const task = res.data;
+
+          if (task.status === 'pending' || task.status === 'running') {
+            const nextProgress: ConvertProgressState = {
+              taskId,
+              noticeId,
+              title: noticeTitle,
+              progress: Math.max(0.05, Math.min(0.99, task.progress || 0.1)),
+              message: task.progress_message || '正在立项并拉取公开附件...',
+              elapsedSeconds: Math.max(0, Math.round(task.elapsed_seconds || 0)),
+            };
+            setConvertingId(noticeId || '__bg_convert__');
+            setConvertProgress(nextProgress);
+            patchNewsSnapshot({
+              convertingNoticeId: noticeId || '__bg_convert__',
+              convertTaskId: taskId,
+              convertProgress: nextProgress,
+            });
+            await new Promise((r) => window.setTimeout(r, 800));
+            continue;
+          }
+
+          useTaskStore.getState().markTaskConsumed(taskId);
+          setConvertingId(null);
+          setConvertProgress(null);
+
+          if (task.status === 'completed') {
+            const resultData = (task.result || {}) as {
+              success?: boolean;
+              project_id?: string;
+              name?: string;
+              status?: string;
+              created_at?: string;
+              workflow?: import('../services/api').ProjectWorkflow;
+              warnings?: string[];
+              already_exists?: boolean;
+            };
+            if (resultData?.success && resultData.project_id) {
+              const projName = resultData.name || noticeTitle;
+              const warnings = Array.isArray(resultData.warnings)
+                ? resultData.warnings.filter(Boolean)
+                : [];
+              useAppStore.getState().upsertProject({
+                id: resultData.project_id,
+                name: projName,
+                status: resultData.status || 'interpreting',
+                created_at: resultData.created_at || new Date().toISOString(),
+                workflow: resultData.workflow,
+              });
+              void useAppStore.getState().refreshProjects().catch(() => undefined);
+
+              const completedBanner: CompletedConvertProjectState = {
+                projectId: resultData.project_id,
+                name: projName,
+                warnings,
+                alreadyExists: Boolean(resultData.already_exists),
+              };
+              setCompletedConvertProject(completedBanner);
+              patchNewsSnapshot({
+                convertingNoticeId: null,
+                convertTaskId: null,
+                convertProgress: null,
+                completedConvertProject: autoNavigateOnComplete ? null : completedBanner,
+              });
+
+              if (autoNavigateOnComplete) {
+                setCurrentProject(resultData.project_id);
+                if (warnings.length > 0) {
+                  showToast(`立项成功，部分附件提示：${warnings[0]}`);
+                } else if (resultData.already_exists) {
+                  showToast('该标讯已立项，已为您打开已有项目');
+                }
+                setDrawerOpen(false);
+                navigate('/interpret', {
+                  state: warnings.length > 0 ? { notices: warnings } : undefined,
+                });
+              } else {
+                showToast(`已为您完成《${projName}》立项并拉取附件，点击顶部横幅前往招标解读`);
+              }
+              return;
+            }
+            patchNewsSnapshot({
+              convertingNoticeId: null,
+              convertTaskId: null,
+              convertProgress: null,
+            });
+            setError('立项失败，未返回有效项目编号');
+            return;
+          }
+
+          patchNewsSnapshot({
+            convertingNoticeId: null,
+            convertTaskId: null,
+            convertProgress: null,
+          });
+          if (task.status === 'cancelled') {
+            showToast('一键立项任务已取消');
+          } else {
+            setError(task.error || '一键立项进入招标解读失败');
+          }
+          return;
+        } catch (e) {
+          if (!mountedRef.current || convertPollTokenRef.current !== token) return;
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            setConvertingId(null);
+            setConvertProgress(null);
+            patchNewsSnapshot({
+              convertingNoticeId: null,
+              convertTaskId: null,
+              convertProgress: null,
+            });
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
+      }
+    },
+    [navigate, patchNewsSnapshot, setCurrentProject, showToast],
+  );
+
+  const handleCancelAiPick = async () => {
+    const activeTaskId =
+      aiPickProgress?.taskId ||
+      useTaskStore.getState().getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY)?.aiPickTaskId;
+    aiPickPollTokenRef.current += 1;
+    if (activeTaskId) {
+      try {
+        await tasksApi.cancel(activeTaskId);
+      } catch {
+        // 忽略已结束任务取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(activeTaskId);
+    }
+    setAiPickLoading(false);
+    setAiPickProgress(null);
+    patchNewsSnapshot({
+      aiPickLoading: false,
+      aiPickTaskId: null,
+      aiPickProgress: null,
+    });
+    showToast('已取消 AI 智能挑标任务');
+  };
+
+  const handleCancelConvert = async () => {
+    const activeTaskId =
+      convertProgress?.taskId ||
+      useTaskStore.getState().getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY)?.convertTaskId;
+    convertPollTokenRef.current += 1;
+    if (activeTaskId) {
+      try {
+        await tasksApi.cancel(activeTaskId);
+      } catch {
+        // 忽略已结束任务取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(activeTaskId);
+    }
+    setConvertingId(null);
+    setConvertProgress(null);
+    patchNewsSnapshot({
+      convertingNoticeId: null,
+      convertTaskId: null,
+      convertProgress: null,
+    });
+    showToast('已取消立项任务');
+  };
+
+  const upsertMonitorTaskProgress = useCallback((entry: MonitorTaskProgressState) => {
+    setMonitorTaskProgressMap((prev) => ({ ...prev, [entry.monitorTaskId]: entry }));
+    useTaskStore.getState().setPageSnapshot(NEWS_SNAPSHOT_KEY, (prev) => {
+      const prevMap =
+        prev.monitorTaskProgressMap && typeof prev.monitorTaskProgressMap === 'object'
+          ? (prev.monitorTaskProgressMap as Record<string, MonitorTaskProgressState>)
+          : {};
+      return {
+        ...prev,
+        monitorTaskProgressMap: {
+          ...prevMap,
+          [entry.monitorTaskId]: entry,
+        },
+      };
+    });
+  }, []);
+
+  const removeMonitorTaskProgress = useCallback((monitorTaskId: string) => {
+    setMonitorTaskProgressMap((prev) => {
+      if (!(monitorTaskId in prev)) return prev;
+      const next = { ...prev };
+      delete next[monitorTaskId];
+      return next;
+    });
+    useTaskStore.getState().setPageSnapshot(NEWS_SNAPSHOT_KEY, (prev) => {
+      const prevMap =
+        prev.monitorTaskProgressMap && typeof prev.monitorTaskProgressMap === 'object'
+          ? (prev.monitorTaskProgressMap as Record<string, MonitorTaskProgressState>)
+          : {};
+      if (!(monitorTaskId in prevMap)) return prev;
+      const nextMap = { ...prevMap };
+      delete nextMap[monitorTaskId];
+      return {
+        ...prev,
+        monitorTaskProgressMap: nextMap,
+      };
+    });
+  }, []);
+
+  const pollHotRefreshTask = useCallback(
+    async (taskId: string) => {
+      const token = ++hotRefreshPollTokenRef.current;
+
+      while (mountedRef.current && hotRefreshPollTokenRef.current === token) {
+        try {
+          const res = await tasksApi.get(taskId);
+          if (!mountedRef.current || hotRefreshPollTokenRef.current !== token) return;
+          const task = res.data;
+
+          if (task.status === 'pending' || task.status === 'running') {
+            const nextProgress: HotRefreshProgressState = {
+              taskId,
+              progress: Math.max(0.05, Math.min(0.99, task.progress || 0.1)),
+              message: task.progress_message || '正在刷新今日热点源...',
+              elapsedSeconds: Math.max(0, Math.round(task.elapsed_seconds || 0)),
+            };
+            setHotRefreshing(true);
+            setHotRefreshProgress(nextProgress);
+            patchNewsSnapshot({
+              hotRefreshing: true,
+              hotRefreshTaskId: taskId,
+              hotRefreshProgress: nextProgress,
+            });
+            await new Promise((r) => window.setTimeout(r, 900));
+            continue;
+          }
+
+          useTaskStore.getState().markTaskConsumed(taskId);
+          setHotRefreshing(false);
+          setHotRefreshProgress(null);
+          patchNewsSnapshot({
+            hotRefreshing: false,
+            hotRefreshTaskId: null,
+            hotRefreshProgress: null,
+          });
+
+          if (task.status === 'completed') {
+            const resultData = (task.result || {}) as {
+              success?: boolean;
+              message?: string;
+              tasks_count?: number;
+              items_count?: number;
+            };
+            if (resultData.success === false) {
+              setError(resultData.message || '刷新今日热点失败');
+              return;
+            }
+            await loadTodayHot();
+            void loadNotices();
+            void loadTasks();
+            showToast(resultData.message || '今日热点/商机已刷新');
+            return;
+          }
+
+          if (task.status === 'cancelled') {
+            showToast('已取消刷新今日热点任务');
+            void loadTodayHot();
+            void loadNotices();
+            return;
+          }
+
+          setError(task.error || '刷新今日热点失败');
+          return;
+        } catch (e) {
+          if (!mountedRef.current || hotRefreshPollTokenRef.current !== token) return;
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            setHotRefreshing(false);
+            setHotRefreshProgress(null);
+            patchNewsSnapshot({
+              hotRefreshing: false,
+              hotRefreshTaskId: null,
+              hotRefreshProgress: null,
+            });
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
+      }
+    },
+    [loadNotices, loadTasks, loadTodayHot, patchNewsSnapshot, showToast],
+  );
+
+  const handleCancelHotRefresh = async () => {
+    const activeTaskId =
+      hotRefreshProgress?.taskId ||
+      useTaskStore.getState().getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY)
+        ?.hotRefreshTaskId;
+    hotRefreshPollTokenRef.current += 1;
+    if (activeTaskId) {
+      try {
+        await tasksApi.cancel(activeTaskId);
+      } catch {
+        // 忽略已结束任务取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(activeTaskId);
+    }
+    setHotRefreshing(false);
+    setHotRefreshProgress(null);
+    patchNewsSnapshot({
+      hotRefreshing: false,
+      hotRefreshTaskId: null,
+      hotRefreshProgress: null,
+    });
+    showToast('已取消今日热点刷新任务（已完成站点数据已保存）');
+    void loadTodayHot();
+    void loadNotices();
+  };
+
+  const pollMonitorBgTask = useCallback(
+    async (params: {
+      taskId: string;
+      monitorTaskId: string;
+      taskType: 'news_task_run' | 'news_semantic_filter';
+      taskName: string;
+      threshold?: number;
+    }) => {
+      const { taskId, monitorTaskId, taskType, taskName, threshold } = params;
+      const token = (monitorTaskPollTokensRef.current[monitorTaskId] || 0) + 1;
+      monitorTaskPollTokensRef.current[monitorTaskId] = token;
+
+      while (mountedRef.current && monitorTaskPollTokensRef.current[monitorTaskId] === token) {
+        try {
+          const res = await tasksApi.get(taskId);
+          if (!mountedRef.current || monitorTaskPollTokensRef.current[monitorTaskId] !== token) return;
+          const bg = res.data;
+
+          if (bg.status === 'pending' || bg.status === 'running') {
+            const nextProgress: MonitorTaskProgressState = {
+              taskId,
+              monitorTaskId,
+              taskType,
+              taskName,
+              progress: Math.max(0.05, Math.min(0.99, bg.progress || 0.1)),
+              message:
+                bg.progress_message ||
+                (taskType === 'news_task_run'
+                  ? `正在采集任务「${taskName}」...`
+                  : `正在对任务「${taskName}」执行 AI 语义评分...`),
+              elapsedSeconds: Math.max(0, Math.round(bg.elapsed_seconds || 0)),
+              threshold,
+            };
+            upsertMonitorTaskProgress(nextProgress);
+            await new Promise((r) => window.setTimeout(r, 900));
+            continue;
+          }
+
+          useTaskStore.getState().markTaskConsumed(taskId);
+          removeMonitorTaskProgress(monitorTaskId);
+          setRunningTaskId((prev) => (prev === monitorTaskId ? '' : prev));
+          setTaskActionLabel('');
+
+          if (bg.status === 'completed') {
+            const resultObj = (bg.result || {}) as {
+              success?: boolean;
+              data?: Record<string, any>;
+              error?: string;
+            };
+            if (resultObj.success === false) {
+              setError(
+                resultObj.error ||
+                  (taskType === 'news_task_run'
+                    ? `执行任务「${taskName}」失败`
+                    : `任务「${taskName}」AI 语义过滤失败`),
+              );
+              return;
+            }
+            const data = (resultObj.data || {}) as Record<string, any>;
+            if (taskType === 'news_task_run') {
+              const saved = Number(data.saved_count ?? 0);
+              const crawled = Number(data.total_crawled ?? 0);
+              let items: TenderNoticeItem[] = Array.isArray(data.results) ? data.results : [];
+              try {
+                const listRes = await newsApi.listResults(monitorTaskId);
+                if (Array.isArray(listRes.data?.results)) {
+                  items = listRes.data.results;
+                }
+              } catch {
+                // 使用结果中的列表兜底
+              }
+              const previewTitle = `任务「${taskName}」最新采集结果`;
+              patchNewsSnapshot({
+                runningTaskId: '',
+                taskActionLabel: '',
+                taskPreviewTitle: previewTitle,
+                taskPreviewTaskId: monitorTaskId,
+                taskPreviewItems: items,
+              });
+              if (saved > 0) {
+                const firstTitle = items[0]?.title || '';
+                void showDesktopNotification(
+                  `监控任务发现 ${saved} 条新商机`,
+                  firstTitle
+                    ? `任务「${taskName}」：${firstTitle}`
+                    : `任务「${taskName}」本次新增入库 ${saved} 条标讯`,
+                );
+              }
+              if (mountedRef.current) {
+                setTaskPreviewTitle(previewTitle);
+                setTaskPreviewTaskId(monitorTaskId);
+                setTaskPreviewItems(items);
+                showToast(`「${taskName}」执行完成：扫描 ${crawled} 条，新增入库 ${saved} 条`);
+                await loadTasks();
+                void loadNotices({ page: 1 });
+                void loadTodayHot();
+              }
+            } else {
+              const filtered: TenderNoticeItem[] = Array.isArray(data.filtered) ? data.filtered : [];
+              const effThreshold = Number(data.threshold ?? threshold ?? semanticThreshold);
+              const totalEval = Number(data.total_evaluated ?? data.total ?? filtered.length);
+              const previewTitle = `任务「${taskName}」AI 语义过滤结果（阈值 ${(effThreshold * 100).toFixed(0)}%，命中 ${filtered.length} 条）`;
+              patchNewsSnapshot({
+                runningTaskId: '',
+                taskActionLabel: '',
+                taskPreviewTitle: previewTitle,
+                taskPreviewTaskId: monitorTaskId,
+                taskPreviewItems: filtered,
+              });
+              if (mountedRef.current) {
+                setTaskPreviewTitle(previewTitle);
+                setTaskPreviewTaskId(monitorTaskId);
+                setTaskPreviewItems(filtered);
+                showToast(
+                  `任务「${taskName}」AI 语义过滤完成：评估 ${totalEval} 条，命中 ${filtered.length} 条高相关商机`,
+                );
+                void loadNotices();
+              }
+            }
+            return;
+          }
+
+          patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+          if (bg.status === 'cancelled') {
+            showToast(
+              taskType === 'news_task_run'
+                ? `已取消任务「${taskName}」的采集（已完成站点数据已保存）`
+                : `已取消任务「${taskName}」的 AI 语义过滤`,
+            );
+            if (taskType === 'news_task_run') {
+              void loadTasks();
+              void loadNotices({ page: 1 });
+              void loadTodayHot();
+            }
+          } else {
+            setError(
+              bg.error ||
+                (taskType === 'news_task_run'
+                  ? `执行任务「${taskName}」失败`
+                  : `任务「${taskName}」AI 语义过滤失败`),
+            );
+          }
+          return;
+        } catch (e) {
+          if (!mountedRef.current || monitorTaskPollTokensRef.current[monitorTaskId] !== token) return;
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            removeMonitorTaskProgress(monitorTaskId);
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
+      }
+    },
+    [
+      loadNotices,
+      loadTasks,
+      loadTodayHot,
+      patchNewsSnapshot,
+      removeMonitorTaskProgress,
+      semanticThreshold,
+      showToast,
+      upsertMonitorTaskProgress,
+    ],
+  );
+
+  const handleCancelMonitorTask = async (monitorTaskId: string) => {
+    const snap = useTaskStore
+      .getState()
+      .getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY);
+    const entry =
+      monitorTaskProgressMap[monitorTaskId] || snap?.monitorTaskProgressMap?.[monitorTaskId];
+    monitorTaskPollTokensRef.current[monitorTaskId] =
+      (monitorTaskPollTokensRef.current[monitorTaskId] || 0) + 1;
+    if (entry?.taskId) {
+      try {
+        await tasksApi.cancel(entry.taskId);
+      } catch {
+        // 忽略已结束任务取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(entry.taskId);
+    }
+    removeMonitorTaskProgress(monitorTaskId);
+    setRunningTaskId((prev) => (prev === monitorTaskId ? '' : prev));
+    setTaskActionLabel('');
+    patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+    if (entry?.taskType === 'news_semantic_filter') {
+      showToast(`已取消任务「${entry.taskName}」的 AI 语义过滤`);
+    } else {
+      showToast(
+        `已取消任务「${entry?.taskName || '监控任务'}」的采集（已完成站点数据已增量保存）`,
+      );
+      void loadTasks();
+      void loadNotices({ page: 1 });
+      void loadTodayHot();
+    }
+  };
+
+  const restoreAsyncNewsTasks = useCallback(async () => {
+    try {
+      const res = await tasksApi.list({
+        task_types: [
+          'news_crawl',
+          'news_ai_pick',
+          'news_to_project',
+          'news_task_run',
+          'news_semantic_filter',
+          'news_refresh_hot',
+        ],
+        projectless_only: true,
+      });
+      if (!mountedRef.current) return;
+      const snap = useTaskStore
+        .getState()
+        .getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY);
+
+      const activeTasks = Array.isArray(res.data?.active_tasks) ? res.data.active_tasks : [];
+      const latestByType = res.data?.latest_by_type || {};
+
+      // 1. 恢复 news_crawl 后台采集任务
+      const activeCrawl = activeTasks.find((t) => t.task_type === 'news_crawl');
+      if (activeCrawl && activeCrawl.task_id) {
+        const meta = (activeCrawl.meta || {}) as Record<string, unknown>;
+        const label = snap?.crawlTargetLabel || '六张网定向直采';
+        const kw = snap?.crawlUsedKeywords ?? (typeof meta.keywords === 'string' ? meta.keywords : '');
+        const targetKey = snap?.crawlingTarget || '__bg_crawl__';
+        const progress = buildCrawlProgressFromTask(activeCrawl, label);
+        setCrawlTaskId(activeCrawl.task_id);
+        setCrawlingTarget(targetKey);
+        setCrawlProgress(progress);
+        patchNewsSnapshot({
+          crawlTaskId: activeCrawl.task_id,
+          crawlingTarget: targetKey,
+          crawlTargetLabel: label,
+          crawlUsedKeywords: kw,
+          crawlProgress: progress,
+        });
+        void pollCrawlTask(activeCrawl.task_id, label, kw);
+      } else {
+        const latestCrawl = latestByType.news_crawl;
+        if (latestCrawl && latestCrawl.task_id && !useTaskStore.getState().isTaskConsumed(latestCrawl.task_id)) {
+          const label = snap?.crawlTargetLabel || '六张网定向直采';
+          const meta = (latestCrawl.meta || {}) as Record<string, unknown>;
+          const kw = snap?.crawlUsedKeywords ?? (typeof meta.keywords === 'string' ? meta.keywords : '');
+
+          if (latestCrawl.status === 'completed') {
+            try {
+              const fullRes = await tasksApi.get(latestCrawl.task_id);
+              if (!mountedRef.current) return;
+              setCrawlTaskId(null);
+              setCrawlingTarget('');
+              setCrawlProgress(null);
+              const reportData = (fullRes.data?.result || {}) as DirectCrawlResponse;
+              if (reportData && typeof reportData === 'object' && Object.keys(reportData).length > 0) {
+                const nextReport: CrawlReportState = {
+                  targetLabel: label,
+                  usedKeywords: kw,
+                  data: reportData,
+                };
+                setCrawlReport(nextReport);
+                patchNewsSnapshot({
+                  crawlTaskId: null,
+                  crawlingTarget: '',
+                  crawlProgress: null,
+                  crawlReport: nextReport,
+                });
+                const savedCount = reportData.saved_count ?? 0;
+                showToast(`后台采集「${label}」已完成，新增入库 ${savedCount} 条`);
+                void loadCatalog();
+                void loadNotices({ page: 1 });
+              } else {
+                patchNewsSnapshot({ crawlTaskId: null, crawlingTarget: '', crawlProgress: null });
+              }
+              useTaskStore.getState().markTaskConsumed(latestCrawl.task_id);
+            } catch (e) {
+              const status = (e as { response?: { status?: number } })?.response?.status;
+              if (status === 404 && mountedRef.current) {
+                setCrawlTaskId(null);
+                setCrawlingTarget('');
+                setCrawlProgress(null);
+                patchNewsSnapshot({ crawlTaskId: null, crawlingTarget: '', crawlProgress: null });
+                useTaskStore.getState().markTaskConsumed(latestCrawl.task_id);
+              }
+            }
+          } else {
+            setCrawlTaskId(null);
+            setCrawlingTarget('');
+            setCrawlProgress(null);
+            if (latestCrawl.status === 'failed' && latestCrawl.error) {
+              setError(latestCrawl.error);
+            }
+            patchNewsSnapshot({ crawlTaskId: null, crawlingTarget: '', crawlProgress: null });
+            useTaskStore.getState().markTaskConsumed(latestCrawl.task_id);
+          }
+        } else if (snap?.crawlTaskId || snap?.crawlProgress || snap?.crawlingTarget) {
+          setCrawlTaskId(null);
+          setCrawlingTarget('');
+          setCrawlProgress(null);
+          patchNewsSnapshot({ crawlTaskId: null, crawlingTarget: '', crawlProgress: null });
+        }
+      }
+
+      if (!mountedRef.current) return;
+
+      // 2. 恢复 news_ai_pick 后台 AI 智能挑标任务
+      const activeAiPick = activeTasks.find((t) => t.task_type === 'news_ai_pick');
+      if (activeAiPick && activeAiPick.task_id) {
+        const nextProgress: AiPickProgressState = {
+          taskId: activeAiPick.task_id,
+          progress: Math.max(0.05, Math.min(0.99, activeAiPick.progress || 0.1)),
+          message: activeAiPick.progress_message || '正在使用 AI 逐条评估标讯...',
+          elapsedSeconds: Math.max(0, Math.round(activeAiPick.elapsed_seconds || 0)),
+        };
+        setAiPickLoading(true);
+        setAiPickProgress(nextProgress);
+        setShowAiPickPanel(true);
+        patchNewsSnapshot({
+          aiPickLoading: true,
+          aiPickTaskId: activeAiPick.task_id,
+          aiPickProgress: nextProgress,
+          showAiPickPanel: true,
+        });
+        void pollAiPickTask(activeAiPick.task_id);
+      } else {
+        const latestAiPick = latestByType.news_ai_pick;
+        if (latestAiPick && latestAiPick.task_id && !useTaskStore.getState().isTaskConsumed(latestAiPick.task_id)) {
+          if (latestAiPick.status === 'completed') {
+            try {
+              const fullRes = await tasksApi.get(latestAiPick.task_id);
+              if (!mountedRef.current) return;
+              setAiPickLoading(false);
+              setAiPickProgress(null);
+              const resultData = (fullRes.data?.result || {}) as NoticeAIPickResponse;
+              if (resultData && resultData.success !== false) {
+                setAiPickResult(resultData);
+                setShowAiPickPanel(true);
+                patchNewsSnapshot({
+                  aiPickLoading: false,
+                  aiPickTaskId: null,
+                  aiPickProgress: null,
+                  aiPickResult: resultData,
+                  showAiPickPanel: true,
+                });
+                const matched = resultData.matched_count ?? (resultData.items?.length || 0);
+                const scanned = resultData.scanned_count ?? 0;
+                showToast(`后台 AI 智能挑标已完成：评估 ${scanned} 条，命中 ${matched} 条高匹配商机`);
+                void loadNotices();
+              } else {
+                setError(resultData?.error || latestAiPick.error || 'AI 智能挑标失败，请检查模型配置');
+                patchNewsSnapshot({ aiPickLoading: false, aiPickTaskId: null, aiPickProgress: null });
+              }
+              useTaskStore.getState().markTaskConsumed(latestAiPick.task_id);
+            } catch (e) {
+              const status = (e as { response?: { status?: number } })?.response?.status;
+              if (status === 404 && mountedRef.current) {
+                setAiPickLoading(false);
+                setAiPickProgress(null);
+                patchNewsSnapshot({ aiPickLoading: false, aiPickTaskId: null, aiPickProgress: null });
+                useTaskStore.getState().markTaskConsumed(latestAiPick.task_id);
+              }
+            }
+          } else {
+            setAiPickLoading(false);
+            setAiPickProgress(null);
+            if (latestAiPick.status === 'failed') {
+              setError(latestAiPick.error || 'AI 智能挑标失败');
+            }
+            patchNewsSnapshot({ aiPickLoading: false, aiPickTaskId: null, aiPickProgress: null });
+            useTaskStore.getState().markTaskConsumed(latestAiPick.task_id);
+          }
+        } else if (snap?.aiPickLoading || snap?.aiPickTaskId || snap?.aiPickProgress) {
+          setAiPickLoading(false);
+          setAiPickProgress(null);
+          patchNewsSnapshot({ aiPickLoading: false, aiPickTaskId: null, aiPickProgress: null });
+        }
+      }
+
+      if (!mountedRef.current) return;
+
+      // 3. 恢复 news_to_project 后台一键立项任务
+      const activeConvert = activeTasks.find((t) => t.task_type === 'news_to_project');
+      if (activeConvert && activeConvert.task_id) {
+        const meta = (activeConvert.meta || {}) as Record<string, unknown>;
+        const noticeId = typeof meta.notice_id === 'string' ? meta.notice_id : '';
+        const noticeTitle = typeof meta.title === 'string' ? meta.title : '招标项目立项';
+        const nextProgress: ConvertProgressState = {
+          taskId: activeConvert.task_id,
+          noticeId,
+          title: noticeTitle,
+          progress: Math.max(0.05, Math.min(0.99, activeConvert.progress || 0.1)),
+          message: activeConvert.progress_message || '正在立项并拉取公开附件...',
+          elapsedSeconds: Math.max(0, Math.round(activeConvert.elapsed_seconds || 0)),
+        };
+        setConvertingId(noticeId || '__bg_convert__');
+        setConvertProgress(nextProgress);
+        patchNewsSnapshot({
+          convertingNoticeId: noticeId || '__bg_convert__',
+          convertTaskId: activeConvert.task_id,
+          convertProgress: nextProgress,
+        });
+        void pollConvertToProjectTask(activeConvert.task_id, noticeId, noticeTitle, false);
+      } else {
+        const latestConvert = latestByType.news_to_project;
+        if (latestConvert && latestConvert.task_id && !useTaskStore.getState().isTaskConsumed(latestConvert.task_id)) {
+          if (latestConvert.status === 'completed') {
+            try {
+              const fullRes = await tasksApi.get(latestConvert.task_id);
+              if (!mountedRef.current) return;
+              setConvertingId(null);
+              setConvertProgress(null);
+              const resultData = (fullRes.data?.result || {}) as {
+                success?: boolean;
+                project_id?: string;
+                name?: string;
+                status?: string;
+                created_at?: string;
+                workflow?: import('../services/api').ProjectWorkflow;
+                warnings?: string[];
+                already_exists?: boolean;
+              };
+              if (resultData?.success && resultData.project_id) {
+                const meta = (latestConvert.meta || {}) as Record<string, unknown>;
+                const projName = resultData.name || (typeof meta.title === 'string' ? meta.title : '新投标项目');
+                const warnings = Array.isArray(resultData.warnings)
+                  ? resultData.warnings.filter(Boolean)
+                  : [];
+                useAppStore.getState().upsertProject({
+                  id: resultData.project_id,
+                  name: projName,
+                  status: resultData.status || 'interpreting',
+                  created_at: resultData.created_at || new Date().toISOString(),
+                  workflow: resultData.workflow,
+                });
+                void useAppStore.getState().refreshProjects().catch(() => undefined);
+                const banner: CompletedConvertProjectState = {
+                  projectId: resultData.project_id,
+                  name: projName,
+                  warnings,
+                  alreadyExists: Boolean(resultData.already_exists),
+                };
+                setCompletedConvertProject(banner);
+                patchNewsSnapshot({
+                  convertingNoticeId: null,
+                  convertTaskId: null,
+                  convertProgress: null,
+                  completedConvertProject: banner,
+                });
+                showToast(`后台立项《${projName}》已完成，点击顶部横幅前往招标解读`);
+              } else {
+                patchNewsSnapshot({ convertingNoticeId: null, convertTaskId: null, convertProgress: null });
+              }
+              useTaskStore.getState().markTaskConsumed(latestConvert.task_id);
+            } catch (e) {
+              const status = (e as { response?: { status?: number } })?.response?.status;
+              if (status === 404 && mountedRef.current) {
+                setConvertingId(null);
+                setConvertProgress(null);
+                patchNewsSnapshot({ convertingNoticeId: null, convertTaskId: null, convertProgress: null });
+                useTaskStore.getState().markTaskConsumed(latestConvert.task_id);
+              }
+            }
+          } else {
+            setConvertingId(null);
+            setConvertProgress(null);
+            if (latestConvert.status === 'failed' && latestConvert.error) {
+              setError(latestConvert.error);
+            }
+            patchNewsSnapshot({ convertingNoticeId: null, convertTaskId: null, convertProgress: null });
+            useTaskStore.getState().markTaskConsumed(latestConvert.task_id);
+          }
+        } else if (snap?.convertingNoticeId || snap?.convertTaskId || snap?.convertProgress) {
+          setConvertingId(null);
+          setConvertProgress(null);
+          patchNewsSnapshot({ convertingNoticeId: null, convertTaskId: null, convertProgress: null });
+        }
+      }
+
+      if (!mountedRef.current) return;
+
+      // 4. 恢复 news_refresh_hot 后台今日热点刷新任务
+      const activeHotRefresh = activeTasks.find((t) => t.task_type === 'news_refresh_hot');
+      if (activeHotRefresh && activeHotRefresh.task_id) {
+        const nextProgress: HotRefreshProgressState = {
+          taskId: activeHotRefresh.task_id,
+          progress: Math.max(0.05, Math.min(0.99, activeHotRefresh.progress || 0.1)),
+          message: activeHotRefresh.progress_message || '正在刷新今日热点源...',
+          elapsedSeconds: Math.max(0, Math.round(activeHotRefresh.elapsed_seconds || 0)),
+        };
+        setHotRefreshing(true);
+        setHotRefreshProgress(nextProgress);
+        patchNewsSnapshot({
+          hotRefreshing: true,
+          hotRefreshTaskId: activeHotRefresh.task_id,
+          hotRefreshProgress: nextProgress,
+        });
+        void pollHotRefreshTask(activeHotRefresh.task_id);
+      } else {
+        const latestHotRefresh = latestByType.news_refresh_hot;
+        if (
+          latestHotRefresh &&
+          latestHotRefresh.task_id &&
+          !useTaskStore.getState().isTaskConsumed(latestHotRefresh.task_id)
+        ) {
+          if (latestHotRefresh.status === 'completed') {
+            try {
+              const fullRes = await tasksApi.get(latestHotRefresh.task_id);
+              if (!mountedRef.current) return;
+              setHotRefreshing(false);
+              setHotRefreshProgress(null);
+              patchNewsSnapshot({
+                hotRefreshing: false,
+                hotRefreshTaskId: null,
+                hotRefreshProgress: null,
+              });
+              const resultData = (fullRes.data?.result || {}) as {
+                success?: boolean;
+                message?: string;
+              };
+              if (resultData.success === false) {
+                setError(resultData.message || '刷新今日热点失败');
+              } else {
+                void loadTodayHot();
+                void loadNotices();
+                void loadTasks();
+                showToast(resultData.message || '后台今日热点/商机刷新已完成');
+              }
+              useTaskStore.getState().markTaskConsumed(latestHotRefresh.task_id);
+            } catch (e) {
+              const status = (e as { response?: { status?: number } })?.response?.status;
+              if (status === 404 && mountedRef.current) {
+                setHotRefreshing(false);
+                setHotRefreshProgress(null);
+                patchNewsSnapshot({
+                  hotRefreshing: false,
+                  hotRefreshTaskId: null,
+                  hotRefreshProgress: null,
+                });
+                useTaskStore.getState().markTaskConsumed(latestHotRefresh.task_id);
+              }
+            }
+          } else {
+            setHotRefreshing(false);
+            setHotRefreshProgress(null);
+            patchNewsSnapshot({
+              hotRefreshing: false,
+              hotRefreshTaskId: null,
+              hotRefreshProgress: null,
+            });
+            if (latestHotRefresh.status === 'failed') {
+              setError(latestHotRefresh.error || '刷新今日热点失败');
+            }
+            useTaskStore.getState().markTaskConsumed(latestHotRefresh.task_id);
+          }
+        } else if (snap?.hotRefreshing || snap?.hotRefreshTaskId || snap?.hotRefreshProgress) {
+          setHotRefreshing(false);
+          setHotRefreshProgress(null);
+          patchNewsSnapshot({
+            hotRefreshing: false,
+            hotRefreshTaskId: null,
+            hotRefreshProgress: null,
+          });
+        }
+      }
+
+      if (!mountedRef.current) return;
+
+      // 5 & 6. 恢复 news_task_run / news_semantic_filter 监控任务后台执行与多任务终态消费
+      const activeMonitorTasks = activeTasks.filter(
+        (t) => t.task_type === 'news_task_run' || t.task_type === 'news_semantic_filter',
+      );
+      const activeMonitorIds = new Set<string>();
+      const activeMonitorBgTaskIds = new Set<string>();
+      for (const bg of activeMonitorTasks) {
+        if (!bg.task_id) continue;
+        activeMonitorBgTaskIds.add(bg.task_id);
+        const meta = (bg.meta || {}) as Record<string, unknown>;
+        const monitorTaskId = typeof meta.monitor_task_id === 'string' ? meta.monitor_task_id : '';
+        if (!monitorTaskId) continue;
+        activeMonitorIds.add(monitorTaskId);
+        const taskType = bg.task_type as 'news_task_run' | 'news_semantic_filter';
+        const taskName =
+          typeof meta.task_name === 'string' && meta.task_name.trim()
+            ? meta.task_name.trim()
+            : '监控任务';
+        const threshold = typeof meta.threshold === 'number' ? meta.threshold : undefined;
+        const nextProgress: MonitorTaskProgressState = {
+          taskId: bg.task_id,
+          monitorTaskId,
+          taskType,
+          taskName,
+          progress: Math.max(0.05, Math.min(0.99, bg.progress || 0.1)),
+          message:
+            bg.progress_message ||
+            (taskType === 'news_task_run'
+              ? `正在采集任务「${taskName}」...`
+              : `正在对任务「${taskName}」执行 AI 语义评分...`),
+          elapsedSeconds: Math.max(0, Math.round(bg.elapsed_seconds || 0)),
+          threshold,
+        };
+        upsertMonitorTaskProgress(nextProgress);
+        void pollMonitorBgTask({
+          taskId: bg.task_id,
+          monitorTaskId,
+          taskType,
+          taskName,
+          threshold,
+        });
+      }
+
+      // 先收集 snap.monitorTaskProgressMap 中所有已脱离活跃态且未消费的 taskId，再与 latest_by_type 去重合并，
+      // 确保多监控任务并发时前序失败任务报错不被后完成的成功任务吞没。
+      interface TerminalMonitorCandidate {
+        taskId: string;
+        monitorTaskId: string;
+        taskType: 'news_task_run' | 'news_semantic_filter';
+        taskName: string;
+        threshold?: number;
+        knownStatus?: string;
+        knownError?: string | null;
+      }
+
+      const terminalCandidateMap = new Map<string, TerminalMonitorCandidate>();
+      const snapMonitorMap = snap?.monitorTaskProgressMap || {};
+      for (const [staleMid, entry] of Object.entries(snapMonitorMap)) {
+        if (activeMonitorIds.has(staleMid)) continue;
+        const entryTaskId = entry?.taskId?.trim() || '';
+        if (
+          !entryTaskId ||
+          activeMonitorBgTaskIds.has(entryTaskId) ||
+          useTaskStore.getState().isTaskConsumed(entryTaskId)
+        ) {
+          removeMonitorTaskProgress(staleMid);
+          continue;
+        }
+        terminalCandidateMap.set(entryTaskId, {
+          taskId: entryTaskId,
+          monitorTaskId: staleMid,
+          taskType:
+            entry.taskType === 'news_semantic_filter' ? 'news_semantic_filter' : 'news_task_run',
+          taskName: entry.taskName?.trim() || '监控任务',
+          threshold: entry.threshold,
+        });
+      }
+
+      for (const tType of ['news_task_run', 'news_semantic_filter'] as const) {
+        const latestMon = latestByType[tType];
+        if (
+          !latestMon ||
+          !latestMon.task_id ||
+          activeMonitorBgTaskIds.has(latestMon.task_id) ||
+          useTaskStore.getState().isTaskConsumed(latestMon.task_id)
+        ) {
+          continue;
+        }
+        const meta = (latestMon.meta || {}) as Record<string, unknown>;
+        const monitorTaskId = typeof meta.monitor_task_id === 'string' ? meta.monitor_task_id : '';
+        if (monitorTaskId && activeMonitorIds.has(monitorTaskId)) {
+          continue;
+        }
+        const taskName =
+          typeof meta.task_name === 'string' && meta.task_name.trim()
+            ? meta.task_name.trim()
+            : '监控任务';
+        const threshold = typeof meta.threshold === 'number' ? meta.threshold : undefined;
+        const prevCand = terminalCandidateMap.get(latestMon.task_id);
+        terminalCandidateMap.set(latestMon.task_id, {
+          taskId: latestMon.task_id,
+          monitorTaskId: monitorTaskId || prevCand?.monitorTaskId || '',
+          taskType: tType,
+          taskName: taskName !== '监控任务' ? taskName : prevCand?.taskName || '监控任务',
+          threshold: threshold ?? prevCand?.threshold,
+          knownStatus: latestMon.status,
+          knownError: latestMon.error ?? null,
+        });
+      }
+
+      if (activeMonitorIds.size === 0 && (snap?.runningTaskId || snap?.taskActionLabel)) {
+        setRunningTaskId('');
+        setTaskActionLabel('');
+        patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+      }
+
+      const monitorFailedErrors: string[] = [];
+      const monitorCompletedSummaries: string[] = [];
+
+      for (const cand of terminalCandidateMap.values()) {
+        if (!mountedRef.current) return;
+
+        if (cand.knownStatus === 'failed' || cand.knownStatus === 'cancelled') {
+          if (cand.knownStatus === 'failed') {
+            monitorFailedErrors.push(
+              cand.knownError ||
+                (cand.taskType === 'news_task_run'
+                  ? `后台执行任务「${cand.taskName}」失败`
+                  : `后台任务「${cand.taskName}」AI 语义过滤失败`),
+            );
+          }
+          if (cand.monitorTaskId) {
+            removeMonitorTaskProgress(cand.monitorTaskId);
+          }
+          useTaskStore.getState().markTaskConsumed(cand.taskId);
+          continue;
+        }
+
+        try {
+          const fullRes = await tasksApi.get(cand.taskId);
+          if (!mountedRef.current) return;
+          const bg = fullRes.data;
+          const bgMeta = (bg.meta || {}) as Record<string, unknown>;
+          const monitorTaskId =
+            cand.monitorTaskId ||
+            (typeof bgMeta.monitor_task_id === 'string' ? bgMeta.monitor_task_id : '');
+          const taskName =
+            typeof bgMeta.task_name === 'string' && bgMeta.task_name.trim()
+              ? bgMeta.task_name.trim()
+              : cand.taskName;
+          const taskType: 'news_task_run' | 'news_semantic_filter' =
+            bg.task_type === 'news_semantic_filter'
+              ? 'news_semantic_filter'
+              : bg.task_type === 'news_task_run'
+                ? 'news_task_run'
+                : cand.taskType;
+          const threshold =
+            typeof bgMeta.threshold === 'number' ? bgMeta.threshold : cand.threshold;
+
+          if (bg.status === 'pending' || bg.status === 'running') {
+            if (monitorTaskId) {
+              const nextProgress: MonitorTaskProgressState = {
+                taskId: cand.taskId,
+                monitorTaskId,
+                taskType,
+                taskName,
+                progress: Math.max(0.05, Math.min(0.99, bg.progress || 0.1)),
+                message:
+                  bg.progress_message ||
+                  (taskType === 'news_task_run'
+                    ? `正在采集任务「${taskName}」...`
+                    : `正在对任务「${taskName}」执行 AI 语义评分...`),
+                elapsedSeconds: Math.max(0, Math.round(bg.elapsed_seconds || 0)),
+                threshold,
+              };
+              upsertMonitorTaskProgress(nextProgress);
+              void pollMonitorBgTask({
+                taskId: cand.taskId,
+                monitorTaskId,
+                taskType,
+                taskName,
+                threshold,
+              });
+            }
+            continue;
+          }
+
+          if (bg.status === 'completed') {
+            const resultObj = (bg.result || {}) as {
+              success?: boolean;
+              data?: Record<string, any>;
+              error?: string;
+            };
+            if (resultObj.success === false) {
+              monitorFailedErrors.push(
+                resultObj.error ||
+                  (taskType === 'news_task_run'
+                    ? `后台执行任务「${taskName}」失败`
+                    : `后台任务「${taskName}」AI 语义过滤失败`),
+              );
+            } else {
+              const data = (resultObj.data || {}) as Record<string, any>;
+              if (taskType === 'news_task_run') {
+                const saved = Number(data.saved_count ?? 0);
+                const crawled = Number(data.total_crawled ?? 0);
+                let items: TenderNoticeItem[] = Array.isArray(data.results) ? data.results : [];
+                if (monitorTaskId) {
+                  try {
+                    const listRes = await newsApi.listResults(monitorTaskId);
+                    if (!mountedRef.current) return;
+                    if (Array.isArray(listRes.data?.results)) {
+                      items = listRes.data.results;
+                    }
+                  } catch {
+                    // 忽略列表兜底异常
+                  }
+                }
+                if (!mountedRef.current) return;
+                const previewTitle = `任务「${taskName}」最新采集结果`;
+                setTaskPreviewTitle(previewTitle);
+                setTaskPreviewTaskId(monitorTaskId);
+                setTaskPreviewItems(items);
+                patchNewsSnapshot({
+                  taskPreviewTitle: previewTitle,
+                  taskPreviewTaskId: monitorTaskId,
+                  taskPreviewItems: items,
+                });
+                monitorCompletedSummaries.push(
+                  `后台采集任务「${taskName}」已完成：扫描 ${crawled} 条，新增入库 ${saved} 条`,
+                );
+                void loadTasks();
+                void loadNotices({ page: 1 });
+                void loadTodayHot();
+              } else {
+                const filtered: TenderNoticeItem[] = Array.isArray(data.filtered) ? data.filtered : [];
+                const effThreshold = Number(data.threshold ?? threshold ?? semanticThreshold);
+                const totalEval = Number(data.total_evaluated ?? data.total ?? filtered.length);
+                const previewTitle = `任务「${taskName}」AI 语义过滤结果（阈值 ${(effThreshold * 100).toFixed(0)}%，命中 ${filtered.length} 条）`;
+                setTaskPreviewTitle(previewTitle);
+                setTaskPreviewTaskId(monitorTaskId);
+                setTaskPreviewItems(filtered);
+                patchNewsSnapshot({
+                  taskPreviewTitle: previewTitle,
+                  taskPreviewTaskId: monitorTaskId,
+                  taskPreviewItems: filtered,
+                });
+                monitorCompletedSummaries.push(
+                  `后台任务「${taskName}」AI 语义过滤已完成：评估 ${totalEval} 条，命中 ${filtered.length} 条高相关商机`,
+                );
+                void loadNotices();
+              }
+            }
+          } else if (bg.status === 'failed') {
+            monitorFailedErrors.push(
+              bg.error ||
+                (taskType === 'news_task_run'
+                  ? `后台执行任务「${taskName}」失败`
+                  : `后台任务「${taskName}」AI 语义过滤失败`),
+            );
+          }
+
+          if (monitorTaskId) {
+            removeMonitorTaskProgress(monitorTaskId);
+          }
+          useTaskStore.getState().markTaskConsumed(cand.taskId);
+        } catch (e) {
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404 && mountedRef.current) {
+            if (cand.monitorTaskId) {
+              removeMonitorTaskProgress(cand.monitorTaskId);
+            }
+            useTaskStore.getState().markTaskConsumed(cand.taskId);
+          }
+          // 瞬断异常保留未消费状态，下次挂载时继续拉取终态
+        }
+      }
+
+      if (mountedRef.current) {
+        if (monitorFailedErrors.length > 0) {
+          setError(monitorFailedErrors.join('；'));
+        }
+        if (monitorCompletedSummaries.length > 0) {
+          showToast(monitorCompletedSummaries.join('；'));
+        }
+      }
+    } catch {
+      // 忽略任务列表探测异常
+    }
+  }, [
+    loadCatalog,
+    loadNotices,
+    loadTasks,
+    loadTodayHot,
+    patchNewsSnapshot,
+    pollAiPickTask,
+    pollConvertToProjectTask,
+    pollCrawlTask,
+    pollHotRefreshTask,
+    pollMonitorBgTask,
+    removeMonitorTaskProgress,
+    semanticThreshold,
+    setShowAiPickPanel,
+    showToast,
+    upsertMonitorTaskProgress,
+  ]);
+
   useEffect(() => {
     void loadCatalog();
     void loadTasks();
     void loadSchedulerStatus();
     void loadNotices({ page: 1 });
+    void restoreAsyncNewsTasks();
     return () => {
-      crawlAbortRef.current?.abort();
+      // 切走 Tab 仅停止本页轮询，绝不 abort 或取消后台任务
+      crawlPollTokenRef.current += 1;
+      aiPickPollTokenRef.current += 1;
+      convertPollTokenRef.current += 1;
+      hotRefreshPollTokenRef.current += 1;
+      for (const mid of Object.keys(monitorTaskPollTokensRef.current)) {
+        monitorTaskPollTokensRef.current[mid] = (monitorTaskPollTokensRef.current[mid] || 0) + 1;
+      }
     };
-    // 仅在首次挂载时拉取基础目录、任务、调度状态与首页标讯
+    // 仅在首次挂载时拉取基础目录、任务、调度状态、首页标讯并恢复后台任务进度
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -914,33 +2545,106 @@ export default function NewsPage() {
     notice: { id?: string; title: string },
     downloadAttachments: boolean = true,
   ) => {
+    const activeConvertingId =
+      convertingId ||
+      useTaskStore.getState().getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY)?.convertingNoticeId;
+    if (activeConvertingId) return;
     if (!notice.id) {
       setError('该记录尚未入库，无法直接立项，请先从标讯搜索库中打开');
       return;
     }
+    const initProgress: ConvertProgressState = {
+      taskId: '',
+      noticeId: notice.id,
+      title: notice.title,
+      progress: 0.08,
+      message: '正在提交立项与附件拉取任务...',
+      elapsedSeconds: 0,
+    };
     setConvertingId(notice.id);
+    setConvertProgress(initProgress);
+    setCompletedConvertProject(null);
+    patchNewsSnapshot({
+      convertingNoticeId: notice.id,
+      convertProgress: initProgress,
+      completedConvertProject: null,
+    });
     setError('');
     try {
-      const res = await newsApi.convertToProject(notice.id, {
-        download_attachments: downloadAttachments,
-      });
-      if (res.data?.success && res.data.project_id) {
-        try {
-          const listRes = await projectApi.list();
-          setProjects(listRes.data.projects || []);
-        } catch {
-          // 刷新项目列表失败不阻断跳转
+      const res = await newsApi.convertToProject(
+        notice.id,
+        { download_attachments: downloadAttachments },
+        { asyncMode: true },
+      );
+      const taskId = res.data?.task_id;
+      if (taskId) {
+        const startedProgress: ConvertProgressState = {
+          taskId,
+          noticeId: notice.id,
+          title: notice.title,
+          progress: 0.1,
+          message: '正在创建项目并准备下载公开附件...',
+          elapsedSeconds: 0,
+        };
+        setConvertProgress(startedProgress);
+        patchNewsSnapshot({
+          convertingNoticeId: notice.id,
+          convertTaskId: taskId,
+          convertProgress: startedProgress,
+        });
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: taskId,
+          task_type: 'news_to_project',
+          status: (res.data.status as BackgroundTaskResponse['status']) || 'running',
+          progress: 0.1,
+          progress_message: '正在创建项目并准备下载公开附件...',
+          project_id: null,
+          meta: { notice_id: notice.id, title: notice.title },
+        });
+        if (res.data.already_running) {
+          showToast('该标讯正在后台立项中，已自动接续进度');
         }
-        setCurrentProject(res.data.project_id);
-        setDrawerOpen(false);
-        navigate('/interpret');
-      } else {
+        await pollConvertToProjectTask(taskId, notice.id, notice.title, true);
+        return;
+      }
+
+      if (res.data?.success && res.data.project_id) {
+        useAppStore.getState().upsertProject({
+          id: res.data.project_id,
+          name: res.data.name || notice.title,
+          status: res.data.status || 'interpreting',
+          created_at: res.data.created_at || new Date().toISOString(),
+          workflow: res.data.workflow,
+        });
+        void useAppStore.getState().refreshProjects().catch(() => undefined);
+        if (mountedRef.current) {
+          setCurrentProject(res.data.project_id);
+          const warnings = Array.isArray(res.data.warnings) ? res.data.warnings.filter(Boolean) : [];
+          if (warnings.length > 0) {
+            showToast(`立项成功，部分附件提示：${warnings[0]}`);
+          } else if ((res.data as { already_exists?: boolean }).already_exists) {
+            showToast('该标讯已立项，已为您打开已有项目');
+          }
+          setDrawerOpen(false);
+          navigate('/interpret', {
+            state: warnings.length > 0 ? { notices: warnings } : undefined,
+          });
+        }
+      } else if (mountedRef.current) {
         setError('立项失败，未返回有效项目编号');
       }
+      patchNewsSnapshot({ convertingNoticeId: null, convertTaskId: null, convertProgress: null });
+      if (mountedRef.current) {
+        setConvertingId(null);
+        setConvertProgress(null);
+      }
     } catch (e) {
-      setError(getApiErrorMessage(e, '一键立项进入招标解读失败'));
-    } finally {
-      setConvertingId(null);
+      patchNewsSnapshot({ convertingNoticeId: null, convertTaskId: null, convertProgress: null });
+      if (mountedRef.current) {
+        setConvertingId(null);
+        setConvertProgress(null);
+        setError(getApiErrorMessage(e, '一键立项进入招标解读失败'));
+      }
     }
   };
 
@@ -1031,33 +2735,97 @@ export default function NewsPage() {
       setError('请先填写本公司主营业务、核心产品与资质画像，再执行 AI 智能挑标');
       return;
     }
+    const initProgress: AiPickProgressState = {
+      taskId: '',
+      progress: 0.08,
+      message: '正在提交 AI 智能挑标任务...',
+      elapsedSeconds: 0,
+    };
     setAiPickLoading(true);
+    setAiPickProgress(initProgress);
+    patchNewsSnapshot({
+      aiPickLoading: true,
+      aiPickProgress: initProgress,
+      showAiPickPanel: true,
+    });
     setError('');
     try {
-      const res = await newsApi.aiPickNotices({
-        company_profile: profile,
-        threshold: aiPickThreshold,
-        limit: aiPickLimit,
-        q: searchQ.trim() || undefined,
-        biz_net: searchNet || undefined,
-        source_id: searchSourceId || undefined,
-        notice_type: searchNoticeType || undefined,
-        area: searchArea || undefined,
-        only_unexpired: searchOnlyUnexpired,
-      });
-      if (!res.data?.success) {
-        setError(res.data?.error || 'AI 智能挑标失败，请检查模型配置');
+      const res = await newsApi.aiPickNotices(
+        {
+          company_profile: profile,
+          threshold: aiPickThreshold,
+          limit: aiPickLimit,
+          q: searchQ.trim() || undefined,
+          biz_net: searchNet || undefined,
+          source_id: searchSourceId || undefined,
+          notice_type: searchNoticeType || undefined,
+          area: searchArea || undefined,
+          only_unexpired: searchOnlyUnexpired,
+        },
+        { asyncMode: true },
+      );
+      const taskId = res.data?.task_id;
+      if (taskId) {
+        const startedProgress: AiPickProgressState = {
+          taskId,
+          progress: 0.1,
+          message: '正在筛选候选标讯并逐条进行 AI 匹配打分...',
+          elapsedSeconds: 0,
+        };
+        setAiPickProgress(startedProgress);
+        patchNewsSnapshot({
+          aiPickLoading: true,
+          aiPickTaskId: taskId,
+          aiPickProgress: startedProgress,
+          showAiPickPanel: true,
+        });
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: taskId,
+          task_type: 'news_ai_pick',
+          status: (res.data.status as BackgroundTaskResponse['status']) || 'running',
+          progress: 0.1,
+          progress_message: '正在筛选候选标讯并逐条进行 AI 匹配打分...',
+          project_id: null,
+        });
+        if (res.data.already_running) {
+          showToast('已有 AI 智能挑标任务正在后台执行，已自动接续进度');
+        }
+        await pollAiPickTask(taskId);
         return;
       }
-      setAiPickResult(res.data);
-      const matched = res.data.matched_count ?? (res.data.items?.length || 0);
-      const scanned = res.data.scanned_count ?? 0;
-      showToast(`AI 智能挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
-      void loadNotices();
+
+      if (!res.data?.success) {
+        patchNewsSnapshot({ aiPickLoading: false, aiPickTaskId: null, aiPickProgress: null });
+        if (mountedRef.current) {
+          setAiPickLoading(false);
+          setAiPickProgress(null);
+          setError(res.data?.error || 'AI 智能挑标失败，请检查模型配置');
+        }
+        return;
+      }
+      patchNewsSnapshot({
+        aiPickLoading: false,
+        aiPickTaskId: null,
+        aiPickProgress: null,
+        aiPickResult: res.data,
+        showAiPickPanel: true,
+      });
+      if (mountedRef.current) {
+        setAiPickLoading(false);
+        setAiPickProgress(null);
+        setAiPickResult(res.data);
+        const matched = res.data.matched_count ?? (res.data.items?.length || 0);
+        const scanned = res.data.scanned_count ?? 0;
+        showToast(`AI 智能挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+        void loadNotices();
+      }
     } catch (e) {
-      setError(getApiErrorMessage(e, 'AI 智能挑标失败'));
-    } finally {
-      setAiPickLoading(false);
+      patchNewsSnapshot({ aiPickLoading: false, aiPickTaskId: null, aiPickProgress: null });
+      if (mountedRef.current) {
+        setAiPickLoading(false);
+        setAiPickProgress(null);
+        setError(getApiErrorMessage(e, 'AI 智能挑标失败'));
+      }
     }
   };
 
@@ -1181,13 +2949,35 @@ export default function NewsPage() {
     }
   };
 
-  // ========== 六张网采集台操作（SSE 实时流式进度 + 优雅降级） ==========
-  const handleCancelCrawlWait = () => {
-    crawlAbortRef.current?.abort();
-    crawlAbortRef.current = null;
+  // ========== 六张网采集台操作（后台异步任务 + 增量落库，切走 Tab 不断连） ==========
+  const handleCancelCrawlWait = async () => {
+    const activeTaskId =
+      crawlTaskId ||
+      useTaskStore.getState().getPageSnapshot<NewsWorkspaceSnapshot>(NEWS_SNAPSHOT_KEY)?.crawlTaskId;
+    crawlPollTokenRef.current += 1;
+    if (activeTaskId) {
+      try {
+        await tasksApi.cancel(activeTaskId);
+      } catch {
+        // 忽略已结束任务取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(activeTaskId);
+    }
+    if (crawlAbortRef.current) {
+      crawlAbortRef.current.abort();
+      crawlAbortRef.current = null;
+    }
+    setCrawlTaskId(null);
     setCrawlProgress(null);
     setCrawlingTarget('');
-    showToast('已取消等待本次采集进度（已完成入库的标讯已保存在标讯搜索库）');
+    patchNewsSnapshot({
+      crawlTaskId: null,
+      crawlProgress: null,
+      crawlingTarget: '',
+    });
+    showToast('已停止采集任务（已完成源头的标讯已增量入库并保存在标讯搜索库）');
+    void loadCatalog();
+    void loadNotices({ page: 1 });
   };
 
   const executeStreamCrawl = async (
@@ -1199,19 +2989,80 @@ export default function NewsPage() {
       biz_nets?: string[];
     },
   ) => {
-    crawlAbortRef.current?.abort();
-    const controller = new AbortController();
-    crawlAbortRef.current = controller;
-
-    setCrawlingTarget(targetKey);
-    setError('');
     const kw = crawlKeywords.trim();
-    setCrawlProgress({
+    const requestPayload = {
+      ...payload,
+      keywords: kw || undefined,
+      must_contain_keywords: crawlMustContain.trim() || undefined,
+      exclude_keywords: crawlExclude.trim() || undefined,
+      lookback_hours: crawlLookbackHours,
+      max_pages: crawlMaxPages,
+      pace: crawlPace,
+      strict_filter: crawlStrictFilter,
+    };
+
+    const initialProgress: CrawlProgressState = {
       targetLabel,
       totalSources: Math.max(1, estimatedTotal),
       completedSources: 0,
       items: [],
+    };
+
+    setCrawlingTarget(targetKey);
+    setError('');
+    setCrawlProgress(initialProgress);
+    patchNewsSnapshot({
+      crawlingTarget: targetKey,
+      crawlTargetLabel: targetLabel,
+      crawlUsedKeywords: kw,
+      crawlProgress: initialProgress,
     });
+
+    // 优先走后端 TaskManager 异步采集（切 Tab 不断连、每源增量写库）
+    try {
+      const startRes = await newsApi.startAsyncCrawl(requestPayload);
+      const taskId = startRes.data?.task_id;
+      if (taskId) {
+        setCrawlTaskId(taskId);
+        patchNewsSnapshot({
+          crawlTaskId: taskId,
+          crawlingTarget: targetKey,
+          crawlTargetLabel: targetLabel,
+          crawlUsedKeywords: kw,
+          crawlProgress: initialProgress,
+        });
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: taskId,
+          task_type: 'news_crawl',
+          status: (startRes.data.status as BackgroundTaskResponse['status']) || 'running',
+          project_id: null,
+        });
+        if (startRes.data.already_running) {
+          showToast('已有采集任务在后台运行中，已自动接续实时进度');
+        }
+        await pollCrawlTask(taskId, targetLabel, kw);
+        return;
+      }
+    } catch (asyncErr) {
+      const status = (asyncErr as { response?: { status?: number } })?.response?.status;
+      if (status !== 404 && status !== 405 && status !== 501) {
+        setCrawlTaskId(null);
+        setCrawlProgress(null);
+        setCrawlingTarget('');
+        patchNewsSnapshot({
+          crawlTaskId: null,
+          crawlProgress: null,
+          crawlingTarget: '',
+        });
+        setError(getApiErrorMessage(asyncErr, `启动采集「${targetLabel}」失败`));
+        return;
+      }
+    }
+
+    // 仅当旧版服务端未提供 /crawl/async 时回退 SSE 流式直采
+    crawlAbortRef.current?.abort();
+    const controller = new AbortController();
+    crawlAbortRef.current = controller;
 
     const handleStreamEvent = (evt: CrawlStreamEvent) => {
       if (evt.type === 'init') {
@@ -1285,43 +3136,49 @@ export default function NewsPage() {
 
     try {
       const data = await newsApi.streamDirectCrawl(
-        {
-          ...payload,
-          keywords: kw || undefined,
-          must_contain_keywords: crawlMustContain.trim() || undefined,
-          exclude_keywords: crawlExclude.trim() || undefined,
-          lookback_hours: crawlLookbackHours,
-          max_pages: crawlMaxPages,
-          pace: crawlPace,
-          strict_filter: crawlStrictFilter,
-        },
+        requestPayload,
         handleStreamEvent,
         controller.signal,
       );
-      setCrawlProgress(null);
-      setCrawlReport({ targetLabel, usedKeywords: kw, data });
-      const savedCount = data.saved_count ?? 0;
-      showToast(`「${targetLabel}」采集完成，新增入库 ${savedCount} 条`);
-      if (savedCount > 0) {
-        const firstTitle = data.results?.[0]?.title || '';
-        void showDesktopNotification(
-          `采集完成：新增 ${savedCount} 条招投标商机`,
-          firstTitle ? `来源「${targetLabel}」：${firstTitle}` : `「${targetLabel}」已新增入库 ${savedCount} 条标讯`,
-        );
+      const nextReport: CrawlReportState = { targetLabel, usedKeywords: kw, data };
+      patchNewsSnapshot({
+        crawlTaskId: null,
+        crawlProgress: null,
+        crawlingTarget: '',
+        crawlReport: nextReport,
+      });
+      if (mountedRef.current) {
+        setCrawlProgress(null);
+        setCrawlReport(nextReport);
+        const savedCount = data.saved_count ?? 0;
+        showToast(`「${targetLabel}」采集完成，新增入库 ${savedCount} 条`);
+        if (savedCount > 0) {
+          const firstTitle = data.results?.[0]?.title || '';
+          void showDesktopNotification(
+            `采集完成：新增 ${savedCount} 条招投标商机`,
+            firstTitle ? `来源「${targetLabel}」：${firstTitle}` : `「${targetLabel}」已新增入库 ${savedCount} 条标讯`,
+          );
+        }
+        void loadCatalog();
+        void loadNotices({ page: 1 });
       }
-      void loadCatalog();
-      void loadNotices({ page: 1 });
     } catch (e) {
       if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
         return;
       }
-      setCrawlProgress(null);
-      setError(getApiErrorMessage(e, `采集「${targetLabel}」失败`));
+      patchNewsSnapshot({ crawlTaskId: null, crawlProgress: null, crawlingTarget: '' });
+      if (mountedRef.current) {
+        setCrawlProgress(null);
+        setError(getApiErrorMessage(e, `采集「${targetLabel}」失败`));
+      }
     } finally {
       if (crawlAbortRef.current === controller) {
         crawlAbortRef.current = null;
       }
-      setCrawlingTarget('');
+      patchNewsSnapshot({ crawlingTarget: '' });
+      if (mountedRef.current) {
+        setCrawlingTarget('');
+      }
     }
   };
 
@@ -1358,21 +3215,81 @@ export default function NewsPage() {
 
   // ========== 今日热点/商机操作 ==========
   const handleRefreshHot = async () => {
+    if (hotRefreshing && hotRefreshProgress?.taskId) return;
+    const initProgress: HotRefreshProgressState = {
+      taskId: '',
+      progress: 0.08,
+      message: '正在提交刷新今日热点任务...',
+      elapsedSeconds: 0,
+    };
     setHotRefreshing(true);
+    setHotRefreshProgress(initProgress);
+    patchNewsSnapshot({
+      hotRefreshing: true,
+      hotRefreshProgress: initProgress,
+    });
     setError('');
     try {
-      const res = await newsApi.refreshHot();
+      const res = await newsApi.refreshHot({ asyncMode: true });
+      const taskId = res.data?.task_id;
+      if (taskId) {
+        const startedProgress: HotRefreshProgressState = {
+          taskId,
+          progress: 0.1,
+          message: '正在加载已启用监控任务并刷新今日热点源...',
+          elapsedSeconds: 0,
+        };
+        setHotRefreshProgress(startedProgress);
+        patchNewsSnapshot({
+          hotRefreshing: true,
+          hotRefreshTaskId: taskId,
+          hotRefreshProgress: startedProgress,
+        });
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: taskId,
+          task_type: 'news_refresh_hot',
+          status: (res.data.status as BackgroundTaskResponse['status']) || 'running',
+          progress: 0.1,
+          progress_message: startedProgress.message,
+          project_id: null,
+          meta: { label: '刷新今日热点商机' },
+        });
+        if (res.data.already_running) {
+          showToast('今日热点正在后台刷新中，已自动接续实时进度');
+        }
+        await pollHotRefreshTask(taskId);
+        return;
+      }
+
       if (res.data.success) {
-        await loadTodayHot();
-        void loadNotices();
-        showToast('今日热点/商机已刷新');
-      } else {
+        if (mountedRef.current) {
+          await loadTodayHot();
+          void loadNotices();
+          showToast(res.data.message || '今日热点/商机已刷新');
+        }
+      } else if (mountedRef.current) {
         setError(res.data.message || '刷新失败');
       }
+      patchNewsSnapshot({
+        hotRefreshing: false,
+        hotRefreshTaskId: null,
+        hotRefreshProgress: null,
+      });
+      if (mountedRef.current) {
+        setHotRefreshing(false);
+        setHotRefreshProgress(null);
+      }
     } catch (e) {
-      setError(getApiErrorMessage(e, '刷新今日热点失败'));
-    } finally {
-      setHotRefreshing(false);
+      patchNewsSnapshot({
+        hotRefreshing: false,
+        hotRefreshTaskId: null,
+        hotRefreshProgress: null,
+      });
+      if (mountedRef.current) {
+        setHotRefreshing(false);
+        setHotRefreshProgress(null);
+        setError(getApiErrorMessage(e, '刷新今日热点失败'));
+      }
     }
   };
 
@@ -1446,6 +3363,11 @@ export default function NewsPage() {
         setTaskPreviewItems([]);
         setTaskPreviewTitle('');
         setTaskPreviewTaskId('');
+        patchNewsSnapshot({
+          taskPreviewItems: [],
+          taskPreviewTitle: '',
+          taskPreviewTaskId: '',
+        });
       }
       showToast('监控任务已删除');
       await loadTasks();
@@ -1467,23 +3389,72 @@ export default function NewsPage() {
   };
 
   const handleRunTask = async (task: MonitorTaskItem) => {
+    if (monitorTaskProgressMap[task.id]) return;
+    const initProgress: MonitorTaskProgressState = {
+      taskId: '',
+      monitorTaskId: task.id,
+      taskType: 'news_task_run',
+      taskName: task.name,
+      progress: 0.08,
+      message: `正在提交任务「${task.name}」的采集任务...`,
+      elapsedSeconds: 0,
+    };
     setRunningTaskId(task.id);
     setTaskActionLabel('采集中...');
+    upsertMonitorTaskProgress(initProgress);
+    patchNewsSnapshot({ runningTaskId: task.id, taskActionLabel: '采集中...' });
     setError('');
     try {
-      const res = await newsApi.runTask(task.id);
+      const res = await newsApi.runTask(task.id, { asyncMode: true });
+      const bgTaskId = res.data?.task_id;
+      if (bgTaskId) {
+        const startedProgress: MonitorTaskProgressState = {
+          taskId: bgTaskId,
+          monitorTaskId: task.id,
+          taskType: 'news_task_run',
+          taskName: task.name,
+          progress: 0.1,
+          message: `正在准备任务「${task.name}」的采集源...`,
+          elapsedSeconds: 0,
+        };
+        upsertMonitorTaskProgress(startedProgress);
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: bgTaskId,
+          task_type: 'news_task_run',
+          status: (res.data.status as BackgroundTaskResponse['status']) || 'running',
+          progress: 0.1,
+          progress_message: startedProgress.message,
+          project_id: null,
+          meta: { monitor_task_id: task.id, task_name: task.name },
+        });
+        if (res.data.already_running) {
+          showToast(`任务「${task.name}」正在后台采集中，已自动接续实时进度`);
+        }
+        await pollMonitorBgTask({
+          taskId: bgTaskId,
+          monitorTaskId: task.id,
+          taskType: 'news_task_run',
+          taskName: task.name,
+        });
+        return;
+      }
+
       if (res.data.success) {
         const data = res.data.data || {};
         const saved = data.saved_count ?? 0;
         const crawled = data.total_crawled ?? 0;
-        showToast(`「${task.name}」执行完成：扫描 ${crawled} 条，新增入库 ${saved} 条`);
-        await loadTasks();
         // 拉取该任务最新落库记录（带完整数据库 ID，支持打开详情和一键立项）
         const listRes = await newsApi.listResults(task.id);
         const items: TenderNoticeItem[] = listRes.data.results || data.results || [];
-        setTaskPreviewTitle(`任务「${task.name}」最新采集结果`);
-        setTaskPreviewTaskId(task.id);
-        setTaskPreviewItems(items);
+        const previewTitle = `任务「${task.name}」最新采集结果`;
+        removeMonitorTaskProgress(task.id);
+        patchNewsSnapshot({
+          runningTaskId: '',
+          taskActionLabel: '',
+          taskPreviewTitle: previewTitle,
+          taskPreviewTaskId: task.id,
+          taskPreviewItems: items,
+        });
         if (saved > 0) {
           const firstTitle = items[0]?.title || '';
           void showDesktopNotification(
@@ -1491,45 +3462,137 @@ export default function NewsPage() {
             firstTitle ? `任务「${task.name}」：${firstTitle}` : `任务「${task.name}」本次新增入库 ${saved} 条标讯`,
           );
         }
-        void loadNotices({ page: 1 });
+        if (mountedRef.current) {
+          setRunningTaskId('');
+          setTaskActionLabel('');
+          showToast(`「${task.name}」执行完成：扫描 ${crawled} 条，新增入库 ${saved} 条`);
+          await loadTasks();
+          setTaskPreviewTitle(previewTitle);
+          setTaskPreviewTaskId(task.id);
+          setTaskPreviewItems(items);
+          void loadNotices({ page: 1 });
+        }
       } else {
-        setError(res.data.error || '执行任务失败');
+        removeMonitorTaskProgress(task.id);
+        patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+        if (mountedRef.current) {
+          setRunningTaskId('');
+          setTaskActionLabel('');
+          setError(res.data.error || '执行任务失败');
+        }
       }
     } catch (e) {
-      setError(getApiErrorMessage(e, `执行任务「${task.name}」失败`));
-    } finally {
-      setRunningTaskId('');
-      setTaskActionLabel('');
+      removeMonitorTaskProgress(task.id);
+      patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+      if (mountedRef.current) {
+        setRunningTaskId('');
+        setTaskActionLabel('');
+        setError(getApiErrorMessage(e, `执行任务「${task.name}」失败`));
+      }
     }
   };
 
   const handleSemanticFilter = async (task: MonitorTaskItem) => {
+    if (monitorTaskProgressMap[task.id]) return;
+    const initProgress: MonitorTaskProgressState = {
+      taskId: '',
+      monitorTaskId: task.id,
+      taskType: 'news_semantic_filter',
+      taskName: task.name,
+      progress: 0.08,
+      message: `正在提交任务「${task.name}」的 AI 语义过滤任务...`,
+      elapsedSeconds: 0,
+      threshold: semanticThreshold,
+    };
     setRunningTaskId(task.id);
     setTaskActionLabel('AI筛选中...');
+    upsertMonitorTaskProgress(initProgress);
+    patchNewsSnapshot({ runningTaskId: task.id, taskActionLabel: 'AI筛选中...' });
     setError('');
     try {
       const profile = companyProfile.trim();
       if (!profile) {
         showToast('提示：未填写企业画像，本次将按默认规则返回结果，建议先补充企业画像以提升精准度');
       }
-      const res = await newsApi.semanticFilter(task.id, profile, semanticThreshold);
+      const res = await newsApi.semanticFilter(task.id, profile, semanticThreshold, {
+        asyncMode: true,
+      });
+      const bgTaskId = res.data?.task_id;
+      if (bgTaskId) {
+        const startedProgress: MonitorTaskProgressState = {
+          taskId: bgTaskId,
+          monitorTaskId: task.id,
+          taskType: 'news_semantic_filter',
+          taskName: task.name,
+          progress: 0.1,
+          message: `正在读取任务「${task.name}」的候选标讯...`,
+          elapsedSeconds: 0,
+          threshold: semanticThreshold,
+        };
+        upsertMonitorTaskProgress(startedProgress);
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: bgTaskId,
+          task_type: 'news_semantic_filter',
+          status: (res.data.status as BackgroundTaskResponse['status']) || 'running',
+          progress: 0.1,
+          progress_message: startedProgress.message,
+          project_id: null,
+          meta: {
+            monitor_task_id: task.id,
+            task_name: task.name,
+            threshold: semanticThreshold,
+          },
+        });
+        if (res.data.already_running) {
+          showToast(`任务「${task.name}」正在后台执行 AI 语义过滤，已自动接续实时进度`);
+        }
+        await pollMonitorBgTask({
+          taskId: bgTaskId,
+          monitorTaskId: task.id,
+          taskType: 'news_semantic_filter',
+          taskName: task.name,
+          threshold: semanticThreshold,
+        });
+        return;
+      }
+
       if (res.data.success) {
         const data = res.data.data || {};
         const filtered: TenderNoticeItem[] = data.filtered || [];
-        setTaskPreviewTitle(
-          `任务「${task.name}」AI 语义过滤结果（阈值 ${(semanticThreshold * 100).toFixed(0)}%，命中 ${filtered.length} 条）`,
-        );
-        setTaskPreviewTaskId(task.id);
-        setTaskPreviewItems(filtered);
-        showToast(`AI 语义过滤完成，筛选出 ${filtered.length} 条高相关商机`);
+        const previewTitle = `任务「${task.name}」AI 语义过滤结果（阈值 ${(semanticThreshold * 100).toFixed(0)}%，命中 ${filtered.length} 条）`;
+        removeMonitorTaskProgress(task.id);
+        patchNewsSnapshot({
+          runningTaskId: '',
+          taskActionLabel: '',
+          taskPreviewTitle: previewTitle,
+          taskPreviewTaskId: task.id,
+          taskPreviewItems: filtered,
+        });
+        if (mountedRef.current) {
+          setRunningTaskId('');
+          setTaskActionLabel('');
+          setTaskPreviewTitle(previewTitle);
+          setTaskPreviewTaskId(task.id);
+          setTaskPreviewItems(filtered);
+          showToast(`AI 语义过滤完成，筛选出 ${filtered.length} 条高相关商机`);
+        }
       } else {
-        setError(res.data.error || 'AI 语义过滤失败');
+        removeMonitorTaskProgress(task.id);
+        patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+        if (mountedRef.current) {
+          setRunningTaskId('');
+          setTaskActionLabel('');
+          setError(res.data.error || 'AI 语义过滤失败');
+        }
       }
     } catch (e) {
-      setError(getApiErrorMessage(e, 'AI 语义过滤失败'));
-    } finally {
-      setRunningTaskId('');
-      setTaskActionLabel('');
+      removeMonitorTaskProgress(task.id);
+      patchNewsSnapshot({ runningTaskId: '', taskActionLabel: '' });
+      if (mountedRef.current) {
+        setRunningTaskId('');
+        setTaskActionLabel('');
+        setError(getApiErrorMessage(e, 'AI 语义过滤失败'));
+      }
     }
   };
 
@@ -1538,9 +3601,15 @@ export default function NewsPage() {
     try {
       const res = await newsApi.listResults(task.id);
       const items: TenderNoticeItem[] = res.data.results || [];
-      setTaskPreviewTitle(`任务「${task.name}」历史入库标讯（${items.length} 条）`);
+      const previewTitle = `任务「${task.name}」历史入库标讯（${items.length} 条）`;
+      setTaskPreviewTitle(previewTitle);
       setTaskPreviewTaskId(task.id);
       setTaskPreviewItems(items);
+      patchNewsSnapshot({
+        taskPreviewTitle: previewTitle,
+        taskPreviewTaskId: task.id,
+        taskPreviewItems: items,
+      });
       if (items.length === 0) {
         showToast('该任务暂无已入库标讯，可先点击“立即爬取”');
       }
@@ -2120,6 +4189,67 @@ export default function NewsPage() {
               </div>
             </div>
 
+            {/* AI 智能挑标实时进度条 */}
+            {aiPickLoading && aiPickProgress && (
+              <div
+                style={{
+                  marginTop: '12px',
+                  padding: '12px 14px',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--color-primary-border, rgba(37, 99, 235, 0.22))',
+                  background: 'var(--color-primary-light, rgba(37, 99, 235, 0.06))',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    marginBottom: '8px',
+                  }}
+                >
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
+                    <span>{aiPickProgress.message}</span>
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {Math.max(5, Math.min(99, Math.round(aiPickProgress.progress * 100)))}%
+                      {aiPickProgress.elapsedSeconds > 0 ? ` · 已耗时 ${aiPickProgress.elapsedSeconds}s` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelAiPick()}
+                      className="bm-btn bm-btn-soft bm-btn-sm"
+                      style={{ height: '24px', padding: '0 10px' }}
+                    >
+                      取消挑标
+                    </button>
+                  </div>
+                </div>
+                <div
+                  style={{
+                    width: '100%',
+                    height: '6px',
+                    borderRadius: '999px',
+                    background: 'var(--color-border)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.max(5, Math.min(99, Math.round(aiPickProgress.progress * 100)))}%`,
+                      height: '100%',
+                      background: 'var(--color-primary)',
+                      transition: 'width 260ms ease',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             {/* AI 挑标高匹配商机即时结果 */}
             {aiPickResult && (
               <div style={{ marginTop: '14px', paddingTop: '14px', borderTop: '1px solid var(--color-border)' }}>
@@ -2137,7 +4267,10 @@ export default function NewsPage() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setAiPickResult(null)}
+                    onClick={() => {
+                      setAiPickResult(null);
+                      patchNewsSnapshot({ aiPickResult: null });
+                    }}
                     className="bm-btn bm-btn-ghost bm-btn-sm"
                     style={{ height: '24px' }}
                   >
@@ -2247,7 +4380,7 @@ export default function NewsPage() {
                             <button
                               type="button"
                               onClick={() => void handleConvertToProject(item, true)}
-                              disabled={isConverting}
+                              disabled={Boolean(convertingId)}
                               className="bm-btn bm-btn-soft bm-btn-sm"
                             >
                               {isConverting ? (
@@ -2571,7 +4704,7 @@ export default function NewsPage() {
                           <button
                             type="button"
                             onClick={() => void handleConvertToProject(item, true)}
-                            disabled={isConverting}
+                            disabled={Boolean(convertingId)}
                             className="bm-btn bm-btn-soft bm-btn-sm"
                           >
                             {isConverting ? (
@@ -2961,11 +5094,11 @@ export default function NewsPage() {
                   </span>
                   <button
                     type="button"
-                    onClick={handleCancelCrawlWait}
+                    onClick={() => void handleCancelCrawlWait()}
                     className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     <X size={12} />
-                    <span>取消等待</span>
+                    <span>停止采集</span>
                   </button>
                 </div>
               </div>
@@ -3184,7 +5317,10 @@ export default function NewsPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCrawlReport(null)}
+                      onClick={() => {
+                        setCrawlReport(null);
+                        patchNewsSnapshot({ crawlReport: null });
+                      }}
                       className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                       title="关闭战报"
                     >
@@ -3371,7 +5507,7 @@ export default function NewsPage() {
                               <button
                                 type="button"
                                 onClick={() => void handleConvertToProject(item, true)}
-                                disabled={isConverting}
+                                disabled={Boolean(convertingId)}
                                 className="bm-btn bm-btn-soft bm-btn-sm"
                               >
                                 {isConverting ? (
@@ -3677,7 +5813,7 @@ export default function NewsPage() {
 
           <button
             type="button"
-            onClick={handleRefreshHot}
+            onClick={() => void handleRefreshHot()}
             disabled={hotRefreshing}
             className="bm-btn bm-btn-primary bm-btn-sm"
           >
@@ -3686,9 +5822,93 @@ export default function NewsPage() {
             ) : (
               <Zap size={13} />
             )}
-            <span>{hotRefreshing ? '刷新中...' : '立即刷新'}</span>
+            <span>
+              {hotRefreshing
+                ? `刷新中${hotRefreshProgress ? ` ${Math.max(5, Math.min(99, Math.round(hotRefreshProgress.progress * 100)))}%` : '...'}`
+                : '立即刷新'}
+            </span>
           </button>
         </div>
+
+        {/* 今日热点异步刷新实时进度条 */}
+        {hotRefreshing && hotRefreshProgress && (
+          <div
+            style={{
+              marginBottom: '14px',
+              padding: '10px 14px',
+              borderRadius: 'var(--radius-md)',
+              border: '1px solid var(--color-primary-border, rgba(37, 99, 235, 0.22))',
+              background: 'var(--color-primary-light, rgba(37, 99, 235, 0.06))',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                flexWrap: 'wrap',
+                marginBottom: '7px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '7px',
+                  fontSize: '12.5px',
+                  fontWeight: 600,
+                  color: 'var(--color-primary-hover)',
+                }}
+              >
+                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
+                <span>{hotRefreshProgress.message}</span>
+              </div>
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  fontSize: '12px',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
+                  {Math.max(5, Math.min(99, Math.round(hotRefreshProgress.progress * 100)))}%
+                  {hotRefreshProgress.elapsedSeconds > 0
+                    ? ` · 已耗时 ${hotRefreshProgress.elapsedSeconds}s`
+                    : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCancelHotRefresh()}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
+                  style={{ height: '24px', padding: '0 10px' }}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+            <div
+              style={{
+                width: '100%',
+                height: '6px',
+                borderRadius: '999px',
+                background: 'var(--color-border)',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.max(5, Math.min(99, Math.round(hotRefreshProgress.progress * 100)))}%`,
+                  height: '100%',
+                  background: 'var(--color-primary)',
+                  transition: 'width 260ms ease',
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {hotLoading ? (
           <div className="bm-empty" style={{ padding: '44px 20px' }}>
@@ -3894,7 +6114,7 @@ export default function NewsPage() {
                         <button
                           type="button"
                           onClick={() => void handleConvertToProject(item, true)}
-                          disabled={isConverting}
+                          disabled={Boolean(convertingId)}
                           className="bm-btn bm-btn-soft bm-btn-sm"
                         >
                           {isConverting ? (
@@ -4282,118 +6502,229 @@ export default function NewsPage() {
               </thead>
               <tbody>
                 {tasks.map((task) => {
-                  const isRunning = runningTaskId === task.id;
+                  const rowProgress = monitorTaskProgressMap[task.id] || null;
+                  const isRunningCrawl = rowProgress?.taskType === 'news_task_run';
+                  const isRunningFilter = rowProgress?.taskType === 'news_semantic_filter';
+                  const isRowBusy = Boolean(rowProgress) || runningTaskId === task.id;
+                  const rowPct = rowProgress
+                    ? Math.max(5, Math.min(99, Math.round(rowProgress.progress * 100)))
+                    : 0;
                   const taskNetNames = (task.biz_nets || []).map((nid) => netMap.get(nid) || nid);
                   const taskSiteNames = (task.sites || []).map((sid) => sourceMap.get(sid)?.name || sid);
                   return (
-                    <tr key={task.id} style={{ opacity: task.enabled ? 1 : 0.65 }}>
-                      <td>
-                        <div style={{ fontWeight: 600, color: 'var(--color-text)', fontSize: '13.5px', marginBottom: '4px' }}>
-                          {task.name}
-                        </div>
-                        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
-                          <span className={`bm-badge ${task.enabled ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
-                            {task.enabled ? '自动监控中' : '已暂停'}
-                          </span>
-                          {task.webhook_url && (
-                            <span className="bm-badge bm-badge-primary" title={task.webhook_url}>
-                              <Send size={10} /> 已配群推送
-                            </span>
-                          )}
-                        </div>
-                      </td>
-
-                      <td>
-                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
-                          <div>关键词：{task.keywords || '（全部）'}</div>
-                          {task.must_contain_keywords && (
-                            <div style={{ color: 'var(--color-success)' }}>
-                              必含：{task.must_contain_keywords}
-                            </div>
-                          )}
-                          {task.exclude_keywords && (
-                            <div style={{ color: 'var(--color-danger)' }}>
-                              排除：{task.exclude_keywords}
-                            </div>
-                          )}
-                        </div>
-                      </td>
-
-                      <td>
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55, fontVariantNumeric: 'tabular-nums' }}>
-                          <div>
-                            回溯 {task.lookback_hours ?? 72}h · {task.max_pages ?? 2} 页 · 每 {task.interval_minutes ?? 60} 分钟
+                    <Fragment key={task.id}>
+                      <tr style={{ opacity: task.enabled || isRowBusy ? 1 : 0.65 }}>
+                        <td>
+                          <div style={{ fontWeight: 600, color: 'var(--color-text)', fontSize: '13.5px', marginBottom: '4px' }}>
+                            {task.name}
                           </div>
-                          {taskNetNames.length > 0 && (
-                            <div>业务网：{taskNetNames.join('、')}</div>
-                          )}
-                          {taskSiteNames.length > 0 && (
-                            <div>
-                              指定源：{taskSiteNames.slice(0, 3).join('、')}
-                              {taskSiteNames.length > 3 ? ` 等 ${taskSiteNames.length} 个` : ''}
-                            </div>
-                          )}
-                          {task.last_run_at && (
-                            <div style={{ color: 'var(--color-text-muted)' }}>
-                              上次运行：{new Date(task.last_run_at).toLocaleString()}
-                            </div>
-                          )}
-                        </div>
-                      </td>
-
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            onClick={() => void handleRunTask(task)}
-                            disabled={Boolean(runningTaskId)}
-                            className="bm-btn bm-btn-soft bm-btn-sm"
-                          >
-                            {isRunning ? (
-                              <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
-                            ) : (
-                              <Play size={12} />
+                          <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
+                            <span className={`bm-badge ${task.enabled ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
+                              {task.enabled ? '自动监控中' : '已暂停'}
+                            </span>
+                            {task.webhook_url && (
+                              <span className="bm-badge bm-badge-primary" title={task.webhook_url}>
+                                <Send size={10} /> 已配群推送
+                              </span>
                             )}
-                            <span>{isRunning ? taskActionLabel || '运行中' : '立即爬取'}</span>
-                          </button>
+                          </div>
+                        </td>
 
-                          <button
-                            type="button"
-                            onClick={() => void handleSemanticFilter(task)}
-                            disabled={Boolean(runningTaskId)}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                          >
-                            <Filter size={12} />
-                            <span>AI过滤</span>
-                          </button>
+                        <td>
+                          <div style={{ fontSize: '12.5px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
+                            <div>关键词：{task.keywords || '（全部）'}</div>
+                            {task.must_contain_keywords && (
+                              <div style={{ color: 'var(--color-success)' }}>
+                                必含：{task.must_contain_keywords}
+                              </div>
+                            )}
+                            {task.exclude_keywords && (
+                              <div style={{ color: 'var(--color-danger)' }}>
+                                排除：{task.exclude_keywords}
+                              </div>
+                            )}
+                          </div>
+                        </td>
 
-                          <button
-                            type="button"
-                            onClick={() => void handleViewTaskResults(task)}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                          >
-                            <span>结果</span>
-                          </button>
+                        <td>
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55, fontVariantNumeric: 'tabular-nums' }}>
+                            <div>
+                              回溯 {task.lookback_hours ?? 72}h · {task.max_pages ?? 2} 页 · 每 {task.interval_minutes ?? 60} 分钟
+                            </div>
+                            {taskNetNames.length > 0 && (
+                              <div>业务网：{taskNetNames.join('、')}</div>
+                            )}
+                            {taskSiteNames.length > 0 && (
+                              <div>
+                                指定源：{taskSiteNames.slice(0, 3).join('、')}
+                                {taskSiteNames.length > 3 ? ` 等 ${taskSiteNames.length} 个` : ''}
+                              </div>
+                            )}
+                            {task.last_run_at && (
+                              <div style={{ color: 'var(--color-text-muted)' }}>
+                                上次运行：{new Date(task.last_run_at).toLocaleString()}
+                              </div>
+                            )}
+                          </div>
+                        </td>
 
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleTask(task)}
-                            className="bm-btn bm-btn-ghost bm-btn-sm"
-                          >
-                            {task.enabled ? '暂停' : '启用'}
-                          </button>
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => void handleRunTask(task)}
+                              disabled={isRowBusy}
+                              className="bm-btn bm-btn-soft bm-btn-sm"
+                            >
+                              {isRunningCrawl ? (
+                                <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
+                              ) : (
+                                <Play size={12} />
+                              )}
+                              <span>
+                                {isRunningCrawl
+                                  ? `采集中 ${rowPct}%`
+                                  : runningTaskId === task.id && !rowProgress
+                                    ? taskActionLabel || '运行中'
+                                    : '立即爬取'}
+                              </span>
+                            </button>
 
-                          <button
-                            type="button"
-                            onClick={() => void handleRemoveTask(task.id)}
-                            title="删除任务"
-                            className="bm-btn bm-btn-danger bm-btn-sm bm-btn-icon"
+                            <button
+                              type="button"
+                              onClick={() => void handleSemanticFilter(task)}
+                              disabled={isRowBusy}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              {isRunningFilter ? (
+                                <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
+                              ) : (
+                                <Filter size={12} />
+                              )}
+                              <span>{isRunningFilter ? `AI过滤 ${rowPct}%` : 'AI过滤'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleViewTaskResults(task)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              <span>结果</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleTask(task)}
+                              className="bm-btn bm-btn-ghost bm-btn-sm"
+                            >
+                              {task.enabled ? '暂停' : '启用'}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveTask(task.id)}
+                              disabled={isRowBusy}
+                              title="删除任务"
+                              className="bm-btn bm-btn-danger bm-btn-sm bm-btn-icon"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      {rowProgress && (
+                        <tr>
+                          <td
+                            colSpan={4}
+                            style={{
+                              padding: '10px 14px',
+                              background: 'var(--color-primary-light, rgba(37, 99, 235, 0.05))',
+                              borderLeft: '3px solid var(--color-primary)',
+                            }}
                           >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '12px',
+                                flexWrap: 'wrap',
+                                marginBottom: '7px',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '7px',
+                                  fontSize: '12.5px',
+                                  fontWeight: 600,
+                                  color: 'var(--color-primary-hover)',
+                                  minWidth: 0,
+                                }}
+                              >
+                                <span
+                                  className="bm-badge bm-badge-primary"
+                                  style={{ fontSize: '11px', height: '20px', flexShrink: 0 }}
+                                >
+                                  {rowProgress.taskType === 'news_semantic_filter'
+                                    ? 'AI 语义过滤'
+                                    : '立即采集'}
+                                </span>
+                                <Loader2
+                                  size={13}
+                                  style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }}
+                                />
+                                <span>{rowProgress.message}</span>
+                              </div>
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '10px',
+                                  fontSize: '12px',
+                                  color: 'var(--color-text-secondary)',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
+                                  {rowPct}%
+                                  {rowProgress.elapsedSeconds > 0
+                                    ? ` · 已耗时 ${rowProgress.elapsedSeconds}s`
+                                    : ''}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCancelMonitorTask(task.id)}
+                                  className="bm-btn bm-btn-soft bm-btn-sm"
+                                  style={{ height: '24px', padding: '0 10px' }}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                            <div
+                              style={{
+                                width: '100%',
+                                height: '6px',
+                                borderRadius: '999px',
+                                background: 'var(--color-border)',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${rowPct}%`,
+                                  height: '100%',
+                                  background: 'var(--color-primary)',
+                                  transition: 'width 260ms ease',
+                                }}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -4428,7 +6759,13 @@ export default function NewsPage() {
                 type="button"
                 onClick={() => {
                   setTaskPreviewTitle('');
+                  setTaskPreviewTaskId('');
                   setTaskPreviewItems([]);
+                  patchNewsSnapshot({
+                    taskPreviewTitle: '',
+                    taskPreviewTaskId: '',
+                    taskPreviewItems: [],
+                  });
                 }}
                 className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                 title="关闭预览"
@@ -4534,7 +6871,7 @@ export default function NewsPage() {
                         <button
                           type="button"
                           onClick={() => void handleConvertToProject(item, true)}
-                          disabled={convertingId === item.id}
+                          disabled={Boolean(convertingId)}
                           className="bm-btn bm-btn-soft bm-btn-sm"
                         >
                           {convertingId === item.id ? '立项中...' : '一键立项'}
@@ -5202,19 +7539,34 @@ export default function NewsPage() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleConvertToProject(drawerNotice, downloadAnnexOnConvert)}
-              disabled={isConverting || !drawerNotice.id}
-              className="bm-btn bm-btn-primary"
-            >
-              {isConverting ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <FolderPlus size={14} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {isConverting && convertProgress && (
+                <button
+                  type="button"
+                  onClick={() => void handleCancelConvert()}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
+                >
+                  取消立项
+                </button>
               )}
-              <span>{isConverting ? '正在立项并解析...' : '转为投标项目并进入招标解读'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleConvertToProject(drawerNotice, downloadAnnexOnConvert)}
+                disabled={Boolean(convertingId) || !drawerNotice.id}
+                className="bm-btn bm-btn-primary"
+              >
+                {isConverting ? (
+                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <FolderPlus size={14} />
+                )}
+                <span>
+                  {isConverting
+                    ? `${convertProgress?.message || '正在立项并解析...'} (${Math.max(5, Math.min(99, Math.round((convertProgress?.progress ?? 0.1) * 100)))}%)`
+                    : '转为投标项目并进入招标解读'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -5468,29 +7820,47 @@ export default function NewsPage() {
           </p>
         </div>
 
-        {catalog && (
-          <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
-            <span className="bm-badge bm-badge-neutral" style={{ height: '26px', padding: '0 10px' }}>
-              已接入 <strong style={{ color: 'var(--color-text)' }}>{catalog.nets.length}</strong> 张网 /{' '}
-              <strong style={{ color: 'var(--color-text)' }}>{catalog.sources.length}</strong> 个源头
-            </span>
-            <span
-              className={`bm-badge ${catalog.browser?.available ? 'bm-badge-success' : 'bm-badge-neutral'}`}
-              style={{ height: '26px', padding: '0 10px' }}
-            >
-              <span
-                style={{
-                  width: '6px',
-                  height: '6px',
-                  borderRadius: '50%',
-                  background: catalog.browser?.available ? 'var(--color-success)' : 'var(--color-text-muted)',
-                }}
-              />
-              <span>{catalog.browser?.available ? '动态渲染引擎就绪' : 'HTTP 直采模式'}</span>
-            </span>
-          </div>
-        )}
+        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
+          {catalog && (
+            <>
+              <Tooltip
+                title="六张网招采站点覆盖范围"
+                content="“六张网”是行业里对政府采购网、公共资源交易中心、央企国企采购平台、军队采购网、金融招采、通信运营商招采六大主流官方招标渠道的统称。"
+              >
+                <span className="bm-badge bm-badge-neutral" style={{ height: '26px', padding: '0 10px' }}>
+                  已接入 <strong style={{ color: 'var(--color-text)' }}>{catalog.nets.length}</strong> 张网 /{' '}
+                  <strong style={{ color: 'var(--color-text)' }}>{catalog.sources.length}</strong> 个采购站
+                </span>
+              </Tooltip>
+              <Tooltip
+                title="网页采集引擎状态"
+                content={
+                  catalog.browser?.available
+                    ? '已支持自动渲染动态采购网页，采集成功率更高。'
+                    : '当前使用轻量快速抓取模式，绝大部分公开招标公告均可正常采集。'
+                }
+              >
+                <span
+                  className={`bm-badge ${catalog.browser?.available ? 'bm-badge-success' : 'bm-badge-neutral'}`}
+                  style={{ height: '26px', padding: '0 10px' }}
+                >
+                  <span
+                    style={{
+                      width: '6px',
+                      height: '6px',
+                      borderRadius: '50%',
+                      background: catalog.browser?.available ? 'var(--color-success)' : 'var(--color-text-muted)',
+                    }}
+                  />
+                  <span>{catalog.browser?.available ? '深层网页采集已就绪' : '常规网页采集模式'}</span>
+                </span>
+              </Tooltip>
+            </>
+          )}
+        </div>
       </div>
+
+      <PageHelpGuide id="news-help-guide" moduleKey="news" />
 
       {/* 全局提示与报错 */}
       {toastMsg && (
@@ -5535,6 +7905,121 @@ export default function NewsPage() {
         </div>
       )}
 
+      {/* 后台一键立项实时进度横幅 */}
+      {convertProgress && (
+        <div
+          className="bm-card bm-card-pad"
+          style={{
+            borderColor: 'var(--color-primary-border, rgba(37, 99, 235, 0.25))',
+            background: 'var(--color-primary-light, rgba(37, 99, 235, 0.05))',
+            padding: '12px 16px',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
+              marginBottom: '8px',
+            }}
+          >
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+              <Loader2 size={15} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
+              <span>
+                正在后台立项《{convertProgress.title}》：{convertProgress.message}
+              </span>
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                {Math.max(5, Math.min(99, Math.round(convertProgress.progress * 100)))}%
+                {convertProgress.elapsedSeconds > 0 ? ` · 已耗时 ${convertProgress.elapsedSeconds}s` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCancelConvert()}
+                className="bm-btn bm-btn-soft bm-btn-sm"
+                style={{ height: '24px', padding: '0 10px' }}
+              >
+                取消立项
+              </button>
+            </div>
+          </div>
+          <div
+            style={{
+              width: '100%',
+              height: '6px',
+              borderRadius: '999px',
+              background: 'var(--color-border)',
+              overflow: 'hidden',
+            }}
+          >
+            <div
+              style={{
+                width: `${Math.max(5, Math.min(99, Math.round(convertProgress.progress * 100)))}%`,
+                height: '100%',
+                background: 'var(--color-primary)',
+                transition: 'width 260ms ease',
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 后台一键立项完成横幅（跨 Tab 切回可见） */}
+      {!convertProgress && completedConvertProject && (
+        <div
+          className="bm-callout bm-callout-success"
+          style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+            <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
+            <span>
+              {completedConvertProject.alreadyExists
+                ? `《${completedConvertProject.name}》此前已立项，可直接进入招标解读`
+                : `已为您完成《${completedConvertProject.name}》立项并拉取公开附件`}
+              {completedConvertProject.warnings && completedConvertProject.warnings.length > 0
+                ? `（提示：${completedConvertProject.warnings[0]}）`
+                : ''}
+            </span>
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              type="button"
+              onClick={() => {
+                const target = completedConvertProject;
+                setCompletedConvertProject(null);
+                patchNewsSnapshot({ completedConvertProject: null });
+                setCurrentProject(target.projectId);
+                navigate('/interpret', {
+                  state:
+                    target.warnings && target.warnings.length > 0
+                      ? { notices: target.warnings }
+                      : undefined,
+                });
+              }}
+              className="bm-btn bm-btn-primary bm-btn-sm"
+            >
+              <span>点击前往招标解读</span>
+              <ArrowRight size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCompletedConvertProject(null);
+                patchNewsSnapshot({ completedConvertProject: null });
+              }}
+              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              style={{ width: '24px', height: '24px', color: 'inherit' }}
+              aria-label="关闭立项完成提示"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 四大核心标签页导航（统一胶囊分段槽） */}
       <div>
         <div className="bm-segmented" role="tablist" aria-label="资讯中心功能模块" style={{ flexWrap: 'wrap' }}>
@@ -5545,41 +8030,46 @@ export default function NewsPage() {
                 label: '标讯搜索库',
                 count: noticesTotal,
                 icon: <Search size={14} />,
+                tip: '在已经抓取到本地的招标公告里按关键词、省份、预算金额快速筛选，挑中后可一键转成投标项目。',
               },
               {
                 key: 'crawler' as NewsTab,
                 label: '六张网采集台',
                 count: catalog?.sources.length || 16,
                 icon: <Globe size={14} />,
+                tip: '输入业务关键词（如智慧园区、服务器采购），实时去政采、公资、央企等官方招标网拉取最新公告入库。',
               },
               {
                 key: 'today-hot' as NewsTab,
                 label: '今日热点/商机',
                 count: hotStats.total,
                 icon: <TrendingUp size={14} />,
+                tip: '自动汇总近期预算较高或与您常搜领域高度契合的重点招标商机。',
               },
               {
                 key: 'tasks' as NewsTab,
                 label: '定时监控任务',
                 count: tasks.length,
                 icon: <Bell size={14} />,
+                tip: '设好关注的关键词与自动巡检时间（如每天早 9 点），有新标讯自动采集并提醒，不用天天手工刷网。',
               },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.key;
             return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setActiveTab(tab.key)}
-                className={`bm-segmented-item${active ? ' is-active' : ''}`}
-              >
-                {tab.icon}
-                <span>{tab.label}</span>
-                <span className="bm-tab-count">{tab.count}</span>
-              </button>
+              <Tooltip key={tab.key} title={tab.label} content={tab.tip}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTab(tab.key)}
+                  className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                >
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                  <span className="bm-tab-count">{tab.count}</span>
+                </button>
+              </Tooltip>
             );
           })}
         </div>

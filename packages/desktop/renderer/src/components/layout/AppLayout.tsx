@@ -1,17 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Outlet, Navigate, useNavigate } from 'react-router-dom';
 import { AlertTriangle, Settings, X } from 'lucide-react';
 import Sidebar from './Sidebar';
 import Header from './Header';
 import { useAppStore } from '../../stores/appStore';
-import { subscribeAgentDisabled, type AgentDisabledNotice } from '../../services/api';
+import { useTaskStore } from '../../stores/taskStore';
+import { getValidStoredToken, subscribeAgentDisabled, type AgentDisabledNotice } from '../../services/api';
 
 export default function AppLayout() {
   const navigate = useNavigate();
   const token = useAppStore((s) => s.token);
   const hydrated = useAppStore((s) => s._hydrated);
   const authRequired = useAppStore((s) => s.authRequired);
+  const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const activeTasks = useTaskStore((s) => s.activeTasks);
+  const syncTasks = useTaskStore((s) => s.syncTasks);
   const [disabledNotice, setDisabledNotice] = useState<AgentDisabledNotice | null>(null);
+  const prevActiveProjectTasksRef = useRef<Map<string, string>>(new Map());
+
+  const hasValidAuth = !authRequired || (hydrated ? Boolean(token) : Boolean(getValidStoredToken()));
+  const hasActiveTasks = activeTasks.length > 0;
 
   useEffect(() => {
     return subscribeAgentDisabled((notice) => {
@@ -19,11 +27,79 @@ export default function AppLayout() {
     });
   }, []);
 
-  if (authRequired) {
-    const hasToken = hydrated ? Boolean(token) : Boolean(localStorage.getItem('bidmaster_token'));
-    if (!hasToken) {
-      return <Navigate to="/login" replace />;
+  useEffect(() => {
+    return () => {
+      const state = useAppStore.getState();
+      const stillAuthed =
+        !state.authRequired || Boolean(state.token) || Boolean(getValidStoredToken());
+      if (!stillAuthed) {
+        useTaskStore.getState().reset();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasValidAuth) {
+      useTaskStore.getState().reset();
+      return;
     }
+    if (currentProjectId) {
+      void Promise.all([
+        syncTasks(currentProjectId),
+        syncTasks(undefined, { preserveProjectId: currentProjectId }),
+      ]);
+    } else {
+      void syncTasks();
+    }
+  }, [hasValidAuth, currentProjectId, syncTasks]);
+
+  useEffect(() => {
+    if (!hasValidAuth || !hasActiveTasks) return;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      const syncPromise = currentProjectId
+        ? Promise.all([
+            syncTasks(currentProjectId),
+            syncTasks(undefined, { preserveProjectId: currentProjectId }),
+          ])
+        : syncTasks();
+      void syncPromise.finally(() => {
+        inFlight = false;
+      });
+    }, 3000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasValidAuth, hasActiveTasks, currentProjectId, syncTasks]);
+
+  useEffect(() => {
+    if (!hasValidAuth) {
+      prevActiveProjectTasksRef.current = new Map();
+      return;
+    }
+    const nextProjectTasks = new Map<string, string>();
+    for (const task of activeTasks) {
+      if (task.task_id && task.project_id) {
+        nextProjectTasks.set(task.task_id, String(task.project_id));
+      }
+    }
+    let finishedProjectTask = false;
+    for (const prevTaskId of prevActiveProjectTasksRef.current.keys()) {
+      if (!nextProjectTasks.has(prevTaskId)) {
+        finishedProjectTask = true;
+        break;
+      }
+    }
+    prevActiveProjectTasksRef.current = nextProjectTasks;
+    if (finishedProjectTask) {
+      void useAppStore.getState().refreshProjects().catch(() => undefined);
+    }
+  }, [hasValidAuth, activeTasks]);
+
+  if (authRequired && !hasValidAuth) {
+    return <Navigate to="/login" replace />;
   }
 
   return (

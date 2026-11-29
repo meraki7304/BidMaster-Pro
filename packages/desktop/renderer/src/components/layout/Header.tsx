@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell,
@@ -15,20 +15,115 @@ import {
   Plus,
   Check,
   RefreshCw,
+  Loader2,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
+import { useTaskStore } from '../../stores/taskStore';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../../utils/workflow';
 import {
   authApi,
   formatDbType,
   getApiBase,
   getApiErrorMessage,
+  getValidStoredToken,
   isElectronApp,
   projectApi,
   shouldShowCustomWindowControls,
   subscribeApiBase,
+  type BackgroundTaskResponse,
 } from '../../services/api';
 import WindowControls from './WindowControls';
+
+const TASK_TYPE_ROUTE_MAP: Record<string, string> = {
+  tender_parse: '/interpret',
+  tender_interpret: '/interpret',
+  interpret_key_points: '/interpret',
+  interpret_scoring_matrix: '/interpret',
+  interpret_risk_alert: '/interpret',
+  mandatory_extract: '/interpret',
+
+  outline_gen: '/generate',
+  structure_gen: '/generate',
+  multi_agent_pipeline: '/generate',
+  agent_pipeline: '/generate',
+  agent_pipeline_resume: '/generate',
+  batch_chapter_gen: '/generate',
+  chapter_gen: '/generate',
+  chapter_expand: '/generate',
+  chapter_image_gen: '/generate',
+
+  full_check: '/check?mode=project',
+  upload_full_check: '/check?mode=project',
+  single_check: '/check?mode=project',
+  upload_single_check: '/check?mode=project',
+  selfcheck_rerun: '/check?mode=project',
+
+  project_format_check: '/export',
+  project_export: '/export',
+
+  news_crawl: '/news',
+  news_ai_pick: '/news',
+  news_task_run: '/news',
+  news_semantic_filter: '/news',
+  news_refresh_hot: '/news',
+  news_to_project: '/news',
+};
+
+const TASK_TYPE_STAGE_FALLBACK: Record<string, string> = {
+  tender_parse: '招标文件解析中',
+  tender_interpret: '全量AI解读中',
+  interpret_key_points: '重点条款提炼中',
+  interpret_scoring_matrix: '评分矩阵重构中',
+  interpret_risk_alert: '深度风险扫描中',
+  mandatory_extract: '实质性条款扫描中',
+  outline_gen: '大纲生成中',
+  structure_gen: '目录骨架套用中',
+  multi_agent_pipeline: '智能流水线执行中',
+  agent_pipeline: '智能流水线执行中',
+  agent_pipeline_resume: '智能流水线恢复执行中',
+  batch_chapter_gen: '批量撰写章节中',
+  chapter_gen: '章节撰写中',
+  chapter_expand: '章节扩写润色中',
+  chapter_image_gen: '章节AI配图生成中',
+  full_check: '全面合规审查中',
+  upload_full_check: '标书全面审查中',
+  single_check: '单项合规审查中',
+  upload_single_check: '单项审查中',
+  selfcheck_rerun: '废标自查补跑中',
+  project_format_check: '版式合规预检中',
+  project_export: '标书导出中',
+  news_crawl: '商机资讯采集中',
+  news_ai_pick: 'AI筛选商机中',
+  news_task_run: '监控任务采集中',
+  news_semantic_filter: 'AI语义筛选商机中',
+  news_refresh_hot: '刷新今日热点商机中',
+  news_to_project: '商机一键立项中',
+};
+
+function formatTaskPercent(progress?: number): number {
+  if (typeof progress !== 'number' || !Number.isFinite(progress) || progress <= 0) return 0;
+  const pct = progress <= 1 ? Math.round(progress * 100) : Math.round(progress);
+  return Math.max(0, Math.min(100, pct));
+}
+
+function getTaskStageText(task: BackgroundTaskResponse): string {
+  const msg = (task.progress_message || '').trim();
+  if (msg) return msg;
+  return (task.task_type && TASK_TYPE_STAGE_FALLBACK[task.task_type]) || '后台任务执行中';
+}
+
+function pickPrimaryTask(tasks: BackgroundTaskResponse[]): BackgroundTaskResponse | null {
+  if (tasks.length === 0) return null;
+  return tasks.reduce((best, item) => {
+    const bestRunning = best.status === 'running' ? 1 : 0;
+    const itemRunning = item.status === 'running' ? 1 : 0;
+    if (itemRunning !== bestRunning) return itemRunning > bestRunning ? item : best;
+    const bestPct = formatTaskPercent(best.progress);
+    const itemPct = formatTaskPercent(item.progress);
+    if (itemPct !== bestPct) return itemPct > bestPct ? item : best;
+    return (item.created_at ?? 0) >= (best.created_at ?? 0) ? item : best;
+  });
+}
 
 const pipelineMeta: Record<string, { label: string; step: number; color: string }> = {
   '/interpret': { label: '招标解读', step: 1, color: '#2563eb' },
@@ -50,7 +145,11 @@ export default function Header() {
   const {
     currentProjectId,
     projects,
+    projectsLoaded,
+    projectsLoading,
+    projectsError,
     setCurrentProject,
+    upsertProject,
     refreshProjects,
     user,
     token,
@@ -69,7 +168,6 @@ export default function Header() {
   const showProjectSelector = currentPath === '/dashboard' || isProjectRequiredPage;
 
   const [showProjectMenu, setShowProjectMenu] = useState(false);
-  const [projectsLoading, setProjectsLoading] = useState(false);
   const [showQuickCreate, setShowQuickCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [creatingProject, setCreatingProject] = useState(false);
@@ -82,10 +180,77 @@ export default function Header() {
   const isElectron = isElectronApp();
   const showWindowControls = shouldShowCustomWindowControls();
   const headerRef = useRef<HTMLElement>(null);
+  const lastRefreshContextKeyRef = useRef<string>('');
   const dbLabel = formatDbType(dbType);
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const currentStatus = currentProject ? getProjectDisplayStatus(currentProject) : null;
+  const activeTasks = useTaskStore((s) => s.activeTasks);
+
+  const { activeTasksByProject, otherProjectActiveTasks, otherRunningProjectIds } = useMemo(() => {
+    const byProject = new Map<string, BackgroundTaskResponse[]>();
+    const otherTasks: BackgroundTaskResponse[] = [];
+    const otherIds = new Set<string>();
+    const activePid = currentProjectId ? String(currentProjectId) : '';
+
+    for (const task of activeTasks) {
+      if (task.status !== 'pending' && task.status !== 'running') continue;
+      const pid = task.project_id ? String(task.project_id) : '';
+      if (!pid) continue;
+      const bucket = byProject.get(pid);
+      if (bucket) {
+        bucket.push(task);
+      } else {
+        byProject.set(pid, [task]);
+      }
+      if (pid !== activePid) {
+        otherTasks.push(task);
+        otherIds.add(pid);
+      }
+    }
+
+    return {
+      activeTasksByProject: byProject,
+      otherProjectActiveTasks: otherTasks,
+      otherRunningProjectIds: Array.from(otherIds),
+    };
+  }, [activeTasks, currentProjectId]);
+
+  const handleClickOtherRunningCapsule = () => {
+    setShowNotif(false);
+    setShowUserMenu(false);
+    if (otherRunningProjectIds.length === 1) {
+      const targetPid = otherRunningProjectIds[0];
+      const targetTasks = activeTasksByProject.get(targetPid) || [];
+      const primaryTask = pickPrimaryTask(targetTasks);
+      const targetRoute =
+        (primaryTask?.task_type && TASK_TYPE_ROUTE_MAP[primaryTask.task_type]) || '/dashboard';
+      setCurrentProject(targetPid);
+      setShowProjectMenu(false);
+      navigate(targetRoute);
+      return;
+    }
+    if (showProjectSelector) {
+      setShowProjectMenu(true);
+      void refreshProjects().catch(() => undefined);
+    } else {
+      navigate('/dashboard');
+    }
+  };
+
+  const otherRunningTooltip = useMemo(() => {
+    if (otherProjectActiveTasks.length === 0) return '';
+    const summaries = otherRunningProjectIds.slice(0, 3).map((pid) => {
+      const projName = projects.find((p) => p.id === pid)?.name || `项目 ${pid.slice(0, 8)}`;
+      const primary = pickPrimaryTask(activeTasksByProject.get(pid) || []);
+      if (!primary) return projName;
+      const pct = formatTaskPercent(primary.progress);
+      return `${projName}（${getTaskStageText(primary)}${pct > 0 ? ` ${pct}%` : ''}）`;
+    });
+    const extra = otherRunningProjectIds.length > 3 ? ` 等 ${otherRunningProjectIds.length} 个项目` : '';
+    const actionHint = otherRunningProjectIds.length === 1 ? '点击快速切回查看进度' : '点击展开项目列表切换';
+    return `其他项目后台运行中：${summaries.join('；')}${extra} — ${actionHint}`;
+  }, [otherProjectActiveTasks.length, otherRunningProjectIds, projects, activeTasksByProject]);
 
   useEffect(() => {
     return subscribeApiBase((nextBase) => {
@@ -93,29 +258,37 @@ export default function Header() {
     });
   }, []);
 
-  // 初始化及连接/登录身份变化时刷新项目列表
+  // 合并初始化/身份变化刷新与缺失项目补拉，消除首屏双发并发请求并守卫鉴权就绪态
   useEffect(() => {
-    if (authRequired && !token && !localStorage.getItem('bidmaster_token')) {
+    const hasValidToken = Boolean(token || getValidStoredToken());
+    if (authRequired && !hasValidToken) {
+      lastRefreshContextKeyRef.current = '';
       return;
     }
-    let cancelled = false;
-    setProjectsLoading(true);
-    refreshProjects()
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setProjectsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [apiBaseKey, authRequired, token, user?.id, refreshProjects]);
 
-  // 如果外部新设了 currentProjectId 但尚未在缓存列表中，补拉一次列表同步名称
-  useEffect(() => {
+    const contextKey = `${apiBaseKey}|${authRequired ? 'auth' : 'local'}|${token || ''}|${user?.id || ''}`;
+    if (lastRefreshContextKeyRef.current !== contextKey) {
+      lastRefreshContextKeyRef.current = contextKey;
+      void refreshProjects().catch(() => undefined);
+      return;
+    }
+
     if (!currentProjectId) return;
+    if (!projectsLoaded || projectsLoading || projectsError || useAppStore.getState().projectsLoading) return;
     if (projects.some((p) => p.id === currentProjectId)) return;
     void refreshProjects().catch(() => undefined);
-  }, [currentProjectId, projects, refreshProjects]);
+  }, [
+    apiBaseKey,
+    authRequired,
+    token,
+    user?.id,
+    currentProjectId,
+    projects,
+    projectsLoaded,
+    projectsLoading,
+    projectsError,
+    refreshProjects,
+  ]);
 
   // 点击外部或按 Esc 自动收起弹出菜单
   useEffect(() => {
@@ -148,26 +321,21 @@ export default function Header() {
     setShowUserMenu(false);
     setCreateError('');
     if (nextOpen) {
-      setProjectsLoading(true);
       refreshProjects()
         .then((list) => {
           if (list.length === 0) {
             setShowQuickCreate(true);
           }
         })
-        .catch(() => undefined)
-        .finally(() => setProjectsLoading(false));
+        .catch(() => undefined);
     }
   };
 
   const handleManualRefreshProjects = async () => {
-    setProjectsLoading(true);
     try {
       await refreshProjects();
     } catch {
       // ignore
-    } finally {
-      setProjectsLoading(false);
     }
   };
 
@@ -179,8 +347,14 @@ export default function Header() {
     try {
       const res = await projectApi.create(trimmed);
       const newId: string | undefined = res.data?.project_id || res.data?.id;
-      await refreshProjects();
       if (newId) {
+        upsertProject({
+          id: newId,
+          name: res.data?.name || trimmed,
+          status: res.data?.status || 'created',
+          created_at: res.data?.created_at || new Date().toISOString(),
+          workflow: res.data?.workflow,
+        });
         setCurrentProject(newId);
         // 新项目尚未完成招标解读，若当前停留在后续步骤则直接回到第 1 步
         if (currentPath === '/generate' || currentPath === '/export') {
@@ -190,6 +364,7 @@ export default function Header() {
       setNewProjectName('');
       setShowQuickCreate(false);
       setShowProjectMenu(false);
+      void refreshProjects().catch(() => undefined);
     } catch (e) {
       setCreateError(getApiErrorMessage(e, '创建项目失败'));
     } finally {
@@ -417,7 +592,7 @@ export default function Header() {
                     position: 'absolute',
                     top: 'calc(100% + 8px)',
                     left: 0,
-                    width: '360px',
+                    width: '396px',
                     zIndex: 120,
                   }}
                 >
@@ -517,6 +692,17 @@ export default function Header() {
                       >
                         正在加载项目列表...
                       </div>
+                    ) : projectsError && projects.length === 0 ? (
+                      <div
+                        style={{
+                          padding: '22px 12px',
+                          textAlign: 'center',
+                          fontSize: '12.5px',
+                          color: 'var(--color-danger)',
+                        }}
+                      >
+                        加载失败：{projectsError}
+                      </div>
                     ) : projects.length === 0 ? (
                       <div
                         style={{
@@ -532,10 +718,19 @@ export default function Header() {
                       projects.map((p) => {
                         const isSelected = p.id === currentProjectId;
                         const st = getProjectDisplayStatus(p);
+                        const projTasks = activeTasksByProject.get(p.id) || [];
+                        const primaryTask = pickPrimaryTask(projTasks);
+                        const taskPct = primaryTask ? formatTaskPercent(primaryTask.progress) : 0;
+                        const taskStage = primaryTask ? getTaskStageText(primaryTask) : '';
                         return (
                           <button
                             key={p.id}
                             type="button"
+                            title={
+                              primaryTask
+                                ? `${p.name} · ${taskStage}${taskPct > 0 ? ` (${taskPct}%)` : ''}`
+                                : p.name
+                            }
                             onClick={() => {
                               setCurrentProject(p.id);
                               setShowProjectMenu(false);
@@ -545,7 +740,7 @@ export default function Header() {
                               }
                             }}
                             className={`bm-menu-item${isSelected ? ' is-selected' : ''}`}
-                            style={{ justifyContent: 'space-between', padding: '8px 10px' }}
+                            style={{ justifyContent: 'space-between', padding: '8px 10px', alignItems: 'center' }}
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
                               <Check
@@ -553,38 +748,79 @@ export default function Header() {
                                 color={isSelected ? 'var(--color-primary)' : 'transparent'}
                                 style={{ flexShrink: 0 }}
                               />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div
+                                  style={{
+                                    fontSize: '13px',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {p.name}
+                                </div>
+                                {primaryTask && (
+                                  <div
+                                    style={{
+                                      fontSize: '11px',
+                                      color: 'var(--color-primary)',
+                                      fontWeight: 400,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                      marginTop: '1px',
+                                    }}
+                                  >
+                                    {taskStage}
+                                    {projTasks.length > 1 ? `（+${projTasks.length - 1}）` : ''}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            {primaryTask ? (
                               <span
                                 style={{
-                                  fontSize: '13px',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '11px',
+                                  lineHeight: 1,
+                                  padding: '4px 7px',
+                                  borderRadius: '999px',
+                                  background: 'var(--color-primary-light)',
+                                  border: '1px solid var(--color-primary-border)',
+                                  color: 'var(--color-primary-hover)',
+                                  fontWeight: 600,
+                                  flexShrink: 0,
                                   whiteSpace: 'nowrap',
                                 }}
                               >
-                                {p.name}
+                                <Loader2 size={11} className="animate-spin" style={{ flexShrink: 0 }} />
+                                <span>{taskPct > 0 ? `执行中 ${taskPct}%` : '执行中'}</span>
                               </span>
-                            </div>
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                                fontSize: '11.5px',
-                                color: 'var(--color-text-secondary)',
-                                fontWeight: 500,
-                                flexShrink: 0,
-                              }}
-                            >
+                            ) : (
                               <span
                                 style={{
-                                  width: '6px',
-                                  height: '6px',
-                                  borderRadius: '50%',
-                                  background: st.dotColor,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  fontSize: '11.5px',
+                                  color: 'var(--color-text-secondary)',
+                                  fontWeight: 500,
+                                  flexShrink: 0,
                                 }}
-                              />
-                              {st.label}
-                            </span>
+                              >
+                                <span
+                                  style={{
+                                    width: '6px',
+                                    height: '6px',
+                                    borderRadius: '50%',
+                                    background: st.dotColor,
+                                  }}
+                                />
+                                {st.label}
+                              </span>
+                            )}
                           </button>
                         );
                       })
@@ -642,6 +878,34 @@ export default function Header() {
               )}
             </div>
           </>
+        )}
+
+        {otherProjectActiveTasks.length > 0 && (
+          <button
+            type="button"
+            onClick={handleClickOtherRunningCapsule}
+            title={otherRunningTooltip}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              height: '28px',
+              padding: '0 10px',
+              borderRadius: 'var(--radius-pill)',
+              fontSize: '12px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              background: 'var(--color-primary-light)',
+              border: '1px solid var(--color-primary-border)',
+              color: 'var(--color-primary-hover)',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+              transition: 'all var(--transition-fast)',
+            }}
+          >
+            <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
+            <span>后台运行中 ({otherProjectActiveTasks.length})</span>
+          </button>
         )}
       </div>
 

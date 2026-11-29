@@ -149,7 +149,8 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
           : '待编排大纲';
 
   const step3Unlocked = wf.can_enter_export;
-  const step3Completed = project.status === 'completed' || project.status === 'archived';
+  const step3Completed =
+    step3Unlocked && (project.status === 'completed' || project.status === 'archived');
   const step3DisabledReason = step3Unlocked
     ? ''
     : !step2Unlocked
@@ -157,7 +158,13 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
       : !wf.has_outline
         ? '请先在第 2 步「投标生成」中编排大纲并生成至少 1 个章节正文后解锁'
         : '请先在第 2 步「投标生成」中生成至少 1 个章节正文后解锁';
-  const step3StatusLabel = !step3Unlocked ? '待解锁' : step3Completed ? '已完成' : '可导出';
+  const step3StatusLabel = !step3Unlocked
+    ? '待解锁'
+    : step3Completed
+      ? project.status === 'archived'
+        ? '已归档'
+        : '已完成'
+      : '可导出';
 
   const steps: [WorkflowStepAccess, WorkflowStepAccess, WorkflowStepAccess] = [
     {
@@ -245,6 +252,21 @@ export function getProjectDisplayStatus(project: Project): {
   tone: ProjectBadgeTone;
   dotColor: string;
 } {
+  if (project.status === 'archived') {
+    const wf = resolveProjectWorkflow(project);
+    if (wf.can_enter_export) {
+      return { label: '已完成 · 已归档', tone: 'neutral', dotColor: '#475569' };
+    }
+    return { label: '已归档', tone: 'neutral', dotColor: '#64748b' };
+  }
+  if (project.status === 'created' && project.workflow) {
+    if (project.workflow.has_parsed_doc) {
+      return { label: '待解读', tone: 'primary', dotColor: '#2563eb' };
+    }
+    if (project.workflow.has_tender_doc) {
+      return { label: '待解析', tone: 'primary', dotColor: '#2563eb' };
+    }
+  }
   if (project.status === 'interpreting' && project.workflow?.interpret_completed) {
     return { label: '已解读', tone: 'primary', dotColor: '#2563eb' };
   }

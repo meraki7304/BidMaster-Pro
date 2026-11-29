@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import {
   getApiBase,
+  getApiErrorMessage,
+  isElectronApp,
   isLocalApiBase,
   projectApi,
   registerUnauthorizedHandler,
@@ -22,6 +24,8 @@ interface AppState {
   currentProjectId: string | null;
   projects: Project[];
   projectsLoaded: boolean;
+  projectsLoading: boolean;
+  projectsError: string | null;
   sidebarCollapsed: boolean;
   user: LoginUser | null;
   token: string | null;
@@ -30,7 +34,10 @@ interface AppState {
   _hydrated: boolean;
   setCurrentProject: (id: string | null) => void;
   setProjects: (projects: Project[]) => void;
-  refreshProjects: () => Promise<Project[]>;
+  upsertProject: (project: Project) => void;
+  removeProject: (projectId: string) => void;
+  resetProjects: () => void;
+  refreshProjects: (scope?: 'mine' | 'all') => Promise<Project[]>;
   toggleSidebar: () => void;
   setUser: (user: LoginUser | null) => void;
   setToken: (token: string | null) => void;
@@ -40,7 +47,8 @@ interface AppState {
   logout: () => void;
 }
 
-const initialLocalMode = isLocalApiBase(getApiBase());
+const initialLocalDesktop = isElectronApp() && isLocalApiBase(getApiBase());
+let refreshSeq = 0;
 
 export const useAppStore = create<AppState>()(
   persist(
@@ -48,18 +56,60 @@ export const useAppStore = create<AppState>()(
       currentProjectId: null,
       projects: [],
       projectsLoaded: false,
+      projectsLoading: false,
+      projectsError: null,
       sidebarCollapsed: false,
       user: null,
       token: null,
-      authRequired: !initialLocalMode,
+      authRequired: !initialLocalDesktop,
       dbType: 'sqlite',
       _hydrated: false,
       setCurrentProject: (id) => set({ currentProjectId: id }),
-      setProjects: (projects) => set({ projects, projectsLoaded: true }),
-      refreshProjects: async () => {
+      setProjects: (projects) => set({ projects, projectsLoaded: true, projectsLoading: false, projectsError: null }),
+      upsertProject: (project) =>
+        set((state) => {
+          const idx = state.projects.findIndex((p) => p.id === project.id);
+          const nextProjects =
+            idx >= 0
+              ? state.projects.map((p, i) => (i === idx ? { ...p, ...project } : p))
+              : [project, ...state.projects];
+          return {
+            projects: nextProjects,
+            projectsLoaded: true,
+            projectsError: null,
+          };
+        }),
+      removeProject: (projectId) =>
+        set((state) => {
+          const nextProjects = state.projects.filter((p) => p.id !== projectId);
+          const nextCurrentId =
+            state.currentProjectId === projectId
+              ? (nextProjects[0]?.id ?? null)
+              : state.currentProjectId;
+          return {
+            projects: nextProjects,
+            currentProjectId: nextCurrentId,
+          };
+        }),
+      resetProjects: () => {
+        refreshSeq += 1;
+        set({
+          projects: [],
+          currentProjectId: null,
+          projectsLoaded: false,
+          projectsLoading: false,
+          projectsError: null,
+        });
+      },
+      refreshProjects: async (scope) => {
+        const seq = ++refreshSeq;
+        set({ projectsLoading: true, projectsError: null });
         try {
-          const res = await projectApi.list();
+          const res = await projectApi.list(scope);
           const list = res.data.projects || [];
+          if (seq !== refreshSeq) {
+            return list;
+          }
           set((state) => {
             const exists = state.currentProjectId
               ? list.some((p) => p.id === state.currentProjectId)
@@ -67,12 +117,19 @@ export const useAppStore = create<AppState>()(
             return {
               projects: list,
               projectsLoaded: true,
+              projectsLoading: false,
+              projectsError: null,
               currentProjectId: state.currentProjectId && !exists ? null : state.currentProjectId,
             };
           });
           return list;
         } catch (err) {
-          set({ projectsLoaded: true });
+          if (seq === refreshSeq) {
+            set({
+              projectsLoading: false,
+              projectsError: getApiErrorMessage(err, '加载项目列表失败'),
+            });
+          }
           throw err;
         }
       },
@@ -83,9 +140,18 @@ export const useAppStore = create<AppState>()(
       setDbType: (dbType) => set({ dbType }),
       setHydrated: () => set({ _hydrated: true }),
       logout: () => {
+        refreshSeq += 1;
         localStorage.removeItem('bidmaster_token');
         localStorage.removeItem('bidmaster_user');
-        set({ user: null, token: null, currentProjectId: null, projects: [], projectsLoaded: false });
+        set({
+          user: null,
+          token: null,
+          currentProjectId: null,
+          projects: [],
+          projectsLoaded: false,
+          projectsLoading: false,
+          projectsError: null,
+        });
       },
     }),
     {
@@ -97,9 +163,9 @@ export const useAppStore = create<AppState>()(
         user: state.user,
       }),
       onRehydrateStorage: () => {
-        return (_state, error) => {
+        return (state, error) => {
           if (!error) {
-            useAppStore.getState().setHydrated();
+            state?.setHydrated();
           }
         };
       },
@@ -108,11 +174,17 @@ export const useAppStore = create<AppState>()(
 );
 
 registerUnauthorizedHandler(() => {
+  refreshSeq += 1;
   localStorage.removeItem('bidmaster_token');
   localStorage.removeItem('bidmaster_user');
   useAppStore.setState({
     user: null,
     token: null,
     authRequired: true,
+    currentProjectId: null,
+    projects: [],
+    projectsLoaded: false,
+    projectsLoading: false,
+    projectsError: null,
   });
 });

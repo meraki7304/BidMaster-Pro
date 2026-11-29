@@ -1,12 +1,198 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock } from 'lucide-react';
-import { checkApi, getApiErrorMessage } from '../services/api';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock, Trash2, Eye } from 'lucide-react';
+import { checkApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
+import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
+import PageHelpGuide from '../components/common/PageHelpGuide';
+import Tooltip from '../components/common/Tooltip';
 
 type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
+
+const CHECK_MODE_STORAGE_KEY = 'bidmaster:check_mode';
+
+function readStoredCheckMode(): CheckMode | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(CHECK_MODE_STORAGE_KEY);
+    return raw === 'project' || raw === 'upload' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredCheckMode(mode: CheckMode): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(CHECK_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // 忽略存储限制
+  }
+}
+
+const REPORT_TYPE_LABELS: Record<string, string> = {
+  full_check: '全面检查',
+  fullCheck: '全面检查',
+  upload_full_check: '全面检查',
+  compliance: '合规性检查',
+  disqualification: '废标项检查',
+  qualification: '资质核查',
+  pricing: '报价核查',
+  fit_score: '贴合度评分',
+  fitScore: '贴合度评分',
+  selfcheck: '废标自查',
+  deposit: '保证金核查',
+  signature: '签章核查',
+  validity: '有效期核查',
+  consistency: '一致性校验',
+  duplicate: '标书查重',
+  mandatory: '★▲参数对照',
+  mandatoryReq: '★▲参数对照',
+  doc_integrity: '文件完整性',
+  docIntegrity: '文件完整性',
+  ai_text: 'AI文本检查',
+  aiTextCheck: 'AI文本检查',
+  risk_score: '风险评分',
+  riskScore: '风险评分',
+  cross_check: '交叉比对',
+  crossCheck: '交叉比对',
+  sample_report: '样品/检测报告',
+  sampleReport: '样品/检测报告',
+  joint_bid: '联合投标协议',
+  jointBid: '联合投标协议',
+  ebid_submit: '电子投标提交',
+  ebidSubmit: '电子投标提交',
+  pricing_logic: '报价逻辑闭环',
+  pricingLogic: '报价逻辑闭环',
+  format: '版式格式检查',
+};
+
+const BACKEND_TYPE_TO_CHECK_TYPE: Record<string, CheckType> = {
+  full_check: 'fullCheck',
+  fullCheck: 'fullCheck',
+  upload_full_check: 'fullCheck',
+  compliance: 'compliance',
+  disqualification: 'disqualification',
+  qualification: 'qualification',
+  pricing: 'pricing',
+  fit_score: 'fitScore',
+  fitScore: 'fitScore',
+  selfcheck: 'selfcheck',
+  deposit: 'deposit',
+  signature: 'signature',
+  validity: 'validity',
+  consistency: 'consistency',
+  duplicate: 'duplicate',
+  mandatory: 'mandatoryReq',
+  mandatoryReq: 'mandatoryReq',
+  doc_integrity: 'docIntegrity',
+  docIntegrity: 'docIntegrity',
+  ai_text: 'aiTextCheck',
+  aiTextCheck: 'aiTextCheck',
+  risk_score: 'riskScore',
+  riskScore: 'riskScore',
+  cross_check: 'crossCheck',
+  crossCheck: 'crossCheck',
+  sample_report: 'sampleReport',
+  sampleReport: 'sampleReport',
+  joint_bid: 'jointBid',
+  jointBid: 'jointBid',
+  ebid_submit: 'ebidSubmit',
+  ebidSubmit: 'ebidSubmit',
+  pricing_logic: 'pricingLogic',
+  pricingLogic: 'pricingLogic',
+};
+
+function getReportTypeLabel(rawType?: string | null): string {
+  const key = String(rawType || '').trim();
+  if (!key) return '检查报告';
+  return REPORT_TYPE_LABELS[key] || REPORT_TYPE_LABELS[key.toLowerCase()] || key;
+}
+
+function mapBackendReportTypeToCheckType(rawType?: string | null): CheckType {
+  const key = String(rawType || '').trim();
+  if (!key) return 'compliance';
+  return BACKEND_TYPE_TO_CHECK_TYPE[key] || BACKEND_TYPE_TO_CHECK_TYPE[key.toLowerCase()] || 'compliance';
+}
+
+function toProgressPct(raw: unknown): number {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+}
+
+function resolveCheckTypeFromTask(
+  task: { task_type?: string; meta?: Record<string, any> } | null | undefined,
+): CheckType {
+  if (!task) return 'fullCheck';
+  if (task.task_type === 'selfcheck_rerun') return 'selfcheck';
+  if (task.task_type === 'full_check' || task.task_type === 'upload_full_check') return 'fullCheck';
+  const metaType = task.meta?.check_type;
+  if (typeof metaType === 'string' && metaType.trim()) {
+    return mapBackendReportTypeToCheckType(metaType);
+  }
+  return 'fullCheck';
+}
+
+function resolveTaskTitle(
+  task: { task_type?: string; meta?: Record<string, any> } | null | undefined,
+  fallbackCheckType: CheckType,
+): string {
+  if (typeof task?.meta?.label === 'string' && task.meta.label.trim()) {
+    return task.meta.label.trim();
+  }
+  if (task?.task_type === 'selfcheck_rerun') return '废标自查补跑';
+  return getReportTypeLabel(fallbackCheckType);
+}
+
+function normalizeReportDetailToResults(
+  detail: Record<string, unknown>,
+  checkType: CheckType,
+): Record<string, unknown> {
+  const rawResults =
+    detail.results && typeof detail.results === 'object' && !Array.isArray(detail.results)
+      ? (detail.results as Record<string, unknown>)
+      : detail.data && typeof detail.data === 'object' && !Array.isArray(detail.data)
+        ? (detail.data as Record<string, unknown>)
+        : detail;
+  if (
+    checkType === 'fullCheck' &&
+    'data' in rawResults &&
+    rawResults.data &&
+    typeof rawResults.data === 'object' &&
+    !Array.isArray(rawResults.data)
+  ) {
+    return rawResults;
+  }
+  return {
+    success: true,
+    data: rawResults,
+  };
+}
+
+interface ReportMetaBanner {
+  reportId?: string;
+  typeLabel?: string;
+  createdAt?: string | null;
+  source?: 'latest_report' | 'history_click' | 'task_recovery' | 'live';
+}
+
+interface CheckPageSnapshot {
+  results?: Record<string, unknown> | null;
+  resultCheckType?: CheckType;
+  activeCheck?: CheckType;
+  bidFileName?: string | null;
+  tenderFileName?: string | null;
+  singleCheckLoading?: boolean;
+  singleCheckLabel?: string;
+  singleCheckStartedAt?: number;
+  reportMeta?: ReportMetaBanner | null;
+  error?: string | null;
+  bgCompletedAt?: number;
+}
 
 interface CheckOption {
   key: CheckType;
@@ -134,9 +320,9 @@ const FIELD_ZH_LABELS: Record<string, string> = {
   highest_risk: '最高风险维度',
   lowest_risk: '最低风险维度',
   critical_dimensions: '重点整改维度',
-  sequence_matcher: '序列相似度',
-  jaccard: 'Jaccard 相似度',
-  ngram_overlap: 'N-gram 重叠率',
+  sequence_matcher: '段落文字相似度',
+  jaccard: '词汇重合度',
+  ngram_overlap: '短语重复率',
   generic_phrase_count: '通用套话命中数',
   deterministic_starred_count: '原文★▲条款扫描数',
   budget_display: '招标预算/限价',
@@ -2042,22 +2228,44 @@ export default function CheckPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  const initialMode: CheckMode = searchParams.get('mode') === 'project' ? 'project' : 'upload';
+  const { currentProjectId, projects, setCurrentProject, refreshProjects } = useAppStore();
+  const selectedProjectId = currentProjectId || '';
+  const selectedProjectIdRef = useRef(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
+  const selectedProject = projects.find((p) => p.id === selectedProjectId) || null;
+  const exportStepAccess = getProjectWorkflowState(selectedProject).getStep(3);
+
+  const initialMode: CheckMode = (() => {
+    const urlMode = searchParams.get('mode');
+    if (urlMode === 'project' || urlMode === 'upload') return urlMode;
+    if (searchParams.get('projectId')) return 'project';
+    const stored = readStoredCheckMode();
+    if (stored) return stored;
+    return selectedProjectId ? 'project' : 'upload';
+  })();
 
   const [checkMode, setCheckMode] = useState<CheckMode>(initialMode);
+  const userPickedUploadRef = useRef(searchParams.get('mode') === 'upload');
   const [loading, setLoading] = useState(false);
   const [taskProgress, setTaskProgress] = useState<{
     taskId: string;
+    taskType?: string;
+    checkType?: CheckType;
+    title: string;
     progress: number;
     message: string;
     elapsed: number;
   } | null>(null);
+  const [cancellingTask, setCancellingTask] = useState(false);
   const pollRunTokenRef = useRef(0);
   const reportsSeqRef = useRef(0);
+  const resultsSectionRef = useRef<HTMLElement>(null);
   const [selfcheckBusy, setSelfcheckBusy] = useState(false);
   const [reportExportMsg, setReportExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [results, setResults] = useState<Record<string, unknown> | null>(null);
   const [resultCheckType, setResultCheckType] = useState<CheckType>('fullCheck');
+  const [reportMeta, setReportMeta] = useState<ReportMetaBanner | null>(null);
+  const [loadingReportId, setLoadingReportId] = useState<string | null>(null);
   const [fullCheckFilter, setFullCheckFilter] = useState<'all' | 'risk'>('all');
   const [expandedChecks, setExpandedChecks] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string>('');
@@ -2066,26 +2274,99 @@ export default function CheckPage() {
 
   const [bidFile, setBidFile] = useState<File | null>(null);
   const [tenderFile, setTenderFile] = useState<File | null>(null);
+  const [uploadFileHints, setUploadFileHints] = useState<{ bidFileName?: string | null; tenderFileName?: string | null }>({});
   const bidFileRef = useRef<HTMLInputElement>(null);
   const tenderFileRef = useRef<HTMLInputElement>(null);
 
   // 项目模式：上传外部成稿的投标文件（type=bid 落库）
   const [projectBidFile, setProjectBidFile] = useState<File | null>(null);
   const [bidUploading, setBidUploading] = useState(false);
+  const [bidClearing, setBidClearing] = useState(false);
   const [bidUploadMsg, setBidUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const projectBidFileRef = useRef<HTMLInputElement>(null);
 
-  const { currentProjectId, projects, setCurrentProject } = useAppStore();
-  const selectedProjectId = currentProjectId || '';
-  const selectedProject = projects.find((p) => p.id === selectedProjectId) || null;
-  const exportStepAccess = getProjectWorkflowState(selectedProject).getStep(3);
+  const snapshotKey =
+    checkMode === 'project'
+      ? (selectedProjectId ? `check:project:${selectedProjectId}` : '')
+      : 'check:upload';
+  const currentSnapshot = useTaskStore((s) =>
+    snapshotKey ? (s.pageSnapshots[snapshotKey] as CheckPageSnapshot | undefined) : undefined,
+  );
+  const lastSyncedBgCompletedRef = useRef<number>(0);
+
+  const isBgSingleCheckRunning = Boolean(
+    currentSnapshot?.singleCheckLoading &&
+    Date.now() - (currentSnapshot.singleCheckStartedAt || 0) < 310_000,
+  );
+
+  const isProjectContextStale = (reqProjectId: string, runToken: number): boolean =>
+    pollRunTokenRef.current !== runToken || selectedProjectIdRef.current !== reqProjectId;
+
+  const persistSnapshot = (key: string, patch: Partial<CheckPageSnapshot>) => {
+    if (!key) return;
+    useTaskStore.getState().setPageSnapshot(key, patch);
+  };
+
+  const handleSelectActiveCheck = (nextCheck: CheckType) => {
+    setActiveCheck(nextCheck);
+    if (snapshotKey) {
+      persistSnapshot(snapshotKey, { activeCheck: nextCheck });
+    }
+  };
+
+  const handleSetBidFile = (f: File | null) => {
+    setBidFile(f);
+    const nextName = f ? f.name : null;
+    setUploadFileHints((prev) => ({ ...prev, bidFileName: nextName }));
+    persistSnapshot('check:upload', { bidFileName: nextName });
+  };
+
+  const handleSetTenderFile = (f: File | null) => {
+    setTenderFile(f);
+    const nextName = f ? f.name : null;
+    setUploadFileHints((prev) => ({ ...prev, tenderFileName: nextName }));
+    persistSnapshot('check:upload', { tenderFileName: nextName });
+  };
 
   useEffect(() => {
     const urlMode = searchParams.get('mode');
-    if (urlMode === 'project' || urlMode === 'upload') {
-      setCheckMode(urlMode);
-    }
     const urlProjectId = searchParams.get('projectId');
+    if (urlMode === 'project' || urlMode === 'upload') {
+      userPickedUploadRef.current = urlMode === 'upload';
+      setCheckMode(urlMode);
+      writeStoredCheckMode(urlMode);
+    } else if (urlProjectId) {
+      userPickedUploadRef.current = false;
+      setCheckMode('project');
+      writeStoredCheckMode('project');
+    }
+    const urlCheckType = searchParams.get('checkType');
+    const validCheckTypes = new Set<string>([
+      'fullCheck',
+      'compliance',
+      'disqualification',
+      'qualification',
+      'pricing',
+      'fitScore',
+      'selfcheck',
+      'deposit',
+      'signature',
+      'validity',
+      'consistency',
+      'duplicate',
+      'mandatoryReq',
+      'docIntegrity',
+      'aiTextCheck',
+      'riskScore',
+      'crossCheck',
+      'sampleReport',
+      'jointBid',
+      'ebidSubmit',
+      'pricingLogic',
+    ]);
+    if (urlCheckType && validCheckTypes.has(urlCheckType)) {
+      setActiveCheck(urlCheckType as CheckType);
+    }
     if (urlProjectId) {
       setCurrentProject(urlProjectId);
       const cleaned = new URLSearchParams(searchParams);
@@ -2095,8 +2376,9 @@ export default function CheckPage() {
   }, [searchParams, setCurrentProject, setSearchParams]);
 
   const handleSelectMode = (nextMode: CheckMode) => {
+    userPickedUploadRef.current = nextMode === 'upload';
+    writeStoredCheckMode(nextMode);
     setCheckMode(nextMode);
-    setResults(null);
     setError('');
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set('mode', nextMode);
@@ -2119,13 +2401,13 @@ export default function CheckPage() {
     { key: 'docIntegrity', label: '文件完整性', description: '正副本/密封/页码/附件', color: '#be185d' },
     { key: 'fitScore', label: '贴合度评分', description: '内容贴合/针对性/通用套话', color: '#be185d' },
     { key: 'selfcheck', label: '废标自查', description: '20项自查清单', color: '#be185d' },
-    { key: 'crossCheck', label: '交叉比对', description: '评分标准↔投标内容逐项对照', color: '#1a56db' },
-    { key: 'aiTextCheck', label: 'AI文本检查', description: '拼写/标点/实体识别', color: '#059669' },
-    { key: 'riskScore', label: '风险评分', description: '5维度加权综合风险评分与一票否决', color: '#dc2626' },
-    { key: 'sampleReport', label: '样品/检测报告', description: 'CMA/CNAS/检测项核查', color: '#d97706' },
-    { key: 'jointBid', label: '联合投标协议', description: '联合体协议完整性核查', color: '#475569' },
-    { key: 'ebidSubmit', label: '电子投标提交', description: 'OFD/PDF/CA签章核查', color: '#0f766e' },
-    { key: 'pricingLogic', label: '报价逻辑闭环', description: '人天×单价/成本分配验证', color: '#be185d' },
+    { key: 'crossCheck', label: '交叉比对', description: '打分标准↔标书正文逐项核对', color: '#1a56db' },
+    { key: 'aiTextCheck', label: '文本质量检查', description: '错别字/标点/名称前后一致', color: '#059669' },
+    { key: 'riskScore', label: '综合风险评分', description: '5大方面综合打分与一票否决排查', color: '#dc2626' },
+    { key: 'sampleReport', label: '样品/检测报告', description: '检测机构资质与报告缺漏核查', color: '#d97706' },
+    { key: 'jointBid', label: '联合投标协议', description: '联合体分工与各方签章核查', color: '#475569' },
+    { key: 'ebidSubmit', label: '电子投标提交', description: '电子标格式与电子签章核查', color: '#0f766e' },
+    { key: 'pricingLogic', label: '报价逻辑闭环', description: '单价×数量算术与成本合理性', color: '#be185d' },
   ];
 
   useEffect(() => {
@@ -2135,53 +2417,183 @@ export default function CheckPage() {
     };
   }, []);
 
+  // 当切回页面后，在后台继续运行的单项同步检查完成或失败并写入 snapshot 时，实时回显结果或报错
+  useEffect(() => {
+    const bgTs = currentSnapshot?.bgCompletedAt || 0;
+    if (!bgTs || bgTs === lastSyncedBgCompletedRef.current) return;
+    lastSyncedBgCompletedRef.current = bgTs;
+    if (currentSnapshot?.results) {
+      setError('');
+      setResultCheckType(currentSnapshot.resultCheckType || 'fullCheck');
+      setResults(currentSnapshot.results);
+      setReportMeta(currentSnapshot.reportMeta || null);
+      if (checkMode === 'project' && selectedProjectId) {
+        void loadReports(selectedProjectId);
+      }
+    } else if (currentSnapshot?.error) {
+      setResults(null);
+      setReportMeta(null);
+      setError(currentSnapshot.error);
+      if (snapshotKey) {
+        persistSnapshot(snapshotKey, { error: null });
+      }
+    }
+  }, [currentSnapshot?.bgCompletedAt]);
+
+  const handleCancelCheckTask = async () => {
+    if (!taskProgress?.taskId || cancellingTask) return;
+    const cancelId = taskProgress.taskId;
+    const cancelTitle = taskProgress.title || '检查任务';
+    const reqProjectId = checkMode === 'project' ? selectedProjectId : '';
+    setCancellingTask(true);
+    try {
+      await tasksApi.cancel(cancelId);
+      useTaskStore.getState().markTaskConsumed(cancelId);
+      pollRunTokenRef.current += 1;
+      setTaskProgress(null);
+      setLoading(false);
+      setSelfcheckBusy(false);
+      setError(`${cancelTitle}已取消`);
+      void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '取消检查任务失败'));
+    } finally {
+      setCancellingTask(false);
+    }
+  };
+
   const pollCheckTask = async (
     taskId: string,
     checkType: CheckType,
     runToken: number,
     reqProjectId: string,
+    options?: {
+      initialTask?: BackgroundTaskResponse | null;
+      immediateFirstPoll?: boolean;
+      taskType?: string;
+      title?: string;
+    },
   ): Promise<void> => {
-    const toPct = (raw: unknown): number => {
-      const n = Number(raw ?? 0);
-      if (!Number.isFinite(n) || n <= 0) return 0;
-      return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
-    };
+    const initialTask = options?.initialTask;
+    const resolvedTitle = options?.title || resolveTaskTitle(initialTask, checkType);
+    const resolvedTaskType = options?.taskType || initialTask?.task_type;
+    if (initialTask) {
+      setTaskProgress({
+        taskId,
+        taskType: resolvedTaskType,
+        checkType,
+        title: resolvedTitle,
+        progress: toProgressPct(initialTask.progress),
+        message: String(initialTask.progress_message || `正在执行${resolvedTitle}...`),
+        elapsed: Math.round(Number(initialTask.elapsed_seconds ?? 0)),
+      });
+    } else {
+      setTaskProgress({
+        taskId,
+        taskType: resolvedTaskType,
+        checkType,
+        title: resolvedTitle,
+        progress: 5,
+        message: `${resolvedTitle}后台任务已启动...`,
+        elapsed: 0,
+      });
+    }
 
-    setTaskProgress({ taskId, progress: 5, message: '后台全面检查任务已启动...', elapsed: 0 });
-    const maxPolls = 240;
+    const targetSnapshotKey = reqProjectId ? `check:project:${reqProjectId}` : 'check:upload';
+    const maxPolls = 450;
     for (let i = 0; i < maxPolls; i++) {
       if (pollRunTokenRef.current !== runToken) return;
-      await new Promise((r) => setTimeout(r, 2500));
+      if (reqProjectId && selectedProjectIdRef.current !== reqProjectId) return;
+      if (i > 0 || !options?.immediateFirstPoll) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
       if (pollRunTokenRef.current !== runToken) return;
+      if (reqProjectId && selectedProjectIdRef.current !== reqProjectId) return;
       try {
         const statusRes = await checkApi.getTask(taskId);
         if (pollRunTokenRef.current !== runToken) return;
+        if (reqProjectId && selectedProjectIdRef.current !== reqProjectId) return;
         const t = statusRes.data;
+        const liveTitle = resolveTaskTitle(t, checkType) || resolvedTitle;
         setTaskProgress({
           taskId,
-          progress: toPct(t.progress),
-          message: String(t.progress_message || '正在执行多维度合规检查...'),
+          taskType: t.task_type || resolvedTaskType,
+          checkType,
+          title: liveTitle,
+          progress: toProgressPct(t.progress),
+          message: String(t.progress_message || `正在执行${liveTitle}...`),
           elapsed: Math.round(Number(t.elapsed_seconds ?? 0)),
         });
         if (t.status === 'completed') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          const resultObj = (t.result as Record<string, unknown>) || {};
           setTaskProgress(null);
+          if (resultObj.cancelled === true) {
+            setError(`${liveTitle}已取消`);
+            void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
+            return;
+          }
+          const metaBanner: ReportMetaBanner = {
+            reportId: typeof resultObj.report_id === 'string' ? resultObj.report_id : undefined,
+            typeLabel: getReportTypeLabel(checkType),
+            createdAt: new Date().toISOString(),
+            source: 'live',
+          };
           setResultCheckType(checkType);
-          setResults((t.result as Record<string, unknown>) || {});
-          if (reqProjectId) void loadReports(reqProjectId);
+          setResults(resultObj);
+          setReportMeta(metaBanner);
+          const uploadPatch: Partial<CheckPageSnapshot> = reqProjectId
+            ? {}
+            : {
+                bidFileName:
+                  typeof resultObj.bid_filename === 'string'
+                    ? resultObj.bid_filename
+                    : typeof t.meta?.bid_filename === 'string'
+                      ? t.meta.bid_filename
+                      : undefined,
+                tenderFileName:
+                  typeof resultObj.tender_filename === 'string'
+                    ? resultObj.tender_filename
+                    : typeof t.meta?.tender_filename === 'string'
+                      ? t.meta.tender_filename
+                      : undefined,
+              };
+          if (!reqProjectId && (uploadPatch.bidFileName || uploadPatch.tenderFileName)) {
+            setUploadFileHints((prev) => ({
+              bidFileName: uploadPatch.bidFileName ?? prev.bidFileName,
+              tenderFileName: uploadPatch.tenderFileName ?? prev.tenderFileName,
+            }));
+          }
+          persistSnapshot(targetSnapshotKey, {
+            results: resultObj,
+            resultCheckType: checkType,
+            activeCheck: checkType,
+            reportMeta: metaBanner,
+            singleCheckLoading: false,
+            error: null,
+            ...uploadPatch,
+          });
+          if (reqProjectId) {
+            void loadReports(reqProjectId);
+            void refreshProjects().catch(() => undefined);
+          }
+          void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
           return;
         }
         if (t.status === 'failed' || t.status === 'cancelled') {
+          useTaskStore.getState().markTaskConsumed(taskId);
           setTaskProgress(null);
-          setError(t.error || (t.status === 'cancelled' ? '全面检查任务已取消' : '全面检查任务执行失败'));
+          setError(t.error || (t.status === 'cancelled' ? `${liveTitle}已取消` : `${liveTitle}执行失败`));
+          void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
           return;
         }
       } catch {
         // 轮询瞬时错误继续重试
       }
     }
-    if (pollRunTokenRef.current === runToken) {
+    if (pollRunTokenRef.current === runToken && (!reqProjectId || selectedProjectIdRef.current === reqProjectId)) {
       setTaskProgress(null);
-      setError('全面检查任务等待超时，请稍后刷新报告列表查看结果');
+      setError(`${resolvedTitle}等待超时，请稍后刷新报告列表查看结果`);
     }
   };
 
@@ -2190,53 +2602,112 @@ export default function CheckPage() {
     const runToken = ++pollRunTokenRef.current;
     const reqProjectId = selectedProjectId;
     const reqCheckType = activeCheck;
+    const targetSnapshotKey = `check:project:${reqProjectId}`;
+    const checkLabel = checkOptions.find((o) => o.key === reqCheckType)?.label || getReportTypeLabel(reqCheckType);
+
     setLoading(true);
     setError('');
     setResults(null);
+    setReportMeta(null);
     setTaskProgress(null);
     setExpandedChecks({});
     setFullCheckFilter('all');
+    persistSnapshot(targetSnapshotKey, {
+      activeCheck: reqCheckType,
+      results: null,
+      reportMeta: null,
+      error: null,
+      singleCheckLoading: false,
+    });
+
     try {
+      const asyncOpt = { asyncMode: true };
       let res;
       switch (reqCheckType) {
-        case 'compliance': res = await checkApi.compliance(reqProjectId); break;
-        case 'disqualification': res = await checkApi.disqualification(reqProjectId); break;
-        case 'qualification': res = await checkApi.qualification(reqProjectId); break;
-        case 'pricing': res = await checkApi.pricing(reqProjectId); break;
-        case 'fitScore': res = await checkApi.fitScore(reqProjectId); break;
-        case 'selfcheck': res = await checkApi.selfcheck(reqProjectId); break;
-        case 'deposit': res = await checkApi.deposit(reqProjectId); break;
-        case 'signature': res = await checkApi.signature(reqProjectId); break;
-        case 'validity': res = await checkApi.validity(reqProjectId); break;
-        case 'consistency': res = await checkApi.consistency(reqProjectId); break;
-        case 'duplicate': res = await checkApi.duplicate(reqProjectId); break;
-        case 'mandatoryReq': res = await checkApi.mandatoryReq(reqProjectId); break;
-        case 'docIntegrity': res = await checkApi.docIntegrity(reqProjectId); break;
-        case 'aiTextCheck': res = await checkApi.aiTextCheck(reqProjectId); break;
-        case 'riskScore': res = await checkApi.riskScore(reqProjectId); break;
-        case 'crossCheck': res = await checkApi.crossCheck(reqProjectId); break;
-        case 'sampleReport': res = await checkApi.sampleReport(reqProjectId); break;
-        case 'jointBid': res = await checkApi.jointBid(reqProjectId); break;
-        case 'ebidSubmit': res = await checkApi.ebidSubmit(reqProjectId); break;
-        case 'pricingLogic': res = await checkApi.pricingLogic(reqProjectId); break;
+        case 'compliance': res = await checkApi.compliance(reqProjectId, asyncOpt); break;
+        case 'disqualification': res = await checkApi.disqualification(reqProjectId, asyncOpt); break;
+        case 'qualification': res = await checkApi.qualification(reqProjectId, asyncOpt); break;
+        case 'pricing': res = await checkApi.pricing(reqProjectId, asyncOpt); break;
+        case 'fitScore': res = await checkApi.fitScore(reqProjectId, asyncOpt); break;
+        case 'selfcheck': res = await checkApi.selfcheck(reqProjectId, {}, asyncOpt); break;
+        case 'deposit': res = await checkApi.deposit(reqProjectId, asyncOpt); break;
+        case 'signature': res = await checkApi.signature(reqProjectId, asyncOpt); break;
+        case 'validity': res = await checkApi.validity(reqProjectId, asyncOpt); break;
+        case 'consistency': res = await checkApi.consistency(reqProjectId, asyncOpt); break;
+        case 'duplicate': res = await checkApi.duplicate(reqProjectId, asyncOpt); break;
+        case 'mandatoryReq': res = await checkApi.mandatoryReq(reqProjectId, asyncOpt); break;
+        case 'docIntegrity': res = await checkApi.docIntegrity(reqProjectId, asyncOpt); break;
+        case 'aiTextCheck': res = await checkApi.aiTextCheck(reqProjectId, asyncOpt); break;
+        case 'riskScore': res = await checkApi.riskScore(reqProjectId, asyncOpt); break;
+        case 'crossCheck': res = await checkApi.crossCheck(reqProjectId, asyncOpt); break;
+        case 'sampleReport': res = await checkApi.sampleReport(reqProjectId, asyncOpt); break;
+        case 'jointBid': res = await checkApi.jointBid(reqProjectId, asyncOpt); break;
+        case 'ebidSubmit': res = await checkApi.ebidSubmit(reqProjectId, asyncOpt); break;
+        case 'pricingLogic': res = await checkApi.pricingLogic(reqProjectId, asyncOpt); break;
         case 'fullCheck':
         default: res = await checkApi.fullCheck(reqProjectId); break;
       }
-      if (pollRunTokenRef.current !== runToken) return;
       const dataObj = res.data as Record<string, unknown>;
       if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
-        await pollCheckTask(dataObj.task_id, reqCheckType, runToken, reqProjectId);
+        const resolvedTaskType =
+          typeof dataObj.task_type === 'string' && dataObj.task_type
+            ? dataObj.task_type
+            : reqCheckType === 'fullCheck'
+              ? 'full_check'
+              : 'single_check';
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: dataObj.task_id,
+          task_type: resolvedTaskType,
+          status: (dataObj.status as BackgroundTaskResponse['status']) || 'pending',
+          project_id: reqProjectId,
+          meta: { mode: 'project', check_type: reqCheckType, label: checkLabel },
+        });
+        if (isProjectContextStale(reqProjectId, runToken)) return;
+        await pollCheckTask(dataObj.task_id, reqCheckType, runToken, reqProjectId, {
+          immediateFirstPoll: Boolean(dataObj.already_running),
+          taskType: resolvedTaskType,
+          title: checkLabel,
+        });
       } else {
-        setResultCheckType(reqCheckType);
-        setResults(dataObj);
-        void loadReports(reqProjectId);
+        const metaBanner: ReportMetaBanner = {
+          typeLabel: checkLabel,
+          createdAt: new Date().toISOString(),
+          source: 'live',
+        };
+        const stale = isProjectContextStale(reqProjectId, runToken);
+        persistSnapshot(targetSnapshotKey, {
+          results: dataObj,
+          resultCheckType: reqCheckType,
+          activeCheck: reqCheckType,
+          reportMeta: metaBanner,
+          error: null,
+          singleCheckLoading: false,
+          ...(stale ? { bgCompletedAt: Date.now() } : {}),
+        });
+        void refreshProjects().catch(() => undefined);
+        if (!stale) {
+          setResultCheckType(reqCheckType);
+          setResults(dataObj);
+          setReportMeta(metaBanner);
+          void loadReports(reqProjectId);
+        }
       }
     } catch (e: unknown) {
-      if (pollRunTokenRef.current === runToken) {
-        setError(getApiErrorMessage(e, '检查失败'));
+      const errMsg = getApiErrorMessage(e, '检查失败');
+      const stale = isProjectContextStale(reqProjectId, runToken);
+      if (stale) {
+        persistSnapshot(targetSnapshotKey, {
+          singleCheckLoading: false,
+          results: null,
+          reportMeta: null,
+          error: errMsg,
+          bgCompletedAt: Date.now(),
+        });
+      } else {
+        setError(errMsg);
       }
     } finally {
-      if (pollRunTokenRef.current === runToken) {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
         setLoading(false);
       }
     }
@@ -2248,27 +2719,103 @@ export default function CheckPage() {
       return;
     }
     const runToken = ++pollRunTokenRef.current;
-    const reqProjectId = selectedProjectId || currentProjectId || '';
     const reqCheckType = activeCheck;
+    const reqBidFile = bidFile;
+    const reqTenderFile = tenderFile;
+    const checkLabel = checkOptions.find((o) => o.key === reqCheckType)?.label || getReportTypeLabel(reqCheckType);
+
     setLoading(true);
     setError('');
     setResults(null);
+    setReportMeta(null);
     setTaskProgress(null);
     setExpandedChecks({});
     setFullCheckFilter('all');
+    persistSnapshot('check:upload', {
+      activeCheck: reqCheckType,
+      results: null,
+      reportMeta: null,
+      error: null,
+      singleCheckLoading: false,
+      bidFileName: reqBidFile.name,
+      tenderFileName: reqTenderFile?.name || null,
+    });
+
     try {
-      const res = await checkApi.uploadCheck(bidFile, tenderFile, reqCheckType, reqProjectId || undefined);
-      if (pollRunTokenRef.current !== runToken) return;
+      // 外部标书对比模式与站内项目严格隔离，固定传 undefined，防止污染当前项目的 bid 文档与检查报告
+      const res = await checkApi.uploadCheck(reqBidFile, reqTenderFile, reqCheckType, undefined, { asyncMode: true });
       const dataObj = res.data as Record<string, unknown>;
       if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
-        await pollCheckTask(dataObj.task_id, reqCheckType, runToken, reqProjectId);
+        const resolvedTaskType =
+          typeof dataObj.task_type === 'string' && dataObj.task_type
+            ? dataObj.task_type
+            : reqCheckType === 'fullCheck'
+              ? 'upload_full_check'
+              : 'upload_single_check';
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: dataObj.task_id,
+          task_type: resolvedTaskType,
+          status: (dataObj.status as BackgroundTaskResponse['status']) || 'pending',
+          project_id: null,
+          meta: {
+            mode: 'upload',
+            check_type: reqCheckType,
+            label: checkLabel,
+            bid_filename:
+              typeof dataObj.bid_filename === 'string' ? dataObj.bid_filename : reqBidFile.name,
+            tender_filename:
+              typeof dataObj.tender_filename === 'string'
+                ? dataObj.tender_filename
+                : reqTenderFile?.name || null,
+          },
+        });
+        if (pollRunTokenRef.current !== runToken) return;
+        await pollCheckTask(dataObj.task_id, reqCheckType, runToken, '', {
+          immediateFirstPoll: Boolean(dataObj.already_running),
+          taskType: resolvedTaskType,
+          title: checkLabel,
+        });
       } else {
-        setResultCheckType(reqCheckType);
-        setResults(dataObj);
+        const metaBanner: ReportMetaBanner = {
+          typeLabel: checkLabel,
+          createdAt: new Date().toISOString(),
+          source: 'live',
+        };
+        const stale = pollRunTokenRef.current !== runToken;
+        persistSnapshot('check:upload', {
+          results: dataObj,
+          resultCheckType: reqCheckType,
+          activeCheck: reqCheckType,
+          reportMeta: metaBanner,
+          error: null,
+          bidFileName:
+            typeof dataObj?.bid_filename === 'string' ? dataObj.bid_filename : reqBidFile.name,
+          tenderFileName:
+            typeof dataObj?.tender_filename === 'string'
+              ? dataObj.tender_filename
+              : reqTenderFile?.name || null,
+          singleCheckLoading: false,
+          ...(stale ? { bgCompletedAt: Date.now() } : {}),
+        });
+        if (!stale) {
+          setResultCheckType(reqCheckType);
+          setResults(dataObj);
+          setReportMeta(metaBanner);
+        }
       }
     } catch (e: unknown) {
-      if (pollRunTokenRef.current === runToken) {
-        setError(getApiErrorMessage(e, '检查失败'));
+      const errMsg = getApiErrorMessage(e, '检查失败');
+      const stale = pollRunTokenRef.current !== runToken;
+      if (stale) {
+        persistSnapshot('check:upload', {
+          singleCheckLoading: false,
+          results: null,
+          reportMeta: null,
+          error: errMsg,
+          bgCompletedAt: Date.now(),
+        });
+      } else {
+        setError(errMsg);
       }
     } finally {
       if (pollRunTokenRef.current === runToken) {
@@ -2278,54 +2825,161 @@ export default function CheckPage() {
   };
 
   const handleSaveSelfcheckManual = async (confirmations: Record<string, boolean>) => {
-    if (!selectedProjectId) return;
+    const reqProjectId = selectedProjectId;
+    if (!reqProjectId) return;
+    const runToken = pollRunTokenRef.current;
     setSelfcheckBusy(true);
     setError('');
     try {
       const manualConfirmedIds = Object.entries(confirmations)
         .filter(([, checked]) => checked)
         .map(([id]) => id);
-      const res = await checkApi.selfcheck(selectedProjectId, {
+      const res = await checkApi.selfcheck(reqProjectId, {
         rerun_missing: false,
         manual_confirmed_ids: manualConfirmedIds,
       });
+      const metaBanner: ReportMetaBanner = {
+        typeLabel: '废标自查',
+        createdAt: new Date().toISOString(),
+        source: 'live',
+      };
+      const stale = isProjectContextStale(reqProjectId, runToken);
+      persistSnapshot(`check:project:${reqProjectId}`, {
+        results: res.data,
+        resultCheckType: 'selfcheck',
+        reportMeta: metaBanner,
+        ...(stale ? { bgCompletedAt: Date.now() } : {}),
+      });
+      void refreshProjects().catch(() => undefined);
+      if (stale) return;
+      setResultCheckType('selfcheck');
       setResults(res.data);
-      void loadReports();
+      setReportMeta(metaBanner);
+      void loadReports(reqProjectId);
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '保存人工确认状态失败'));
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setError(getApiErrorMessage(e, '保存人工确认状态失败'));
+      }
     } finally {
-      setSelfcheckBusy(false);
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setSelfcheckBusy(false);
+      }
     }
   };
 
   const handleRerunSelfcheckMissing = async () => {
-    if (!selectedProjectId) return;
+    const reqProjectId = selectedProjectId;
+    if (!reqProjectId) return;
+    const runToken = ++pollRunTokenRef.current;
     setSelfcheckBusy(true);
+    setLoading(true);
     setError('');
     try {
-      const res = await checkApi.selfcheck(selectedProjectId, { rerun_missing: true });
-      setResults(res.data);
-      void loadReports();
+      const res = await checkApi.selfcheck(reqProjectId, { rerun_missing: true }, { asyncMode: true });
+      const dataObj = res.data as Record<string, unknown>;
+      if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: dataObj.task_id,
+          task_type: 'selfcheck_rerun',
+          status: (dataObj.status as BackgroundTaskResponse['status']) || 'pending',
+          project_id: reqProjectId,
+          meta: { mode: 'project', check_type: 'selfcheck', label: '废标自查补跑' },
+        });
+        if (isProjectContextStale(reqProjectId, runToken)) return;
+        await pollCheckTask(dataObj.task_id, 'selfcheck', runToken, reqProjectId, {
+          immediateFirstPoll: Boolean(dataObj.already_running),
+          taskType: 'selfcheck_rerun',
+          title: '废标自查补跑',
+        });
+      } else {
+        const metaBanner: ReportMetaBanner = {
+          typeLabel: '废标自查',
+          createdAt: new Date().toISOString(),
+          source: 'live',
+        };
+        const stale = isProjectContextStale(reqProjectId, runToken);
+        persistSnapshot(`check:project:${reqProjectId}`, {
+          results: dataObj,
+          resultCheckType: 'selfcheck',
+          reportMeta: metaBanner,
+          error: null,
+          ...(stale ? { bgCompletedAt: Date.now() } : {}),
+        });
+        void refreshProjects().catch(() => undefined);
+        if (stale) return;
+        setResultCheckType('selfcheck');
+        setResults(dataObj);
+        setReportMeta(metaBanner);
+        void loadReports(reqProjectId);
+      }
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '补跑缺失自查项失败'));
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setError(getApiErrorMessage(e, '补跑缺失自查项失败'));
+      }
     } finally {
-      setSelfcheckBusy(false);
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setSelfcheckBusy(false);
+        setLoading(false);
+      }
     }
   };
 
   const handleUploadBid = async () => {
-    if (!selectedProjectId || !projectBidFile) return;
+    const reqProjectId = selectedProjectId;
+    const fileToUpload = projectBidFile;
+    if (!reqProjectId || !fileToUpload) return;
+    const runToken = pollRunTokenRef.current;
     setBidUploading(true);
     setBidUploadMsg(null);
     try {
-      const res = await checkApi.uploadBid(selectedProjectId, projectBidFile);
+      const res = await checkApi.uploadBid(reqProjectId, fileToUpload);
+      if (isProjectContextStale(reqProjectId, runToken)) return;
       const textLength = (res.data as { text_length?: number })?.text_length ?? 0;
       setBidUploadMsg({ type: 'success', text: `已入库（解析 ${textLength} 字符），检查将以该文件为准` });
       setProjectBidFile(null);
+      if (projectBidFileRef.current) {
+        projectBidFileRef.current.value = '';
+      }
     } catch (e) {
-      setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '上传失败') });
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '上传失败') });
+      }
     } finally {
-      setBidUploading(false);
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setBidUploading(false);
+      }
+    }
+  };
+
+  const handleClearBidDocuments = async () => {
+    const reqProjectId = selectedProjectId;
+    if (!reqProjectId || bidClearing) return;
+    const runToken = pollRunTokenRef.current;
+    setBidClearing(true);
+    setBidUploadMsg(null);
+    try {
+      const res = await checkApi.clearBidDocuments(reqProjectId);
+      if (isProjectContextStale(reqProjectId, runToken)) return;
+      const deleted = res.data?.deleted ?? 0;
+      setProjectBidFile(null);
+      if (projectBidFileRef.current) {
+        projectBidFileRef.current.value = '';
+      }
+      setBidUploadMsg({
+        type: 'success',
+        text:
+          deleted > 0
+            ? `已清除 ${deleted} 份外部成稿，后续审查将恢复以站内生成的章节正文为准`
+            : '当前项目暂无已上传的外部成稿，审查默认以站内生成的章节正文为准',
+      });
+    } catch (e) {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '清除外部成稿失败') });
+      }
+    } finally {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setBidClearing(false);
+      }
     }
   };
 
@@ -2346,24 +3000,69 @@ export default function CheckPage() {
     }
   };
 
-  const loadReports = async (targetProjectId?: string) => {
-    const pid = targetProjectId ?? selectedProjectId;
+  const loadReports = async (targetProjectId: string) => {
+    const pid = targetProjectId.trim();
     if (!pid) return;
     const seq = ++reportsSeqRef.current;
     try {
       const res = await checkApi.listReports(pid);
-      if (reportsSeqRef.current !== seq) return;
+      if (reportsSeqRef.current !== seq || selectedProjectIdRef.current !== pid) return;
       setReports(res.data.reports || []);
     } catch (e) {
+      if (reportsSeqRef.current !== seq || selectedProjectIdRef.current !== pid) return;
       console.error('加载报告列表失败', e);
     }
   };
 
+  const handleViewReportDetail = async (reportId: string) => {
+    const reqProjectId = selectedProjectId;
+    if (!reqProjectId || !reportId) return;
+    const runToken = pollRunTokenRef.current;
+    setLoadingReportId(reportId);
+    setError('');
+    try {
+      const res = await checkApi.getReportDetail(reqProjectId, reportId);
+      if (isProjectContextStale(reqProjectId, runToken)) return;
+      const detail = (res.data && typeof res.data === 'object' ? res.data : {}) as Record<string, unknown>;
+      const rawType = String(detail.route_key || detail.type || '');
+      const mappedType = mapBackendReportTypeToCheckType(rawType);
+      const normalizedResults = normalizeReportDetailToResults(detail, mappedType);
+      const metaBanner: ReportMetaBanner = {
+        reportId: String(detail.id || reportId),
+        typeLabel: getReportTypeLabel(String(detail.type || rawType)),
+        createdAt: typeof detail.created_at === 'string' ? detail.created_at : null,
+        source: 'history_click',
+      };
+      setResultCheckType(mappedType);
+      setResults(normalizedResults);
+      setReportMeta(metaBanner);
+      setExpandedChecks({});
+      persistSnapshot(`check:project:${reqProjectId}`, {
+        results: normalizedResults,
+        resultCheckType: mappedType,
+        reportMeta: metaBanner,
+      });
+      requestAnimationFrame(() => {
+        resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    } catch (e: unknown) {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setError(getApiErrorMessage(e, '加载历史报告详情失败'));
+      }
+    } finally {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setLoadingReportId(null);
+      }
+    }
+  };
+
   const handleExportReport = async (reportId: string, format: 'markdown' | 'html' | 'pdf' = 'markdown') => {
-    if (!selectedProjectId) return;
+    const reqProjectId = selectedProjectId;
+    if (!reqProjectId) return;
+    const runToken = pollRunTokenRef.current;
     setReportExportMsg(null);
     try {
-      const res = await checkApi.exportReport(selectedProjectId, reportId, format);
+      const res = await checkApi.exportReport(reqProjectId, reportId, format);
       const mimeMap: Record<string, string> = {
         markdown: 'text/markdown;charset=utf-8',
         html: 'text/html;charset=utf-8',
@@ -2383,7 +3082,9 @@ export default function CheckPage() {
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 3000);
-      setReportExportMsg({ type: 'success', text: `检查报告（${format.toUpperCase()}）已开始下载` });
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setReportExportMsg({ type: 'success', text: `检查报告（${format.toUpperCase()}）已开始下载` });
+      }
     } catch (e: unknown) {
       let msg = '';
       const err = e as { response?: { status?: number; data?: unknown } };
@@ -2402,25 +3103,380 @@ export default function CheckPage() {
       } else {
         msg = getApiErrorMessage(e, `导出 ${format.toUpperCase()} 报告失败`);
       }
-      setReportExportMsg({ type: 'error', text: msg });
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setReportExportMsg({ type: 'error', text: msg });
+      }
     }
   };
 
   useEffect(() => {
-    pollRunTokenRef.current += 1;
-    reportsSeqRef.current += 1;
+    const runToken = ++pollRunTokenRef.current;
+    const reportsSeq = ++reportsSeqRef.current;
     setLoading(false);
     setTaskProgress(null);
-    if (checkMode !== 'project') return;
-    setResults(null);
     setError('');
+    setSelfcheckBusy(false);
+    setBidUploading(false);
+    setBidClearing(false);
+    setLoadingReportId(null);
+    setReportExportMsg(null);
     setBidUploadMsg(null);
     setProjectBidFile(null);
-    if (selectedProjectId) {
-      void loadReports(selectedProjectId);
-    } else {
-      setReports([]);
+
+    if (checkMode === 'project') {
+      if (!selectedProjectId) {
+        setReports([]);
+        setResults(null);
+        setReportMeta(null);
+        return;
+      }
+
+      const targetProjectId = selectedProjectId;
+      const snapKey = `check:project:${targetProjectId}`;
+      const snap = useTaskStore.getState().getPageSnapshot<CheckPageSnapshot>(snapKey);
+      lastSyncedBgCompletedRef.current = snap?.bgCompletedAt || 0;
+      const hasCachedResults = Boolean(snap?.results);
+      const isSingleCheckInFlight = Boolean(
+        snap?.singleCheckLoading && Date.now() - (snap.singleCheckStartedAt || 0) < 310_000,
+      );
+      const hadSnapshotError = Boolean(snap?.error);
+
+      if (snap?.activeCheck) {
+        setActiveCheck(snap.activeCheck);
+      }
+      if (snap?.results) {
+        setResultCheckType(snap.resultCheckType || 'fullCheck');
+        setResults(snap.results);
+        setReportMeta(snap.reportMeta || null);
+      } else {
+        setResults(null);
+        setReportMeta(null);
+      }
+      if (snap?.error) {
+        setError(snap.error);
+        persistSnapshot(snapKey, { error: null });
+      }
+
+      const recoverProject = async () => {
+        const [tasksOutcome, reportsOutcome] = await Promise.allSettled([
+          tasksApi.list({
+            project_id: targetProjectId,
+            task_types: ['full_check', 'single_check', 'selfcheck_rerun'],
+          }),
+          checkApi.listReports(targetProjectId, true),
+        ]);
+        if (isProjectContextStale(targetProjectId, runToken)) return;
+
+        let latestDetail: Record<string, unknown> | null = null;
+        if (reportsOutcome.status === 'fulfilled') {
+          const repData = reportsOutcome.value.data as {
+            reports?: Array<{ id: string; type: string; risk_level: string; created_at: string }>;
+            latest_report_detail?: Record<string, unknown> | null;
+            latest_detail?: Record<string, unknown> | null;
+          };
+          if (reportsSeqRef.current === reportsSeq && selectedProjectIdRef.current === targetProjectId) {
+            setReports(repData.reports || []);
+          }
+          latestDetail = repData.latest_report_detail ?? repData.latest_detail ?? null;
+        }
+
+        const taskData = tasksOutcome.status === 'fulfilled' ? tasksOutcome.value.data : null;
+        const activeTask = taskData?.active_task ?? null;
+        const latestTask = taskData?.latest_task ?? null;
+
+        if (activeTask && activeTask.task_id) {
+          const recoveredType = resolveCheckTypeFromTask(activeTask);
+          const recoveredTitle = resolveTaskTitle(activeTask, recoveredType);
+          setActiveCheck(recoveredType);
+          setLoading(true);
+          if (activeTask.task_type === 'selfcheck_rerun') {
+            setSelfcheckBusy(true);
+          }
+          setError('');
+          setTaskProgress({
+            taskId: activeTask.task_id,
+            taskType: activeTask.task_type,
+            checkType: recoveredType,
+            title: recoveredTitle,
+            progress: toProgressPct(activeTask.progress),
+            message: String(activeTask.progress_message || `正在执行${recoveredTitle}...`),
+            elapsed: Math.round(Number(activeTask.elapsed_seconds ?? 0)),
+          });
+          try {
+            await pollCheckTask(activeTask.task_id, recoveredType, runToken, targetProjectId, {
+              initialTask: activeTask,
+              taskType: activeTask.task_type,
+              title: recoveredTitle,
+            });
+          } finally {
+            if (!isProjectContextStale(targetProjectId, runToken)) {
+              setLoading(false);
+              setSelfcheckBusy(false);
+            }
+          }
+          return;
+        }
+
+        let restoredFromTask = false;
+        let hadTaskError = false;
+        if (latestTask && !useTaskStore.getState().isTaskConsumed(latestTask.task_id)) {
+          const recoveredType = resolveCheckTypeFromTask(latestTask);
+          const recoveredTitle = resolveTaskTitle(latestTask, recoveredType);
+          if (
+            latestTask.status === 'failed' ||
+            latestTask.status === 'cancelled' ||
+            (latestTask.status === 'completed' && latestTask.success === false)
+          ) {
+            useTaskStore.getState().markTaskConsumed(latestTask.task_id);
+            hadTaskError = true;
+            setError(
+              latestTask.error ||
+                (latestTask.status === 'cancelled'
+                  ? `${recoveredTitle}已取消`
+                  : `后台${recoveredTitle}执行失败`),
+            );
+          } else if (latestTask.status === 'completed') {
+            try {
+              const fullRes = await tasksApi.get(latestTask.task_id);
+              if (isProjectContextStale(targetProjectId, runToken)) return;
+              useTaskStore.getState().markTaskConsumed(latestTask.task_id);
+              const fullTask = fullRes.data;
+              if (fullTask?.result && typeof fullTask.result === 'object') {
+                const resultObj = fullTask.result as Record<string, unknown>;
+                const metaBanner: ReportMetaBanner = {
+                  reportId:
+                    typeof resultObj.report_id === 'string'
+                      ? resultObj.report_id
+                      : latestTask.report_id || undefined,
+                  typeLabel: recoveredTitle,
+                  createdAt: fullTask.created_at
+                    ? new Date(fullTask.created_at * 1000).toISOString()
+                    : new Date().toISOString(),
+                  source: 'task_recovery',
+                };
+                setResultCheckType(recoveredType);
+                setResults(resultObj);
+                setReportMeta(metaBanner);
+                persistSnapshot(snapKey, {
+                  results: resultObj,
+                  resultCheckType: recoveredType,
+                  activeCheck: recoveredType,
+                  reportMeta: metaBanner,
+                  error: null,
+                });
+                void refreshProjects().catch(() => undefined);
+                restoredFromTask = true;
+              }
+            } catch {
+              // 若任务详情已过期，降级回显最新持久化报告
+            }
+          }
+        }
+
+        if (
+          !restoredFromTask &&
+          !hadTaskError &&
+          !hasCachedResults &&
+          !isSingleCheckInFlight &&
+          !hadSnapshotError &&
+          latestDetail &&
+          typeof latestDetail === 'object'
+        ) {
+          const rawType = String(latestDetail.route_key || latestDetail.type || '');
+          const mappedType = mapBackendReportTypeToCheckType(rawType);
+          const normalizedResults = normalizeReportDetailToResults(latestDetail, mappedType);
+          const metaBanner: ReportMetaBanner = {
+            reportId: typeof latestDetail.id === 'string' ? latestDetail.id : undefined,
+            typeLabel: getReportTypeLabel(String(latestDetail.type || rawType)),
+            createdAt: typeof latestDetail.created_at === 'string' ? latestDetail.created_at : null,
+            source: 'latest_report',
+          };
+          setResultCheckType(mappedType);
+          setResults(normalizedResults);
+          setReportMeta(metaBanner);
+          persistSnapshot(snapKey, {
+            results: normalizedResults,
+            resultCheckType: mappedType,
+            reportMeta: metaBanner,
+          });
+        }
+      };
+
+      void recoverProject();
+      return;
     }
+
+    // 外部上传模式（checkMode === 'upload'）：恢复快照并检测后台上传任务 / 项目活跃任务
+    const uploadSnap = useTaskStore.getState().getPageSnapshot<CheckPageSnapshot>('check:upload');
+    lastSyncedBgCompletedRef.current = uploadSnap?.bgCompletedAt || 0;
+    if (uploadSnap?.activeCheck) {
+      setActiveCheck(uploadSnap.activeCheck);
+    }
+    if (uploadSnap?.results) {
+      setResultCheckType(uploadSnap.resultCheckType || 'fullCheck');
+      setResults(uploadSnap.results);
+      setReportMeta(uploadSnap.reportMeta || null);
+    } else {
+      setResults(null);
+      setReportMeta(null);
+    }
+    if (uploadSnap?.error) {
+      setError(uploadSnap.error);
+      persistSnapshot('check:upload', { error: null });
+    }
+    if (uploadSnap?.bidFileName || uploadSnap?.tenderFileName) {
+      setUploadFileHints((prev) => ({
+        bidFileName: prev.bidFileName ?? uploadSnap.bidFileName ?? null,
+        tenderFileName: prev.tenderFileName ?? uploadSnap.tenderFileName ?? null,
+      }));
+    }
+
+    const recoverUpload = async () => {
+      const shouldProbeProjectActive =
+        !userPickedUploadRef.current &&
+        searchParams.get('mode') !== 'upload' &&
+        Boolean(selectedProjectId);
+
+      const [uploadTasksOutcome, projectTasksOutcome] = await Promise.allSettled([
+        tasksApi.list({
+          task_types: ['upload_full_check', 'upload_single_check', 'full_check'],
+          projectless_only: true,
+        }),
+        shouldProbeProjectActive
+          ? tasksApi.list({
+              project_id: selectedProjectId,
+              task_types: ['full_check', 'single_check', 'selfcheck_rerun'],
+            })
+          : Promise.resolve(null),
+      ]);
+      if (pollRunTokenRef.current !== runToken) return;
+
+      const uploadData = uploadTasksOutcome.status === 'fulfilled' ? uploadTasksOutcome.value.data : null;
+      const uploadActive = uploadData?.active_task ?? null;
+      const uploadLatest = uploadData?.latest_task ?? null;
+
+      if (
+        !uploadActive &&
+        shouldProbeProjectActive &&
+        projectTasksOutcome.status === 'fulfilled' &&
+        projectTasksOutcome.value?.data?.active_task
+      ) {
+        writeStoredCheckMode('project');
+        setCheckMode('project');
+        return;
+      }
+
+      if (uploadActive && uploadActive.task_id) {
+        const recoveredType = resolveCheckTypeFromTask(uploadActive);
+        const recoveredTitle = resolveTaskTitle(uploadActive, recoveredType);
+        const metaBid = typeof uploadActive.meta?.bid_filename === 'string' ? uploadActive.meta.bid_filename : null;
+        const metaTender =
+          typeof uploadActive.meta?.tender_filename === 'string' ? uploadActive.meta.tender_filename : null;
+        if (metaBid || metaTender) {
+          setUploadFileHints((prev) => ({
+            bidFileName: metaBid ?? prev.bidFileName,
+            tenderFileName: metaTender ?? prev.tenderFileName,
+          }));
+          persistSnapshot('check:upload', {
+            bidFileName: metaBid ?? uploadSnap?.bidFileName ?? null,
+            tenderFileName: metaTender ?? uploadSnap?.tenderFileName ?? null,
+          });
+        }
+        setActiveCheck(recoveredType);
+        setLoading(true);
+        setError('');
+        setTaskProgress({
+          taskId: uploadActive.task_id,
+          taskType: uploadActive.task_type,
+          checkType: recoveredType,
+          title: recoveredTitle,
+          progress: toProgressPct(uploadActive.progress),
+          message: String(uploadActive.progress_message || `正在执行${recoveredTitle}...`),
+          elapsed: Math.round(Number(uploadActive.elapsed_seconds ?? 0)),
+        });
+        try {
+          await pollCheckTask(uploadActive.task_id, recoveredType, runToken, '', {
+            initialTask: uploadActive,
+            taskType: uploadActive.task_type,
+            title: recoveredTitle,
+          });
+        } finally {
+          if (pollRunTokenRef.current === runToken) {
+            setLoading(false);
+          }
+        }
+        return;
+      }
+
+      if (uploadLatest && !useTaskStore.getState().isTaskConsumed(uploadLatest.task_id)) {
+        const recoveredType = resolveCheckTypeFromTask(uploadLatest);
+        const recoveredTitle = resolveTaskTitle(uploadLatest, recoveredType);
+        if (
+          uploadLatest.status === 'failed' ||
+          uploadLatest.status === 'cancelled' ||
+          (uploadLatest.status === 'completed' && uploadLatest.success === false)
+        ) {
+          useTaskStore.getState().markTaskConsumed(uploadLatest.task_id);
+          setError(
+            uploadLatest.error ||
+              (uploadLatest.status === 'cancelled'
+                ? `外部标书${recoveredTitle}已取消`
+                : `外部标书${recoveredTitle}失败`),
+          );
+        } else if (uploadLatest.status === 'completed') {
+          try {
+            const fullRes = await tasksApi.get(uploadLatest.task_id);
+            if (pollRunTokenRef.current !== runToken) return;
+            useTaskStore.getState().markTaskConsumed(uploadLatest.task_id);
+            const fullTask = fullRes.data;
+            if (fullTask?.result && typeof fullTask.result === 'object') {
+              const resultObj = fullTask.result as Record<string, unknown>;
+              const metaBid =
+                typeof resultObj.bid_filename === 'string'
+                  ? resultObj.bid_filename
+                  : typeof fullTask.meta?.bid_filename === 'string'
+                    ? fullTask.meta.bid_filename
+                    : null;
+              const metaTender =
+                typeof resultObj.tender_filename === 'string'
+                  ? resultObj.tender_filename
+                  : typeof fullTask.meta?.tender_filename === 'string'
+                    ? fullTask.meta.tender_filename
+                    : null;
+              const metaBanner: ReportMetaBanner = {
+                typeLabel: recoveredTitle,
+                createdAt: fullTask.created_at
+                  ? new Date(fullTask.created_at * 1000).toISOString()
+                  : new Date().toISOString(),
+                source: 'task_recovery',
+              };
+              setResultCheckType(recoveredType);
+              setResults(resultObj);
+              setReportMeta(metaBanner);
+              if (metaBid || metaTender) {
+                setUploadFileHints((prev) => ({
+                  bidFileName: metaBid ?? prev.bidFileName,
+                  tenderFileName: metaTender ?? prev.tenderFileName,
+                }));
+              }
+              persistSnapshot('check:upload', {
+                results: resultObj,
+                resultCheckType: recoveredType,
+                activeCheck: recoveredType,
+                reportMeta: metaBanner,
+                error: null,
+                ...(metaBid ? { bidFileName: metaBid } : {}),
+                ...(metaTender ? { tenderFileName: metaTender } : {}),
+              });
+            }
+          } catch {
+            // 忽略已过期任务
+          }
+        }
+      }
+    };
+
+    void recoverUpload();
   }, [selectedProjectId, checkMode]);
 
   const checkGroups: Array<{ key: string; title: string; subtitle: string; keys: CheckType[] }> = [
@@ -2855,8 +3911,9 @@ export default function CheckPage() {
   );
 
   const activeCheckOption = checkOptions.find((o) => o.key === activeCheck);
+  const effectiveLoading = loading || isBgSingleCheckRunning;
   const runDisabled =
-    loading ||
+    effectiveLoading ||
     (checkMode === 'project' && !selectedProjectId) ||
     (checkMode === 'upload' && !bidFile) ||
     (checkMode === 'upload' && needsTenderCheck(activeCheck) && !tenderFile);
@@ -2882,50 +3939,70 @@ export default function CheckPage() {
             面向外部已有标书或站内生成项目，提供 21 项合规性、废标红线、★▲ 参数偏离与交叉比对审查
           </p>
         </div>
-        {checkMode === 'project' && (
-          <div className="bm-page-header-actions">
-            <button
-              type="button"
-              disabled={!exportStepAccess.unlocked}
-              onClick={() => {
-                if (!exportStepAccess.unlocked) return;
-                if (selectedProjectId) setCurrentProject(selectedProjectId);
-                navigate('/export');
-              }}
-              title={exportStepAccess.unlocked ? '前往第 3 步：标书导出' : exportStepAccess.disabledReason}
-              className="bm-btn bm-btn-secondary"
-              style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
+        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
+          {checkMode === 'project' && (
+            <Tooltip
+              title="前往标书导出"
+              content={
+                exportStepAccess.unlocked
+                  ? '体检没问题后，点击进入第 3 步把站内标书导出为正式 Word / PDF 成稿。'
+                  : exportStepAccess.disabledReason
+              }
             >
-              <span>前往标书导出</span>
-              {exportStepAccess.unlocked ? <ArrowRight size={14} /> : <Lock size={13} />}
-            </button>
-          </div>
-        )}
+              <button
+                type="button"
+                disabled={!exportStepAccess.unlocked}
+                onClick={() => {
+                  if (!exportStepAccess.unlocked) return;
+                  if (selectedProjectId) setCurrentProject(selectedProjectId);
+                  navigate('/export');
+                }}
+                className="bm-btn bm-btn-secondary"
+                style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
+              >
+                <span>前往标书导出</span>
+                {exportStepAccess.unlocked ? <ArrowRight size={14} /> : <Lock size={13} />}
+              </button>
+            </Tooltip>
+          )}
+        </div>
       </div>
 
       {/* 统一分段模式切换栏 */}
+      <PageHelpGuide id="check-help-guide" moduleKey="check" />
+
       <div className="bm-toolbar">
         <div className="bm-segmented" role="tablist" aria-label="标书审查模式">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={checkMode === 'upload'}
-            onClick={() => handleSelectMode('upload')}
-            className={`bm-segmented-item${checkMode === 'upload' ? ' is-active' : ''}`}
+          <Tooltip
+            title="外部标书对比（独立查错）"
+            content="适合您手里已经有在线下写好的投标 Word / PDF，直接上传文件和招标书做体检，不需要建站内项目。"
           >
-            <Upload size={14} />
-            <span>外部标书对比</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={checkMode === 'project'}
-            onClick={() => handleSelectMode('project')}
-            className={`bm-segmented-item${checkMode === 'project' ? ' is-active' : ''}`}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={checkMode === 'upload'}
+              onClick={() => handleSelectMode('upload')}
+              className={`bm-segmented-item${checkMode === 'upload' ? ' is-active' : ''}`}
+            >
+              <Upload size={14} />
+              <span>外部标书对比</span>
+            </button>
+          </Tooltip>
+          <Tooltip
+            title="站内项目体检（免上传）"
+            content="适合您刚在本软件第 1 步解读完招标书、第 2 步写完各章正文的项目，直接读取站内内容自动体检，不用重新传文件。"
           >
-            <FolderOpen size={14} />
-            <span>站内项目体检</span>
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={checkMode === 'project'}
+              onClick={() => handleSelectMode('project')}
+              className={`bm-segmented-item${checkMode === 'project' ? ' is-active' : ''}`}
+            >
+              <FolderOpen size={14} />
+              <span>站内项目体检</span>
+            </button>
+          </Tooltip>
         </div>
         <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
           {checkMode === 'upload'
@@ -2943,13 +4020,29 @@ export default function CheckPage() {
               <span>上传标书文件</span>
             </h3>
             <span className="bm-section-meta">
-              {bidFile && tenderFile ? '双文件就绪（支持全部 21 项审查）' : bidFile ? '已上传投标文件' : '请上传投标文件开始审查'}
+              {bidFile && tenderFile
+                ? '双文件就绪（支持全部 21 项审查）'
+                : bidFile
+                  ? '已上传投标文件'
+                  : uploadFileHints.bidFileName
+                    ? `上次审查文件：${uploadFileHints.bidFileName}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}（如需重跑请重新选择文件）`
+                    : '请上传投标文件开始审查'}
             </span>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
-            {renderUploadZone('投标文件（必填）', bidFile, setBidFile, bidFileRef, '.docx,.pdf,.txt,.md', true)}
-            {renderUploadZone('招标文件（可选）', tenderFile, setTenderFile, tenderFileRef, '.docx,.pdf,.txt,.md', false)}
+            {renderUploadZone('投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.pdf,.txt,.md', true)}
+            {renderUploadZone('招标文件（可选）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.pdf,.txt,.md', false)}
           </div>
+          {!bidFile && (uploadFileHints.bidFileName || uploadFileHints.tenderFileName) && (
+            <div className="bm-callout bm-callout-warning" style={{ marginTop: '12px' }}>
+              <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                已保留上次外部审查上下文（投标文件：{uploadFileHints.bidFileName || '未记录'}
+                {uploadFileHints.tenderFileName ? `；招标文件：${uploadFileHints.tenderFileName}` : ''}
+                ）。浏览器安全限制无法自动恢复本地文件句柄，如需发起新一轮审查请重新选择文件。
+              </span>
+            </div>
+          )}
           <div className="bm-callout bm-callout-info" style={{ marginTop: '14px' }}>
             <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
             <span>
@@ -2960,12 +4053,12 @@ export default function CheckPage() {
       )}
 
       {checkMode === 'project' && (
-        <section aria-label="站内项目体检上下文" className="bm-card bm-card-pad">
+        <section aria-label="当前检查的投标项目" className="bm-card bm-card-pad">
           <div className="bm-card-header" style={{ marginBottom: '6px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <h3 className="bm-section-title">
                 <FolderOpen size={16} color="var(--color-primary)" />
-                <span>站内项目体检上下文</span>
+                <span>当前检查的投标项目</span>
               </h3>
               {selectedProject ? (
                 <span className="bm-badge bm-badge-success">
@@ -3015,12 +4108,21 @@ export default function CheckPage() {
                   <button
                     type="button"
                     onClick={() => void handleUploadBid()}
-                    disabled={bidUploading}
+                    disabled={bidUploading || bidClearing}
                     className="bm-btn bm-btn-soft bm-btn-sm"
                   >
                     上传到项目
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => void handleClearBidDocuments()}
+                  disabled={!selectedProjectId || bidUploading || bidClearing}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <Trash2 size={13} />
+                  <span>{bidClearing ? '清除中...' : '清除外部成稿（恢复检查站内生成章节）'}</span>
+                </button>
               </div>
               <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                 {bidUploadMsg ? (
@@ -3056,7 +4158,7 @@ export default function CheckPage() {
                   key={preset.key}
                   type="button"
                   disabled={presetDisabled}
-                  onClick={() => setActiveCheck(preset.key)}
+                  onClick={() => handleSelectActiveCheck(preset.key)}
                   className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-secondary' : 'bm-btn-ghost'}`}
                   style={isCurrent ? { borderColor: 'var(--color-primary)', color: 'var(--color-primary)' } : undefined}
                 >
@@ -3096,68 +4198,80 @@ export default function CheckPage() {
                     const isSelected = activeCheck === opt.key;
 
                     return (
-                      <button
+                      <Tooltip
                         key={opt.key}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => { if (!disabled) setActiveCheck(opt.key); }}
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'flex-start',
-                          gap: '4px',
-                          padding: '11px 13px',
-                          borderRadius: '9px',
-                          border: isSelected
-                            ? '1.5px solid var(--color-primary)'
-                            : '1px solid var(--color-border)',
-                          background: isSelected
-                            ? '#f8fbff'
-                            : disabled
-                              ? 'var(--color-surface-subtle)'
-                              : 'var(--color-surface)',
-                          boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                          cursor: disabled ? 'not-allowed' : 'pointer',
-                          textAlign: 'left',
-                          opacity: disabled ? 0.58 : 1,
-                          transition: 'all var(--transition-fast)',
-                        }}
+                        display="block"
+                        title={opt.label}
+                        content={
+                          disabled
+                            ? `${opt.description}（此项需对照招标要求，请先在上方补传招标文件后即可使用）`
+                            : opt.description
+                        }
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
-                          <span
-                            style={{
-                              fontSize: '13px',
-                              fontWeight: 600,
-                              color: isSelected
-                                ? 'var(--color-primary)'
-                                : disabled
-                                  ? 'var(--color-text-muted)'
-                                  : 'var(--color-text)',
-                            }}
-                          >
-                            {opt.label}
-                          </span>
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              width: '13px',
-                              height: '13px',
-                              borderRadius: '50%',
-                              border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                              background: 'var(--color-surface)',
-                              flexShrink: 0,
-                            }}
-                          />
-                        </div>
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
-                          {opt.description}
-                        </div>
-                        {disabled && (
-                          <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
-                            需先上传招标文件
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
+                          style={{
+                            width: '100%',
+                            height: '100%',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'flex-start',
+                            gap: '4px',
+                            padding: '11px 13px',
+                            borderRadius: '9px',
+                            border: isSelected
+                              ? '1.5px solid var(--color-primary)'
+                              : '1px solid var(--color-border)',
+                            background: isSelected
+                              ? '#f8fbff'
+                              : disabled
+                                ? 'var(--color-surface-subtle)'
+                                : 'var(--color-surface)',
+                            boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
+                            cursor: disabled ? 'not-allowed' : 'pointer',
+                            textAlign: 'left',
+                            opacity: disabled ? 0.58 : 1,
+                            transition: 'all var(--transition-fast)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                            <span
+                              style={{
+                                fontSize: '13px',
+                                fontWeight: 600,
+                                color: isSelected
+                                  ? 'var(--color-primary)'
+                                  : disabled
+                                    ? 'var(--color-text-muted)'
+                                    : 'var(--color-text)',
+                              }}
+                            >
+                              {opt.label}
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '13px',
+                                height: '13px',
+                                borderRadius: '50%',
+                                border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                                background: 'var(--color-surface)',
+                                flexShrink: 0,
+                              }}
+                            />
                           </div>
-                        )}
-                      </button>
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                            {opt.description}
+                          </div>
+                          {disabled && (
+                            <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
+                              需先上传招标文件
+                            </div>
+                          )}
+                        </button>
+                      </Tooltip>
                     );
                   })}
                 </div>
@@ -3190,7 +4304,7 @@ export default function CheckPage() {
           >
             <ShieldCheck size={16} />
             <span>
-              {loading
+              {effectiveLoading
                 ? '审查执行中...'
                 : activeCheck === 'fullCheck'
                   ? '开始全面合规审查'
@@ -3200,16 +4314,39 @@ export default function CheckPage() {
         </div>
       </section>
 
+      {!taskProgress && isBgSingleCheckRunning && (
+        <section aria-label="单项审查后台执行中" className="bm-card bm-card-pad">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
+            <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />
+            <span>
+              单项审查「{currentSnapshot?.singleCheckLabel || activeCheckOption?.label || '合规检查'}」正在后台执行，完成后将自动回显结果...
+            </span>
+          </div>
+        </section>
+      )}
+
       {taskProgress && (
-        <section aria-label="全面检查任务进度" className="bm-card bm-card-pad">
+        <section aria-label="检查任务进度" className="bm-card bm-card-pad">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '10px', flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px' }}>
               <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />
-              <span>全面合规检查后台执行中...</span>
+              <span>{taskProgress.title}后台执行中...</span>
             </div>
-            <span className="bm-badge bm-badge-primary">
-              {taskProgress.progress}% · 已耗时 {taskProgress.elapsed}s
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span className="bm-badge bm-badge-primary">
+                {taskProgress.progress}% · 已耗时 {taskProgress.elapsed}s
+              </span>
+              <button
+                type="button"
+                disabled={cancellingTask}
+                onClick={() => void handleCancelCheckTask()}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+                style={{ color: 'var(--color-danger)' }}
+              >
+                <X size={13} />
+                <span>{cancellingTask ? '取消中...' : '取消检查'}</span>
+              </button>
+            </div>
           </div>
           <div style={{ height: '8px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: '8px' }}>
             <div
@@ -3235,12 +4372,24 @@ export default function CheckPage() {
       )}
 
       {results && (
-        <section aria-label="审查结果详情" className="bm-card bm-card-pad">
+        <section ref={resultsSectionRef} aria-label="审查结果详情" className="bm-card bm-card-pad">
           <div className="bm-card-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <h3 className="bm-section-title">
-                <span>检查结果 · {checkOptions.find(o => o.key === resultCheckType)?.label || resultCheckType}</span>
+                <span>
+                  检查结果 · {reportMeta?.typeLabel || checkOptions.find(o => o.key === resultCheckType)?.label || getReportTypeLabel(resultCheckType)}
+                </span>
               </h3>
+              {reportMeta && reportMeta.source !== 'live' && (
+                <span className="bm-badge bm-badge-primary">
+                  {reportMeta.source === 'latest_report'
+                    ? '最新历史报告'
+                    : reportMeta.source === 'history_click'
+                      ? '历史报告回显'
+                      : '后台任务完成回显'}
+                  {reportMeta.createdAt ? ` · ${new Date(reportMeta.createdAt).toLocaleString()}` : ''}
+                </span>
+              )}
               {(results as Record<string, unknown>).source === 'upload' && (
                 <span className="bm-badge bm-badge-neutral">
                   上传文件
@@ -3278,51 +4427,74 @@ export default function CheckPage() {
                   <th>检查类型</th>
                   <th style={{ width: '110px' }}>风险等级</th>
                   <th style={{ width: '200px' }}>生成时间</th>
-                  <th style={{ width: '280px', textAlign: 'right' }}>导出报告</th>
+                  <th style={{ width: '360px', textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {reports.map(report => (
-                  <tr key={report.id}>
-                    <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{report.type}</td>
-                    <td>
-                      <span className={`bm-badge ${getRiskBadgeClass(report.risk_level)}`}>
-                        {report.risk_level === 'high' ? '高风险' : report.risk_level === 'medium' ? '中风险' : '低风险'}
-                      </span>
-                    </td>
-                    <td style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                      {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <div style={{ display: 'inline-flex', gap: '6px' }}>
-                        <button
-                          type="button"
-                          onClick={() => void handleExportReport(report.id, 'markdown')}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                        >
-                          <Download size={12} />
-                          <span>Markdown</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleExportReport(report.id, 'html')}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                        >
-                          <Download size={12} />
-                          <span>HTML</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleExportReport(report.id, 'pdf')}
-                          className="bm-btn bm-btn-soft bm-btn-sm"
-                        >
-                          <Download size={12} />
-                          <span>PDF</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {reports.map(report => {
+                  const isCurrentViewed = reportMeta?.reportId === report.id;
+                  const isRowLoading = loadingReportId === report.id;
+                  return (
+                    <tr
+                      key={report.id}
+                      style={isCurrentViewed ? { background: '#f8fbff' } : undefined}
+                    >
+                      <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                          <span>{getReportTypeLabel(report.type)}</span>
+                          {isCurrentViewed && (
+                            <span className="bm-badge bm-badge-primary">当前展示</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`bm-badge ${getRiskBadgeClass(report.risk_level)}`}>
+                          {report.risk_level === 'high' ? '高风险' : report.risk_level === 'medium' ? '中风险' : '低风险'}
+                        </span>
+                      </td>
+                      <td style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                        {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <div style={{ display: 'inline-flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            disabled={isRowLoading}
+                            onClick={() => void handleViewReportDetail(report.id)}
+                            className={`bm-btn bm-btn-sm ${isCurrentViewed ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                          >
+                            {isRowLoading ? <Loader2 size={12} className="animate-spin" /> : <Eye size={12} />}
+                            <span>{isRowLoading ? '加载中...' : '查看详情'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExportReport(report.id, 'markdown')}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                          >
+                            <Download size={12} />
+                            <span>Markdown</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExportReport(report.id, 'html')}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                          >
+                            <Download size={12} />
+                            <span>HTML</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExportReport(report.id, 'pdf')}
+                            className="bm-btn bm-btn-soft bm-btn-sm"
+                          >
+                            <Download size={12} />
+                            <span>PDF</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

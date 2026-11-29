@@ -68,6 +68,8 @@ import {
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
 import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
+import PageHelpGuide from '../components/common/PageHelpGuide';
+import Tooltip from '../components/common/Tooltip';
 
 type SettingsTab = 'users' | 'rbac' | 'agents' | 'llm' | 'skills' | 'connection';
 
@@ -509,8 +511,7 @@ export default function SettingsPage() {
     setDbType,
     setUser,
     setToken,
-    setCurrentProject,
-    setProjects,
+    resetProjects,
     logout,
   } = useAppStore();
 
@@ -696,6 +697,14 @@ export default function SettingsPage() {
             }
           })
           .catch(() => undefined);
+      }
+      const latestStore = useAppStore.getState();
+      const storedToken = localStorage.getItem('bidmaster_token');
+      const hasValidToken = Boolean(
+        latestStore.token || (storedToken && storedToken !== 'null' && storedToken !== 'undefined'),
+      );
+      if (!required || hasValidToken) {
+        void latestStore.refreshProjects().catch(() => undefined);
       }
       return { required, resolvedDbType };
     },
@@ -1137,6 +1146,15 @@ export default function SettingsPage() {
       const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
       const effectiveBase =
         saved.mode === 'local' && status.apiBase ? status.apiBase : saved.effectiveApiBase;
+      const normalizedNextBase = normalizeApiBase(effectiveBase) || '/api';
+      const normalizedPrevBase = normalizeApiBase(prevBase) || '/api';
+      const baseChanged = normalizedNextBase !== normalizedPrevBase;
+      if (baseChanged) {
+        localStorage.removeItem('bidmaster_token');
+        localStorage.removeItem('bidmaster_user');
+        setToken(null);
+        resetProjects();
+      }
       const applied = setServerApiBase(effectiveBase);
       const savedMode: ConnectionMode = saved.mode;
       const savedAllowLan = Boolean(saved.allowLanAccess);
@@ -1161,7 +1179,7 @@ export default function SettingsPage() {
       }
 
       if (saved.mode === 'local' && status.state === 'starting') {
-        if (applied !== prevBase) {
+        if (baseChanged) {
           logout();
         }
         setAuthRequired(false);
@@ -1181,7 +1199,6 @@ export default function SettingsPage() {
         return;
       }
 
-      const baseChanged = applied !== prevBase;
       const healthData = await refreshConnectionHealth(applied);
 
       if (healthData) {
@@ -1204,13 +1221,6 @@ export default function SettingsPage() {
           }
           setConnFeedback({ type: 'success', text: '远程团队服务端连接配置已保存并生效' });
         } else {
-          if (baseChanged) {
-            localStorage.removeItem('bidmaster_token');
-            localStorage.removeItem('bidmaster_user');
-            setToken(null);
-            setCurrentProject(null);
-            setProjects([]);
-          }
           setAuthRequired(false);
           setDbType(resolvedDbType);
           if (!useAppStore.getState().user || baseChanged) {
@@ -1255,8 +1265,7 @@ export default function SettingsPage() {
           localStorage.removeItem('bidmaster_token');
           localStorage.removeItem('bidmaster_user');
           setToken(null);
-          setCurrentProject(null);
-          setProjects([]);
+          resetProjects();
           setUser(DEFAULT_LOCAL_USER);
         }
         setAuthRequired(false);
@@ -6203,22 +6212,33 @@ export default function SettingsPage() {
         </div>
       </div>
 
+      <PageHelpGuide moduleKey="settings" />
+
       <div className="bm-segmented" role="tablist" aria-label="平台设置分类" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
         {tabs.map((tab) => {
           const isActive = activeTab === tab.key;
+          const tabTips: Record<SettingsTab, string> = {
+            llm: '【最常用】添加 AI 服务商（如 DeepSeek、通义千问、OpenAI 等）、填写密钥并指定默认对话/检索/配图模型；首次使用一般只配这里即可。',
+            agents: '【进阶可选】如果希望让不同环节（如读招标书、写正文、做终审）分别使用不同的 AI 模型分工搭配，可在这里单独指定；不改则自动共用默认模型。',
+            skills: '【内置能力】查看软件内置的招投标业务处理模块开关，普通用户保持默认全部开启即可，无需改动。',
+            connection: '【单机/多人联网】切换使用本机内置服务还是连接公司共享服务器，或开启局域网浏览器访问地址。',
+            users: '【管理员】管理多人团队版登录账号、密码重置与启停状态。',
+            rbac: '【管理员】配置不同角色的操作权限范围。',
+          };
           return (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => handleSelectTab(tab.key)}
-              className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
-            >
-              {tab.icon}
-              <span>{tab.label}</span>
-              {typeof tab.count === 'number' && <span className="bm-tab-count">{tab.count}</span>}
-            </button>
+            <Tooltip key={tab.key} title={tab.label} content={tabTips[tab.key]}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => handleSelectTab(tab.key)}
+                className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+                {typeof tab.count === 'number' && <span className="bm-tab-count">{tab.count}</span>}
+              </button>
+            </Tooltip>
           );
         })}
       </div>

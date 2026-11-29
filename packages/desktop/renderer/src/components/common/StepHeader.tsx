@@ -2,6 +2,7 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowRight, Check, ChevronRight, Lock } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { getProjectWorkflowState } from '../../utils/workflow';
+import Tooltip from './Tooltip';
 
 export interface StepHeaderProps {
   step: number;
@@ -144,68 +145,72 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
 
             return (
               <div key={s.path} style={{ display: 'inline-flex', alignItems: 'center' }}>
-                <button
-                  type="button"
-                  disabled={isLocked}
-                  onClick={() => {
-                    if (!isLocked && !isCurrent) {
-                      navigate(s.path);
-                    }
-                  }}
-                  title={
+                <Tooltip
+                  title={`第 ${idx + 1} 步：${s.fullLabel}`}
+                  content={
                     isLocked
-                      ? stepAccess.disabledReason
+                      ? `${stepAccess.disabledReason}（完成上一步后自动解锁）`
                       : isCurrent
-                        ? `当前第 ${idx + 1} 步：${s.fullLabel}`
-                        : `前往第 ${idx + 1} 步：${s.fullLabel}`
+                        ? `您当前正在「${s.fullLabel}」步骤中`
+                        : `点击跳转到第 ${idx + 1} 步「${s.fullLabel}」`
                   }
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '5px',
-                    height: '26px',
-                    padding: '0 10px',
-                    borderRadius: '999px',
-                    border: 'none',
-                    cursor: isLocked ? 'not-allowed' : isCurrent ? 'default' : 'pointer',
-                    opacity: isLocked ? 0.52 : 1,
-                    fontSize: '12px',
-                    fontWeight: isCurrent ? 600 : 500,
-                    background: isCurrent ? 'var(--color-surface)' : 'transparent',
-                    color: isCurrent
-                      ? 'var(--color-text)'
-                      : isCompleted
-                        ? 'var(--color-text-body)'
-                        : 'var(--color-text-secondary)',
-                    boxShadow: isCurrent ? 'var(--shadow-xs)' : 'none',
-                    transition: 'all var(--transition-fast)',
-                    whiteSpace: 'nowrap',
-                  }}
                 >
-                  <span
+                  <button
+                    type="button"
+                    disabled={isLocked}
+                    onClick={() => {
+                      if (!isLocked && !isCurrent) {
+                        navigate(s.path);
+                      }
+                    }}
                     style={{
-                      width: '16px',
-                      height: '16px',
-                      borderRadius: '50%',
                       display: 'inline-flex',
                       alignItems: 'center',
-                      justifyContent: 'center',
-                      fontSize: '11px',
-                      fontWeight: 700,
-                      background: isCurrent
-                        ? s.color
+                      gap: '5px',
+                      height: '26px',
+                      padding: '0 10px',
+                      borderRadius: '999px',
+                      border: 'none',
+                      cursor: isLocked ? 'not-allowed' : isCurrent ? 'default' : 'pointer',
+                      opacity: isLocked ? 0.52 : 1,
+                      fontSize: '12px',
+                      fontWeight: isCurrent ? 600 : 500,
+                      background: isCurrent ? 'var(--color-surface)' : 'transparent',
+                      color: isCurrent
+                        ? 'var(--color-text)'
                         : isCompleted
-                          ? `${s.color}18`
-                          : 'var(--color-surface-muted)',
-                      color: isCurrent ? '#ffffff' : isCompleted ? s.color : 'var(--color-text-muted)',
-                      flexShrink: 0,
+                          ? 'var(--color-text-body)'
+                          : 'var(--color-text-secondary)',
+                      boxShadow: isCurrent ? 'var(--shadow-xs)' : 'none',
+                      transition: 'all var(--transition-fast)',
+                      whiteSpace: 'nowrap',
                     }}
                   >
-                    {!isCurrent && isCompleted ? <Check size={10} strokeWidth={2.8} /> : idx + 1}
-                  </span>
-                  <span>{s.label}</span>
-                  {isLocked && <Lock size={10} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />}
-                </button>
+                    <span
+                      style={{
+                        width: '16px',
+                        height: '16px',
+                        borderRadius: '50%',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '11px',
+                        fontWeight: 700,
+                        background: isCurrent
+                          ? s.color
+                          : isCompleted
+                            ? `${s.color}18`
+                            : 'var(--color-surface-muted)',
+                        color: isCurrent ? '#ffffff' : isCompleted ? s.color : 'var(--color-text-muted)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {!isCurrent && isCompleted ? <Check size={10} strokeWidth={2.8} /> : idx + 1}
+                    </span>
+                    <span>{s.label}</span>
+                    {isLocked && <Lock size={10} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />}
+                  </button>
+                </Tooltip>
                 {idx < pipelineSteps.length - 1 && (
                   <ChevronRight
                     size={12}
@@ -219,26 +224,34 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
         </nav>
 
         {nextPath && nextLabel && (
-          <button
-            type="button"
-            disabled={isNextLocked}
-            onClick={() => {
-              if (!isNextLocked) {
-                navigate(nextPath);
-              }
-            }}
-            title={isNextLocked ? nextAccess?.disabledReason : nextLabel}
-            className="bm-btn bm-btn-primary bm-btn-sm"
-            style={{
-              height: '32px',
-              padding: '0 13px',
-              fontSize: '12.5px',
-              cursor: isNextLocked ? 'not-allowed' : 'pointer',
-            }}
+          <Tooltip
+            title={nextLabel}
+            content={
+              isNextLocked
+                ? `${nextAccess?.disabledReason || '请先完成当前步骤'}（完成后即可进入下一步）`
+                : `当前步骤已就绪，点击进入「${nextLabel}」`
+            }
           >
-            <span>{nextLabel}</span>
-            {isNextLocked ? <Lock size={12} /> : <ArrowRight size={13} />}
-          </button>
+            <button
+              type="button"
+              disabled={isNextLocked}
+              onClick={() => {
+                if (!isNextLocked) {
+                  navigate(nextPath);
+                }
+              }}
+              className="bm-btn bm-btn-primary bm-btn-sm"
+              style={{
+                height: '32px',
+                padding: '0 13px',
+                fontSize: '12.5px',
+                cursor: isNextLocked ? 'not-allowed' : 'pointer',
+              }}
+            >
+              <span>{nextLabel}</span>
+              {isNextLocked ? <Lock size={12} /> : <ArrowRight size={13} />}
+            </button>
+          </Tooltip>
         )}
       </div>
     </div>

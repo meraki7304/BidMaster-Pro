@@ -158,7 +158,7 @@ export function formatDbType(dbType?: string): string {
   return dbType;
 }
 
-function getValidStoredToken(): string | null {
+export function getValidStoredToken(): string | null {
   try {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem('bidmaster_token');
@@ -296,7 +296,7 @@ api.interceptors.response.use(
             if (parsed?.state) {
               const cleanState = {
                 ...parsed,
-                state: { ...parsed.state, token: null, user: null },
+                state: { ...parsed.state, token: null, user: null, currentProjectId: null },
               };
               localStorage.setItem('bidmaster-app-store', JSON.stringify(cleanState));
             }
@@ -325,8 +325,18 @@ export interface ProjectWorkflow {
   has_outline: boolean;
   total_chapters: number;
   generated_chapters: number;
+  partial_chapters?: number;
   can_enter_generate: boolean;
   can_enter_export: boolean;
+}
+
+export interface CreateProjectResponse {
+  project_id?: string;
+  id?: string;
+  name?: string;
+  status?: string;
+  created_at?: string;
+  workflow?: ProjectWorkflow;
 }
 
 export interface Project {
@@ -334,6 +344,7 @@ export interface Project {
   name: string;
   status: string;
   created_at: string;
+  user_id?: string | null;
   workflow?: ProjectWorkflow;
 }
 
@@ -500,13 +511,28 @@ export interface InterpretAnalysisResponse {
     doc_metadata: Record<string, unknown> | null;
     sections_count?: number;
   } | null;
+  active_task?: BackgroundTaskResponse | null;
+  latest_task?: TaskSummaryInfo | null;
+}
+
+export interface CheckReportSummary {
+  total?: number;
+  passed?: number;
+  failed?: number;
+  pending?: number;
+  manual?: number;
+  all_passed?: boolean;
+  can_submit?: boolean;
+  blocking_reasons?: string[];
+  manual_confirm_required?: Array<Record<string, unknown> | string> | number;
+  [key: string]: unknown;
 }
 
 export interface CheckReport {
   id: string;
   type: string;
   risk_level: string;
-  summary: Record<string, unknown>;
+  summary: CheckReportSummary;
   created_at: string;
 }
 
@@ -576,6 +602,35 @@ export interface BackgroundTaskResponse {
   result?: unknown;
   error?: string | null;
   elapsed_seconds?: number;
+  project_id?: string | null;
+  meta?: Record<string, any>;
+  created_at?: number;
+}
+
+export interface TaskSummaryInfo {
+  task_id: string;
+  task_type: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+  progress: number;
+  progress_message: string;
+  elapsed_seconds: number;
+  project_id?: string | null;
+  meta?: Record<string, any>;
+  created_at?: number;
+  success: boolean;
+  error?: string | null;
+  warnings?: string[];
+  gate_blocked?: boolean;
+  resume_stage?: string | null;
+  errors?: unknown[];
+  report_id?: string | null;
+}
+
+export interface TasksQueryResponse {
+  active_tasks: BackgroundTaskResponse[];
+  active_task: BackgroundTaskResponse | null;
+  latest_task: TaskSummaryInfo | null;
+  latest_by_type: Record<string, TaskSummaryInfo>;
 }
 
 export interface GateInfo {
@@ -642,13 +697,30 @@ export const authApi = {
 };
 
 export const projectApi = {
-  list: () => api.get<{ projects: Project[] }>('/projects/'),
-  create: (name: string) => api.post(`/projects/?name=${encodeURIComponent(name)}`),
+  list: (scope?: 'mine' | 'all') =>
+    api.get<{ projects: Project[] }>(
+      scope && scope !== 'mine' ? `/projects/?scope=${encodeURIComponent(scope)}` : '/projects/',
+    ),
+  create: (name: string) => api.post<CreateProjectResponse>(`/projects/?name=${encodeURIComponent(name)}`),
   get: (id: string) => api.get(`/projects/${id}`),
   updateStatus: (id: string, status: string) => api.patch(`/projects/${id}/status?status=${status}`),
   delete: (id: string) => api.delete(`/projects/${id}`),
   confirmGate: (id: string, stage: string) => api.post(`/projects/${id}/gate/${stage}`),
   listGates: (id: string) => api.get(`/projects/${id}/gate`),
+};
+
+export const tasksApi = {
+  list: (params?: { project_id?: string; task_types?: string[]; projectless_only?: boolean }) =>
+    api.get<TasksQueryResponse>('/tasks', {
+      params: {
+        project_id: params?.project_id || undefined,
+        task_types: params?.task_types?.length ? params.task_types.join(',') : undefined,
+        projectless_only: params?.projectless_only || undefined,
+      },
+    }),
+  get: (taskId: string) => api.get<BackgroundTaskResponse>(`/tasks/${encodeURIComponent(taskId)}`),
+  cancel: (taskId: string) =>
+    api.post<{ task_id?: string; cancelled?: boolean; status?: string }>(`/tasks/${encodeURIComponent(taskId)}/cancel`),
 };
 
 export const interpretApi = {
@@ -663,10 +735,17 @@ export const interpretApi = {
   },
   listDocuments: (projectId: string) => api.get(`/interpret/documents/${projectId}`),
   getDocument: (documentId: string) => api.get(`/interpret/document/${documentId}`),
+  deleteDocument: (documentId: string) =>
+    api.delete<{ success: boolean; deleted_id?: string; tender_doc_id?: string | null }>(
+      `/interpret/document/${encodeURIComponent(documentId)}`,
+    ),
   getAnalysis: (projectId: string) => api.get<InterpretAnalysisResponse>(`/interpret/analysis/${projectId}`),
   // 解析/解读为后台任务：POST 立即返回 task_id，轮询 getTask 直到完成
   parse: (projectId: string) => api.post<{ task_id: string; task_type: string; already_running: boolean }>(`/interpret/parse/${projectId}`),
-  interpret: (projectId: string) => api.post<{ task_id: string; task_type: string; already_running: boolean }>(`/interpret/interpret/${projectId}`),
+  interpret: (projectId: string, replace: boolean = false) =>
+    api.post<{ task_id: string; task_type: string; already_running: boolean }>(
+      `/interpret/interpret/${projectId}${replace ? '?replace=true' : ''}`,
+    ),
   getTask: (taskId: string) => api.get<{
     task_id: string;
     task_type: string;
@@ -677,23 +756,57 @@ export const interpretApi = {
     error: string | null;
     elapsed_seconds: number;
   }>(`/interpret/task/${taskId}`),
-  keyPoints: (projectId: string) =>
-    api.post<{ success: boolean; data?: TenderKeyPoints; error?: string; warnings?: string[] }>(
+  keyPoints: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post<{
+      success?: boolean;
+      data?: TenderKeyPoints;
+      error?: string;
+      warnings?: string[];
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+    }>(
       `/interpret/key-points/${projectId}`,
       {},
-      { timeout: 300000 },
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     ),
-  scoringMatrix: (projectId: string) =>
-    api.post<{ success: boolean; data?: ScoringMatrixData; error?: string }>(
+  scoringMatrix: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post<{
+      success?: boolean;
+      data?: ScoringMatrixData;
+      error?: string;
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+    }>(
       `/interpret/scoring-matrix/${projectId}`,
       {},
-      { timeout: 300000 },
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     ),
-  riskAlert: (projectId: string) =>
-    api.post<{ success: boolean; data?: RiskAlertData; error?: string }>(
+  riskAlert: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post<{
+      success?: boolean;
+      data?: RiskAlertData;
+      error?: string;
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+    }>(
       `/interpret/risk-alert/${projectId}`,
       {},
-      { timeout: 300000 },
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     ),
   exportReport: (projectId: string, format: string = 'markdown') =>
     api.post(`/interpret/export/${projectId}?format=${encodeURIComponent(format)}`, null, { responseType: 'blob' }),
@@ -853,6 +966,7 @@ export const generateApi = {
       use_existing_content?: boolean;
       apply_revision_history?: boolean;
       current_content?: string;
+      attach_only?: boolean;
       enable_illustration?: boolean;
       illustration_provider?: string;
       illustration_model?: string;
@@ -861,14 +975,19 @@ export const generateApi = {
       illustration_prompt?: string;
     },
     handlers: {
+      onTaskId?: (taskId: string) => void;
       onChunk: (chunk: string) => void;
       onDone: (meta: {
         word_count?: number;
         illustration_saved?: boolean;
+        illustration_error?: string;
         revision_count?: number;
         version_count?: number;
         lint?: Record<string, unknown>;
         selfcheck?: Record<string, unknown>;
+        task_id?: string;
+        already_finished?: boolean;
+        chapter_type?: string;
       }) => void;
       onError: (err: string) => void;
     },
@@ -877,6 +996,15 @@ export const generateApi = {
     const token = getValidStoredToken();
     let doneCalled = false;
     let errorCalled = false;
+    let emittedTaskId = '';
+
+    const emitTaskId = (rawTaskId?: unknown) => {
+      if (typeof rawTaskId !== 'string') return;
+      const tid = rawTaskId.trim();
+      if (!tid || emittedTaskId) return;
+      emittedTaskId = tid;
+      handlers.onTaskId?.(tid);
+    };
 
     const emitError = (msg: string) => {
       if (!errorCalled && !doneCalled) {
@@ -888,10 +1016,14 @@ export const generateApi = {
     const emitDone = (meta: {
       word_count?: number;
       illustration_saved?: boolean;
+      illustration_error?: string;
       revision_count?: number;
       version_count?: number;
       lint?: Record<string, unknown>;
       selfcheck?: Record<string, unknown>;
+      task_id?: string;
+      already_finished?: boolean;
+      chapter_type?: string;
     }) => {
       if (!doneCalled && !errorCalled) {
         doneCalled = true;
@@ -943,6 +1075,11 @@ export const generateApi = {
         return;
       }
 
+      const headerTaskId = res.headers.get('X-Task-Id')?.trim();
+      if (headerTaskId) {
+        emitTaskId(headerTaskId);
+      }
+
       if (!res.body) {
         emitError('流式响应为空，请重试');
         return;
@@ -963,12 +1100,19 @@ export const generateApi = {
             done?: boolean;
             word_count?: number;
             illustration_saved?: boolean;
+            illustration_error?: string;
             revision_count?: number;
             version_count?: number;
             lint?: Record<string, unknown>;
             selfcheck?: Record<string, unknown>;
+            task_id?: string;
+            already_finished?: boolean;
+            chapter_type?: string;
             error?: string;
           };
+          if (typeof parsed.task_id === 'string' && parsed.task_id.trim()) {
+            emitTaskId(parsed.task_id);
+          }
           if (parsed.error) {
             emitError(String(parsed.error));
             return;
@@ -980,10 +1124,14 @@ export const generateApi = {
             emitDone({
               word_count: parsed.word_count,
               illustration_saved: parsed.illustration_saved,
+              illustration_error: parsed.illustration_error,
               revision_count: parsed.revision_count,
               version_count: parsed.version_count,
               lint: parsed.lint,
               selfcheck: parsed.selfcheck,
+              task_id: parsed.task_id ?? (emittedTaskId || undefined),
+              already_finished: parsed.already_finished,
+              chapter_type: parsed.chapter_type,
             });
           }
         } catch {
@@ -1022,7 +1170,7 @@ export const generateApi = {
       }
 
       if (!doneCalled && !errorCalled && !signal?.aborted) {
-        emitDone({});
+        emitError('流式生成连接异常中断，内容未完整传输');
       }
     } catch (e: unknown) {
       if (
@@ -1045,11 +1193,22 @@ export const generateApi = {
     projectId: string,
     chapterId: string,
     payload: ChapterExpandRequest,
+    options?: { asyncMode?: boolean },
   ) =>
-    api.post<ChapterExpandResponse>(
+    api.post<
+      ChapterExpandResponse & {
+        task_id?: string;
+        task_type?: string;
+        status?: string;
+        already_running?: boolean;
+      }
+    >(
       `/generate/${projectId}/content/${chapterId}/expand`,
       payload,
-      { timeout: 300000 },
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     ),
   // 一键智能流水线（含人工审核闸门）
   startPipeline: (
@@ -1070,18 +1229,83 @@ export const generateApi = {
     }),
   resetPipelineGate: (projectId: string, stage: string) =>
     api.delete(`/generate/${projectId}/pipeline/gates/${encodeURIComponent(stage)}`),
-  mandatoryExtract: (projectId: string) =>
-    api.post(`/generate/${projectId}/mandatory-extract`, {}, { timeout: 300000 }),
+  mandatoryExtract: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post<{
+      success?: boolean;
+      data?: Record<string, unknown> | null;
+      error?: string;
+      warnings?: string[];
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+    }>(
+      `/generate/${projectId}/mandatory-extract`,
+      {},
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
+    ),
+  batchGenerateChapters: (
+    projectId: string,
+    data?: {
+      chapter_ids?: string[];
+      force?: boolean;
+      mode?: string;
+      concurrency?: number;
+      enable_illustration?: boolean;
+      illustration_provider?: string;
+      illustration_model?: string;
+      illustration_size?: string;
+      remove_watermark?: boolean;
+      illustration_prompt?: string;
+    },
+  ) =>
+    api.post<{
+      task_id: string;
+      task_type: string;
+      status: string;
+      already_running?: boolean;
+      total_chapters?: number;
+      concurrency?: number;
+    }>(`/generate/${projectId}/chapters/batch`, data || {}),
   getMandatoryExtract: (projectId: string) =>
     api.get<{ success: boolean; has_data: boolean; data: Record<string, unknown> | null }>(
       `/generate/${projectId}/mandatory-extract`,
     ),
-  generateStructure: (projectId: string, structureType: string) =>
-    api.post(`/generate/${projectId}/structure/${structureType}`, {}, { timeout: 300000 }),
+  generateStructure: (
+    projectId: string,
+    structureType: string,
+    options?: { asyncMode?: boolean; applyMode?: 'append' | 'replace' | string },
+  ) =>
+    api.post(
+      `/generate/${projectId}/structure/${structureType}`,
+      options?.applyMode ? { apply_mode: options.applyMode } : {},
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
+    ),
   scoreCoverage: (projectId: string) =>
     api.get(`/generate/${projectId}/score-coverage`),
   evaluateScoreCoverage: (projectId: string, nodes?: OutlineNode[], autoSave?: boolean) =>
     api.post(`/generate/${projectId}/score-coverage`, { nodes, auto_save: Boolean(autoSave) }),
+  startExportTask: (
+    projectId: string,
+    exportType: 'docx' | 'pdf' | 'package',
+    template?: string,
+    options?: { copy_type?: string; include_pdf?: boolean },
+  ) =>
+    api.post<{ task_id: string; task_type: string; status: string; already_running?: boolean }>(
+      `/generate/${projectId}/export-task/${exportType}`,
+      { template: template || 'government', ...(options || {}) },
+    ),
+  downloadExportTask: (projectId: string, taskId: string) =>
+    api.get(`/generate/${projectId}/export-task/${encodeURIComponent(taskId)}/download`, {
+      responseType: 'blob',
+      timeout: 180000,
+    }),
   exportDocx: (projectId: string, template: string = '通用标准标书', copyType: string = '正本') =>
     api.get(
       `/generate/${projectId}/export/docx?template=${encodeURIComponent(template)}&copy_type=${encodeURIComponent(copyType)}`,
@@ -1116,41 +1340,139 @@ export const agentApi = {
 };
 
 export const checkApi = {
-  compliance: (projectId: string) => api.post(`/check/${projectId}/compliance`, {}, { timeout: 300000 }),
-  disqualification: (projectId: string) => api.post(`/check/${projectId}/disqualification`, {}, { timeout: 300000 }),
-  qualification: (projectId: string) => api.post(`/check/${projectId}/qualification`, {}, { timeout: 300000 }),
-  pricing: (projectId: string) => api.post(`/check/${projectId}/pricing`, {}, { timeout: 300000 }),
-  fitScore: (projectId: string) => api.post(`/check/${projectId}/fit-score`, {}, { timeout: 300000 }),
+  runProjectCheckAsync: (projectId: string, routeKey: string) =>
+    api.post<{ task_id: string; task_type: string; status: string; already_running?: boolean }>(
+      `/check/${projectId}/${routeKey}`,
+      {},
+      { params: { async_mode: true } },
+    ),
+  compliance: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/compliance`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  disqualification: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/disqualification`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  qualification: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/qualification`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  pricing: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/pricing`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  fitScore: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/fit-score`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
   selfcheck: (
     projectId: string,
     payload?: { rerun_missing?: boolean; manual_confirmed_ids?: string[] },
+    options?: { asyncMode?: boolean },
   ) =>
     api.post(`/check/${projectId}/selfcheck`, payload || {}, {
       timeout: payload?.rerun_missing ? 600000 : 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     }),
   fullCheck: (projectId: string) => api.post(`/check/${projectId}/full-check`, {}, { timeout: 300000 }),
   getTask: (taskId: string) => api.get<BackgroundTaskResponse>(`/check/task/${encodeURIComponent(taskId)}`),
-  deposit: (projectId: string) => api.post(`/check/${projectId}/deposit`, {}, { timeout: 300000 }),
-  signature: (projectId: string) => api.post(`/check/${projectId}/signature`, {}, { timeout: 300000 }),
-  validity: (projectId: string) => api.post(`/check/${projectId}/validity`, {}, { timeout: 300000 }),
-  consistency: (projectId: string) => api.post(`/check/${projectId}/consistency`, {}, { timeout: 300000 }),
-  duplicate: (projectId: string) => api.post(`/check/${projectId}/duplicate`, {}, { timeout: 300000 }),
-  mandatoryReq: (projectId: string) => api.post(`/check/${projectId}/mandatory-req`, {}, { timeout: 300000 }),
-  docIntegrity: (projectId: string) => api.post(`/check/${projectId}/doc-integrity`, {}, { timeout: 300000 }),
-  aiTextCheck: (projectId: string) => api.post(`/check/${projectId}/ai-text-check`, {}, { timeout: 300000 }),
-  riskScore: (projectId: string) => api.post(`/check/${projectId}/risk-score`, {}, { timeout: 300000 }),
-  crossCheck: (projectId: string) => api.post(`/check/${projectId}/cross-check`, {}, { timeout: 300000 }),
-  sampleReport: (projectId: string) => api.post(`/check/${projectId}/sample-report`, {}, { timeout: 300000 }),
-  jointBid: (projectId: string) => api.post(`/check/${projectId}/joint-bid`, {}, { timeout: 300000 }),
-  ebidSubmit: (projectId: string) => api.post(`/check/${projectId}/ebid-submit`, {}, { timeout: 300000 }),
-  pricingLogic: (projectId: string) => api.post(`/check/${projectId}/pricing-logic`, {}, { timeout: 300000 }),
-  listReports: (projectId: string) => api.get(`/check/${projectId}/reports`),
+  deposit: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/deposit`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  signature: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/signature`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  validity: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/validity`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  consistency: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/consistency`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  duplicate: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/duplicate`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  mandatoryReq: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/mandatory-req`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  docIntegrity: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/doc-integrity`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  aiTextCheck: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/ai-text-check`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  riskScore: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/risk-score`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  crossCheck: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/cross-check`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  sampleReport: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/sample-report`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  jointBid: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/joint-bid`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  ebidSubmit: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/ebid-submit`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  pricingLogic: (projectId: string, options?: { asyncMode?: boolean }) =>
+    api.post(`/check/${projectId}/pricing-logic`, {}, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  listReports: (projectId: string, includeLatestDetail?: boolean) =>
+    api.get<{ reports: Array<CheckReport & { detail?: any }>; latest_detail?: any }>(
+      `/check/${projectId}/reports`,
+      {
+        params: includeLatestDetail ? { include_latest_detail: true } : undefined,
+      },
+    ),
+  getReportDetail: (projectId: string, reportId: string) =>
+    api.get<any>(`/check/${projectId}/reports/${reportId}`),
   exportReport: (projectId: string, reportId: string, format: 'markdown' | 'html' | 'pdf' | string = 'markdown') =>
     api.get(`/check/${projectId}/reports/${reportId}/export?format=${encodeURIComponent(format)}`, {
       responseType: 'blob',
       timeout: 180000,
     }),
-  uploadCheck: (bidFile: File, tenderFile: File | null, checkType: string = 'fullCheck', projectId?: string) => {
+  uploadCheck: (
+    bidFile: File,
+    tenderFile: File | null,
+    checkType: string = 'fullCheck',
+    projectId?: string,
+    options?: { asyncMode?: boolean },
+  ) => {
     const formData = new FormData();
     formData.append('bid_file', bidFile);
     if (tenderFile) {
@@ -1164,6 +1486,7 @@ export const checkApi = {
     return api.post('/check/upload-check', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
   // 上传外部成稿的投标文件到项目（type=bid），供项目模式检查使用
@@ -1174,43 +1497,56 @@ export const checkApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
+  // 清除项目下已上传的外部投标成稿（type=bid），恢复以站内生成章节参与审查
+  clearBidDocuments: (projectId: string) =>
+    api.delete<{ success: boolean; deleted: number }>(`/check/${projectId}/bid-documents`),
 };
 
 export const formatApi = {
-  format: (file: File, template: string = 'default', mode: string = 'format') => {
+  format: (
+    file: File,
+    template: string = 'default',
+    mode: string = 'format',
+    options?: { asyncMode?: boolean },
+  ) => {
     const formData = new FormData();
     formData.append('file', file);
     return api.post(`/format/format?template=${encodeURIComponent(template)}&mode=${encodeURIComponent(mode)}`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
-  exportPdf: (file: File, template: string = 'default') => {
+  exportPdf: (file: File, template: string = 'default', options?: { asyncMode?: boolean }) => {
     const formData = new FormData();
     formData.append('file', file);
     return api.post(`/format/export-pdf?template=${encodeURIComponent(template)}`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
-  checkFormat: (file: File, template: string = 'default') => {
+  checkFormat: (file: File, template: string = 'default', options?: { asyncMode?: boolean }) => {
     const formData = new FormData();
     formData.append('file', file);
     return api.post(`/format/check-format?template=${encodeURIComponent(template)}`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
-  diffFormat: (file: File, template: string = 'default') => {
+  diffFormat: (file: File, template: string = 'default', options?: { asyncMode?: boolean }) => {
     const formData = new FormData();
     formData.append('file', file);
     return api.post(`/format/diff-format?template=${encodeURIComponent(template)}`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
-  beautify: (file: File) => {
+  beautify: (file: File, options?: { asyncMode?: boolean }) => {
     const formData = new FormData();
     formData.append('file', file);
     return api.post('/format/beautify', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
   listTemplates: () => api.get('/format/templates'),
@@ -1233,7 +1569,11 @@ export const formatApi = {
       `/format/project/${projectId}/export-template`,
       { template },
     ),
-  checkProjectFormat: (projectId: string, payload?: { template?: string; copy_type?: string }) =>
+  checkProjectFormat: (
+    projectId: string,
+    payload?: { template?: string; copy_type?: string },
+    options?: { asyncMode?: boolean },
+  ) =>
     api.post<{
       success: boolean;
       project_id: string;
@@ -1243,14 +1583,27 @@ export const formatApi = {
       format_warning?: string | null;
       data?: Record<string, unknown>;
       error?: string;
-    }>(`/format/project/${projectId}/check`, payload || {}, { timeout: 180000 }),
-  compareRevisions: (original: File, revised: File, author: string = 'BidMaster-Pro') => {
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+    }>(`/format/project/${projectId}/check`, payload || {}, {
+      timeout: 180000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  compareRevisions: (
+    original: File,
+    revised: File,
+    author: string = 'BidMaster-Pro',
+    options?: { asyncMode?: boolean },
+  ) => {
     const formData = new FormData();
     formData.append('original', original);
     formData.append('revised', revised);
     return api.post(`/format/revision?author=${encodeURIComponent(author)}`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 180000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
 };
@@ -1892,6 +2245,9 @@ export interface ConvertToProjectResponse {
   success: boolean;
   project_id: string;
   name: string;
+  status?: string;
+  created_at?: string;
+  workflow?: ProjectWorkflow;
   documents_count: number;
   warnings?: string[];
 }
@@ -1979,28 +2335,87 @@ export const newsApi = {
   createTask: (data: MonitorTaskCreateRequest) => api.post('/news/tasks', data),
   updateTask: (id: string, data: MonitorTaskUpdateRequest) => api.patch(`/news/tasks/${id}`, data),
   deleteTask: (id: string) => api.delete(`/news/tasks/${id}`),
-  runTask: (id: string) => api.post(`/news/tasks/${id}/run`, {}, { timeout: 180000 }),
-  semanticFilter: (taskId: string, companyProfile: string = '', threshold: number = 0.6) => {
+  runTask: (id: string, options?: { asyncMode?: boolean }) =>
+    api.post<{
+      success?: boolean;
+      data?: {
+        saved_count?: number;
+        total_crawled?: number;
+        results?: TenderNoticeItem[];
+        [key: string]: any;
+      };
+      error?: string;
+      message?: string;
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+      [key: string]: any;
+    }>(`/news/tasks/${id}/run`, {}, {
+      timeout: 180000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
+  semanticFilter: (
+    taskId: string,
+    companyProfile: string = '',
+    threshold: number = 0.6,
+    options?: { asyncMode?: boolean },
+  ) => {
     const query =
       companyProfile.length <= 300
         ? `company_profile=${encodeURIComponent(companyProfile)}&threshold=${threshold}`
         : `threshold=${threshold}`;
-    return api.post(
+    return api.post<{
+      success?: boolean;
+      data?: {
+        filtered?: TenderNoticeItem[];
+        [key: string]: any;
+      };
+      error?: string;
+      message?: string;
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+      [key: string]: any;
+    }>(
       `/news/tasks/${taskId}/semantic-filter?${query}`,
       { company_profile: companyProfile, threshold },
-      { timeout: 180000 },
+      {
+        timeout: 180000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     );
   },
   listResults: (taskId: string) => api.get(`/news/tasks/${taskId}/results`),
   todayHot: (category: string = 'all', limit: number = 50) =>
     api.get(`/news/today-hot?category=${category}&limit=${limit}`),
-  refreshHot: () => api.post('/news/refresh-hot', {}, { timeout: 180000 }),
+  refreshHot: (options?: { asyncMode?: boolean }) =>
+    api.post<{
+      success?: boolean;
+      message?: string;
+      error?: string;
+      data?: Record<string, any>;
+      task_id?: string;
+      task_type?: string;
+      status?: string;
+      already_running?: boolean;
+      [key: string]: any;
+    }>('/news/refresh-hot', {}, {
+      timeout: 180000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
   getCatalog: () => api.get<TenderCatalogResponse>('/news/catalog'),
   getSchedulerStatus: () => api.get<NewsSchedulerStatus>('/news/scheduler/status'),
   resetBreaker: (sourceId?: string) =>
     api.post<{ success: boolean }>('/news/breaker/reset', { source_id: sourceId ?? null }),
   directCrawl: (data: DirectCrawlRequest) =>
     api.post<DirectCrawlResponse>('/news/crawl', data, { timeout: 180000 }),
+  startAsyncCrawl: (data: Record<string, any>) =>
+    api.post<{ task_id: string; task_type: string; status: string; already_running?: boolean }>(
+      '/news/crawl/async',
+      data,
+    ),
   streamDirectCrawl: async (
     data: DirectCrawlRequest,
     onEvent: (event: CrawlStreamEvent) => void,
@@ -2125,8 +2540,18 @@ export const newsApi = {
   },
   searchNotices: (params: TenderNoticeSearchParams) =>
     api.get<TenderNoticeSearchResponse>('/news/notices', { params }),
-  aiPickNotices: (payload: NoticeAIPickRequest) =>
-    api.post<NoticeAIPickResponse>('/news/notices/ai-pick', payload, { timeout: 300000 }),
+  aiPickNotices: (payload: NoticeAIPickRequest, options?: { asyncMode?: boolean }) =>
+    api.post<
+      NoticeAIPickResponse & {
+        task_id?: string;
+        task_type?: string;
+        status?: string;
+        already_running?: boolean;
+      }
+    >('/news/notices/ai-pick', payload, {
+      timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
   exportNoticesExcel: (params: TenderNoticeExportParams) =>
     api.get<Blob>('/news/notices/export', {
       params,
@@ -2139,8 +2564,21 @@ export const newsApi = {
   updateNotice: (id: string, data: UpdateNoticeRequest) =>
     api.patch<{ success: boolean; notice: TenderNoticeItem }>(`/news/notices/${id}`, data),
   deleteNotice: (id: string) => api.delete<{ success: boolean }>(`/news/notices/${id}`),
-  convertToProject: (id: string, data?: { project_name?: string; download_attachments?: boolean }) =>
-    api.post<ConvertToProjectResponse>(`/news/notices/${id}/to-project`, data || {}, { timeout: 180000 }),
+  convertToProject: (
+    id: string,
+    data?: { project_name?: string; download_attachments?: boolean },
+    options?: { asyncMode?: boolean },
+  ) =>
+    api.post<
+      ConvertToProjectResponse & {
+        task_id?: string;
+        task_type?: string;
+        already_running?: boolean;
+      }
+    >(`/news/notices/${id}/to-project`, data || {}, {
+      timeout: 180000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    }),
 };
 
 export const knowledgeApi = {
@@ -2148,12 +2586,20 @@ export const knowledgeApi = {
   create: (data: { name: string; embedding_model?: string }) =>
     api.post<{ id: string; name: string; collection_name: string }>('/knowledge/', data),
   delete: (id: string) => api.delete<{ success: boolean }>(`/knowledge/${id}`),
-  upload: (id: string, file: File) => {
+  upload: (id: string, file: File, options?: { asyncMode?: boolean }) => {
     const formData = new FormData();
     formData.append('file', file);
-    return api.post<KnowledgeUploadResponse>(`/knowledge/${id}/upload`, formData, {
+    return api.post<
+      KnowledgeUploadResponse & {
+        task_id?: string;
+        task_type?: string;
+        status?: string;
+        already_running?: boolean;
+      }
+    >(`/knowledge/${id}/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
   search: (id: string, query: string, topK: number = 5) =>
@@ -2214,10 +2660,12 @@ export interface AiImageGenerateRequest {
   model?: string;
   image_size?: string;
   remove_watermark?: boolean;
+  project_id?: string;
+  chapter_id?: string;
 }
 
 export interface AiImageGenerateResponse {
-  success: boolean;
+  success?: boolean;
   data?: {
     image_url?: string;
     url?: string;
@@ -2229,17 +2677,28 @@ export interface AiImageGenerateResponse {
     image_protocol?: string;
     prompt?: string;
     image_size?: string;
+    saved_illustration?: any;
   };
+  saved_illustration?: any;
   error?: string;
+  task_id?: string;
+  task_type?: string;
+  status?: string;
+  already_running?: boolean;
 }
 
 export const aiImageApi = {
   generate: (
     promptOrPayload: string | AiImageGenerateRequest,
-    provider: string = 'default',
+    providerOrOptions?: string | { asyncMode?: boolean },
     imageSize: string = 'landscape_16_9',
     removeWatermark?: boolean,
   ) => {
+    const isOptionsArg =
+      typeof providerOrOptions === 'object' && providerOrOptions !== null;
+    const provider =
+      typeof providerOrOptions === 'string' ? providerOrOptions : 'default';
+    const options = isOptionsArg ? providerOrOptions : undefined;
     const payload: AiImageGenerateRequest =
       typeof promptOrPayload === 'string'
         ? {
@@ -2250,7 +2709,10 @@ export const aiImageApi = {
             remove_watermark: removeWatermark,
           }
         : promptOrPayload;
-    return api.post<AiImageGenerateResponse>('/ai-image/generate', payload, { timeout: 120000 });
+    return api.post<AiImageGenerateResponse>('/ai-image/generate', payload, {
+      timeout: 120000,
+      params: options?.asyncMode ? { async_mode: true } : undefined,
+    });
   },
   listProviders: () => api.get<AiImageProvidersResponse>('/ai-image/providers'),
   saveConfig: (provider: string, apiKey: string) => api.put('/ai-image/config', { provider, api_key: apiKey }),

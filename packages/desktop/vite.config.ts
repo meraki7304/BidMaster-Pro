@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   // Electron 打包后以 file:// 加载，资源必须用相对路径（绝对 /assets 会解析到文件系统根）
   base: './',
   root: 'renderer',

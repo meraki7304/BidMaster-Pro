@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   PenTool,
   Loader2,
@@ -36,11 +36,15 @@ import {
   Workflow,
   Lock,
 } from 'lucide-react';
-import {
+import api, {
   generateApi,
   projectApi,
   aiImageApi,
+  tasksApi,
   getApiErrorMessage,
+  type BackgroundTaskResponse,
+  type TaskSummaryInfo,
+  type ProjectWorkflow,
   type OutlineNode,
   type OutlineCoverageSummary,
   type GateInfo,
@@ -53,7 +57,10 @@ import {
   type AiImageActiveBinding,
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
+import { useTaskStore } from '../stores/taskStore';
 import StepHeader from '../components/common/StepHeader';
+import PageHelpGuide from '../components/common/PageHelpGuide';
+import Tooltip, { InfoTip } from '../components/common/Tooltip';
 
 const STRUCTURE_TEMPLATES = [
   { key: 'bid_letter', label: '投标函', desc: '投标函 + 授权书 + 承诺书' },
@@ -70,6 +77,129 @@ const QUICK_REVISION_CHIPS = [
   '精简通用套话、突出量化承诺',
   '扩充技术细节与篇幅',
 ];
+
+const PIPELINE_NEXT_STAGE: Record<string, string> = {
+  interpret: 'outline',
+  outline: 'content',
+  content: 'check',
+  check: 'format',
+  format: 'final_check',
+  final_check: 'export',
+};
+
+const PIPELINE_STAGE_GATE: Record<string, string> = {
+  interpret: 'interpret_review',
+  outline: 'outline_review',
+  content: 'content_review',
+  check: 'check_review',
+  format: 'format_review',
+  final_check: 'final_review',
+};
+
+const AI_ILLUSTRATION_PREFS_KEY = 'bidmaster_ai_illustration_prefs';
+const BATCH_CONCURRENCY_PREFS_KEY = 'bidmaster_batch_concurrency';
+
+interface BatchActiveChapterItem {
+  chapter_id: string;
+  title: string;
+  chars: number;
+  phase: 'content' | 'illustration' | string;
+}
+
+function readBatchConcurrency(): number {
+  try {
+    const raw = window.localStorage.getItem(BATCH_CONCURRENCY_PREFS_KEY);
+    if (!raw) return 3;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) return 3;
+    return Math.max(1, Math.min(5, parsed));
+  } catch {
+    return 3;
+  }
+}
+
+function writeBatchConcurrency(val: number): void {
+  try {
+    const clamped = Math.max(1, Math.min(5, Math.round(val)));
+    window.localStorage.setItem(BATCH_CONCURRENCY_PREFS_KEY, String(clamped));
+  } catch {
+    // 忽略受限环境 localStorage 异常
+  }
+}
+
+function extractBatchActiveChapters(meta?: Record<string, unknown> | null): BatchActiveChapterItem[] {
+  if (!meta || typeof meta !== 'object') return [];
+  const rawList = meta.active_chapters;
+  if (Array.isArray(rawList)) {
+    const items: BatchActiveChapterItem[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const cid = String(obj.chapter_id || '').trim();
+      if (!cid) continue;
+      items.push({
+        chapter_id: cid,
+        title: String(obj.title || ''),
+        chars: Math.max(0, Number(obj.chars || 0)),
+        phase: String(obj.phase || 'content'),
+      });
+    }
+    return items;
+  }
+  const fallbackId = meta.current_chapter_id ? String(meta.current_chapter_id).trim() : '';
+  if (fallbackId) {
+    return [
+      {
+        chapter_id: fallbackId,
+        title: String(meta.current_chapter_title || ''),
+        chars: 0,
+        phase: 'content',
+      },
+    ];
+  }
+  return [];
+}
+
+interface AiIllustrationPrefs {
+  enableIllustration?: boolean;
+  provider?: string;
+  imageSize?: string;
+  removeWatermark?: boolean;
+}
+
+function readAiIllustrationPrefs(): AiIllustrationPrefs {
+  try {
+    const raw = window.localStorage.getItem(AI_ILLUSTRATION_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as AiIllustrationPrefs;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAiIllustrationPrefs(prefs: AiIllustrationPrefs): void {
+  try {
+    window.localStorage.setItem(AI_ILLUSTRATION_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // 忽略受限环境 localStorage 异常
+  }
+}
+
+function isChapterCompleted(status?: string): boolean {
+  return status === 'generated' || status === 'done';
+}
+
+function formatLostChaptersList(lost: ChapterInfo[]): string {
+  const preview = lost
+    .slice(0, 6)
+    .map(
+      (c) =>
+        `· ${c.title}（${c.status === 'partial' ? '草稿' : '已生成'}，约 ${(c.word_count || 0).toLocaleString()} 字）`,
+    )
+    .join('\n');
+  return lost.length > 6 ? `${preview}\n· 等共 ${lost.length} 个章节` : preview;
+}
 
 function formatSnapshotTime(iso?: string): string {
   if (!iso) return '';
@@ -381,95 +511,119 @@ function ScoreCoveragePanel({
     <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
       {/* 顶部纯白人因 KPI 指标卡 */}
       <div className="bm-kpi-grid">
-        <div className={`bm-kpi-card ${rateAccent}`}>
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">大纲评分覆盖率</span>
-            <span
-              className={`bm-badge ${
-                coverageRateNum >= 90
-                  ? 'bm-badge-success'
-                  : coverageRateNum >= 70
-                  ? 'bm-badge-warning'
-                  : 'bm-badge-danger'
-              }`}
-              style={{ height: '20px', fontSize: '11px' }}
-            >
-              {coverageRateNum >= 90 ? '良好' : coverageRateNum >= 70 ? '待补齐' : '漏分风险'}
-            </span>
-          </div>
-          <div className="bm-kpi-value" style={{ color: rateColor }}>
-            {String(cData.coverage_rate ?? '0').replace('%', '')}%
-          </div>
-          <div
-            style={{
-              height: '5px',
-              background: 'var(--color-surface-muted)',
-              borderRadius: '999px',
-              overflow: 'hidden',
-              marginTop: '2px',
-            }}
-          >
+        <Tooltip
+          display="block"
+          title="大纲评分覆盖率"
+          content="检查您当前的投标书目录有没有把招标书里的每一个打分点都安排进对应章节。达到 90% 以上最稳妥；过低说明评委看目录时找不到对应的得分章节，容易白白丢分。"
+        >
+          <div className={`bm-kpi-card ${rateAccent}`}>
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">大纲评分覆盖率</span>
+              <span
+                className={`bm-badge ${
+                  coverageRateNum >= 90
+                    ? 'bm-badge-success'
+                    : coverageRateNum >= 70
+                    ? 'bm-badge-warning'
+                    : 'bm-badge-danger'
+                }`}
+                style={{ height: '20px', fontSize: '11px' }}
+              >
+                {coverageRateNum >= 90 ? '良好' : coverageRateNum >= 70 ? '待补齐' : '漏分风险'}
+              </span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: rateColor }}>
+              {String(cData.coverage_rate ?? '0').replace('%', '')}%
+            </div>
             <div
               style={{
-                width: `${Math.min(100, Math.max(0, coverageRateNum))}%`,
-                height: '100%',
-                background: rateColor,
+                height: '5px',
+                background: 'var(--color-surface-muted)',
                 borderRadius: '999px',
-                transition: 'width 0.35s ease',
+                overflow: 'hidden',
+                marginTop: '2px',
               }}
-            />
+            >
+              <div
+                style={{
+                  width: `${Math.min(100, Math.max(0, coverageRateNum))}%`,
+                  height: '100%',
+                  background: rateColor,
+                  borderRadius: '999px',
+                  transition: 'width 0.35s ease',
+                }}
+              />
+            </div>
           </div>
-        </div>
+        </Tooltip>
 
-        <div className="bm-kpi-card bm-kpi-accent-primary">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">已承接分值 / 总分值</span>
+        <Tooltip
+          display="block"
+          title="已承接分值 / 总分值"
+          content="当前目录已经覆盖到的打分项合计多少分。如果存在「缺漏风险分」，说明还有这么多分的评分标准在目录里没有章节去回答。"
+        >
+          <div className="bm-kpi-card bm-kpi-accent-primary">
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">已承接分值 / 总分值</span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: 'var(--color-text)' }}>
+              {coveredScore}
+              <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '4px' }}>
+                / {totalScore}
+              </span>
+            </div>
+            <div
+              className="bm-kpi-meta"
+              style={{
+                color: missingScore > 0 ? 'var(--color-danger)' : 'var(--color-success)',
+                fontWeight: 500,
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {missingScore > 0 ? `缺漏风险分：${missingScore} 分` : '全部分值已承接'}
+            </div>
           </div>
-          <div className="bm-kpi-value" style={{ color: 'var(--color-text)' }}>
-            {coveredScore}
-            <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '4px' }}>
-              / {totalScore}
-            </span>
-          </div>
-          <div
-            className="bm-kpi-meta"
-            style={{
-              color: missingScore > 0 ? 'var(--color-danger)' : 'var(--color-success)',
-              fontWeight: 500,
-              fontVariantNumeric: 'tabular-nums',
-            }}
-          >
-            {missingScore > 0 ? `缺漏风险分：${missingScore} 分` : '全部分值已承接'}
-          </div>
-        </div>
+        </Tooltip>
 
-        <div className="bm-kpi-card bm-kpi-accent-success">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">已覆盖评分项</span>
+        <Tooltip
+          display="block"
+          title="已覆盖评分项"
+          content="已经在当前标书大纲里找到对应章节来作答的评分细则条数。"
+        >
+          <div className="bm-kpi-card bm-kpi-accent-success">
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">已覆盖评分项</span>
+            </div>
+            <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>
+              {coveredItemsCount}
+              <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '4px' }}>
+                / {totalItemsCount}
+              </span>
+            </div>
+            <div className="bm-kpi-meta">已在大纲中找到对应承接章节</div>
           </div>
-          <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>
-            {coveredItemsCount}
-            <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '4px' }}>
-              / {totalItemsCount}
-            </span>
-          </div>
-          <div className="bm-kpi-meta">已在大纲中找到对应承接章节</div>
-        </div>
+        </Tooltip>
 
-        <div className={`bm-kpi-card ${uncoveredItemsCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">未覆盖（漏分预警）</span>
+        <Tooltip
+          display="block"
+          title="未覆盖（漏分预警）"
+          content="还没有任何章节去承接的打分项数量。点下方「一键补齐全部缺失章节」，系统会自动帮您把缺的章节加进大纲。"
+        >
+          <div className={`bm-kpi-card ${uncoveredItemsCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">未覆盖（漏分预警）</span>
+            </div>
+            <div
+              className="bm-kpi-value"
+              style={{ color: uncoveredItemsCount > 0 ? 'var(--color-danger)' : 'var(--color-success)' }}
+            >
+              {uncoveredItemsCount}
+            </div>
+            <div className="bm-kpi-meta">
+              {uncoveredItemsCount > 0 ? '建议一键补齐至大纲避免漏分' : '全部评分细则均已覆盖'}
+            </div>
           </div>
-          <div
-            className="bm-kpi-value"
-            style={{ color: uncoveredItemsCount > 0 ? 'var(--color-danger)' : 'var(--color-success)' }}
-          >
-            {uncoveredItemsCount}
-          </div>
-          <div className="bm-kpi-meta">
-            {uncoveredItemsCount > 0 ? '建议一键补齐至大纲避免漏分' : '全部评分细则均已覆盖'}
-          </div>
-        </div>
+        </Tooltip>
       </div>
 
       {/* 实时补齐反馈条 */}
@@ -514,27 +668,32 @@ function ScoreCoveragePanel({
         </div>
 
         {uncoveredRows.length > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              const items = pendingToAdd.map((r) => ({
-                title: (r.suggested_section || r.score_item).trim(),
-                scoreItem: r.score_item,
-              }));
-              void onAddAllUncovered(items);
-            }}
-            disabled={syncing || pendingToAdd.length === 0}
-            className={`bm-btn bm-btn-sm ${
-              pendingToAdd.length === 0 ? 'bm-btn-secondary' : 'bm-btn-primary'
-            }`}
+          <Tooltip
+            title="一键补齐全部缺失章节"
+            content="把下面所有标为「未覆盖」的评分项自动转换成新章节插入大纲并保存，省去手工一条条添加目录的麻烦。"
           >
-            {syncing ? <Loader2 size={13} className="animate-spin" /> : <Plus size={14} />}
-            {syncing
-              ? '补齐并重算覆盖率中...'
-              : pendingToAdd.length === 0
-              ? '缺失章节已全部加入大纲'
-              : `一键补齐全部缺失章节 (${pendingToAdd.length})`}
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                const items = pendingToAdd.map((r) => ({
+                  title: (r.suggested_section || r.score_item).trim(),
+                  scoreItem: r.score_item,
+                }));
+                void onAddAllUncovered(items);
+              }}
+              disabled={syncing || pendingToAdd.length === 0}
+              className={`bm-btn bm-btn-sm ${
+                pendingToAdd.length === 0 ? 'bm-btn-secondary' : 'bm-btn-primary'
+              }`}
+            >
+              {syncing ? <Loader2 size={13} className="animate-spin" /> : <Plus size={14} />}
+              {syncing
+                ? '补齐并重算覆盖率中...'
+                : pendingToAdd.length === 0
+                ? '缺失章节已全部加入大纲'
+                : `一键补齐全部缺失章节 (${pendingToAdd.length})`}
+            </button>
+          </Tooltip>
         )}
       </div>
 
@@ -681,15 +840,25 @@ function ScoreCoveragePanel({
 
 export default function GeneratePage() {
   const navigate = useNavigate();
-  const { currentProjectId, refreshProjects } = useAppStore();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = searchParams.get('tab');
+  const { currentProjectId, projects, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
-  const [activeSection, setActiveSection] = useState<'outline' | 'generate' | 'gate'>('outline');
+  const currentProjectWorkflow = useMemo<ProjectWorkflow | null>(
+    () => projects.find((p) => p.id === selectedProjectId)?.workflow || null,
+    [projects, selectedProjectId],
+  );
+  const [activeSection, setActiveSection] = useState<'outline' | 'generate' | 'gate'>(() =>
+    requestedTab === 'generate' || requestedTab === 'gate' ? requestedTab : 'outline',
+  );
   const [error, setError] = useState<string>('');
 
   // Tab 1: Outline & Template Library & Live Score Coverage
   const [loading, setLoading] = useState(false);
   const [generatingProgress, setGeneratingProgress] = useState<string>('');
   const [outlineMode, setOutlineMode] = useState<string>('aligned');
+  const outlineModeRef = useRef(outlineMode);
+  outlineModeRef.current = outlineMode;
   const [outlineNodes, setOutlineNodes] = useState<OutlineNode[]>([]);
   const [outlineResult, setOutlineResult] = useState<Record<string, unknown> | null>(null);
   const [outlineBasis, setOutlineBasis] = useState<{
@@ -707,9 +876,30 @@ export default function GeneratePage() {
   // Standard directory template drawer inside Tab 1
   const [showTemplateDrawer, setShowTemplateDrawer] = useState(false);
   const [structureLoadingKey, setStructureLoadingKey] = useState<string | null>(null);
+  const [structureTaskId, setStructureTaskId] = useState<string | null>(null);
+  const [structureProgress, setStructureProgress] = useState<{
+    progress: number;
+    message: string;
+    elapsed: number;
+    label: string;
+  } | null>(null);
+  const structurePollTokenRef = useRef(0);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
   const [overwriteMsg, setOverwriteMsg] = useState<string>('');
-  const [pendingStructureType, setPendingStructureType] = useState<string | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<
+    | { type: 'generate_outline' }
+    | { type: 'save_outline'; nodes: OutlineNode[] }
+    | { type: 'replace_structure'; structureType: string; tplLabel: string; nodes: OutlineNode[] }
+    | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
+    | { type: 'switch_section'; targetSection: 'outline' | 'generate' | 'gate' }
+    | { type: 'switch_chapter'; chapterId: string }
+    | { type: 'batch_force_regenerate' }
+    | null
+  >(null);
+  const [hasSavedOutline, setHasSavedOutline] = useState(false);
+  const [outlineCoverageStale, setOutlineCoverageStale] = useState(false);
+  const chapterNodeIdMapRef = useRef<Record<string, string>>({});
+  const savedOutlineNodeIdByTitleRef = useRef<Record<string, string>>({});
 
   // Live Score Coverage inside Tab 1
   const [scoreCoverage, setScoreCoverage] = useState<Record<string, unknown> | null>(null);
@@ -721,13 +911,22 @@ export default function GeneratePage() {
 
   // Tab 2: Master-Detail Chapter Writing & Revision Workbench
   const [chapters, setChapters] = useState<ChapterInfo[]>([]);
+  const [chaptersLoading, setChaptersLoading] = useState(false);
+  const [chaptersError, setChaptersError] = useState<string>('');
+  const chaptersReqSeqRef = useRef(0);
   const [selectedChapterId, setSelectedChapterId] = useState<string>('');
   const [genMode, setGenMode] = useState<string>('A');
+  const genModeRef = useRef(genMode);
+  genModeRef.current = genMode;
   const [chapterLoading, setChapterLoading] = useState(false);
   const [streamContent, setStreamContent] = useState<string>('');
+  const streamContentRef = useRef(streamContent);
+  streamContentRef.current = streamContent;
+  const lastStreamWarningRef = useRef<string>('');
   const [chapterSupplement, setChapterSupplement] = useState<string>('');
   const [chapterHints, setChapterHints] = useState<ChapterHints | null>(null);
   const [chapterHasIllustration, setChapterHasIllustration] = useState(false);
+  const [chapterIllustrationUrl, setChapterIllustrationUrl] = useState<string>('');
   const [activeToolDrawer, setActiveToolDrawer] = useState<
     'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration'
   >('none');
@@ -739,6 +938,25 @@ export default function GeneratePage() {
   const [expandApplying, setExpandApplying] = useState(false);
   const [expandPreview, setExpandPreview] = useState<ChapterExpandData | null>(null);
   const [expandSelectionRange, setExpandSelectionRange] = useState<{ start: number; end: number } | null>(null);
+  const [expandTaskId, setExpandTaskId] = useState<string | null>(null);
+  const [expandTaskChapterId, setExpandTaskChapterId] = useState<string | null>(null);
+  const [expandProgress, setExpandProgress] = useState<{
+    progress: number;
+    message: string;
+    elapsed: number;
+    mode: string;
+  } | null>(null);
+  const expandPollTokenRef = useRef(0);
+  const completedExpandByChapterRef = useRef<
+    Record<
+      string,
+      {
+        preview: ChapterExpandData;
+        selectionRange: { start: number; end: number } | null;
+        mode?: 'expand' | 'polish' | 'condense' | 'quantify';
+      }
+    >
+  >({});
   const [chapterLint, setChapterLint] = useState<Record<string, unknown> | null>(null);
 
   // 一键智能流水线（含人工审核闸门）
@@ -752,6 +970,8 @@ export default function GeneratePage() {
   const [pipelineMsg, setPipelineMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const pipelineRunTokenRef = useRef(0);
   const [contentDirty, setContentDirty] = useState(false);
+  const contentDirtyRef = useRef(contentDirty);
+  contentDirtyRef.current = contentDirty;
   const [supplementDirty, setSupplementDirty] = useState(false);
   const [manualEditMode, setManualEditMode] = useState(false);
   const [chapterSaving, setChapterSaving] = useState(false);
@@ -767,33 +987,226 @@ export default function GeneratePage() {
   const [revisionBusy, setRevisionBusy] = useState<boolean>(false);
   const [contentCopied, setContentCopied] = useState(false);
 
-  // Streaming & Batch Generation (POST SSE + AbortController)
-  const [isStreaming, setIsStreaming] = useState(false);
-  const isStreamingRef = useRef(false);
+  // Streaming & Async Batch Generation (decoupled from currently viewed chapter)
+  const [activeChapterTasks, setActiveChapterTasks] = useState<Record<string, string>>({});
+  const activeChapterTasksRef = useRef<Record<string, string>>({});
+  const [activeSseChapterId, setActiveSseChapterId] = useState<string | null>(null);
+  const activeSseChapterIdRef = useRef<string | null>(null);
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
   const selectedChapterIdRef = useRef(selectedChapterId);
   selectedChapterIdRef.current = selectedChapterId;
   const streamAbortRef = useRef<AbortController | null>(null);
+  const projectSeqRef = useRef(0);
+  const outlinePollTokenRef = useRef(0);
+  const batchPollTokenRef = useRef(0);
   const chapterLoadSeqRef = useRef(0);
+  const expandSeqRef = useRef(0);
   const [batchRunning, setBatchRunning] = useState(false);
-  const [batchProgress, setBatchProgress] = useState<{ index: number; total: number; title: string } | null>(null);
-  const batchAbortRef = useRef(false);
+  const [batchTaskId, setBatchTaskId] = useState<string | null>(null);
+  const batchTaskIdRef = useRef<string | null>(null);
+  const [batchConcurrency, setBatchConcurrency] = useState<number>(() => readBatchConcurrency());
+  const [batchCurrentChapterId, setBatchCurrentChapterId] = useState<string | null>(null);
+  const [batchActiveChapters, setBatchActiveChapters] = useState<BatchActiveChapterItem[]>([]);
+  const [batchProgress, setBatchProgress] = useState<{
+    index: number;
+    completed: number;
+    total: number;
+    title: string;
+    progress: number;
+    concurrency?: number;
+    message?: string;
+  } | null>(null);
+  const preferredChapterIdRef = useRef<string>('');
+  const snapshotHydratedProjectRef = useRef<string>('');
+  const restoredExpandRef = useRef<{
+    chapterId: string;
+    preview: ChapterExpandData | null;
+    selectionRange: { start: number; end: number } | null;
+    mode?: 'expand' | 'polish' | 'condense' | 'quantify';
+  } | null>(null);
   const manualEditorRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // AI Illustration Controls (collapsible inside Tab 2)
-  const [aiImagePrompt, setAiImagePrompt] = useState('');
-  const [aiImageProvider, setAiImageProvider] = useState('');
+  useEffect(() => {
+    writeBatchConcurrency(batchConcurrency);
+  }, [batchConcurrency]);
+
+  const batchActiveChapterMap = useMemo(() => {
+    const map = new Map<string, BatchActiveChapterItem>();
+    for (const item of batchActiveChapters) {
+      if (item.chapter_id) {
+        map.set(item.chapter_id, item);
+      }
+    }
+    return map;
+  }, [batchActiveChapters]);
+
+  const syncActiveChapterTasks = useCallback(
+    (
+      updater:
+        | Record<string, string>
+        | ((prev: Record<string, string>) => Record<string, string>),
+    ) => {
+      const next =
+        typeof updater === 'function' ? updater(activeChapterTasksRef.current) : updater;
+      activeChapterTasksRef.current = next;
+      setActiveChapterTasks(next);
+    },
+    [],
+  );
+
+  const hasActiveChapterTasks = Object.keys(activeChapterTasks).length > 0;
+  const isSelectedChapterStreaming = Boolean(
+    selectedChapterId &&
+      (selectedChapterId in activeChapterTasks || activeSseChapterId === selectedChapterId),
+  );
+  const selectedBatchActiveChapter = useMemo(
+    () =>
+      selectedChapterId && batchRunning
+        ? batchActiveChapterMap.get(selectedChapterId) || null
+        : null,
+    [selectedChapterId, batchRunning, batchActiveChapterMap],
+  );
+  // 区分正文并发生成阶段（阻断编辑）与配图后台阶段（正文已落库可读/可复制/可编辑，仅展示温和状态条）
+  const isSelectedChapterBatchGenerating = Boolean(
+    selectedChapterId &&
+      batchRunning &&
+      (selectedBatchActiveChapter
+        ? selectedBatchActiveChapter.phase !== 'illustration'
+        : batchCurrentChapterId === selectedChapterId && !batchActiveChapterMap.has(selectedChapterId)),
+  );
+  const isSelectedChapterBatchIllustrating = Boolean(
+    selectedChapterId &&
+      batchRunning &&
+      selectedBatchActiveChapter?.phase === 'illustration',
+  );
+  const isCurrentChapterStreaming =
+    isSelectedChapterStreaming || isSelectedChapterBatchGenerating;
+
+  // AI Illustration Controls（通用偏好持久化至 localStorage + pageSnapshots；单章任务/提示词/结果/历史严格按 chapterId 分桶防串章）
+  const initialIllustrationPrefsRef = useRef<AiIllustrationPrefs | null>(null);
+  if (initialIllustrationPrefsRef.current === null) {
+    initialIllustrationPrefsRef.current = readAiIllustrationPrefs();
+  }
+  const currentAiImageKey = selectedChapterId || '__project__';
+  const [aiImagePromptsByChapter, setAiImagePromptsByChapter] = useState<Record<string, string>>({});
+  const aiImagePromptsByChapterRef = useRef<Record<string, string>>({});
+  aiImagePromptsByChapterRef.current = aiImagePromptsByChapter;
+  const aiImagePrompt = aiImagePromptsByChapter[currentAiImageKey] ?? '';
+  const setAiImagePrompt = useCallback(
+    (nextPrompt: string) => {
+      const key = selectedChapterIdRef.current || '__project__';
+      setAiImagePromptsByChapter((prev) => ({ ...prev, [key]: nextPrompt }));
+    },
+    [],
+  );
+  const [aiImageProvider, setAiImageProvider] = useState(
+    () => initialIllustrationPrefsRef.current?.provider || '',
+  );
   const [aiImageProviders, setAiImageProviders] = useState<AiImageProviderItem[]>([]);
   const [aiImageActiveBinding, setAiImageActiveBinding] = useState<AiImageActiveBinding | null>(null);
   const [aiImageProvidersLoading, setAiImageProvidersLoading] = useState(false);
   const aiImageDefaultsSyncedRef = useRef(false);
-  const [aiImageSize, setAiImageSize] = useState('landscape_16_9');
-  const [aiImageLoading, setAiImageLoading] = useState(false);
-  const [aiImageResult, setAiImageResult] = useState<string>('');
-  const [aiImageHistory, setAiImageHistory] = useState<Array<{ prompt: string; url: string; timestamp: number }>>([]);
-  const [enableIllustration, setEnableIllustration] = useState(false);
-  const [removeWatermark, setRemoveWatermark] = useState(true);
+  const [aiImageSize, setAiImageSize] = useState(
+    () => initialIllustrationPrefsRef.current?.imageSize || 'landscape_16_9',
+  );
+  const [aiImageTasksByChapter, setAiImageTasksByChapter] = useState<
+    Record<string, { taskId: string; progress: number; message: string; elapsed: number; prompt: string }>
+  >({});
+  const aiImageTasksByChapterRef = useRef<
+    Record<string, { taskId: string; progress: number; message: string; elapsed: number; prompt: string }>
+  >({});
+  const syncAiImageTasksByChapter = useCallback(
+    (
+      updater:
+        | Record<string, { taskId: string; progress: number; message: string; elapsed: number; prompt: string }>
+        | ((
+            prev: Record<
+              string,
+              { taskId: string; progress: number; message: string; elapsed: number; prompt: string }
+            >,
+          ) => Record<
+            string,
+            { taskId: string; progress: number; message: string; elapsed: number; prompt: string }
+          >),
+    ) => {
+      const next =
+        typeof updater === 'function' ? updater(aiImageTasksByChapterRef.current) : updater;
+      aiImageTasksByChapterRef.current = next;
+      setAiImageTasksByChapter(next);
+    },
+    [],
+  );
+  const [aiImageSyncPendingByChapter, setAiImageSyncPendingByChapter] = useState<
+    Record<string, boolean>
+  >({});
+  const aiImageSyncPendingByChapterRef = useRef<Record<string, boolean>>({});
+  const setChapterAiImageSyncPending = useCallback((key: string, pending: boolean) => {
+    const prev = aiImageSyncPendingByChapterRef.current;
+    if (pending) {
+      const next = { ...prev, [key]: true };
+      aiImageSyncPendingByChapterRef.current = next;
+      setAiImageSyncPendingByChapter(next);
+    } else if (key in prev) {
+      const next = { ...prev };
+      delete next[key];
+      aiImageSyncPendingByChapterRef.current = next;
+      setAiImageSyncPendingByChapter(next);
+    }
+  }, []);
+  const aiImagePollTokensRef = useRef<Record<string, number>>({});
+  const aiImageSessionGenRef = useRef(0);
+  const [aiImageResultByChapter, setAiImageResultByChapter] = useState<Record<string, string>>({});
+  const [aiImageHistoryByChapter, setAiImageHistoryByChapter] = useState<
+    Record<string, Array<{ prompt: string; url: string; timestamp: number }>>
+  >({});
+  const currentAiImageTask = aiImageTasksByChapter[currentAiImageKey] || null;
+  const aiImageLoading = Boolean(
+    currentAiImageTask || aiImageSyncPendingByChapter[currentAiImageKey],
+  );
+  const aiImageProgress = currentAiImageTask
+    ? {
+        progress: currentAiImageTask.progress,
+        message: currentAiImageTask.message,
+        elapsed: currentAiImageTask.elapsed,
+      }
+    : null;
+  const aiImageResult = aiImageResultByChapter[currentAiImageKey] || '';
+  const aiImageHistory = aiImageHistoryByChapter[currentAiImageKey] || [];
+  const [enableIllustration, setEnableIllustration] = useState(
+    () => Boolean(initialIllustrationPrefsRef.current?.enableIllustration),
+  );
+  const [removeWatermark, setRemoveWatermark] = useState(() =>
+    typeof initialIllustrationPrefsRef.current?.removeWatermark === 'boolean'
+      ? initialIllustrationPrefsRef.current.removeWatermark
+      : true,
+  );
+
+  // 持久化 AI 配图开关与参数偏好，切页/刷新不丢失
+  useEffect(() => {
+    writeAiIllustrationPrefs({
+      enableIllustration,
+      provider: aiImageProvider,
+      imageSize: aiImageSize,
+      removeWatermark,
+    });
+  }, [enableIllustration, aiImageProvider, aiImageSize, removeWatermark]);
+
+  const aiImageStatus = useMemo(() => {
+    const activeSummary =
+      aiImageActiveBinding && aiImageActiveBinding.provider_id
+        ? `${aiImageActiveBinding.provider_name || aiImageActiveBinding.provider_id}${
+            aiImageActiveBinding.model ? ` · ${aiImageActiveBinding.model}` : ''
+          }`
+        : '未配置配图模型';
+    const selectedProviderInfo = aiImageProvider
+      ? aiImageProviders.find((p) => p.id === aiImageProvider) || null
+      : null;
+    const effectiveConfigured = aiImageProvider
+      ? Boolean(selectedProviderInfo?.configured)
+      : Boolean(aiImageActiveBinding?.provider_id && aiImageActiveBinding?.configured);
+    return { activeSummary, selectedProviderInfo, effectiveConfigured };
+  }, [aiImageActiveBinding, aiImageProvider, aiImageProviders]);
 
   // Secondary Gate Review
   const [gates, setGates] = useState<GateInfo[]>([]);
@@ -801,8 +1214,9 @@ export default function GeneratePage() {
   const sectionScoreMap = useMemo(() => buildSectionScoreMap(scoreCoverage), [scoreCoverage]);
   const liveCoverageRate = useMemo(() => parseCoverageRate(scoreCoverage), [scoreCoverage]);
 
-  // C4 大纲根节点 coverage（未映射评分项 / ★条款 / 缺失格式锚点）
+  // C4 大纲根节点 coverage（未映射评分项 / ★条款 / 缺失格式锚点）；大纲已手动调整时隐藏过期提醒
   const outlineRootCoverage = useMemo<OutlineCoverageSummary | null>(() => {
+    if (outlineCoverageStale || outlineDirty) return null;
     if (!outlineResult || typeof outlineResult !== 'object') return null;
     const root = outlineResult as Record<string, unknown>;
     const innerOutline =
@@ -821,10 +1235,10 @@ export default function GeneratePage() {
       (Array.isArray(cov.unmapped_req) && cov.unmapped_req.length > 0) ||
       (Array.isArray(cov.format_missing) && cov.format_missing.length > 0);
     return hasAny ? cov : null;
-  }, [outlineResult]);
+  }, [outlineResult, outlineCoverageStale, outlineDirty]);
 
   const completedChaptersCount = useMemo(
-    () => chapters.filter((c) => c.status === 'generated').length,
+    () => chapters.filter((c) => isChapterCompleted(c.status)).length,
     [chapters],
   );
   const totalGeneratedWords = useMemo(
@@ -836,13 +1250,24 @@ export default function GeneratePage() {
     [chapters, selectedChapterId],
   );
 
-  // Unmount cleanup
+  // Unmount cleanup（仅释放本地轮询与本地 SSE 读流，绝不取消后台任务）
   useEffect(() => {
     return () => {
+      projectSeqRef.current += 1;
+      outlinePollTokenRef.current += 1;
+      batchPollTokenRef.current += 1;
+      structurePollTokenRef.current += 1;
+      expandPollTokenRef.current += 1;
+      aiImageSessionGenRef.current += 1;
+      aiImagePollTokensRef.current = {};
+      coverageSeqRef.current += 1;
+      chaptersReqSeqRef.current += 1;
+      chapterLoadSeqRef.current += 1;
+      expandSeqRef.current += 1;
       pipelineRunTokenRef.current += 1;
       streamAbortRef.current?.abort();
       streamAbortRef.current = null;
-      isStreamingRef.current = false;
+      activeSseChapterIdRef.current = null;
     };
   }, []);
 
@@ -856,10 +1281,14 @@ export default function GeneratePage() {
       setAiImageActiveBinding(active);
       if (!aiImageDefaultsSyncedRef.current && active) {
         aiImageDefaultsSyncedRef.current = true;
-        if (active.default_size) {
+        const savedPrefs = initialIllustrationPrefsRef.current;
+        if (active.default_size && !savedPrefs?.imageSize) {
           setAiImageSize(active.default_size);
         }
-        if (typeof active.remove_watermark === 'boolean') {
+        if (
+          typeof active.remove_watermark === 'boolean' &&
+          typeof savedPrefs?.removeWatermark !== 'boolean'
+        ) {
           setRemoveWatermark(active.remove_watermark);
         }
       }
@@ -886,18 +1315,23 @@ export default function GeneratePage() {
 
   const loadGates = useCallback(async (projectId: string) => {
     if (!projectId) return;
+    const reqSeq = projectSeqRef.current;
     try {
       const res = await projectApi.listGates(projectId);
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
       setGates(res.data.gates || []);
     } catch (e) {
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
       console.error('加载闸门信息失败', e);
     }
   }, []);
 
   const loadPipelineGates = useCallback(async (projectId: string) => {
     if (!projectId) return;
+    const reqSeq = projectSeqRef.current;
     try {
       const res = await generateApi.getPipelineGates(projectId);
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
       const rawGates = res.data?.gates;
       if (Array.isArray(rawGates)) {
         setPipelineGates(rawGates);
@@ -909,22 +1343,116 @@ export default function GeneratePage() {
 
   const loadChapters = useCallback(async (projectId: string) => {
     if (!projectId) return;
+    const reqSeq = projectSeqRef.current;
+    const chReqSeq = ++chaptersReqSeqRef.current;
+    setChaptersLoading(true);
+    setChaptersError('');
     try {
       const res = await generateApi.listChapters(projectId);
+      if (
+        reqSeq !== projectSeqRef.current ||
+        chReqSeq !== chaptersReqSeqRef.current ||
+        selectedProjectIdRef.current !== projectId
+      ) {
+        return;
+      }
       const list = res.data?.chapters || [];
       setChapters(list);
+      setChaptersError('');
       setSelectedChapterId((prev) => {
         if (prev && list.some((c) => c.id === prev)) return prev;
+        const preferred = preferredChapterIdRef.current;
+        if (preferred && list.some((c) => c.id === preferred)) {
+          preferredChapterIdRef.current = '';
+          return preferred;
+        }
         return list[0]?.id || '';
       });
-      if (list.length === 0) {
+      if (
+        list.length === 0 &&
+        !batchTaskIdRef.current &&
+        Object.keys(activeChapterTasksRef.current).length === 0
+      ) {
         setActiveSection((prev) => (prev === 'generate' ? 'outline' : prev));
       }
-      void refreshProjects().catch(() => undefined);
+      setChaptersLoading(false);
+      await refreshProjects().catch(() => undefined);
     } catch (e) {
+      if (
+        reqSeq !== projectSeqRef.current ||
+        chReqSeq !== chaptersReqSeqRef.current ||
+        selectedProjectIdRef.current !== projectId
+      ) {
+        return;
+      }
       console.error('加载章节列表失败', e);
+      setChaptersError(getApiErrorMessage(e, '加载章节列表失败'));
+      setChaptersLoading(false);
     }
   }, [refreshProjects]);
+
+  const clearOutlineResultCoverage = useCallback(() => {
+    setOutlineResult((prev) => {
+      if (!prev || typeof prev !== 'object') return prev;
+      const next: Record<string, unknown> = { ...prev };
+      delete next.coverage;
+      if (next.outline && typeof next.outline === 'object' && !Array.isArray(next.outline)) {
+        const nextOutline = { ...(next.outline as Record<string, unknown>) };
+        delete nextOutline.coverage;
+        next.outline = nextOutline;
+      }
+      if (next.data && typeof next.data === 'object' && !Array.isArray(next.data)) {
+        const nextData = { ...(next.data as Record<string, unknown>) };
+        delete nextData.coverage;
+        if (nextData.outline && typeof nextData.outline === 'object' && !Array.isArray(nextData.outline)) {
+          const innerOutline = { ...(nextData.outline as Record<string, unknown>) };
+          delete innerOutline.coverage;
+          nextData.outline = innerOutline;
+        }
+        next.data = nextData;
+      }
+      return next;
+    });
+  }, []);
+
+  const syncSavedOutlineNodeMap = useCallback((nodes: OutlineNode[]) => {
+    const byTitle: Record<string, string> = {};
+    for (const node of nodes) {
+      const t = (node.title || '').trim();
+      const nid = (node.id || '').trim();
+      if (t && nid && !byTitle[t]) {
+        byTitle[t] = nid;
+      }
+    }
+    savedOutlineNodeIdByTitleRef.current = byTitle;
+  }, []);
+
+  const refreshChapterNodeIdMap = useCallback(async (projectId: string, expectedSeq: number) => {
+    if (!projectId) return;
+    try {
+      const res = await generateApi.getOutline(projectId);
+      if (expectedSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      const rawScoreMapping = (res.data as { score_mapping?: Record<string, unknown> })?.score_mapping;
+      const chaptersMeta =
+        rawScoreMapping &&
+        typeof rawScoreMapping === 'object' &&
+        rawScoreMapping.chapters &&
+        typeof rawScoreMapping.chapters === 'object' &&
+        !Array.isArray(rawScoreMapping.chapters)
+          ? (rawScoreMapping.chapters as Record<string, { node_id?: unknown }>)
+          : null;
+      if (chaptersMeta) {
+        const nextMap: Record<string, string> = {};
+        for (const [cid, meta] of Object.entries(chaptersMeta)) {
+          const nid = typeof meta?.node_id === 'string' ? meta.node_id.trim() : '';
+          if (nid) nextMap[cid] = nid;
+        }
+        chapterNodeIdMapRef.current = nextMap;
+      }
+    } catch {
+      // 忽略静默元信息刷新失败
+    }
+  }, []);
 
   const evaluateCoverage = useCallback(
     async (
@@ -932,8 +1460,10 @@ export default function GeneratePage() {
       nodes?: OutlineNode[],
       autoSave: boolean = false,
       silentNoMatrix: boolean = true,
+      throwOnError: boolean = false,
     ): Promise<Record<string, unknown> | null> => {
       if (!projectId) return null;
+      const projSeq = projectSeqRef.current;
       const reqSeq = ++coverageSeqRef.current;
       setCoverageStatus('loading');
       setCoverageInfoMsg('');
@@ -943,7 +1473,13 @@ export default function GeneratePage() {
           nodes && nodes.length > 0 ? nodes : undefined,
           autoSave,
         );
-        if (reqSeq !== coverageSeqRef.current) return null;
+        if (
+          reqSeq !== coverageSeqRef.current ||
+          projSeq !== projectSeqRef.current ||
+          selectedProjectIdRef.current !== projectId
+        ) {
+          return null;
+        }
         if (res.data && typeof res.data === 'object' && (res.data as { success?: boolean }).success === false) {
           const msg = String((res.data as { error?: unknown }).error || '覆盖率诊断失败');
           if (msg.includes('评分矩阵') || msg.includes('评分细则') || msg.includes('招标解读')) {
@@ -954,6 +1490,9 @@ export default function GeneratePage() {
             setCoverageStatus('error');
             setCoverageInfoMsg(msg);
           }
+          if (throwOnError) {
+            throw new Error(msg);
+          }
           return null;
         }
         const payload =
@@ -962,9 +1501,16 @@ export default function GeneratePage() {
             : (res.data as Record<string, unknown>);
         setScoreCoverage(payload ?? null);
         setCoverageStatus('ready');
+        setOutlineCoverageStale(false);
         return payload ?? null;
       } catch (e: unknown) {
-        if (reqSeq !== coverageSeqRef.current) return null;
+        if (
+          reqSeq !== coverageSeqRef.current ||
+          projSeq !== projectSeqRef.current ||
+          selectedProjectIdRef.current !== projectId
+        ) {
+          return null;
+        }
         const msg = getApiErrorMessage(e, '覆盖率诊断失败');
         const isMissingMatrix =
           msg.includes('评分矩阵') ||
@@ -981,6 +1527,9 @@ export default function GeneratePage() {
           setCoverageStatus('error');
           setCoverageInfoMsg(msg);
         }
+        if (throwOnError) {
+          throw e instanceof Error ? e : new Error(msg);
+        }
         return null;
       }
     },
@@ -988,7 +1537,19 @@ export default function GeneratePage() {
   );
 
   const processOutlineResult = useCallback(
-    (projectId: string, data: Record<string, unknown> | null, triggerCoverage: boolean = true) => {
+    (
+      projectId: string,
+      data: Record<string, unknown> | null,
+      triggerCoverage: boolean = true,
+      expectedSeq?: number,
+    ) => {
+      if (
+        !projectId ||
+        selectedProjectIdRef.current !== projectId ||
+        (expectedSeq !== undefined && expectedSeq !== projectSeqRef.current)
+      ) {
+        return;
+      }
       setOutlineResult(data);
       let payload = data;
       if (
@@ -1001,7 +1562,7 @@ export default function GeneratePage() {
         payload = payload.data as Record<string, unknown>;
       }
       const outline = payload?.outline || payload;
-      const resultMode = (payload?.mode as string) || outlineMode;
+      const resultMode = (payload?.mode as string) || outlineModeRef.current;
 
       let scoringItems: Array<{ category: string; item: string; score: unknown }> = [];
       let matchedCount = 0;
@@ -1053,71 +1614,1869 @@ export default function GeneratePage() {
 
       setOutlineNodes(parsedNodes);
       setOutlineDirty(false);
+      setOutlineCoverageStale(false);
+      if (parsedNodes.length > 0) {
+        setHasSavedOutline(true);
+        syncSavedOutlineNodeMap(parsedNodes);
+      }
       void loadChapters(projectId);
       if (triggerCoverage) {
         void evaluateCoverage(projectId, parsedNodes, false, true);
       }
       setLoading(false);
     },
-    [outlineMode, loadChapters, evaluateCoverage],
+    [loadChapters, evaluateCoverage, syncSavedOutlineNodeMap],
   );
 
   const loadOutline = useCallback(
-    async (projectId: string) => {
+    async (projectId: string, notifyIfEmpty: boolean = false) => {
       if (!projectId) return;
+      const reqSeq = projectSeqRef.current;
       try {
         const res = await generateApi.getOutline(projectId);
+        if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+        const rawScoreMapping = (res.data as { score_mapping?: Record<string, unknown> })?.score_mapping;
+        const chaptersMeta =
+          rawScoreMapping &&
+          typeof rawScoreMapping === 'object' &&
+          rawScoreMapping.chapters &&
+          typeof rawScoreMapping.chapters === 'object' &&
+          !Array.isArray(rawScoreMapping.chapters)
+            ? (rawScoreMapping.chapters as Record<string, { node_id?: unknown }>)
+            : null;
+        if (chaptersMeta) {
+          const nextMap: Record<string, string> = {};
+          for (const [cid, meta] of Object.entries(chaptersMeta)) {
+            const nid = typeof meta?.node_id === 'string' ? meta.node_id.trim() : '';
+            if (nid) nextMap[cid] = nid;
+          }
+          chapterNodeIdMapRef.current = nextMap;
+        } else {
+          chapterNodeIdMapRef.current = {};
+        }
         if (res.data?.has_outline && res.data.outline) {
+          setHasSavedOutline(true);
           if (res.data.mode) setOutlineMode(res.data.mode);
           processOutlineResult(
             projectId,
             { outline: res.data.outline, mode: res.data.mode || 'aligned' },
             true,
+            reqSeq,
           );
         } else {
+          setHasSavedOutline(false);
+          if (notifyIfEmpty) {
+            setOutlineSaveMsg({ type: 'error', text: '当前项目暂无已保存的大纲，请点击「AI 生成大纲」或手动添加章节' });
+            setTimeout(() => {
+              if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+            }, 4000);
+          }
           // 尚无大纲时也静默探测是否有评分细则，便于用户直接查看待覆盖得分点或友好提示
           void evaluateCoverage(projectId, [], false, true);
         }
       } catch (e) {
+        if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
         console.error('加载已保存大纲失败', e);
+        if (notifyIfEmpty) {
+          setError(getApiErrorMessage(e, '重新加载已存大纲失败'));
+        }
       }
     },
     [processOutlineResult, evaluateCoverage],
   );
 
-  // 切换项目时重置全部页面状态并重新加载
+  const refreshSelectedChapterContent = useCallback(
+    async (
+      projectId: string,
+      chapterId: string,
+      expectedProjSeq?: number,
+      options?: { preserveDirtyContent?: boolean },
+    ) => {
+      if (!projectId || !chapterId) return;
+      const reqProjSeq = expectedProjSeq ?? projectSeqRef.current;
+      const reqSeq = ++chapterLoadSeqRef.current;
+      try {
+        const res = await generateApi.getChapterContent(projectId, chapterId);
+        if (
+          reqProjSeq !== projectSeqRef.current ||
+          reqSeq !== chapterLoadSeqRef.current ||
+          selectedProjectIdRef.current !== projectId ||
+          selectedChapterIdRef.current !== chapterId ||
+          activeSseChapterIdRef.current === chapterId
+        ) {
+          return;
+        }
+        const ch = res.data?.chapter;
+        const illUrl = String(
+          (ch as (typeof ch & { illustration_data_url?: string | null }) | undefined)
+            ?.illustration_data_url || '',
+        );
+        const keepDirty = Boolean(options?.preserveDirtyContent && contentDirtyRef.current);
+        if (!keepDirty) {
+          setStreamContent(ch?.content || '');
+          setContentDirty(false);
+        }
+        setChapterSupplement(ch?.supplement || '');
+        setChapterHints(ch?.chapter_hints || null);
+        setChapterHasIllustration(Boolean(ch?.has_illustration || illUrl));
+        setChapterIllustrationUrl(illUrl);
+        setRevisionHistory(Array.isArray(ch?.revision_history) ? ch.revision_history : []);
+        setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
+        setSupplementDirty(false);
+      } catch {
+        // 静默刷新失败不打断用户当前操作
+      }
+    },
+    [],
+  );
+
+  const pollOutlineTask = useCallback(
+    async (
+      projectId: string,
+      taskId: string,
+      reqSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+    ) => {
+      const pollToken = ++outlinePollTokenRef.current;
+      const isStale = () =>
+        reqSeq !== projectSeqRef.current ||
+        pollToken !== outlinePollTokenRef.current ||
+        selectedProjectIdRef.current !== projectId;
+
+      setLoading(true);
+      setError('');
+      setGeneratingProgress(
+        initialTask?.progress_message || '大纲生成中，请耐心等待（约 1-3 分钟）...',
+      );
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'outline_gen',
+        project_id: projectId,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0.1,
+        progress_message: initialTask?.progress_message || '正在生成标书大纲...',
+      });
+
+      const maxPolls = 180;
+      const pollInterval = 3000;
+      try {
+        for (let i = 0; i < maxPolls; i++) {
+          if (isStale()) return;
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, pollInterval));
+            if (isStale()) return;
+          }
+          try {
+            const statusRes = await generateApi.getTaskStatus(taskId);
+            if (isStale()) return;
+            const task = statusRes.data;
+
+            if (task.status === 'completed') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setGeneratingProgress('');
+              const result = task.result;
+              if (result && result.success === false) {
+                setError(result.error || '大纲生成结果为空，请重试');
+                setLoading(false);
+                return;
+              }
+              processOutlineResult(projectId, result, true, reqSeq);
+              void refreshChapterNodeIdMap(projectId, reqSeq);
+              void loadGates(projectId);
+              void loadPipelineGates(projectId);
+              void refreshProjects().catch(() => undefined);
+              return;
+            } else if (task.status === 'failed' || task.status === 'cancelled') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setGeneratingProgress('');
+              setError(
+                task.error || (task.status === 'cancelled' ? '大纲生成已取消' : '大纲生成失败'),
+              );
+              setLoading(false);
+              return;
+            } else {
+              const elapsed = task.elapsed_seconds ? `${Math.round(task.elapsed_seconds)}s` : '';
+              const pct =
+                typeof task.progress === 'number' && task.progress > 0
+                  ? `${Math.round(task.progress <= 1 ? task.progress * 100 : task.progress)}%`
+                  : '';
+              const msg = task.progress_message || '大纲生成中...';
+              const suffix = [pct, elapsed].filter(Boolean).join(' · ');
+              setGeneratingProgress(suffix ? `${msg} (${suffix})` : msg);
+            }
+          } catch {
+            if (isStale()) return;
+            // 轮询瞬时失败继续重试
+          }
+        }
+        if (isStale()) return;
+        setGeneratingProgress('');
+        setError('大纲生成超时，请稍后刷新查看结果');
+      } finally {
+        if (!isStale()) {
+          setLoading(false);
+        }
+      }
+    },
+    [processOutlineResult, refreshChapterNodeIdMap, loadGates, loadPipelineGates, refreshProjects],
+  );
+
+  const pollPipelineTask = useCallback(
+    async (
+      projectId: string,
+      taskId: string,
+      reqSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+    ) => {
+      const runToken = ++pipelineRunTokenRef.current;
+      const isStale = () =>
+        pipelineRunTokenRef.current !== runToken ||
+        reqSeq !== projectSeqRef.current ||
+        selectedProjectIdRef.current !== projectId;
+
+      const toPct = (raw: unknown): number => {
+        const n = Number(raw ?? 0);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+      };
+
+      setShowPipelinePanel(true);
+      setPipelineRunning(true);
+      setPipelineProgress({
+        progress: Math.max(5, toPct(initialTask?.progress)),
+        message: String(initialTask?.progress_message || '智能流水线推进中...'),
+        status: String(initialTask?.status || 'running'),
+      });
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'multi_agent_pipeline',
+        project_id: projectId,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0.05,
+        progress_message: initialTask?.progress_message || '智能流水线推进中...',
+      });
+
+      let lastPipelineCompletedChapters = Math.max(
+        0,
+        Number(((initialTask?.meta || {}) as Record<string, unknown>).completed_chapters || 0),
+      );
+
+      try {
+        for (let i = 0; i < 240; i++) {
+          if (isStale()) return;
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, 2500));
+            if (isStale()) return;
+          }
+          try {
+            const stRes = await generateApi.getTaskStatus(taskId);
+            if (isStale()) return;
+            const t = stRes.data as {
+              status?: string;
+              progress?: number;
+              progress_message?: string;
+              error?: string;
+              meta?: Record<string, unknown>;
+              result?: Record<string, unknown>;
+            };
+            setPipelineProgress({
+              progress: toPct(t.progress),
+              message: String(t.progress_message || '智能流水线推进中...'),
+              status: String(t.status || 'running'),
+            });
+            const pipeCompletedChs = Math.max(0, Number(t.meta?.completed_chapters || 0));
+            if (pipeCompletedChs > lastPipelineCompletedChapters) {
+              lastPipelineCompletedChapters = pipeCompletedChs;
+              void loadChapters(projectId);
+              if (selectedChapterIdRef.current) {
+                void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+              }
+            }
+            await loadPipelineGates(projectId);
+            if (isStale()) return;
+
+            if (t.status === 'completed') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              const r = (t.result || {}) as Record<string, unknown>;
+              const innerData =
+                r.data && typeof r.data === 'object' ? (r.data as Record<string, unknown>) : r;
+              const stageResults =
+                innerData.stage_results && typeof innerData.stage_results === 'object'
+                  ? (innerData.stage_results as Record<string, Record<string, unknown>>)
+                  : {};
+              const errorsArr = Array.isArray(innerData.errors)
+                ? (innerData.errors as Array<Record<string, unknown>>)
+                : [];
+
+              let blockedStage: string | null = null;
+              let resumeTargetStage: string | null = null;
+              let blockedGateName = '';
+              let blockedReason = '';
+              for (const [stId, stResObj] of Object.entries(stageResults)) {
+                if (stResObj && stResObj.gate_blocked) {
+                  blockedStage = stId;
+                  const stageSucceeded = stResObj.success === true;
+                  resumeTargetStage = stageSucceeded ? PIPELINE_NEXT_STAGE[stId] || null : stId;
+                  blockedGateName = String(
+                    stResObj.gate_name || (stageSucceeded ? PIPELINE_STAGE_GATE[stId] : '') || stId,
+                  );
+                  blockedReason = String(stResObj.error || stResObj.gate_reason || '');
+                  break;
+                }
+              }
+
+              const firstErr = errorsArr[0];
+              const firstErrStage =
+                firstErr && typeof firstErr.stage === 'string' ? firstErr.stage : null;
+              const firstErrMsg =
+                firstErr && typeof firstErr.error === 'string' ? firstErr.error : '';
+              const failed = r.success === false || Boolean(blockedStage) || errorsArr.length > 0;
+
+              if (blockedStage) {
+                setPipelineResumeStage(resumeTargetStage);
+                const resumeHint = resumeTargetStage
+                  ? `确认闸门「${blockedGateName}」通过后点击「继续流水线（从 ${resumeTargetStage}）」`
+                  : `请确认闸门「${blockedGateName}」完成人工复核`;
+                setPipelineMsg({
+                  type: 'info',
+                  text: blockedReason
+                    ? `${blockedReason}（${resumeHint}）`
+                    : `流水线已在「${blockedStage}」阶段暂停，${resumeHint}。`,
+                });
+              } else if (failed) {
+                setPipelineResumeStage(firstErrStage);
+                setPipelineMsg({
+                  type: 'error',
+                  text:
+                    firstErrMsg ||
+                    String(r.error || '智能流水线未完全通过，请查看具体阶段报错后重试。'),
+                });
+              } else {
+                setPipelineResumeStage(null);
+                setPipelineMsg({
+                  type: 'success',
+                  text: '一键智能流水线执行完成！已同步刷新大纲、章节与闸门状态。',
+                });
+              }
+
+              await loadOutline(projectId);
+              if (isStale()) return;
+              await loadChapters(projectId);
+              if (isStale()) return;
+              await loadGates(projectId);
+              if (isStale()) return;
+              void refreshProjects().catch(() => undefined);
+              return;
+            }
+            if (t.status === 'failed' || t.status === 'cancelled') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setPipelineMsg({ type: 'error', text: t.error || '智能流水线执行失败' });
+              return;
+            }
+          } catch {
+            if (isStale()) return;
+            // 轮询瞬时错误忽略继续
+          }
+        }
+        if (!isStale()) {
+          setPipelineMsg({
+            type: 'info',
+            text: '流水线仍在后台运行，可稍后点击刷新查看最新进度',
+          });
+        }
+      } finally {
+        if (!isStale()) {
+          setPipelineRunning(false);
+        }
+      }
+    },
+    [loadPipelineGates, loadOutline, loadChapters, loadGates, refreshProjects, refreshSelectedChapterContent],
+  );
+
+  const pollBatchTask = useCallback(
+    async (
+      projectId: string,
+      taskId: string,
+      reqSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+    ) => {
+      const pollToken = ++batchPollTokenRef.current;
+      const isStale = () =>
+        batchPollTokenRef.current !== pollToken ||
+        reqSeq !== projectSeqRef.current ||
+        selectedProjectIdRef.current !== projectId;
+
+      batchTaskIdRef.current = taskId;
+      setBatchTaskId(taskId);
+      setBatchRunning(true);
+
+      const initMeta = (initialTask?.meta || {}) as Record<string, unknown>;
+      const initTotal = Math.max(Number(initMeta.total_chapters || 0), 0);
+      const initCompleted = Math.max(Number(initMeta.completed_count || 0), 0);
+      const initConcurrency = Math.max(1, Math.min(5, Number(initMeta.concurrency || 3)));
+      const initActiveChapters = extractBatchActiveChapters(initMeta);
+      const initCompletedIds = Array.isArray(initMeta.completed_chapter_ids)
+        ? initMeta.completed_chapter_ids.map((x) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const initIllustratedIds = Array.isArray(initMeta.completed_illustration_chapter_ids)
+        ? initMeta.completed_illustration_chapter_ids
+            .map((x) => String(x || '').trim())
+            .filter(Boolean)
+        : [];
+      const initCurId =
+        initActiveChapters[0]?.chapter_id ||
+        (initMeta.current_chapter_id ? String(initMeta.current_chapter_id) : null);
+      const initCurTitle =
+        initActiveChapters[0]?.title || String(initMeta.current_chapter_title || '');
+      const initPct =
+        typeof initialTask?.progress === 'number'
+          ? Math.min(100, Math.round(initialTask.progress <= 1 ? initialTask.progress * 100 : initialTask.progress))
+          : 0;
+
+      setBatchCurrentChapterId(initCurId);
+      setBatchActiveChapters(initActiveChapters);
+      setBatchProgress({
+        index: initTotal > 0 ? Math.min(initTotal, initCompleted + 1) : 1,
+        completed: initCompleted,
+        total: initTotal,
+        title: initCurTitle,
+        progress: initPct,
+        concurrency: initConcurrency,
+        message: String(initialTask?.progress_message || '正在后台并发批量生成章节...'),
+      });
+
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'batch_chapter_gen',
+        project_id: projectId,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0,
+        progress_message: initialTask?.progress_message || '正在后台并发批量生成章节...',
+        meta: initMeta,
+      });
+
+      let lastCompletedCount = initCompleted;
+      const seenCompletedIds = new Set<string>(initCompletedIds);
+      const seenIllustratedIds = new Set<string>(initIllustratedIds);
+
+      try {
+        for (let i = 0; i < 2400; i++) {
+          if (isStale()) return;
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            if (isStale()) return;
+          }
+          try {
+            const res = await tasksApi.get(taskId);
+            if (isStale()) return;
+            const task = res.data;
+            const meta = (task.meta || {}) as Record<string, unknown>;
+            const total = Math.max(Number(meta.total_chapters || initTotal || 0), 0);
+            const completed = Math.max(Number(meta.completed_count || 0), 0);
+            const concurrencyVal = Math.max(
+              1,
+              Math.min(5, Number(meta.concurrency || initConcurrency || 3)),
+            );
+            const activeChapters = extractBatchActiveChapters(meta);
+            const completedIds = Array.isArray(meta.completed_chapter_ids)
+              ? meta.completed_chapter_ids.map((x) => String(x || '').trim()).filter(Boolean)
+              : [];
+            const illustratedIds = Array.isArray(meta.completed_illustration_chapter_ids)
+              ? meta.completed_illustration_chapter_ids
+                  .map((x) => String(x || '').trim())
+                  .filter(Boolean)
+              : [];
+            const curId =
+              activeChapters[0]?.chapter_id ||
+              (meta.current_chapter_id ? String(meta.current_chapter_id) : null);
+            const curTitle =
+              activeChapters[0]?.title || String(meta.current_chapter_title || '');
+            const lastCompletedId = meta.last_completed_chapter_id
+              ? String(meta.last_completed_chapter_id)
+              : null;
+            const pct =
+              typeof task.progress === 'number'
+                ? Math.min(100, Math.round(task.progress <= 1 ? task.progress * 100 : task.progress))
+                : total > 0
+                  ? Math.round((completed / total) * 100)
+                  : 0;
+
+            setBatchCurrentChapterId(curId);
+            setBatchActiveChapters(activeChapters);
+            setBatchProgress({
+              index: total > 0 ? Math.min(total, completed + 1) : 1,
+              completed,
+              total,
+              title: curTitle,
+              progress: pct,
+              concurrency: concurrencyVal,
+              message: String(task.progress_message || ''),
+            });
+
+            const newlyCompletedIds: string[] = [];
+            for (const cid of completedIds) {
+              if (!seenCompletedIds.has(cid)) {
+                seenCompletedIds.add(cid);
+                newlyCompletedIds.push(cid);
+              }
+            }
+            const newlyIllustratedIds: string[] = [];
+            for (const cid of illustratedIds) {
+              if (!seenIllustratedIds.has(cid)) {
+                seenIllustratedIds.add(cid);
+                newlyIllustratedIds.push(cid);
+              }
+            }
+
+            // 任一章完成正文落库或完成配图落盘立即刷新章节目录；若命中当前查看章，自动回显全文或浮现配图预览卡片（保护未保存手动编辑）
+            if (
+              completed > lastCompletedCount ||
+              newlyCompletedIds.length > 0 ||
+              newlyIllustratedIds.length > 0
+            ) {
+              lastCompletedCount = Math.max(lastCompletedCount, completed);
+              void loadChapters(projectId);
+              const focusCid = selectedChapterIdRef.current;
+              const hitContent =
+                Boolean(focusCid) &&
+                (newlyCompletedIds.includes(focusCid) ||
+                  (Boolean(lastCompletedId) && focusCid === lastCompletedId));
+              const hitIllustration =
+                Boolean(focusCid) && newlyIllustratedIds.includes(focusCid);
+              if (focusCid && (hitContent || hitIllustration)) {
+                void refreshSelectedChapterContent(projectId, focusCid, reqSeq, {
+                  preserveDirtyContent: hitIllustration && !hitContent,
+                });
+              }
+            }
+
+            if (task.status === 'completed') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              batchTaskIdRef.current = null;
+              setBatchTaskId(null);
+              setBatchRunning(false);
+              setBatchCurrentChapterId(null);
+              setBatchActiveChapters([]);
+              setBatchProgress(null);
+
+              await loadChapters(projectId);
+              if (isStale()) return;
+              if (selectedChapterIdRef.current) {
+                void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+              }
+              void refreshProjects().catch(() => undefined);
+
+              const r = (task.result || {}) as {
+                success?: boolean;
+                total?: number;
+                completed?: number;
+                failed?: Array<{ title?: string; error?: string }>;
+                warnings?: string[];
+                error?: string;
+              };
+              const failedList = Array.isArray(r.failed) ? r.failed : [];
+              const warningList = Array.isArray(r.warnings)
+                ? r.warnings.map((w) => String(w || '').trim()).filter(Boolean)
+                : [];
+              if (failedList.length > 0) {
+                const names = failedList.map((f) => f.title || '未知章节').join('、');
+                const warnSuffix =
+                  warningList.length > 0
+                    ? `；另检测到 ${warningList.length} 条 AI 配图异常（${warningList[0]}）`
+                    : '';
+                setError(
+                  `批量生成结束，以下 ${failedList.length} 章失败，可点击左侧章节单独重试：${names}${warnSuffix}`,
+                );
+              } else if (warningList.length > 0) {
+                const doneCnt = r.completed ?? total;
+                const previewWarn = warningList.slice(0, 2).join('；');
+                const moreSuffix = warningList.length > 2 ? ` 等共 ${warningList.length} 条` : '';
+                setChapterSaveMsg({
+                  type: 'error',
+                  text: `全部 ${doneCnt} 个章节正文已生成并保存，但 AI 配图存在失败/超时：${previewWarn}${moreSuffix}`,
+                });
+              } else {
+                const doneCnt = r.completed ?? total;
+                setChapterSaveMsg({
+                  type: 'success',
+                  text: `全部 ${doneCnt} 个章节已在后台生成完成并自动保存！`,
+                });
+                setTimeout(() => {
+                  if (projectSeqRef.current === reqSeq) {
+                    setChapterSaveMsg(null);
+                  }
+                }, 5000);
+              }
+              return;
+            }
+
+            if (task.status === 'failed' || task.status === 'cancelled') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              batchTaskIdRef.current = null;
+              setBatchTaskId(null);
+              setBatchRunning(false);
+              setBatchCurrentChapterId(null);
+              setBatchActiveChapters([]);
+              setBatchProgress(null);
+
+              await loadChapters(projectId);
+              if (isStale()) return;
+              if (selectedChapterIdRef.current) {
+                void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+              }
+              void refreshProjects().catch(() => undefined);
+
+              if (task.status === 'cancelled') {
+                setError('批量生成已停止，已完成章节已自动保留。再次点击「一键生成未完成章节」将继续生成剩余章节。');
+              } else {
+                setError(task.error || '批量生成失败，请重试');
+              }
+              return;
+            }
+          } catch {
+            if (isStale()) return;
+            // 轮询瞬时错误继续重试
+          }
+        }
+      } finally {
+        if (!isStale()) {
+          // 超时退出循环但未进入终态时保持提示
+        }
+      }
+    },
+    [loadChapters, refreshSelectedChapterContent, refreshProjects],
+  );
+
+  const pollStructureTask = useCallback(
+    async (
+      projectId: string,
+      taskId: string,
+      reqSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+    ) => {
+      const pollToken = ++structurePollTokenRef.current;
+      const isStale = () =>
+        structurePollTokenRef.current !== pollToken ||
+        reqSeq !== projectSeqRef.current ||
+        selectedProjectIdRef.current !== projectId;
+
+      const initMeta = (initialTask?.meta || {}) as Record<string, unknown>;
+      const stType = String(initMeta.structure_type || '');
+      const applyMode = String(initMeta.apply_mode || 'append');
+      const tplLabel =
+        String(initMeta.structure_label || '') ||
+        STRUCTURE_TEMPLATES.find((t) => t.key === stType)?.label ||
+        stType ||
+        '标准目录骨架';
+      const toPct = (raw: unknown): number => {
+        const n = Number(raw ?? 0);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+      };
+
+      setStructureTaskId(taskId);
+      if (stType) {
+        setStructureLoadingKey(`${stType}:${applyMode}`);
+      } else {
+        setStructureLoadingKey('structure:running');
+      }
+      setStructureProgress({
+        progress: Math.max(8, toPct(initialTask?.progress)),
+        message: String(initialTask?.progress_message || `正在生成「${tplLabel}」并自动同步大纲...`),
+        elapsed: Math.round(Number(initialTask?.elapsed_seconds || 0)),
+        label: tplLabel,
+      });
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'structure_gen',
+        project_id: projectId,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0.1,
+        progress_message:
+          initialTask?.progress_message || `正在生成「${tplLabel}」标准目录骨架...`,
+        meta: initMeta,
+      });
+
+      try {
+        for (let i = 0; i < 240; i++) {
+          if (isStale()) return;
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, 1800));
+            if (isStale()) return;
+          }
+          try {
+            const res = await tasksApi.get(taskId);
+            if (isStale()) return;
+            const task = res.data;
+            const meta = (task.meta || {}) as Record<string, unknown>;
+            const curLabel =
+              String(meta.structure_label || '') || tplLabel;
+            setStructureProgress({
+              progress: Math.max(8, toPct(task.progress)),
+              message: String(task.progress_message || `正在生成「${curLabel}」...`),
+              elapsed: Math.round(Number(task.elapsed_seconds || 0)),
+              label: curLabel,
+            });
+
+            if (task.status === 'completed') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setStructureTaskId(null);
+              setStructureLoadingKey(null);
+              setStructureProgress(null);
+
+              const r = (task.result || {}) as {
+                success?: boolean;
+                error?: string;
+                apply_mode?: string;
+                added_count?: number;
+                total_chapters?: number;
+                structure_label?: string;
+              };
+              if (r.success === false) {
+                setError(r.error || `套用「${curLabel}」失败，请重试`);
+                return;
+              }
+              await loadOutline(projectId);
+              if (isStale()) return;
+              await loadChapters(projectId);
+              if (isStale()) return;
+              void refreshChapterNodeIdMap(projectId, reqSeq);
+              void loadGates(projectId);
+              void loadPipelineGates(projectId);
+              void refreshProjects().catch(() => undefined);
+
+              const finalLabel = r.structure_label || curLabel;
+              const msg =
+                r.apply_mode === 'replace'
+                  ? `已使用「${finalLabel}」目录骨架替换大纲并自动保存（共 ${r.total_chapters ?? 0} 章）`
+                  : (r.added_count ?? 0) > 0
+                    ? `已从「${finalLabel}」目录库追加 ${r.added_count} 个章节并自动保存，评分覆盖率已刷新`
+                    : `「${finalLabel}」目录中的章节均已在大纲中，无需重复追加`;
+              setOutlineSaveMsg({ type: 'success', text: msg });
+              setTimeout(() => {
+                if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+              }, 4500);
+              return;
+            }
+
+            if (task.status === 'failed' || task.status === 'cancelled') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setStructureTaskId(null);
+              setStructureLoadingKey(null);
+              setStructureProgress(null);
+              if (task.status === 'cancelled') {
+                setOutlineSaveMsg({ type: 'error', text: `已取消「${curLabel}」目录骨架套用` });
+              } else {
+                setError(task.error || `应用标准目录模板「${curLabel}」失败`);
+              }
+              return;
+            }
+          } catch {
+            if (isStale()) return;
+            // 瞬时轮询错误继续重试
+          }
+        }
+      } finally {
+        if (!isStale()) {
+          // 保持当前状态
+        }
+      }
+    },
+    [loadOutline, loadChapters, refreshChapterNodeIdMap, loadGates, loadPipelineGates, refreshProjects],
+  );
+
+  const pollExpandTask = useCallback(
+    async (
+      projectId: string,
+      chapterId: string,
+      taskId: string,
+      reqSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+      selRange: { start: number; end: number } | null = null,
+    ) => {
+      const pollToken = ++expandPollTokenRef.current;
+      const isStale = () =>
+        expandPollTokenRef.current !== pollToken ||
+        reqSeq !== projectSeqRef.current ||
+        selectedProjectIdRef.current !== projectId;
+
+      const initMeta = (initialTask?.meta || {}) as Record<string, unknown>;
+      const taskMode = String(initMeta.mode || initMeta.action || 'expand') as
+        | 'expand'
+        | 'polish'
+        | 'condense'
+        | 'quantify';
+      const toPct = (raw: unknown): number => {
+        const n = Number(raw ?? 0);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+      };
+
+      setExpandTaskId(taskId);
+      setExpandTaskChapterId(chapterId);
+      setExpandLoading(true);
+      setExpandProgress({
+        progress: Math.max(10, toPct(initialTask?.progress)),
+        message: String(initialTask?.progress_message || '正在执行 AI 章节精修...'),
+        elapsed: Math.round(Number(initialTask?.elapsed_seconds || 0)),
+        mode: taskMode,
+      });
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'chapter_expand',
+        project_id: projectId,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0.1,
+        progress_message: initialTask?.progress_message || '正在执行 AI 章节精修...',
+        meta: { ...initMeta, chapter_id: chapterId, action: taskMode, mode: taskMode },
+      });
+
+      try {
+        for (let i = 0; i < 240; i++) {
+          if (isStale()) return;
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            if (isStale()) return;
+          }
+          try {
+            const res = await tasksApi.get(taskId);
+            if (isStale()) return;
+            const task = res.data;
+            setExpandProgress({
+              progress: Math.max(10, toPct(task.progress)),
+              message: String(task.progress_message || '正在执行 AI 章节精修...'),
+              elapsed: Math.round(Number(task.elapsed_seconds || 0)),
+              mode: taskMode,
+            });
+
+            if (task.status === 'completed') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setExpandTaskId(null);
+              setExpandTaskChapterId(null);
+              setExpandLoading(false);
+              setExpandProgress(null);
+
+              const r = (task.result || {}) as {
+                success?: boolean;
+                data?: ChapterExpandData;
+                error?: string;
+              };
+              if (r.success === false || !r.data || typeof r.data.revised !== 'string') {
+                setError(r.error || 'AI 章节精修返回结果为空，请重试');
+                return;
+              }
+              const previewData: ChapterExpandData = {
+                ...r.data,
+                original: typeof r.data.original === 'string' ? r.data.original : '',
+              };
+              if (chapterId) {
+                completedExpandByChapterRef.current[chapterId] = {
+                  preview: previewData,
+                  selectionRange: selRange,
+                  mode: taskMode,
+                };
+              }
+              if (selectedChapterIdRef.current === chapterId) {
+                setExpandSelectionRange(selRange);
+                setExpandPreview(previewData);
+                setExpandMode(taskMode);
+                setActiveToolDrawer('expand');
+              } else {
+                setChapterSaveMsg({
+                  type: 'success',
+                  text: '后台 AI 章节精修已完成，切回对应章节即可直接查看精修对比预览！',
+                });
+              }
+              return;
+            }
+
+            if (task.status === 'failed' || task.status === 'cancelled') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              setExpandTaskId(null);
+              setExpandTaskChapterId(null);
+              setExpandLoading(false);
+              setExpandProgress(null);
+              if (task.status === 'failed') {
+                setError(task.error || 'AI 章节精修失败，请重试');
+              }
+              return;
+            }
+          } catch {
+            if (isStale()) return;
+            // 瞬时轮询错误继续重试
+          }
+        }
+      } finally {
+        if (!isStale()) {
+          // 保持当前状态
+        }
+      }
+    },
+    [],
+  );
+
+  const pollAiImageTask = useCallback(
+    async (
+      projectId: string,
+      chapterId: string,
+      taskId: string,
+      reqSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+      promptText: string = '',
+    ) => {
+      const chapterKey = chapterId || '__project__';
+      const sessionGen = aiImageSessionGenRef.current;
+      const pollToken = (aiImagePollTokensRef.current[chapterKey] =
+        (aiImagePollTokensRef.current[chapterKey] || 0) + 1);
+      const isStale = () =>
+        aiImageSessionGenRef.current !== sessionGen ||
+        aiImagePollTokensRef.current[chapterKey] !== pollToken ||
+        reqSeq !== projectSeqRef.current ||
+        (projectId ? selectedProjectIdRef.current !== projectId : false);
+
+      const toPct = (raw: unknown): number => {
+        const n = Number(raw ?? 0);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+      };
+
+      const clearChapterTask = () => {
+        setChapterAiImageSyncPending(chapterKey, false);
+        syncAiImageTasksByChapter((prev) => {
+          if (!(chapterKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[chapterKey];
+          return next;
+        });
+      };
+
+      setChapterAiImageSyncPending(chapterKey, false);
+      syncAiImageTasksByChapter((prev) => ({
+        ...prev,
+        [chapterKey]: {
+          taskId,
+          progress: Math.max(8, toPct(initialTask?.progress)),
+          message: String(initialTask?.progress_message || '正在提交云端 AI 配图请求...'),
+          elapsed: Math.round(Number(initialTask?.elapsed_seconds || 0)),
+          prompt: promptText,
+        },
+      }));
+
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'chapter_image_gen',
+        project_id: projectId || null,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0.08,
+        progress_message: initialTask?.progress_message || '正在生成章节 AI 配图...',
+        meta: {
+          ...(initialTask?.meta || {}),
+          chapter_id: chapterId || '',
+          prompt: promptText.slice(0, 80),
+        },
+      });
+
+      try {
+        for (let i = 0; i < 240; i++) {
+          if (isStale()) return;
+          if (i > 0) {
+            await new Promise((r) => setTimeout(r, 1200));
+            if (isStale()) return;
+          }
+          try {
+            const res = await tasksApi.get(taskId);
+            if (isStale()) return;
+            const task = res.data;
+            syncAiImageTasksByChapter((prev) => ({
+              ...prev,
+              [chapterKey]: {
+                taskId,
+                progress: Math.max(8, toPct(task.progress)),
+                message: String(task.progress_message || '云端正在生成高清 AI 配图...'),
+                elapsed: Math.round(Number(task.elapsed_seconds || 0)),
+                prompt: promptText || String(task.meta?.prompt || ''),
+              },
+            }));
+
+            if (task.status === 'completed') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              clearChapterTask();
+
+              const r = (task.result || {}) as {
+                success?: boolean;
+                data?: {
+                  image_url?: string;
+                  url?: string;
+                  base64?: string;
+                  saved_illustration?: unknown;
+                };
+                saved_illustration?: boolean;
+                error?: string;
+              };
+              if (r.success === false) {
+                setError(r.error || 'AI 配图生成失败，请重试');
+                return;
+              }
+              const inner = r.data || {};
+              const imageUrl =
+                inner.image_url ||
+                inner.url ||
+                (inner.base64
+                  ? inner.base64.startsWith('data:')
+                    ? inner.base64
+                    : `data:image/png;base64,${inner.base64}`
+                  : '');
+              let boundOk = Boolean(r.saved_illustration || inner.saved_illustration);
+
+              // 无论用户当前停留在哪一章，若后端未完成绑定落盘则兜底调用落盘接口，杜绝跨章漏绑
+              if (!boundOk && imageUrl && projectId && chapterId) {
+                try {
+                  await generateApi.saveChapterIllustration(projectId, chapterId, {
+                    image_url: inner.image_url || inner.url,
+                    base64: inner.base64,
+                  });
+                  boundOk = true;
+                } catch {
+                  // 忽略兜底落盘异常，保留前端预览
+                }
+                if (isStale()) return;
+              }
+
+              if (imageUrl) {
+                const histPrompt = promptText || String(task.meta?.prompt || 'AI 配图');
+                setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: imageUrl }));
+                setAiImageHistoryByChapter((prev) => ({
+                  ...prev,
+                  [chapterKey]: [
+                    { prompt: histPrompt, url: imageUrl, timestamp: Date.now() },
+                    ...(prev[chapterKey] || []),
+                  ].slice(0, 5),
+                }));
+              }
+
+              if (projectId) {
+                void loadChapters(projectId);
+              }
+              const isSameChapter = !chapterId || selectedChapterIdRef.current === chapterId;
+              if (isSameChapter) {
+                if (boundOk) {
+                  setChapterHasIllustration(true);
+                  if (imageUrl) {
+                    setChapterIllustrationUrl(imageUrl);
+                  } else if (projectId && chapterId) {
+                    void refreshSelectedChapterContent(projectId, chapterId, reqSeq, {
+                      preserveDirtyContent: true,
+                    });
+                  }
+                }
+                setChapterSaveMsg({
+                  type: 'success',
+                  text: boundOk
+                    ? 'AI 配图生成完成并已自动绑定到当前章节（导出 Word/PDF 时自动嵌入）'
+                    : 'AI 配图生成完成',
+                });
+                setTimeout(() => {
+                  if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+                }, 4000);
+              } else {
+                setChapterSaveMsg({
+                  type: 'success',
+                  text: boundOk
+                    ? '后台章节 AI 配图已生成完成并自动绑定，切回对应章节即可预览！'
+                    : '后台章节 AI 配图已生成完成，切回对应章节即可查看！',
+                });
+                setTimeout(() => {
+                  if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+                }, 4500);
+              }
+              return;
+            }
+
+            if (task.status === 'failed' || task.status === 'cancelled') {
+              useTaskStore.getState().markTaskConsumed(taskId);
+              clearChapterTask();
+              if (task.status === 'failed') {
+                setError(task.error || 'AI 配图生成失败，请重试');
+              } else {
+                setChapterSaveMsg({ type: 'error', text: 'AI 配图生成已取消' });
+                setTimeout(() => {
+                  if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+                }, 3000);
+              }
+              return;
+            }
+          } catch {
+            if (isStale()) return;
+            // 瞬时轮询错误继续重试
+          }
+        }
+      } finally {
+        if (!isStale()) {
+          // 保持状态由终态分支清理
+        }
+      }
+    },
+    [
+      loadChapters,
+      refreshSelectedChapterContent,
+      syncAiImageTasksByChapter,
+      setChapterAiImageSyncPending,
+    ],
+  );
+
+  const handleCancelAiImageTask = async (chapterIdOverride?: string) => {
+    const targetKey = (chapterIdOverride ?? selectedChapterIdRef.current) || '__project__';
+    const currentTask = aiImageTasksByChapterRef.current[targetKey];
+    const tid = currentTask?.taskId || null;
+    aiImagePollTokensRef.current[targetKey] = (aiImagePollTokensRef.current[targetKey] || 0) + 1;
+    setChapterAiImageSyncPending(targetKey, false);
+    syncAiImageTasksByChapter((prev) => {
+      if (!(targetKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+  };
+
+  // Core POST SSE streaming helper（支持断线重连 attachOnly，切走章节只释放本地读流绝不取消后台任务）
+  const runStreamOnce = useCallback(
+    async (
+      chapterId: string,
+      options: {
+        mode: string;
+        supplement?: string;
+        revisionInstruction?: string;
+        useExistingContent?: boolean;
+        applyRevisionHistory?: boolean;
+        currentContent?: string;
+        attachOnly?: boolean;
+        projectIdOverride?: string;
+      },
+    ): Promise<boolean> => {
+      const projectId = options.projectIdOverride || selectedProjectIdRef.current;
+      if (!projectId || !chapterId) return false;
+      const reqSeq = projectSeqRef.current;
+      const reqChapterId = chapterId;
+      const reqChapterSeq = chapterLoadSeqRef.current;
+      const isProjectStale = () =>
+        reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+      const isChapterStale = () =>
+        isProjectStale() ||
+        reqChapterSeq !== chapterLoadSeqRef.current ||
+        selectedChapterIdRef.current !== reqChapterId;
+
+      streamAbortRef.current?.abort();
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+
+      expandSeqRef.current += 1;
+      activeSseChapterIdRef.current = reqChapterId;
+      setActiveSseChapterId(reqChapterId);
+      syncActiveChapterTasks((prev) => ({
+        ...prev,
+        [reqChapterId]: prev[reqChapterId] || '__pending__',
+      }));
+      setStreamContent('');
+      setContentDirty(false);
+      setManualEditMode(false);
+      setShowVersionDrawer(false);
+      setPreviewVersionId(null);
+      setChapterSaveMsg(null);
+      setExpandLoading(false);
+      setExpandApplying(false);
+      setExpandPreview(null);
+      setExpandSelectionRange(null);
+      setChapterLint(null);
+      setError('');
+
+      let succeeded = false;
+      let streamError = '';
+      let receivedContent = '';
+      let boundTaskId: string | null = null;
+      let completedTaskId: string | null = null;
+      let illustrationSavedInStream = false;
+      let streamIllustrationError = '';
+      lastStreamWarningRef.current = '';
+
+      const bindChapterTaskId = (tid: string) => {
+        if (!tid || isProjectStale()) return;
+        boundTaskId = tid;
+        syncActiveChapterTasks((prev) => {
+          if (!(reqChapterId in prev) && activeSseChapterIdRef.current !== reqChapterId) {
+            return prev;
+          }
+          return { ...prev, [reqChapterId]: tid };
+        });
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: tid,
+          task_type: 'chapter_gen',
+          project_id: projectId,
+          status: 'running',
+          progress: 0.05,
+          progress_message: '正在生成章节正文...',
+          meta: { chapter_id: reqChapterId },
+        });
+      };
+
+      // 兜底探测：若响应头未触发 onTaskId（例如代理裁剪头），短延迟后从 /api/tasks 补绑定
+      if (!options.attachOnly) {
+        setTimeout(() => {
+          if (isProjectStale() || boundTaskId || succeeded || streamError) return;
+          tasksApi
+            .list({ project_id: projectId, task_types: ['chapter_gen'] })
+            .then((res) => {
+              if (isProjectStale() || boundTaskId || succeeded || streamError) return;
+              const matched = (res.data?.active_tasks || []).find(
+                (t) => String(t.meta?.chapter_id || '') === reqChapterId,
+              );
+              if (matched?.task_id) {
+                boundTaskId = matched.task_id;
+                syncActiveChapterTasks((prev) => {
+                  if (!(reqChapterId in prev)) return prev;
+                  return { ...prev, [reqChapterId]: matched.task_id };
+                });
+                useTaskStore.getState().notifyTaskStarted(matched);
+              }
+            })
+            .catch(() => undefined);
+        }, 450);
+      }
+
+      const streamPayload = {
+        mode: options.mode,
+        ...(options.supplement !== undefined ? { supplement: options.supplement } : {}),
+        ...(options.revisionInstruction ? { revision_instruction: options.revisionInstruction } : {}),
+        use_existing_content: Boolean(options.useExistingContent),
+        apply_revision_history: options.applyRevisionHistory ?? true,
+        ...(options.currentContent !== undefined ? { current_content: options.currentContent } : {}),
+        ...(options.attachOnly ? { attach_only: true } : {}),
+        enable_illustration: enableIllustration,
+        ...(enableIllustration
+          ? {
+              illustration_provider: aiImageProvider || 'default',
+              illustration_size: aiImageSize,
+              remove_watermark: removeWatermark,
+              ...((aiImagePromptsByChapterRef.current[reqChapterId || '__project__'] || '').trim()
+                ? {
+                    illustration_prompt: (
+                      aiImagePromptsByChapterRef.current[reqChapterId || '__project__'] || ''
+                    ).trim(),
+                  }
+                : {}),
+            }
+          : {}),
+      };
+
+      const streamHandlers = {
+        onTaskId: (tid: string) => {
+          if (controller.signal.aborted || isProjectStale()) return;
+          bindChapterTaskId(tid);
+        },
+        onChunk: (chunk: string) => {
+          if (controller.signal.aborted || isChapterStale()) return;
+          receivedContent += chunk;
+          setStreamContent((prev) => prev + chunk);
+        },
+        onDone: (meta: {
+          word_count?: number;
+          illustration_saved?: boolean;
+          illustration_error?: string;
+          revision_count?: number;
+          version_count?: number;
+          lint?: Record<string, unknown>;
+          selfcheck?: Record<string, unknown>;
+          task_id?: string;
+          already_finished?: boolean;
+          chapter_type?: string;
+        }) => {
+          if (controller.signal.aborted || isChapterStale()) return;
+          succeeded = true;
+          if (typeof meta.task_id === 'string' && meta.task_id) {
+            completedTaskId = meta.task_id;
+          }
+          if (meta.illustration_saved) {
+            illustrationSavedInStream = true;
+            setChapterHasIllustration(true);
+          }
+          if (typeof meta.illustration_error === 'string' && meta.illustration_error.trim()) {
+            streamIllustrationError = meta.illustration_error.trim();
+          }
+          if (meta.lint && typeof meta.lint === 'object') {
+            setChapterLint(meta.lint);
+          }
+        },
+        onError: (err: string) => {
+          if (controller.signal.aborted || isChapterStale()) return;
+          streamError = err;
+        },
+      };
+
+      await generateApi.streamChapterPost(
+        projectId,
+        chapterId,
+        streamPayload,
+        streamHandlers,
+        controller.signal,
+      );
+
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      if (activeSseChapterIdRef.current === reqChapterId) {
+        activeSseChapterIdRef.current = null;
+        if (!isProjectStale()) {
+          setActiveSseChapterId(null);
+        }
+      }
+
+      if (isProjectStale()) {
+        return false;
+      }
+
+      // 若只是切章/卸载导致的本地 fetch abort，绝不清除 activeChapterTasks（后端仍在跑）
+      if (controller.signal.aborted) {
+        return false;
+      }
+
+      // 后端流已自然结束（done 或 error）：从 activeChapterTasks 移除并消费该任务
+      const knownTaskId =
+        completedTaskId || boundTaskId || activeChapterTasksRef.current[reqChapterId];
+      if (knownTaskId && knownTaskId !== '__pending__') {
+        useTaskStore.getState().markTaskConsumed(knownTaskId);
+      }
+      syncActiveChapterTasks((prev) => {
+        if (!(reqChapterId in prev)) return prev;
+        const next = { ...prev };
+        delete next[reqChapterId];
+        return next;
+      });
+
+      const syncChapterMetadata = async (restoreContentIfEmpty: boolean = false) => {
+        if (activeSseChapterIdRef.current === reqChapterId || isChapterStale()) return;
+        try {
+          const detailRes = await generateApi.getChapterContent(projectId, reqChapterId);
+          if (activeSseChapterIdRef.current === reqChapterId || isChapterStale()) return;
+          const ch = detailRes.data?.chapter;
+          if (ch) {
+            if (restoreContentIfEmpty && !receivedContent.trim()) {
+              setStreamContent(ch.content || '');
+              setContentDirty(false);
+            }
+            if (options.supplement === undefined || succeeded) {
+              setChapterSupplement(ch.supplement || '');
+            }
+            setChapterHints(ch.chapter_hints || null);
+            setRevisionHistory(Array.isArray(ch.revision_history) ? ch.revision_history : []);
+            setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
+            const illUrl = String(
+              (ch as typeof ch & { illustration_data_url?: string | null }).illustration_data_url ||
+                '',
+            );
+            if (ch.has_illustration !== undefined || illUrl) {
+              setChapterHasIllustration(Boolean(ch.has_illustration || illUrl));
+            }
+            setChapterIllustrationUrl(illUrl);
+          }
+        } catch {
+          // 静默同步失败不影响已生成的正文
+        }
+      };
+
+      if (streamError) {
+        if (!isChapterStale()) {
+          setError(`生成失败：${streamError}`);
+        }
+        void loadChapters(projectId);
+        if (!receivedContent.trim() || options.supplement === undefined) {
+          await syncChapterMetadata(!receivedContent.trim());
+        }
+        return false;
+      }
+
+      if (succeeded) {
+        if (!isChapterStale()) {
+          if (options.supplement !== undefined) {
+            setSupplementDirty(false);
+          }
+          setContentDirty(false);
+        }
+        await loadChapters(projectId);
+        if (isProjectStale()) return true;
+        // 若是重连且后端刚好在连接前已完成（receivedContent 为空），回载已存正文
+        await syncChapterMetadata(!receivedContent.trim());
+        // 若开启了 AI 配图但未成功落盘，从后台任务详情读取精确失败原因并显式提示，避免静默吞错
+        if (
+          !streamIllustrationError &&
+          enableIllustration &&
+          !illustrationSavedInStream &&
+          knownTaskId &&
+          knownTaskId !== '__pending__'
+        ) {
+          try {
+            const taskDetailRes = await tasksApi.get(knownTaskId);
+            const tData = taskDetailRes.data;
+            const metaErr =
+              tData?.meta && typeof tData.meta.illustration_error === 'string'
+                ? tData.meta.illustration_error.trim()
+                : '';
+            const resObj = (tData?.result || {}) as {
+              illustration_error?: string;
+              warnings?: string[];
+            };
+            const resErr =
+              typeof resObj.illustration_error === 'string'
+                ? resObj.illustration_error.trim()
+                : Array.isArray(resObj.warnings) && resObj.warnings[0]
+                  ? String(resObj.warnings[0]).trim()
+                  : '';
+            streamIllustrationError = metaErr || resErr;
+          } catch {
+            // 忽略读取任务详情失败
+          }
+        }
+        if (streamIllustrationError && !isChapterStale()) {
+          lastStreamWarningRef.current = streamIllustrationError;
+          setChapterSaveMsg({
+            type: 'error',
+            text: `本章正文已生成并自动保存，但 AI 配图生成失败：${streamIllustrationError}`,
+          });
+        }
+        return true;
+      }
+
+      if (!receivedContent.trim()) {
+        await syncChapterMetadata(true);
+      }
+      return false;
+    },
+    [
+      enableIllustration,
+      aiImageProvider,
+      aiImageSize,
+      removeWatermark,
+      loadChapters,
+      syncActiveChapterTasks,
+    ],
+  );
+
+  const runStreamOnceRef = useRef(runStreamOnce);
+  runStreamOnceRef.current = runStreamOnce;
+
+  const recoverProjectTasks = useCallback(
+    async (projectId: string, reqSeq: number, snapChapterId?: string) => {
+      if (!projectId) return;
+      const isStale = () =>
+        reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+      try {
+        const res = await tasksApi.list({
+          project_id: projectId,
+          task_types: [
+            'outline_gen',
+            'structure_gen',
+            'multi_agent_pipeline',
+            'batch_chapter_gen',
+            'chapter_gen',
+            'chapter_expand',
+            'chapter_image_gen',
+          ],
+        });
+        if (isStale()) return;
+        const activeList = Array.isArray(res.data?.active_tasks) ? res.data.active_tasks : [];
+        const latestByType = (res.data?.latest_by_type || {}) as Record<string, TaskSummaryInfo>;
+        const { isTaskConsumed, markTaskConsumed } = useTaskStore.getState();
+
+        const activeOutline = activeList.find((t) => t.task_type === 'outline_gen');
+        const activeStructure = activeList.find((t) => t.task_type === 'structure_gen');
+        const activePipeline = activeList.find((t) => t.task_type === 'multi_agent_pipeline');
+        const activeBatch = activeList.find((t) => t.task_type === 'batch_chapter_gen');
+        const activeChapters = activeList.filter((t) => t.task_type === 'chapter_gen');
+        const activeExpand = activeList.find((t) => t.task_type === 'chapter_expand');
+        const activeChapterImages = activeList.filter((t) => t.task_type === 'chapter_image_gen');
+
+        let shouldSyncWorkflow = false;
+
+        // 1) 大纲生成任务恢复 / 终态错误回显
+        if (activeOutline) {
+          if (!requestedTab && !activeBatch && activeChapters.length === 0) {
+            setActiveSection('outline');
+          }
+          void pollOutlineTask(projectId, activeOutline.task_id, reqSeq, activeOutline);
+        } else {
+          const latestOutline = latestByType.outline_gen;
+          if (latestOutline && !isTaskConsumed(latestOutline.task_id)) {
+            if (!latestOutline.success && latestOutline.status !== 'cancelled') {
+              setError(latestOutline.error || '大纲生成失败，请重试');
+            } else if (latestOutline.status === 'completed') {
+              shouldSyncWorkflow = true;
+            }
+            markTaskConsumed(latestOutline.task_id);
+          }
+        }
+
+        // 2) 一键 7-Agent 智能流水线任务恢复 / gate_blocked & 错误回显
+        if (activePipeline) {
+          void pollPipelineTask(projectId, activePipeline.task_id, reqSeq, activePipeline);
+        } else {
+          const latestPipe = latestByType.multi_agent_pipeline;
+          if (latestPipe && !isTaskConsumed(latestPipe.task_id)) {
+            if (latestPipe.gate_blocked) {
+              setShowPipelinePanel(true);
+              setPipelineResumeStage(latestPipe.resume_stage || null);
+              setPipelineMsg({
+                type: 'info',
+                text:
+                  latestPipe.error ||
+                  (latestPipe.resume_stage
+                    ? `流水线已在人工审核闸门暂停，确认通过后可点击「继续流水线（从 ${latestPipe.resume_stage}）」。`
+                    : '流水线已在人工审核闸门暂停，请确认闸门后继续。'),
+              });
+            } else if (!latestPipe.success && latestPipe.status !== 'cancelled') {
+              setShowPipelinePanel(true);
+              const firstErr =
+                Array.isArray(latestPipe.errors) && latestPipe.errors[0]
+                  ? String(
+                      (latestPipe.errors[0] as Record<string, unknown>).error ||
+                        latestPipe.errors[0],
+                    )
+                  : '';
+              setPipelineMsg({
+                type: 'error',
+                text: latestPipe.error || firstErr || '智能流水线执行未通过，请查看后重试。',
+              });
+            } else if (latestPipe.status === 'completed') {
+              shouldSyncWorkflow = true;
+            }
+            markTaskConsumed(latestPipe.task_id);
+          }
+        }
+
+        // 3) 批量章节生成任务恢复 / 终态回显
+        if (activeBatch) {
+          setActiveSection('generate');
+          void pollBatchTask(projectId, activeBatch.task_id, reqSeq, activeBatch);
+        } else {
+          const latestBatch = latestByType.batch_chapter_gen;
+          if (latestBatch && !isTaskConsumed(latestBatch.task_id)) {
+            const batchWarnings = Array.isArray(latestBatch.warnings)
+              ? latestBatch.warnings.map((w) => String(w || '').trim()).filter(Boolean)
+              : [];
+            if (!latestBatch.success && latestBatch.status !== 'cancelled') {
+              setError(latestBatch.error || '批量生成部分或全部章节失败，请点击左侧章节重试');
+            } else if (latestBatch.status === 'completed') {
+              shouldSyncWorkflow = true;
+              if (batchWarnings.length > 0) {
+                const previewWarn = batchWarnings.slice(0, 2).join('；');
+                const moreSuffix =
+                  batchWarnings.length > 2 ? ` 等共 ${batchWarnings.length} 条` : '';
+                setChapterSaveMsg({
+                  type: 'error',
+                  text: `后台批量生成正文已完成，但部分章节 AI 配图失败/超时：${previewWarn}${moreSuffix}`,
+                });
+              }
+            }
+            markTaskConsumed(latestBatch.task_id);
+          }
+        }
+
+        // 4) 单章流式生成任务恢复 / 终态回显
+        if (activeChapters.length > 0) {
+          const nextMap: Record<string, string> = {};
+          for (const t of activeChapters) {
+            const cid = String(t.meta?.chapter_id || '').trim();
+            if (cid) {
+              nextMap[cid] = t.task_id;
+            }
+          }
+          syncActiveChapterTasks(nextMap);
+          const activeIds = Object.keys(nextMap);
+          if (activeIds.length > 0) {
+            if (!requestedTab) {
+              setActiveSection('generate');
+            }
+            const targetFocusId =
+              selectedChapterIdRef.current || snapChapterId || '';
+            if (targetFocusId && targetFocusId in nextMap) {
+              preferredChapterIdRef.current = targetFocusId;
+              selectedChapterIdRef.current = targetFocusId;
+              setSelectedChapterId(targetFocusId);
+              if (activeSseChapterIdRef.current !== targetFocusId) {
+                void runStreamOnceRef.current(targetFocusId, {
+                  mode: genModeRef.current,
+                  attachOnly: true,
+                  projectIdOverride: projectId,
+                });
+              }
+            } else if (!targetFocusId) {
+              const firstActiveId = activeIds[0];
+              preferredChapterIdRef.current = firstActiveId;
+              selectedChapterIdRef.current = firstActiveId;
+              setSelectedChapterId(firstActiveId);
+              if (activeSseChapterIdRef.current !== firstActiveId) {
+                void runStreamOnceRef.current(firstActiveId, {
+                  mode: genModeRef.current,
+                  attachOnly: true,
+                  projectIdOverride: projectId,
+                });
+              }
+            }
+          }
+        } else {
+          const latestCh = latestByType.chapter_gen;
+          if (latestCh && !isTaskConsumed(latestCh.task_id)) {
+            const chWarnings = Array.isArray(latestCh.warnings)
+              ? latestCh.warnings.map((w) => String(w || '').trim()).filter(Boolean)
+              : [];
+            if (!latestCh.success && latestCh.status !== 'cancelled') {
+              setError(latestCh.error || '章节生成失败，请重试');
+            } else if (latestCh.status === 'completed') {
+              shouldSyncWorkflow = true;
+              if (chWarnings.length > 0) {
+                setChapterSaveMsg({
+                  type: 'error',
+                  text: `后台章节正文已生成并保存，但 AI 配图生成失败：${chWarnings[0]}`,
+                });
+              }
+            }
+            markTaskConsumed(latestCh.task_id);
+          }
+        }
+
+        // 5) 标准目录骨架异步生成任务恢复 / 终态回显
+        if (activeStructure) {
+          if (!requestedTab && !activeBatch && activeChapters.length === 0) {
+            setActiveSection('outline');
+          }
+          setShowTemplateDrawer(true);
+          void pollStructureTask(projectId, activeStructure.task_id, reqSeq, activeStructure);
+        } else {
+          const latestStructure = latestByType.structure_gen;
+          if (latestStructure && !isTaskConsumed(latestStructure.task_id)) {
+            if (!latestStructure.success && latestStructure.status !== 'cancelled') {
+              setError(latestStructure.error || '标准目录骨架应用失败，请重试');
+            } else if (latestStructure.status === 'completed') {
+              shouldSyncWorkflow = true;
+              void loadOutline(projectId);
+              void loadChapters(projectId);
+              setOutlineSaveMsg({
+                type: 'success',
+                text: latestStructure.progress_message || '后台标准目录骨架已生成并保存至大纲',
+              });
+            }
+            markTaskConsumed(latestStructure.task_id);
+          }
+        }
+
+        // 6) AI 章节精修（扩写/润色/精简/量化）任务恢复 / 刚完成对比预览回显
+        if (activeExpand) {
+          const expandCid = String(activeExpand.meta?.chapter_id || '').trim();
+          if (expandCid) {
+            const focusCid = selectedChapterIdRef.current || snapChapterId || '';
+            if (focusCid === expandCid) {
+              setActiveToolDrawer('expand');
+            }
+            void pollExpandTask(projectId, expandCid, activeExpand.task_id, reqSeq, activeExpand, null);
+          }
+        } else {
+          const latestExpand = latestByType.chapter_expand;
+          if (latestExpand && !isTaskConsumed(latestExpand.task_id)) {
+            if (!latestExpand.success && latestExpand.status !== 'cancelled') {
+              setError(latestExpand.error || '后台 AI 章节精修失败，请重试');
+              markTaskConsumed(latestExpand.task_id);
+            } else if (latestExpand.status === 'completed') {
+              try {
+                const detailRes = await tasksApi.get(latestExpand.task_id);
+                if (isStale()) return;
+                const resBody = (detailRes.data?.result || {}) as {
+                  success?: boolean;
+                  data?: ChapterExpandData & { chapter_id?: string; mode?: string };
+                };
+                const expData = resBody.data;
+                const expCid = String(
+                  expData?.chapter_id || latestExpand.meta?.chapter_id || '',
+                ).trim();
+                const expModeVal = String(
+                  expData?.mode || latestExpand.meta?.mode || latestExpand.meta?.action || 'expand',
+                ) as 'expand' | 'polish' | 'condense' | 'quantify';
+                if (expData && typeof expData.revised === 'string' && expCid) {
+                  completedExpandByChapterRef.current[expCid] = {
+                    preview: expData,
+                    selectionRange: null,
+                    mode: expModeVal,
+                  };
+                  const focusCid = selectedChapterIdRef.current || snapChapterId || '';
+                  if (focusCid === expCid) {
+                    setExpandPreview(expData);
+                    setExpandSelectionRange(null);
+                    setExpandMode(expModeVal);
+                    setActiveToolDrawer('expand');
+                  }
+                }
+              } catch {
+                // 忽略拉取精修结果失败
+              }
+              markTaskConsumed(latestExpand.task_id);
+            } else {
+              markTaskConsumed(latestExpand.task_id);
+            }
+          }
+        }
+
+        // 7) 单章手动 AI 配图异步任务恢复（支持多章并发全量恢复）/ 刚完成自动回显
+        if (activeChapterImages.length > 0) {
+          const focusCid = selectedChapterIdRef.current || snapChapterId || '';
+          for (const activeImg of activeChapterImages) {
+            const imgCid = String(activeImg.meta?.chapter_id || '').trim();
+            const imgPromptPreview = String(activeImg.meta?.prompt || '');
+            if (!imgCid || focusCid === imgCid) {
+              setActiveToolDrawer('illustration');
+            }
+            void pollAiImageTask(
+              projectId,
+              imgCid,
+              activeImg.task_id,
+              reqSeq,
+              activeImg,
+              imgPromptPreview,
+            );
+          }
+        } else {
+          const latestImg = latestByType.chapter_image_gen;
+          if (latestImg && !isTaskConsumed(latestImg.task_id)) {
+            if (!latestImg.success && latestImg.status !== 'cancelled') {
+              setError(latestImg.error || '后台章节 AI 配图生成失败，请重试');
+            } else if (latestImg.status === 'completed') {
+              void loadChapters(projectId);
+              const imgCid = String(latestImg.meta?.chapter_id || '').trim();
+              const focusCid = selectedChapterIdRef.current || snapChapterId || '';
+              if (imgCid && focusCid === imgCid) {
+                void refreshSelectedChapterContent(projectId, imgCid, reqSeq, {
+                  preserveDirtyContent: true,
+                });
+              }
+              setChapterSaveMsg({
+                type: 'success',
+                text: '后台 AI 配图已生成完成并自动绑定到对应章节',
+              });
+            }
+            markTaskConsumed(latestImg.task_id);
+          }
+        }
+
+        if (shouldSyncWorkflow) {
+          void refreshProjects().catch(() => undefined);
+        }
+      } catch {
+        // 静默忽略任务探测失败，不影响主页面加载
+      }
+    },
+    [
+      requestedTab,
+      pollOutlineTask,
+      pollPipelineTask,
+      pollBatchTask,
+      pollStructureTask,
+      pollExpandTask,
+      pollAiImageTask,
+      loadOutline,
+      loadChapters,
+      refreshSelectedChapterContent,
+      syncActiveChapterTasks,
+      refreshProjects,
+    ],
+  );
+
+  // 切换项目或挂载时重置局部态、恢复页面快照与后台活跃任务（绝不取消后台任务）
   useEffect(() => {
+    projectSeqRef.current += 1;
+    const reqSeq = projectSeqRef.current;
+    outlinePollTokenRef.current += 1;
+    batchPollTokenRef.current += 1;
+    structurePollTokenRef.current += 1;
+    expandPollTokenRef.current += 1;
+    aiImageSessionGenRef.current += 1;
+    aiImagePollTokensRef.current = {};
+    coverageSeqRef.current += 1;
+    chaptersReqSeqRef.current += 1;
+    chapterLoadSeqRef.current += 1;
+    expandSeqRef.current += 1;
     pipelineRunTokenRef.current += 1;
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
-    isStreamingRef.current = false;
-    batchAbortRef.current = true;
-    setIsStreaming(false);
+    activeSseChapterIdRef.current = null;
+    setActiveSseChapterId(null);
+    syncActiveChapterTasks({});
+    batchTaskIdRef.current = null;
+    setBatchTaskId(null);
     setBatchRunning(false);
+    setBatchCurrentChapterId(null);
+    setBatchActiveChapters([]);
     setBatchProgress(null);
+    setStructureTaskId(null);
+    setStructureProgress(null);
+    setExpandTaskId(null);
+    setExpandTaskChapterId(null);
+    setExpandProgress(null);
+    syncAiImageTasksByChapter({});
+    aiImageSyncPendingByChapterRef.current = {};
+    setAiImageSyncPendingByChapter({});
+    setAiImageResultByChapter({});
+    setAiImageHistoryByChapter({});
+    setAiImagePromptsByChapter({});
+    completedExpandByChapterRef.current = {};
+    selectedChapterIdRef.current = '';
+    chapterNodeIdMapRef.current = {};
+    savedOutlineNodeIdByTitleRef.current = {};
     setPipelineRunning(false);
     setPipelineResumeStage(null);
+    setLoading(false);
+    setGeneratingProgress('');
+    setExpandLoading(false);
+    setExpandApplying(false);
 
     setError('');
     setOutlineNodes([]);
     setOutlineResult(null);
     setOutlineBasis(null);
     setOutlineDirty(false);
+    setOutlineSaving(false);
     setOutlineSaveMsg(null);
+    setHasSavedOutline(false);
+    setOutlineCoverageStale(false);
+    setEditingNode(null);
+    setEditText('');
+    setStructureLoadingKey(null);
+    setShowOverwriteConfirm(false);
+    setOverwriteMsg('');
+    setPendingConfirmAction(null);
     setScoreCoverage(null);
     setCoverageStatus('idle');
     setCoverageInfoMsg('');
+    setCoverageSyncing(false);
     setCoverageFeedbackMsg('');
     setChapters([]);
+    setChaptersLoading(Boolean(selectedProjectId));
+    setChaptersError('');
     setSelectedChapterId('');
+    setChapterLoading(false);
     setStreamContent('');
     setChapterSupplement('');
     setChapterHints(null);
     setChapterHasIllustration(false);
+    setChapterIllustrationUrl('');
     setActiveToolDrawer('none');
     setContentDirty(false);
     setSupplementDirty(false);
     setManualEditMode(false);
+    setChapterSaving(false);
+    setSupplementSaving(false);
     setRevisionInstruction('');
     setRevisionHistory([]);
     setChapterVersions([]);
@@ -1125,30 +3484,230 @@ export default function GeneratePage() {
     setShowVersionDrawer(false);
     setPreviewVersionId(null);
     setRestoringVersionId(null);
+    setRevisionBusy(false);
     setChapterSaveMsg(null);
     setGates([]);
     setPipelineGates([]);
+    setPipelineGateNotes({});
     setPipelineProgress(null);
     setPipelineMsg(null);
     setExpandPreview(null);
     setExpandSelectionRange(null);
     setChapterLint(null);
 
+    const snap = selectedProjectId
+      ? useTaskStore.getState().getPageSnapshot<{
+          activeSection?: 'outline' | 'generate' | 'gate';
+          selectedChapterId?: string;
+          expandPreview?: ChapterExpandData | null;
+          expandSelectionRange?: { start: number; end: number } | null;
+          expandMode?: 'expand' | 'polish' | 'condense' | 'quantify';
+          activeToolDrawer?: 'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration';
+          showPipelinePanel?: boolean;
+          genMode?: string;
+          enableIllustration?: boolean;
+          aiImageProvider?: string;
+          aiImageSize?: string;
+          removeWatermark?: boolean;
+        }>(`generate:${selectedProjectId}`)
+      : undefined;
+
+    preferredChapterIdRef.current = snap?.selectedChapterId || '';
+    restoredExpandRef.current =
+      snap?.expandPreview && snap?.selectedChapterId
+        ? {
+            chapterId: snap.selectedChapterId,
+            preview: snap.expandPreview,
+            selectionRange: snap.expandSelectionRange || null,
+            mode: snap.expandMode,
+          }
+        : null;
+
+    if (!requestedTab && snap?.activeSection) {
+      setActiveSection(snap.activeSection);
+    }
+    if (snap?.genMode) {
+      setGenMode(snap.genMode);
+    }
+    if (typeof snap?.enableIllustration === 'boolean') {
+      setEnableIllustration(snap.enableIllustration);
+    }
+    if (typeof snap?.aiImageProvider === 'string') {
+      setAiImageProvider(snap.aiImageProvider);
+    }
+    if (typeof snap?.aiImageSize === 'string' && snap.aiImageSize) {
+      setAiImageSize(snap.aiImageSize);
+    }
+    if (typeof snap?.removeWatermark === 'boolean') {
+      setRemoveWatermark(snap.removeWatermark);
+    }
+    if (snap?.activeToolDrawer) {
+      setActiveToolDrawer(snap.activeToolDrawer);
+    }
+    setShowPipelinePanel(Boolean(snap?.showPipelinePanel));
+    snapshotHydratedProjectRef.current = selectedProjectId;
+
     if (selectedProjectId) {
       void loadGates(selectedProjectId);
       void loadPipelineGates(selectedProjectId);
       void loadChapters(selectedProjectId);
       void loadOutline(selectedProjectId);
+      void recoverProjectTasks(selectedProjectId, reqSeq, snap?.selectedChapterId);
     }
-  }, [selectedProjectId, loadGates, loadPipelineGates, loadChapters, loadOutline]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProjectId]);
 
-  // 选中章节即自动加载正文、补充说明、多轮修改记忆、历史版本及关联招标要点（彻底取消手动「查看已生成」按钮）
+  // 轻量视图快照持久化（切去其他页再回来保持子页签、当前章节、扩写预览与 AI 配图设置）
   useEffect(() => {
+    if (!selectedProjectId || snapshotHydratedProjectRef.current !== selectedProjectId) return;
+    useTaskStore.getState().setPageSnapshot(`generate:${selectedProjectId}`, {
+      activeSection,
+      selectedChapterId,
+      expandPreview,
+      expandSelectionRange,
+      expandMode,
+      activeToolDrawer,
+      showPipelinePanel,
+      genMode,
+      enableIllustration,
+      aiImageProvider,
+      aiImageSize,
+      removeWatermark,
+    });
+  }, [
+    selectedProjectId,
+    activeSection,
+    selectedChapterId,
+    expandPreview,
+    expandSelectionRange,
+    expandMode,
+    activeToolDrawer,
+    showPipelinePanel,
+    genMode,
+    enableIllustration,
+    aiImageProvider,
+    aiImageSize,
+    removeWatermark,
+  ]);
+
+  // 后台监控已切走的单章生成任务，完成后自动刷新左侧目录状态
+  const detachedChapterTaskCount = useMemo(
+    () =>
+      Object.keys(activeChapterTasks).filter((cid) => cid !== activeSseChapterId).length,
+    [activeChapterTasks, activeSseChapterId],
+  );
+
+  useEffect(() => {
+    if (!selectedProjectId || detachedChapterTaskCount === 0) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const timer = setInterval(() => {
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      tasksApi
+        .list({ project_id: projectId, task_types: ['chapter_gen'] })
+        .then((res) => {
+          if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+          const activeList = Array.isArray(res.data?.active_tasks) ? res.data.active_tasks : [];
+          const stillActive: Record<string, string> = {};
+          for (const t of activeList) {
+            const cid = String(t.meta?.chapter_id || '').trim();
+            if (cid) stillActive[cid] = t.task_id;
+          }
+          // 保留本地刚发起尚未被列表扫到的当前 SSE 章节
+          if (activeSseChapterIdRef.current && !(activeSseChapterIdRef.current in stillActive)) {
+            const localTid = activeChapterTasksRef.current[activeSseChapterIdRef.current];
+            if (localTid) {
+              stillActive[activeSseChapterIdRef.current] = localTid;
+            }
+          }
+          const prevIds = Object.keys(activeChapterTasksRef.current);
+          const finishedIds = prevIds.filter((cid) => !(cid in stillActive));
+          if (finishedIds.length > 0) {
+            syncActiveChapterTasks(stillActive);
+            void loadChapters(projectId);
+            if (
+              selectedChapterIdRef.current &&
+              finishedIds.includes(selectedChapterIdRef.current)
+            ) {
+              void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+            }
+            const latestCh = res.data?.latest_by_type?.chapter_gen;
+            if (
+              latestCh &&
+              !useTaskStore.getState().isTaskConsumed(latestCh.task_id)
+            ) {
+              const chWarnings = Array.isArray(latestCh.warnings)
+                ? latestCh.warnings.map((w) => String(w || '').trim()).filter(Boolean)
+                : [];
+              if (!latestCh.success && latestCh.status !== 'cancelled') {
+                setError(latestCh.error || '后台章节生成失败');
+              } else if (latestCh.status === 'completed' && chWarnings.length > 0) {
+                setChapterSaveMsg({
+                  type: 'error',
+                  text: `后台章节正文已生成并保存，但 AI 配图生成失败：${chWarnings[0]}`,
+                });
+              }
+              useTaskStore.getState().markTaskConsumed(latestCh.task_id);
+            }
+          }
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [
+    selectedProjectId,
+    detachedChapterTaskCount,
+    syncActiveChapterTasks,
+    loadChapters,
+    refreshSelectedChapterContent,
+  ]);
+
+  // 响应 URL ?tab=generate / ?tab=outline / ?tab=gate 参数（如从导出页「返回投标生成」直达 Tab ②）
+  useEffect(() => {
+    if (!requestedTab) return;
+    if (requestedTab === 'outline' || requestedTab === 'gate') {
+      setActiveSection(requestedTab);
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('tab');
+      setSearchParams(nextParams, { replace: true });
+      return;
+    }
+    if (requestedTab === 'generate') {
+      if (!selectedProjectId || chaptersLoading) return;
+      if (chapters.length > 0) {
+        setActiveSection('generate');
+      } else {
+        setActiveSection('outline');
+      }
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('tab');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [requestedTab, selectedProjectId, chapters.length, chaptersLoading, searchParams, setSearchParams]);
+
+  // 选中章节即自动加载正文、补充说明、多轮修改记忆、历史版本及关联招标要点；若该章正在后台生成则自动挂回实时流
+  useEffect(() => {
+    // 切换到了另一章节时，仅断开旧章的本地 SSE 读流（绝不取消后端任务！）
+    if (activeSseChapterIdRef.current && activeSseChapterIdRef.current !== selectedChapterId) {
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      activeSseChapterIdRef.current = null;
+      setActiveSseChapterId(null);
+    }
+
     if (!selectedProjectId || !selectedChapterId) {
+      chapterLoadSeqRef.current += 1;
+      expandSeqRef.current += 1;
+      setExpandLoading(false);
+      setExpandApplying(false);
+      setChapterSaving(false);
+      setSupplementSaving(false);
+      setRevisionBusy(false);
       setStreamContent('');
       setChapterSupplement('');
       setChapterHints(null);
       setChapterHasIllustration(false);
+      setChapterIllustrationUrl('');
       setRevisionHistory([]);
       setChapterVersions([]);
       setShowVersionDrawer(false);
@@ -1156,19 +3715,69 @@ export default function GeneratePage() {
       setRestoringVersionId(null);
       setContentDirty(false);
       setSupplementDirty(false);
+      setExpandPreview(null);
+      setExpandSelectionRange(null);
+      setChapterLint(null);
       setChapterLoading(false);
       return;
     }
-    if (isStreamingRef.current) {
+    if (selectedChapterIdRef.current !== selectedChapterId) {
       return;
     }
 
+    // 若新选中的章节正在后台单章流式生成中：
+    if (selectedChapterId in activeChapterTasksRef.current) {
+      if (activeSseChapterIdRef.current === selectedChapterId) {
+        return;
+      }
+      const reqProjectId = selectedProjectId;
+      const reqChapterId = selectedChapterId;
+      const reqProjSeq = projectSeqRef.current;
+      const reqSeq = ++chapterLoadSeqRef.current;
+      // 加载本章关联要点/补充说明/版本等元信息（不覆盖流式正文），并挂回实时 SSE 流
+      generateApi
+        .getChapterContent(reqProjectId, reqChapterId)
+        .then((res) => {
+          if (
+            reqProjSeq !== projectSeqRef.current ||
+            reqSeq !== chapterLoadSeqRef.current ||
+            selectedProjectIdRef.current !== reqProjectId ||
+            selectedChapterIdRef.current !== reqChapterId
+          ) {
+            return;
+          }
+          const ch = res.data?.chapter;
+          const illUrl = String(
+            (ch as (typeof ch & { illustration_data_url?: string | null }) | undefined)
+              ?.illustration_data_url || '',
+          );
+          setChapterSupplement(ch?.supplement || '');
+          setChapterHints(ch?.chapter_hints || null);
+          setChapterHasIllustration(Boolean(ch?.has_illustration || illUrl));
+          setChapterIllustrationUrl(illUrl);
+          setRevisionHistory(Array.isArray(ch?.revision_history) ? ch.revision_history : []);
+          setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
+        })
+        .catch(() => undefined);
+      void runStreamOnceRef.current(reqChapterId, {
+        mode: genModeRef.current,
+        attachOnly: true,
+        projectIdOverride: reqProjectId,
+      });
+      return;
+    }
+
+    const reqProjectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqProjSeq = projectSeqRef.current;
     const reqSeq = ++chapterLoadSeqRef.current;
+    expandSeqRef.current += 1;
     // 立即清空上一章内容，防止串章显示
     setStreamContent('');
     setChapterSupplement('');
     setChapterHints(null);
     setChapterHasIllustration(false);
+    setChapterIllustrationUrl('');
     setRevisionHistory([]);
     setChapterVersions([]);
     setApplyRevisionHistory(true);
@@ -1178,7 +3787,11 @@ export default function GeneratePage() {
     setContentDirty(false);
     setSupplementDirty(false);
     setManualEditMode(false);
+    setChapterSaving(false);
+    setSupplementSaving(false);
+    setRevisionBusy(false);
     setChapterSaveMsg(null);
+    setExpandApplying(false);
     setExpandPreview(null);
     setExpandSelectionRange(null);
     setChapterLint(null);
@@ -1186,25 +3799,67 @@ export default function GeneratePage() {
     setChapterLoading(true);
 
     generateApi
-      .getChapterContent(selectedProjectId, selectedChapterId)
+      .getChapterContent(reqProjectId, reqChapterId)
       .then((res) => {
-        if (reqSeq !== chapterLoadSeqRef.current || isStreamingRef.current) return;
+        if (
+          reqProjSeq !== projectSeqRef.current ||
+          reqSeq !== chapterLoadSeqRef.current ||
+          selectedProjectIdRef.current !== reqProjectId ||
+          selectedChapterIdRef.current !== reqChapterId ||
+          activeSseChapterIdRef.current === reqChapterId
+        ) {
+          return;
+        }
         const ch = res.data?.chapter;
+        const illUrl = String(
+          (ch as (typeof ch & { illustration_data_url?: string | null }) | undefined)
+            ?.illustration_data_url || '',
+        );
         setStreamContent(ch?.content || '');
         setChapterSupplement(ch?.supplement || '');
         setChapterHints(ch?.chapter_hints || null);
-        setChapterHasIllustration(Boolean(ch?.has_illustration));
+        setChapterHasIllustration(Boolean(ch?.has_illustration || illUrl));
+        setChapterIllustrationUrl(illUrl);
         setRevisionHistory(Array.isArray(ch?.revision_history) ? ch.revision_history : []);
         setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
         setContentDirty(false);
         setSupplementDirty(false);
+        // 若从快照或后台异步精修缓存恢复了当前章节的扩写预览，同步还原
+        const cachedBgExpand = completedExpandByChapterRef.current[reqChapterId];
+        if (cachedBgExpand) {
+          setExpandPreview(cachedBgExpand.preview);
+          setExpandSelectionRange(cachedBgExpand.selectionRange);
+          if (cachedBgExpand.mode) {
+            setExpandMode(cachedBgExpand.mode);
+          }
+          setActiveToolDrawer('expand');
+        } else if (restoredExpandRef.current && restoredExpandRef.current.chapterId === reqChapterId) {
+          setExpandPreview(restoredExpandRef.current.preview);
+          setExpandSelectionRange(restoredExpandRef.current.selectionRange);
+          if (restoredExpandRef.current.mode) {
+            setExpandMode(restoredExpandRef.current.mode);
+          }
+          restoredExpandRef.current = null;
+        }
       })
       .catch((e: unknown) => {
-        if (reqSeq !== chapterLoadSeqRef.current) return;
+        if (
+          reqProjSeq !== projectSeqRef.current ||
+          reqSeq !== chapterLoadSeqRef.current ||
+          selectedProjectIdRef.current !== reqProjectId ||
+          selectedChapterIdRef.current !== reqChapterId
+        ) {
+          return;
+        }
         setError(getApiErrorMessage(e, '加载章节内容失败'));
       })
       .finally(() => {
-        if (reqSeq === chapterLoadSeqRef.current) {
+        if (
+          reqProjSeq === projectSeqRef.current &&
+          reqSeq === chapterLoadSeqRef.current &&
+          selectedProjectIdRef.current === reqProjectId &&
+          selectedChapterIdRef.current === reqChapterId
+        ) {
           setChapterLoading(false);
         }
       });
@@ -1212,86 +3867,150 @@ export default function GeneratePage() {
 
   const handleGenerateOutline = async () => {
     if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    // 若当前项目已有大纲生成任务在后台运行，直接接续轮询，不误弹“覆盖现有大纲”确认框
+    if (loading) return;
     try {
-      const outlineRes = await generateApi.getOutline(selectedProjectId);
+      const taskRes = await tasksApi.list({
+        project_id: projectId,
+        task_types: ['outline_gen'],
+      });
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      const runningOutline = (taskRes.data?.active_tasks || []).find(
+        (t) => t.task_type === 'outline_gen',
+      );
+      if (runningOutline) {
+        await pollOutlineTask(projectId, runningOutline.task_id, reqSeq, runningOutline);
+        return;
+      }
+    } catch {
+      // 探测失败不阻断后续流程
+    }
+    try {
+      const outlineRes = await generateApi.getOutline(projectId);
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
       if (outlineRes.data?.has_outline) {
-        const chapRes = await generateApi.listChapters(selectedProjectId);
+        const chapRes = await generateApi.listChapters(projectId);
+        if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
         const genCount = (chapRes.data?.chapters || []).filter(
-          (c) => c.status === 'generated' && (c.word_count || 0) > 0,
+          (c) => (isChapterCompleted(c.status) || c.status === 'partial') && (c.word_count || 0) > 0,
         ).length;
-        setPendingStructureType(null);
+        setPendingConfirmAction({ type: 'generate_outline' });
         setOverwriteMsg(
           genCount > 0
-            ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文。\n重新生成将覆盖现有大纲；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
+            ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有大纲；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
             : '当前项目已有一版大纲，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？',
         );
         setShowOverwriteConfirm(true);
         return;
       }
     } catch {
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
       // 状态检查失败时不阻断生成流程
     }
+    if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
     await doGenerateOutline();
   };
 
   const doGenerateOutline = async () => {
     if (!selectedProjectId) return;
     const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+
     setLoading(true);
     setError('');
     setOutlineBasis(null);
     setGeneratingProgress('提交生成任务...');
 
     try {
-      const submitRes = await generateApi.generateOutline(projectId, outlineMode);
+      const submitRes = await generateApi.generateOutline(projectId, outlineModeRef.current);
+      if (isStale()) return;
       const taskId = submitRes.data?.task_id;
       if (!taskId) {
-        processOutlineResult(projectId, submitRes.data, true);
+        processOutlineResult(projectId, submitRes.data, true, reqSeq);
+        void refreshChapterNodeIdMap(projectId, reqSeq);
+        void loadGates(projectId);
+        void loadPipelineGates(projectId);
         return;
       }
-
-      setGeneratingProgress('大纲生成中，请耐心等待（约 1-3 分钟）...');
-      const maxPolls = 120;
-      const pollInterval = 5000;
-
-      for (let i = 0; i < maxPolls; i++) {
-        await new Promise((r) => setTimeout(r, pollInterval));
-        try {
-          const statusRes = await generateApi.getTaskStatus(taskId);
-          const task = statusRes.data;
-
-          if (task.status === 'completed') {
-            setGeneratingProgress('');
-            const result = task.result;
-            if (result && result.success === false) {
-              setError(result.error || '大纲生成结果为空，请重试');
-              setLoading(false);
-              return;
-            }
-            processOutlineResult(projectId, result, true);
-            return;
-          } else if (task.status === 'failed' || task.status === 'cancelled') {
-            setGeneratingProgress('');
-            setError(task.error || (task.status === 'cancelled' ? '大纲生成已取消' : '大纲生成失败'));
-            setLoading(false);
-            return;
-          } else {
-            const elapsed = task.elapsed_seconds ? `${Math.round(task.elapsed_seconds)}s` : '';
-            setGeneratingProgress(`大纲生成中... ${elapsed}`);
-          }
-        } catch {
-          // 轮询瞬时失败继续重试
-        }
-      }
-
-      setGeneratingProgress('');
-      setError('大纲生成超时，请重试');
+      await pollOutlineTask(projectId, taskId, reqSeq, {
+        task_id: taskId,
+        task_type: 'outline_gen',
+        status: submitRes.data?.status || 'pending',
+        progress: 0.05,
+        progress_message: '大纲生成中，请耐心等待（约 1-3 分钟）...',
+      });
     } catch (e: unknown) {
+      if (isStale()) return;
+      setGeneratingProgress('');
       setError(getApiErrorMessage(e, '大纲生成失败'));
-    } finally {
       setLoading(false);
     }
   };
+
+  /**
+   * 模拟后端 sync_chapters_from_outline 的两阶段匹配规则（先按标题队列匹配，再按 node_id 匹配），
+   * 返回在保存 targetNodes 后因既不匹配新 node.id 也不匹配新 title 而将被永久删除的已生成正文/草稿章节。
+   */
+  const findChaptersLostByOutline = useCallback(
+    (targetNodes: OutlineNode[], matchByNodeId: boolean = true): ChapterInfo[] => {
+      const withContent = chapters.filter(
+        (c) => (isChapterCompleted(c.status) || c.status === 'partial') && (c.word_count || 0) > 0,
+      );
+      if (withContent.length === 0) return [];
+
+      const nodeTitlePool = new Map<string, OutlineNode[]>();
+      for (const node of targetNodes) {
+        const t = (node.title || '').trim();
+        const list = nodeTitlePool.get(t) || [];
+        list.push(node);
+        nodeTitlePool.set(t, list);
+      }
+
+      const matchedChapterIds = new Set<string>();
+      const matchedNodes = new Set<OutlineNode>();
+      for (const ch of chapters) {
+        const t = (ch.title || '').trim();
+        const pool = nodeTitlePool.get(t);
+        if (pool && pool.length > 0) {
+          const matchedNode = pool.shift()!;
+          matchedNodes.add(matchedNode);
+          matchedChapterIds.add(ch.id);
+        }
+      }
+
+      if (matchByNodeId) {
+        const remainingNodeIds = new Set<string>();
+        for (const node of targetNodes) {
+          if (!matchedNodes.has(node)) {
+            const nid = (node.id || '').trim();
+            if (nid) remainingNodeIds.add(nid);
+          }
+        }
+        if (remainingNodeIds.size > 0) {
+          const savedMap = chapterNodeIdMapRef.current;
+          const titleFallbackMap = savedOutlineNodeIdByTitleRef.current;
+          for (const ch of chapters) {
+            if (matchedChapterIds.has(ch.id)) continue;
+            const mappedNodeId =
+              savedMap[ch.id] ||
+              titleFallbackMap[(ch.title || '').trim()] ||
+              ch.id;
+            if (mappedNodeId && remainingNodeIds.has(mappedNodeId)) {
+              matchedChapterIds.add(ch.id);
+              remainingNodeIds.delete(mappedNodeId);
+            }
+          }
+        }
+      }
+
+      return withContent.filter((ch) => !matchedChapterIds.has(ch.id));
+    },
+    [chapters],
+  );
 
   // 将标准目录库接口返回的 flatSections 转换为树形 OutlineNode[]
   const parseStructureSectionsToNodes = (
@@ -1321,28 +4040,116 @@ export default function GeneratePage() {
     return roots;
   };
 
-  const handleApplyStructureTemplate = async (structureType: string, mode: 'append' | 'replace') => {
-    if (!selectedProjectId) return;
-    if (mode === 'replace' && outlineNodes.length > 0) {
-      const tplLabel = STRUCTURE_TEMPLATES.find((t) => t.key === structureType)?.label || structureType;
-      setPendingStructureType(structureType);
-      setOverwriteMsg(
-        `替换当前大纲将使用「${tplLabel}」标准分册目录完全覆盖现有大纲（当前有 ${outlineNodes.length} 个一级章节）。\n如需保留现有章节，请改用「+ 追加到大纲」。\n\n确定要替换当前大纲吗？`,
-      );
-      setShowOverwriteConfirm(true);
-      return;
-    }
-    await doApplyStructureTemplate(structureType, mode);
-  };
-
-  const doApplyStructureTemplate = async (structureType: string, mode: 'append' | 'replace') => {
+  const commitReplaceStructureTemplate = async (
+    structureType: string,
+    tplLabel: string,
+    nextNodes: OutlineNode[],
+  ) => {
     if (!selectedProjectId) return;
     const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+
+    setStructureLoadingKey(`${structureType}:replace`);
+    setError('');
+    try {
+      setOutlineNodes(nextNodes);
+      setOutlineDirty(true);
+      setOutlineResult(null);
+      setOutlineBasis(null);
+      setOutlineCoverageStale(true);
+      await generateApi.saveOutline(projectId, nextNodes);
+      if (isStale()) return;
+      setOutlineDirty(false);
+      setHasSavedOutline(true);
+      syncSavedOutlineNodeMap(nextNodes);
+      await loadChapters(projectId);
+      if (isStale()) return;
+      void refreshChapterNodeIdMap(projectId, reqSeq);
+      void loadGates(projectId);
+      void loadPipelineGates(projectId);
+      await evaluateCoverage(projectId, nextNodes, false, true);
+      if (isStale()) return;
+
+      setOutlineSaveMsg({
+        type: 'success',
+        text: `已使用「${tplLabel}」目录骨架替换大纲并自动保存（共 ${nextNodes.length} 章）`,
+      });
+      setTimeout(() => {
+        if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+      }, 4500);
+    } catch (e: unknown) {
+      if (isStale()) return;
+      setOutlineDirty(true);
+      setError(getApiErrorMessage(e, '替换大纲并保存失败'));
+    } finally {
+      if (!isStale()) {
+        setStructureLoadingKey(null);
+      }
+    }
+  };
+
+  const handleCancelStructureTask = async () => {
+    const tid = structureTaskId;
+    structurePollTokenRef.current += 1;
+    setStructureTaskId(null);
+    setStructureLoadingKey(null);
+    setStructureProgress(null);
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+  };
+
+  const startStructureTask = async (structureType: string, mode: 'append' | 'replace') => {
+    if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     const tplLabel = STRUCTURE_TEMPLATES.find((t) => t.key === structureType)?.label || structureType;
     setStructureLoadingKey(`${structureType}:${mode}`);
     setError('');
     try {
-      const res = await generateApi.generateStructure(projectId, structureType);
+      const res =
+        mode === 'replace'
+          ? await api.post<{
+              task_id?: string;
+              status?: string;
+              data?: Record<string, unknown>;
+            }>(
+              `/generate/${projectId}/structure/${structureType}`,
+              { apply_mode: 'replace' },
+              { params: { async_mode: true }, timeout: 300000 },
+            )
+          : await generateApi.generateStructure(projectId, structureType, { asyncMode: true });
+      if (isStale()) return;
+
+      const taskId = (res.data as { task_id?: string } | undefined)?.task_id;
+      if (taskId) {
+        void pollStructureTask(projectId, taskId, reqSeq, {
+          task_id: taskId,
+          task_type: 'structure_gen',
+          status:
+            ((res.data as { status?: string } | undefined)?.status as BackgroundTaskResponse['status']) ||
+            'pending',
+          progress: 0.1,
+          progress_message: `已提交「${tplLabel}」目录骨架任务，正在后台生成并自动保存...`,
+          meta: {
+            structure_type: structureType,
+            structure_label: tplLabel,
+            apply_mode: mode,
+          },
+        });
+        return;
+      }
+
+      // 兼容旧版同步响应兜底
       const payload = res.data?.data as Record<string, unknown> | undefined;
       const structures = payload?.structures as
         | Record<string, { sections?: Array<Record<string, unknown>> }>
@@ -1350,14 +4157,17 @@ export default function GeneratePage() {
       const flatSections = structures?.[structureType]?.sections;
       if (!Array.isArray(flatSections) || flatSections.length === 0) {
         setError(`「${tplLabel}」目录骨架返回为空，请稍后重试`);
+        setStructureLoadingKey(null);
         return;
       }
-
       const templateRoots = parseStructureSectionsToNodes(flatSections, structureType);
+      if (mode === 'replace') {
+        await commitReplaceStructureTemplate(structureType, tplLabel, templateRoots);
+        return;
+      }
       let nextNodes: OutlineNode[];
       let addedCount = templateRoots.length;
-
-      if (mode === 'append' && outlineNodes.length > 0) {
+      if (outlineNodes.length > 0) {
         const existingTitles = collectOutlineTitles(outlineNodes);
         const nonDupRoots = templateRoots.filter(
           (node) => !existingTitles.has(node.title.trim().toLowerCase()),
@@ -1368,38 +4178,71 @@ export default function GeneratePage() {
             type: 'success',
             text: `「${tplLabel}」目录中的章节均已在大纲中，无需重复追加`,
           });
-          setTimeout(() => setOutlineSaveMsg(null), 4000);
+          setStructureLoadingKey(null);
           return;
         }
         nextNodes = [...outlineNodes, ...nonDupRoots];
       } else {
         nextNodes = templateRoots;
       }
-
       setOutlineNodes(nextNodes);
+      setOutlineDirty(true);
+      clearOutlineResultCoverage();
+      setOutlineCoverageStale(true);
       await generateApi.saveOutline(projectId, nextNodes);
+      if (isStale()) return;
       setOutlineDirty(false);
+      setHasSavedOutline(true);
+      syncSavedOutlineNodeMap(nextNodes);
       await loadChapters(projectId);
+      if (isStale()) return;
+      void refreshChapterNodeIdMap(projectId, reqSeq);
+      void loadGates(projectId);
+      void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, nextNodes, false, true);
-
+      if (isStale()) return;
       setOutlineSaveMsg({
         type: 'success',
-        text:
-          mode === 'append'
-            ? `已从「${tplLabel}」目录库追加 ${addedCount} 个章节并自动保存，评分覆盖率已刷新`
-            : `已使用「${tplLabel}」目录骨架替换大纲并自动保存（共 ${nextNodes.length} 章）`,
+        text: `已从「${tplLabel}」目录库追加 ${addedCount} 个章节并自动保存，评分覆盖率已刷新`,
       });
-      setTimeout(() => setOutlineSaveMsg(null), 4500);
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '应用标准目录模板失败'));
-    } finally {
       setStructureLoadingKey(null);
+    } catch (e: unknown) {
+      if (isStale()) return;
+      setStructureLoadingKey(null);
+      setError(getApiErrorMessage(e, '应用标准目录模板失败'));
     }
+  };
+
+  const handleApplyStructureTemplate = async (structureType: string, mode: 'append' | 'replace') => {
+    if (!selectedProjectId || structureLoadingKey) return;
+    const tplLabel = STRUCTURE_TEMPLATES.find((t) => t.key === structureType)?.label || structureType;
+    if (mode === 'replace' && outlineNodes.length > 0) {
+      const generatedCount = chapters.filter(
+        (c) => (isChapterCompleted(c.status) || c.status === 'partial') && (c.word_count || 0) > 0,
+      ).length;
+      setPendingConfirmAction({
+        type: 'replace_structure_async',
+        structureType,
+        tplLabel,
+      });
+      setOverwriteMsg(
+        generatedCount > 0
+          ? `确定要使用「${tplLabel}」标准分册目录替换当前大纲吗？\n\n当前项目已有 ${outlineNodes.length} 个一级章节（含 ${generatedCount} 个已生成正文/草稿的章节），替换后不匹配的旧章节将被清除。如需保留现有章节，请改用「+ 追加到大纲」。`
+          : `确定要使用「${tplLabel}」标准分册目录完全覆盖现有大纲（当前有 ${outlineNodes.length} 个一级章节）吗？\n如需保留现有章节，请改用「+ 追加到大纲」。`,
+      );
+      setShowOverwriteConfirm(true);
+      return;
+    }
+    await startStructureTask(structureType, mode);
   };
 
   // 从评分覆盖表补齐单个缺失章节 -> 立即保存大纲 + 同步章节 + 实时重算覆盖率
   const handleAddCoverageSection = async (title: string, scoreItem: string) => {
     if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     const cleanTitle = title.trim();
     if (!cleanTitle) return;
     const existing = collectOutlineTitles(outlineNodes);
@@ -1419,12 +4262,27 @@ export default function GeneratePage() {
     };
     const updatedNodes = [...outlineNodes, newNode];
     setOutlineNodes(updatedNodes);
+    setOutlineDirty(true);
     setCoverageSyncing(true);
+    setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(selectedProjectId, updatedNodes, true, false);
+      const nextPayload = await evaluateCoverage(projectId, updatedNodes, true, false, true);
+      if (isStale()) return;
+      if (!nextPayload) {
+        setOutlineDirty(true);
+        setError('补齐章节并保存大纲未完成，请点击「保存大纲修改」重试');
+        return;
+      }
+      clearOutlineResultCoverage();
       setOutlineDirty(false);
-      await loadChapters(selectedProjectId);
+      setHasSavedOutline(true);
+      syncSavedOutlineNodeMap(updatedNodes);
+      await loadChapters(projectId);
+      if (isStale()) return;
+      void refreshChapterNodeIdMap(projectId, reqSeq);
+      void loadGates(projectId);
+      void loadPipelineGates(projectId);
       const nextRate = parseCoverageRate(nextPayload);
       const rateDelta =
         prevRate !== null && nextRate !== null && prevRate !== nextRate
@@ -1434,15 +4292,24 @@ export default function GeneratePage() {
           : '';
       setCoverageFeedbackMsg(`已补齐章节「${cleanTitle}」并自动保存同步大纲${rateDelta}`);
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '补齐章节并更新覆盖率失败'));
+      if (isStale()) return;
+      setOutlineDirty(true);
+      setCoverageFeedbackMsg('');
+      setError(getApiErrorMessage(e, '补齐章节并更新覆盖率失败，变更尚未保存，请点击「保存大纲修改」重试'));
     } finally {
-      setCoverageSyncing(false);
+      if (!isStale()) {
+        setCoverageSyncing(false);
+      }
     }
   };
 
   // 一键补齐全部缺失章节 -> 立即保存大纲 + 同步章节 + 实时重算覆盖率
   const handleAddAllUncoveredSections = async (items: Array<{ title: string; scoreItem: string }>) => {
     if (!selectedProjectId || items.length === 0) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     const existing = collectOutlineTitles(outlineNodes);
     const toAdd: OutlineNode[] = [];
     const baseTs = Date.now();
@@ -1469,12 +4336,27 @@ export default function GeneratePage() {
     const prevRate = parseCoverageRate(scoreCoverage);
     const updatedNodes = [...outlineNodes, ...toAdd];
     setOutlineNodes(updatedNodes);
+    setOutlineDirty(true);
     setCoverageSyncing(true);
+    setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(selectedProjectId, updatedNodes, true, false);
+      const nextPayload = await evaluateCoverage(projectId, updatedNodes, true, false, true);
+      if (isStale()) return;
+      if (!nextPayload) {
+        setOutlineDirty(true);
+        setError('批量补齐章节并保存大纲未完成，请点击「保存大纲修改」重试');
+        return;
+      }
+      clearOutlineResultCoverage();
       setOutlineDirty(false);
-      await loadChapters(selectedProjectId);
+      setHasSavedOutline(true);
+      syncSavedOutlineNodeMap(updatedNodes);
+      await loadChapters(projectId);
+      if (isStale()) return;
+      void refreshChapterNodeIdMap(projectId, reqSeq);
+      void loadGates(projectId);
+      void loadPipelineGates(projectId);
       const nextRate = parseCoverageRate(nextPayload);
       const rateDelta =
         prevRate !== null && nextRate !== null && prevRate !== nextRate
@@ -1484,28 +4366,96 @@ export default function GeneratePage() {
           : '';
       setCoverageFeedbackMsg(`已一键补齐 ${toAdd.length} 个缺失章节并自动保存大纲${rateDelta}`);
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '批量补齐缺失章节失败'));
+      if (isStale()) return;
+      setOutlineDirty(true);
+      setCoverageFeedbackMsg('');
+      setError(getApiErrorMessage(e, '批量补齐缺失章节失败，变更尚未保存，请点击「保存大纲修改」重试'));
     } finally {
-      setCoverageSyncing(false);
+      if (!isStale()) {
+        setCoverageSyncing(false);
+      }
+    }
+  };
+
+  const flushInlineOutlineEdit = (): OutlineNode[] => {
+    if (!editingNode) return outlineNodes;
+    const cleaned = editText.trim();
+    let nextNodes = outlineNodes;
+    if (cleaned) {
+      nextNodes = updateNodeTitle(outlineNodes, editingNode, cleaned);
+      setOutlineNodes(nextNodes);
+      setOutlineDirty(true);
+    }
+    setEditingNode(null);
+    setEditText('');
+    return nextNodes;
+  };
+
+  const doSaveOutline = async (nodesOverride?: OutlineNode[]) => {
+    const nodesToSave = nodesOverride ?? outlineNodes;
+    if (!selectedProjectId || nodesToSave.length === 0) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    setOutlineSaving(true);
+    setError('');
+    try {
+      await generateApi.saveOutline(projectId, nodesToSave);
+      if (isStale()) return;
+      clearOutlineResultCoverage();
+      setOutlineCoverageStale(true);
+      setOutlineDirty(false);
+      setHasSavedOutline(true);
+      syncSavedOutlineNodeMap(nodesToSave);
+      setOutlineSaveMsg({ type: 'success', text: '大纲已保存，章节列表与评分覆盖诊断已同步' });
+      await loadChapters(projectId);
+      if (isStale()) return;
+      void refreshChapterNodeIdMap(projectId, reqSeq);
+      void loadGates(projectId);
+      void loadPipelineGates(projectId);
+      await evaluateCoverage(projectId, nodesToSave, false, true);
+    } catch (e: unknown) {
+      if (isStale()) return;
+      setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '大纲保存失败') });
+    } finally {
+      if (!isStale()) {
+        setOutlineSaving(false);
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+        }, 4000);
+      }
     }
   };
 
   const handleSaveOutline = async () => {
     if (!selectedProjectId || outlineNodes.length === 0) return;
-    setOutlineSaving(true);
-    setError('');
-    try {
-      await generateApi.saveOutline(selectedProjectId, outlineNodes);
-      setOutlineDirty(false);
-      setOutlineSaveMsg({ type: 'success', text: '大纲已保存，章节列表与评分覆盖诊断已同步' });
-      await loadChapters(selectedProjectId);
-      await evaluateCoverage(selectedProjectId, outlineNodes, false, true);
-    } catch (e: unknown) {
-      setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '大纲保存失败') });
-    } finally {
-      setOutlineSaving(false);
-      setTimeout(() => setOutlineSaveMsg(null), 4000);
+    const effectiveNodes = flushInlineOutlineEdit();
+    const lostChapters = findChaptersLostByOutline(effectiveNodes, true);
+    if (lostChapters.length > 0) {
+      setPendingConfirmAction({ type: 'save_outline', nodes: effectiveNodes });
+      setOverwriteMsg(
+        `保存当前大纲将永久删除以下 ${lostChapters.length} 个已生成正文/草稿的章节（含补充说明、历史版本与配图）：\n${formatLostChaptersList(lostChapters)}\n\n删除后无法恢复，确定要继续保存吗？`,
+      );
+      setShowOverwriteConfirm(true);
+      return;
     }
+    await doSaveOutline(effectiveNodes);
+  };
+
+  const handleAddRootOutlineNode = () => {
+    const newId = `new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    const newNode: OutlineNode = {
+      id: newId,
+      title: '新章节',
+      level: 1,
+      children: [],
+      status: 'pending',
+    };
+    setOutlineNodes((prev) => [...prev, newNode]);
+    setOutlineDirty(true);
+    setEditingNode(newId);
+    setEditText('新章节');
   };
 
   // Outline tree mutation helpers
@@ -1549,287 +4499,251 @@ export default function GeneratePage() {
   // Manual save of chapter supplement
   const handleSaveSupplement = async () => {
     if (!selectedProjectId || !selectedChapterId) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     setSupplementSaving(true);
     setError('');
     try {
-      const res = await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
+      const res = await generateApi.saveChapterContent(projectId, reqChapterId, {
         supplement: chapterSupplement,
       });
-      const savedCh = res.data?.chapter;
-      if (Array.isArray(savedCh?.versions)) {
-        setChapterVersions(savedCh.versions);
+      if (isProjectStale()) return;
+      if (!isChapterStale()) {
+        const savedCh = res.data?.chapter;
+        if (Array.isArray(savedCh?.versions)) {
+          setChapterVersions(savedCh.versions);
+        }
+        if (Array.isArray(savedCh?.revision_history)) {
+          setRevisionHistory(savedCh.revision_history);
+        }
+        setSupplementDirty(false);
+        setChapterSaveMsg({ type: 'success', text: '本章补充说明已保存，AI 生成或重写时将自动融合' });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 3500);
       }
-      if (Array.isArray(savedCh?.revision_history)) {
-        setRevisionHistory(savedCh.revision_history);
-      }
-      setSupplementDirty(false);
-      setChapterSaveMsg({ type: 'success', text: '本章补充说明已保存，AI 生成或重写时将自动融合' });
-      await loadChapters(selectedProjectId);
-      setTimeout(() => setChapterSaveMsg(null), 3500);
+      await loadChapters(projectId);
     } catch (e: unknown) {
+      if (isChapterStale()) return;
       setChapterSaveMsg({ type: 'error', text: getApiErrorMessage(e, '保存补充说明失败') });
     } finally {
-      setSupplementSaving(false);
+      if (!isChapterStale()) {
+        setSupplementSaving(false);
+      }
     }
   };
 
   // Manual save of chapter content (and supplement together)
   const handleSaveChapterContent = async () => {
     if (!selectedProjectId || !selectedChapterId) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const contentLen = streamContent.trim().length;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     setChapterSaving(true);
     setError('');
     try {
-      const res = await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
+      const res = await generateApi.saveChapterContent(projectId, reqChapterId, {
         content: streamContent,
         supplement: chapterSupplement,
       });
-      const savedCh = res.data?.chapter;
-      if (Array.isArray(savedCh?.versions)) {
-        setChapterVersions(savedCh.versions);
+      if (isProjectStale()) return;
+      if (!isChapterStale()) {
+        const savedCh = res.data?.chapter;
+        if (Array.isArray(savedCh?.versions)) {
+          setChapterVersions(savedCh.versions);
+        }
+        if (Array.isArray(savedCh?.revision_history)) {
+          setRevisionHistory(savedCh.revision_history);
+        }
+        setContentDirty(false);
+        setSupplementDirty(false);
+        setChapterSaveMsg({
+          type: 'success',
+          text: `正文修改已保存（共 ${contentLen} 字）`,
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 3500);
       }
-      if (Array.isArray(savedCh?.revision_history)) {
-        setRevisionHistory(savedCh.revision_history);
-      }
-      setContentDirty(false);
-      setSupplementDirty(false);
-      setChapterSaveMsg({
-        type: 'success',
-        text: `正文修改已保存（共 ${streamContent.trim().length} 字）`,
-      });
-      await loadChapters(selectedProjectId);
-      setTimeout(() => setChapterSaveMsg(null), 3500);
+      await loadChapters(projectId);
     } catch (e: unknown) {
+      if (isChapterStale()) return;
       setChapterSaveMsg({ type: 'error', text: getApiErrorMessage(e, '保存正文失败') });
     } finally {
-      setChapterSaving(false);
+      if (!isChapterStale()) {
+        setChapterSaving(false);
+      }
     }
   };
 
   // 删除单条历史修改建议记忆
   const handleDeleteRevision = async (revisionId: string) => {
-    if (!selectedProjectId || !selectedChapterId || isStreaming || revisionBusy) return;
+    if (!selectedProjectId || !selectedChapterId || isCurrentChapterStreaming || revisionBusy) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     setRevisionBusy(true);
     setError('');
     try {
       const res = await generateApi.deleteChapterRevision(
-        selectedProjectId,
-        selectedChapterId,
+        projectId,
+        reqChapterId,
         revisionId,
       );
-      setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
-      await loadChapters(selectedProjectId);
+      if (isProjectStale()) return;
+      if (!isChapterStale()) {
+        setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
+      }
+      await loadChapters(projectId);
     } catch (e: unknown) {
+      if (isChapterStale()) return;
       setError(getApiErrorMessage(e, '删除历史修改建议失败'));
     } finally {
-      setRevisionBusy(false);
+      if (!isChapterStale()) {
+        setRevisionBusy(false);
+      }
     }
   };
 
   // 清空本章全部历史修改建议记忆
   const handleClearRevisions = async () => {
-    if (!selectedProjectId || !selectedChapterId || isStreaming || revisionBusy) return;
+    if (!selectedProjectId || !selectedChapterId || isCurrentChapterStreaming || revisionBusy) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     setRevisionBusy(true);
     setError('');
     try {
-      const res = await generateApi.clearChapterRevisions(selectedProjectId, selectedChapterId);
-      setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
-      await loadChapters(selectedProjectId);
-      setChapterSaveMsg({
-        type: 'success',
-        text: '已清空本章多轮修改建议记忆',
-      });
-      setTimeout(() => setChapterSaveMsg(null), 3500);
+      const res = await generateApi.clearChapterRevisions(projectId, reqChapterId);
+      if (isProjectStale()) return;
+      if (!isChapterStale()) {
+        setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
+        setChapterSaveMsg({
+          type: 'success',
+          text: '已清空本章多轮修改建议记忆',
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 3500);
+      }
+      await loadChapters(projectId);
     } catch (e: unknown) {
+      if (isChapterStale()) return;
       setError(getApiErrorMessage(e, '清空历史修改建议失败'));
     } finally {
-      setRevisionBusy(false);
+      if (!isChapterStale()) {
+        setRevisionBusy(false);
+      }
     }
   };
 
-  // 一键回退至所选历史版本快照
+  // 一键回退至所选历史版本快照（仅当前正在生成的章禁用，查看其他已完成章随时可用）
   const handleRestoreVersion = async (versionId: string) => {
-    if (!selectedProjectId || !selectedChapterId || isStreaming || batchRunning || restoringVersionId) return;
+    if (!selectedProjectId || !selectedChapterId || isCurrentChapterStreaming || restoringVersionId) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     setRestoringVersionId(versionId);
     setError('');
     try {
       const res = await generateApi.restoreChapterVersion(
-        selectedProjectId,
-        selectedChapterId,
+        projectId,
+        reqChapterId,
         versionId,
       );
-      const ch = res.data?.chapter;
-      if (ch) {
-        setStreamContent(ch.content || '');
-        setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
-        if (Array.isArray(ch.revision_history)) {
-          setRevisionHistory(ch.revision_history);
-        }
-        if (ch.has_illustration !== undefined) {
-          setChapterHasIllustration(Boolean(ch.has_illustration));
-        }
-      }
-      setContentDirty(false);
-      setPreviewVersionId(null);
-      await loadChapters(selectedProjectId);
-      setChapterSaveMsg({
-        type: 'success',
-        text: '已回退至所选历史版本（回退前的正文也已自动备份，可随时切回）',
-      });
-      setTimeout(() => setChapterSaveMsg(null), 5000);
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '回退历史版本失败'));
-    } finally {
-      setRestoringVersionId(null);
-    }
-  };
-
-  // Core POST SSE streaming helper
-  const runStreamOnce = useCallback(
-    async (
-      chapterId: string,
-      options: {
-        mode: string;
-        supplement?: string;
-        revisionInstruction?: string;
-        useExistingContent?: boolean;
-        applyRevisionHistory?: boolean;
-        currentContent?: string;
-      },
-    ): Promise<boolean> => {
-      if (!selectedProjectId) return false;
-      const projectId = selectedProjectId;
-
-      streamAbortRef.current?.abort();
-      const controller = new AbortController();
-      streamAbortRef.current = controller;
-
-      isStreamingRef.current = true;
-      setIsStreaming(true);
-      setStreamContent('');
-      setContentDirty(false);
-      setManualEditMode(false);
-      setShowVersionDrawer(false);
-      setPreviewVersionId(null);
-      setChapterSaveMsg(null);
-      setExpandPreview(null);
-      setExpandSelectionRange(null);
-      setChapterLint(null);
-      setError('');
-
-      let succeeded = false;
-      let streamError = '';
-
-      await generateApi.streamChapterPost(
-        projectId,
-        chapterId,
-        {
-          mode: options.mode,
-          ...(options.supplement !== undefined ? { supplement: options.supplement } : {}),
-          ...(options.revisionInstruction ? { revision_instruction: options.revisionInstruction } : {}),
-          use_existing_content: Boolean(options.useExistingContent),
-          apply_revision_history: options.applyRevisionHistory ?? true,
-          ...(options.currentContent !== undefined ? { current_content: options.currentContent } : {}),
-          enable_illustration: enableIllustration,
-          ...(enableIllustration
-            ? {
-                illustration_provider: aiImageProvider || 'default',
-                illustration_size: aiImageSize,
-                remove_watermark: removeWatermark,
-                ...(aiImagePrompt.trim() ? { illustration_prompt: aiImagePrompt.trim() } : {}),
-              }
-            : {}),
-        },
-        {
-          onChunk: (chunk) => {
-            setStreamContent((prev) => prev + chunk);
-          },
-          onDone: (meta) => {
-            succeeded = true;
-            if (meta.illustration_saved) {
-              setChapterHasIllustration(true);
-            }
-            if (meta.lint && typeof meta.lint === 'object') {
-              setChapterLint(meta.lint);
-            }
-          },
-          onError: (err) => {
-            streamError = err;
-          },
-        },
-        controller.signal,
-      );
-
-      if (streamAbortRef.current === controller) {
-        streamAbortRef.current = null;
-      }
-      isStreamingRef.current = false;
-      setIsStreaming(false);
-
-      if (controller.signal.aborted) {
-        // 断线/停止后后端若保留了半途草稿，同步刷新章节列表
-        void loadChapters(projectId);
-        return false;
-      }
-
-      if (streamError) {
-        setError(`生成失败：${streamError}`);
-        void loadChapters(projectId);
-        return false;
-      }
-
-      if (succeeded) {
-        if (options.supplement !== undefined) {
-          setSupplementDirty(false);
-        }
-        setContentDirty(false);
-        await loadChapters(projectId);
-        // 静默同步最新多轮建议记忆与版本快照，避免重设 streamContent 引发闪烁
-        if (
-          !isStreamingRef.current &&
-          selectedProjectIdRef.current === projectId &&
-          selectedChapterIdRef.current === chapterId
-        ) {
-          try {
-            const detailRes = await generateApi.getChapterContent(projectId, chapterId);
-            if (
-              !isStreamingRef.current &&
-              selectedProjectIdRef.current === projectId &&
-              selectedChapterIdRef.current === chapterId
-            ) {
-              const ch = detailRes.data?.chapter;
-              if (ch) {
-                setRevisionHistory(Array.isArray(ch.revision_history) ? ch.revision_history : []);
-                setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
-                if (ch.has_illustration !== undefined) {
-                  setChapterHasIllustration(Boolean(ch.has_illustration));
-                }
-              }
-            }
-          } catch {
-            // 静默同步失败不影响已生成的正文
+      if (isProjectStale()) return;
+      if (!isChapterStale()) {
+        const ch = res.data?.chapter;
+        if (ch) {
+          setStreamContent(ch.content || '');
+          setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
+          if (Array.isArray(ch.revision_history)) {
+            setRevisionHistory(ch.revision_history);
+          }
+          if (ch.has_illustration !== undefined) {
+            setChapterHasIllustration(Boolean(ch.has_illustration));
           }
         }
-        return true;
+        setContentDirty(false);
+        setPreviewVersionId(null);
+        setChapterSaveMsg({
+          type: 'success',
+          text: '已回退至所选历史版本（回退前的正文也已自动备份，可随时切回）',
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 5000);
       }
-
-      return false;
-    },
-    [
-      selectedProjectId,
-      enableIllustration,
-      aiImageProvider,
-      aiImageSize,
-      removeWatermark,
-      aiImagePrompt,
-      loadChapters,
-    ],
-  );
+      await loadChapters(projectId);
+    } catch (e: unknown) {
+      if (isChapterStale()) return;
+      setError(getApiErrorMessage(e, '回退历史版本失败'));
+    } finally {
+      if (!isChapterStale()) {
+        setRestoringVersionId(null);
+      }
+    }
+  };
 
   const handleStreamGenerate = async (
     chapterId: string,
     opts?: { revisionInstruction?: string; useExistingContent?: boolean },
   ) => {
-    if (!selectedProjectId || isStreaming || batchRunning || !chapterId) return;
+    if (!selectedProjectId || !chapterId || batchRunning) return;
+    if (chapterId in activeChapterTasksRef.current || activeSseChapterIdRef.current === chapterId) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
     const trimmedRevision = opts?.revisionInstruction?.trim() || '';
     const unsavedDraft =
       contentDirty && streamContent.trim() ? streamContent : undefined;
@@ -1841,35 +4755,198 @@ export default function GeneratePage() {
       applyRevisionHistory,
       currentContent: unsavedDraft,
     });
-    if (ok) {
+    if (
+      ok &&
+      reqSeq === projectSeqRef.current &&
+      reqChapterSeq === chapterLoadSeqRef.current &&
+      selectedProjectIdRef.current === projectId &&
+      selectedChapterIdRef.current === chapterId
+    ) {
       if (trimmedRevision) {
         setRevisionInstruction('');
       }
-      setChapterSaveMsg({
-        type: 'success',
-        text: trimmedRevision
-          ? '已按修改建议重新生成本章正文并自动保存，本轮建议已记入多轮上下文记忆'
-          : '本章正文已生成完成并自动保存',
-      });
-      setTimeout(() => setChapterSaveMsg(null), 4000);
+      if (!lastStreamWarningRef.current) {
+        setChapterSaveMsg({
+          type: 'success',
+          text: trimmedRevision
+            ? '已按修改建议重新生成本章正文并自动保存，本轮建议已记入多轮上下文记忆'
+            : '本章正文已生成完成并自动保存',
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 4000);
+      }
     }
   };
 
-  const handleStopStream = () => {
-    batchAbortRef.current = true;
-    if (streamAbortRef.current) {
-      streamAbortRef.current.abort();
+  // 显式点击「停止生成」才调用后端取消单章生成任务（切章/切页绝不调用）
+  const handleStopChapterStream = async (chapterId?: string) => {
+    const projectId = selectedProjectIdRef.current;
+    const targetChapterId = chapterId || selectedChapterIdRef.current;
+    if (!projectId || !targetChapterId) return;
+    const reqSeq = projectSeqRef.current;
+    const localDraft =
+      selectedChapterIdRef.current === targetChapterId ? streamContentRef.current : '';
+
+    if (activeSseChapterIdRef.current === targetChapterId) {
+      streamAbortRef.current?.abort();
       streamAbortRef.current = null;
+      activeSseChapterIdRef.current = null;
+      setActiveSseChapterId(null);
     }
-    isStreamingRef.current = false;
-    setIsStreaming(false);
+
+    let tid = activeChapterTasksRef.current[targetChapterId];
+    if (!tid || tid === '__pending__') {
+      try {
+        const res = await tasksApi.list({ project_id: projectId, task_types: ['chapter_gen'] });
+        const matched = (res.data?.active_tasks || []).find(
+          (t) => String(t.meta?.chapter_id || '') === targetChapterId,
+        );
+        if (matched?.task_id) {
+          tid = matched.task_id;
+        }
+      } catch {
+        // 忽略探测异常
+      }
+    }
+
+    if (tid && tid !== '__pending__') {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+
+    if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+    syncActiveChapterTasks((prev) => {
+      if (!(targetChapterId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetChapterId];
+      return next;
+    });
+    await loadChapters(projectId);
+    if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+
+    if (selectedChapterIdRef.current === targetChapterId) {
+      const syncStoppedChapter = async (allowEmptyOverwrite: boolean) => {
+        try {
+          const detailRes = await generateApi.getChapterContent(projectId, targetChapterId);
+          if (
+            reqSeq !== projectSeqRef.current ||
+            selectedProjectIdRef.current !== projectId ||
+            selectedChapterIdRef.current !== targetChapterId ||
+            activeSseChapterIdRef.current === targetChapterId
+          ) {
+            return false;
+          }
+          const ch = detailRes.data?.chapter;
+          const dbText = ch?.content || '';
+          const shouldPreserveLocal =
+            !allowEmptyOverwrite && !dbText.trim() && localDraft.trim().length > 0;
+          if (!shouldPreserveLocal) {
+            setStreamContent(dbText);
+            setContentDirty(false);
+          } else {
+            // 后端异步保存半途草稿（>200字）可能尚未提交，先保留本地已收草稿不刷空
+            setStreamContent(localDraft);
+          }
+          setChapterSupplement(ch?.supplement || '');
+          setChapterHints(ch?.chapter_hints || null);
+          const illUrl = String(
+            (ch as (typeof ch & { illustration_data_url?: string | null }) | undefined)
+              ?.illustration_data_url || '',
+          );
+          setChapterHasIllustration(Boolean(ch?.has_illustration || illUrl));
+          setChapterIllustrationUrl(illUrl);
+          setRevisionHistory(Array.isArray(ch?.revision_history) ? ch.revision_history : []);
+          setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
+          return Boolean(dbText.trim());
+        } catch {
+          return false;
+        }
+      };
+
+      const hasDbContent = await syncStoppedChapter(false);
+      if (!hasDbContent && localDraft.trim().length > 200) {
+        // 短暂延迟复查一次，待后台 _save_partial_bg 提交后同步最新状态（仍不刷空）
+        setTimeout(() => {
+          if (
+            reqSeq !== projectSeqRef.current ||
+            selectedProjectIdRef.current !== projectId
+          ) {
+            return;
+          }
+          void loadChapters(projectId);
+          if (selectedChapterIdRef.current === targetChapterId) {
+            void syncStoppedChapter(false);
+          }
+        }, 450);
+      }
+    }
   };
 
-  // 一键顺序生成全部未完成章节（走 streamChapterPost，不传当前章临时 supplement，后端自动读取各章已存补充说明）
-  const handleBatchGenerate = async () => {
-    if (!selectedProjectId || isStreaming || batchRunning) return;
+  // 显式点击「停止批量生成」才调用后端取消批量任务（切页绝不调用）
+  const handleStopBatch = async () => {
+    const projectId = selectedProjectIdRef.current;
+    if (!projectId) return;
+    const reqSeq = projectSeqRef.current;
+    batchPollTokenRef.current += 1;
+
+    let tid = batchTaskIdRef.current || batchTaskId;
+    if (!tid) {
+      try {
+        const res = await tasksApi.list({
+          project_id: projectId,
+          task_types: ['batch_chapter_gen'],
+        });
+        tid = (res.data?.active_tasks || [])[0]?.task_id || null;
+      } catch {
+        // 忽略探测异常
+      }
+    }
+
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+
+    if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+    batchTaskIdRef.current = null;
+    setBatchTaskId(null);
+    setBatchRunning(false);
+    setBatchCurrentChapterId(null);
+    setBatchActiveChapters([]);
+    setBatchProgress(null);
+    setError('批量生成已停止，已完成章节已自动保留。再次点击「一键生成未完成章节」将继续生成剩余章节。');
+    await loadChapters(projectId);
+    if (selectedChapterIdRef.current) {
+      void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+    }
+  };
+
+  // 真正的后台受控并发异步批量生成章节：立即返回 task_id，多章并发生成逐章落库，期间可自由切换查看已完成章节或离开当前页面
+  const handleBatchGenerate = async (force: boolean = false) => {
+    if (
+      !selectedProjectId ||
+      batchRunning ||
+      Object.keys(activeChapterTasksRef.current).length > 0
+    ) {
+      return;
+    }
     const projectId = selectedProjectId;
-    const pending = chapters.filter((c) => c.status !== 'generated');
+    const reqSeq = projectSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+
+    const pending = force ? chapters : chapters.filter((c) => !isChapterCompleted(c.status));
     if (pending.length === 0) {
       setError('没有待生成的章节（已生成章节不会重跑；如需重新生成请单独点击该章节操作）');
       return;
@@ -1877,53 +4954,76 @@ export default function GeneratePage() {
 
     // 若当前章节有未保存的补充说明，先自动落库以免批量生成时遗漏
     if (supplementDirty && selectedChapterId) {
+      const saveChapterId = selectedChapterId;
       try {
-        await generateApi.saveChapterContent(projectId, selectedChapterId, {
+        await generateApi.saveChapterContent(projectId, saveChapterId, {
           supplement: chapterSupplement,
         });
-        setSupplementDirty(false);
+        if (isProjectStale()) return;
+        if (selectedChapterIdRef.current === saveChapterId) {
+          setSupplementDirty(false);
+        }
       } catch {
+        if (isProjectStale()) return;
         // 忽略自动保存错误，不阻断批量任务
       }
     }
 
+    if (isProjectStale()) return;
+
     setError('');
-    batchAbortRef.current = false;
-    setBatchRunning(true);
-    const failed: string[] = [];
-
     try {
-      for (let i = 0; i < pending.length; i++) {
-        if (batchAbortRef.current) break;
-        const ch = pending[i];
-        setBatchProgress({ index: i + 1, total: pending.length, title: ch.title });
-        // 先置 isStreamingRef 为 true，切换选中章节时不会触发回载覆盖流式输出
-        isStreamingRef.current = true;
-        setSelectedChapterId(ch.id);
-
-        const ok = await runStreamOnce(ch.id, {
-          mode: genMode,
-          useExistingContent: false,
-        });
-        if (!ok && batchAbortRef.current) break;
-        if (!ok) failed.push(ch.title);
-        if (!batchAbortRef.current && i < pending.length - 1) {
-          await new Promise((r) => setTimeout(r, 400));
-        }
+      const batchPayload = {
+        force,
+        mode: genMode,
+        concurrency: batchConcurrency,
+        enable_illustration: enableIllustration,
+        ...(enableIllustration
+          ? {
+              illustration_provider: aiImageProvider || 'default',
+              illustration_size: aiImageSize,
+              remove_watermark: removeWatermark,
+            }
+          : {}),
+      };
+      const res = await generateApi.batchGenerateChapters(projectId, batchPayload);
+      if (isProjectStale()) return;
+      const taskId = res.data?.task_id;
+      if (!taskId) {
+        setError('启动批量生成任务失败：未返回任务 ID');
+        return;
       }
-    } finally {
-      setBatchRunning(false);
-      setBatchProgress(null);
-      await loadChapters(projectId);
-    }
-
-    if (batchAbortRef.current) {
-      setError('批量生成已停止。再次点击「一键生成未完成章节」会自动跳过已完成章节继续生成。');
-    } else if (failed.length > 0) {
-      setError(`批量生成完成，以下 ${failed.length} 章失败，可点击左侧章节单独重试：${failed.join('、')}`);
-    } else {
-      setChapterSaveMsg({ type: 'success', text: `全部 ${pending.length} 个待生成章节已完成！` });
-      setTimeout(() => setChapterSaveMsg(null), 5000);
+      const totalChapters = res.data?.total_chapters || pending.length;
+      const effConcurrency = res.data?.concurrency || batchConcurrency;
+      const initialActiveList: BatchActiveChapterItem[] = pending
+        .slice(0, Math.min(effConcurrency, pending.length))
+        .map((c) => ({
+          chapter_id: c.id,
+          title: c.title,
+          chars: 0,
+          phase: 'content',
+        }));
+      void pollBatchTask(projectId, taskId, reqSeq, {
+        task_id: taskId,
+        task_type: 'batch_chapter_gen',
+        status: (res.data?.status as BackgroundTaskResponse['status']) || 'pending',
+        progress: 0,
+        progress_message: `已提交后台并发批量生成任务（共 ${totalChapters} 章 · ${effConcurrency} 章并发）...`,
+        meta: {
+          total_chapters: totalChapters,
+          completed_count: 0,
+          completed_chapter_ids: [],
+          completed_illustration_chapter_ids: [],
+          concurrency: effConcurrency,
+          active_chapters: initialActiveList,
+          active_chapter_ids: initialActiveList.map((c) => c.chapter_id),
+          current_chapter_id: pending[0]?.id || null,
+          current_chapter_title: pending[0]?.title || '',
+        },
+      });
+    } catch (e: unknown) {
+      if (isProjectStale()) return;
+      setError(getApiErrorMessage(e, '启动批量章节生成失败'));
     }
   };
 
@@ -1954,12 +5054,79 @@ export default function GeneratePage() {
     }
   };
 
+  const requestSectionChange = (target: 'outline' | 'generate' | 'gate') => {
+    if (target === activeSection) return;
+    if (target === 'generate' && !chaptersLoading && chapters.length === 0) return;
+    if (activeSection === 'outline' && target === 'generate' && (outlineDirty || Boolean(editingNode))) {
+      setPendingConfirmAction({ type: 'switch_section', targetSection: target });
+      setOverwriteMsg(
+        '当前大纲存在尚未保存的修改，直接进入「② 章节正文生成与精修」不会同步这些修改（仍将使用上次保存的章节列表）。\n\n确定要直接切换吗？',
+      );
+      setShowOverwriteConfirm(true);
+      return;
+    }
+    setActiveSection(target);
+  };
+
+  const requestChapterChange = (chapterId: string) => {
+    if (!chapterId || chapterId === selectedChapterId) return;
+    if (!isCurrentChapterStreaming && (contentDirty || supplementDirty)) {
+      const dirtyParts: string[] = [];
+      if (contentDirty) dirtyParts.push('章节正文');
+      if (supplementDirty) dirtyParts.push('章节补充说明');
+      setPendingConfirmAction({ type: 'switch_chapter', chapterId });
+      setOverwriteMsg(
+        `当前章节的${dirtyParts.join('与')}存在未保存修改，切换章节后这些修改将被丢弃。\n\n确定要放弃未保存修改并切换章节吗？`,
+      );
+      setShowOverwriteConfirm(true);
+      return;
+    }
+    setSelectedChapterId(chapterId);
+  };
+
+  const getGateReadinessError = useCallback(
+    (stage: string): string | null => {
+      if (stage === 'interpret_review') {
+        const hasInterpret = currentProjectWorkflow
+          ? Boolean(currentProjectWorkflow.interpret_completed)
+          : outlineNodes.length > 0 || chapters.length > 0;
+        if (!hasInterpret) {
+          return '当前项目尚未完成有效的招标解读，请先在「Step 1 招标解读」完成解读后再确认此闸门';
+        }
+      } else if (stage === 'outline_review') {
+        if (outlineNodes.length === 0) {
+          return '当前项目暂无大纲节点，请先在「① 大纲编排与评分覆盖」生成或保存标书大纲后再确认此闸门';
+        }
+      } else if (stage === 'content_review') {
+        if (completedChaptersCount === 0) {
+          return '当前项目尚无已生成正文的章节，请先在「② 章节正文生成与精修」生成正文后再确认此闸门';
+        }
+      } else if (stage === 'check_review' || stage === 'format_review' || stage === 'final_review') {
+        if (completedChaptersCount === 0) {
+          return '当前项目尚无已生成正文的章节，请先完成章节正文生成后再确认此闸门';
+        }
+      }
+      return null;
+    },
+    [currentProjectWorkflow, outlineNodes.length, chapters.length, completedChaptersCount],
+  );
+
   const handleConfirmGate = async (stage: string) => {
     if (!selectedProjectId) return;
+    const readinessError = getGateReadinessError(stage);
+    if (readinessError) {
+      setError(readinessError);
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    setError('');
     try {
-      await projectApi.confirmGate(selectedProjectId, stage);
-      await loadGates(selectedProjectId);
+      await projectApi.confirmGate(projectId, stage);
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      await Promise.all([loadGates(projectId), loadPipelineGates(projectId)]);
     } catch (e: unknown) {
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
       setError(getApiErrorMessage(e, '闸门确认失败'));
     }
   };
@@ -2017,27 +5184,73 @@ export default function GeneratePage() {
   };
 
   const handleGenerateAiImage = async () => {
-    if (!aiImagePrompt.trim()) return;
-    setAiImageLoading(true);
-    setAiImageResult('');
+    const reqChapterId = selectedChapterId;
+    const chapterKey = reqChapterId || '__project__';
+    const rawPrompt = (aiImagePromptsByChapterRef.current[chapterKey] || '').trim();
+    const promptText =
+      rawPrompt ||
+      (selectedChapter?.title
+        ? `Professional technical diagram for bidding section: ${selectedChapter.title}`
+        : '');
+    if (!promptText) return;
+    if (
+      aiImageTasksByChapterRef.current[chapterKey] ||
+      aiImageSyncPendingByChapterRef.current[chapterKey]
+    ) {
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+
+    setChapterAiImageSyncPending(chapterKey, true);
+    setAiImageResultByChapter((prev) => {
+      if (!(chapterKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[chapterKey];
+      return next;
+    });
     setError('');
     try {
-      const res = await aiImageApi.generate({
-        prompt: aiImagePrompt.trim(),
-        provider: aiImageProvider || 'default',
-        provider_id: aiImageProvider || '',
-        image_size: aiImageSize,
-        remove_watermark: removeWatermark,
-      });
-      const body = res.data as {
-        success?: boolean;
-        data?: { image_url?: string; url?: string; base64?: string };
-        error?: string;
-      };
-      if (body.success === false) {
+      const res = await aiImageApi.generate(
+        {
+          prompt: promptText,
+          provider: aiImageProvider || 'default',
+          provider_id: aiImageProvider || '',
+          image_size: aiImageSize,
+          remove_watermark: removeWatermark,
+          ...(projectId ? { project_id: projectId } : {}),
+          ...(reqChapterId ? { chapter_id: reqChapterId } : {}),
+        },
+        { asyncMode: true },
+      );
+      if (isProjectStale()) return;
+      const body = res.data;
+      if (body?.task_id) {
+        void pollAiImageTask(
+          projectId,
+          reqChapterId,
+          body.task_id,
+          reqSeq,
+          {
+            task_id: body.task_id,
+            task_type: 'chapter_image_gen',
+            status: (body.status as BackgroundTaskResponse['status']) || 'pending',
+            progress: 0.08,
+            progress_message: '已提交云端 AI 配图任务，正在准备生图...',
+            meta: { chapter_id: reqChapterId || '', prompt: promptText.slice(0, 80) },
+          },
+          promptText,
+        );
+        return;
+      }
+
+      // 兼容同步返回兜底
+      if (body?.success === false) {
         throw new Error(body.error || 'AI配图生成失败');
       }
-      const inner = body.data || {};
+      const inner = body?.data || {};
       const imageUrl =
         inner.image_url ||
         inner.url ||
@@ -2046,27 +5259,45 @@ export default function GeneratePage() {
             ? inner.base64
             : `data:image/png;base64,${inner.base64}`
           : '');
-      setAiImageResult(imageUrl);
+      let boundOk = Boolean(body?.saved_illustration || inner.saved_illustration);
+      if (!boundOk && imageUrl && projectId && reqChapterId) {
+        try {
+          await generateApi.saveChapterIllustration(projectId, reqChapterId, {
+            image_url: inner.image_url || inner.url,
+            base64: inner.base64,
+          });
+          boundOk = true;
+        } catch {
+          /* 落盘失败不阻断前端预览 */
+        }
+        if (isProjectStale()) return;
+      }
       if (imageUrl) {
-        setAiImageHistory((prev) =>
-          [{ prompt: aiImagePrompt, url: imageUrl, timestamp: Date.now() }, ...prev].slice(0, 5),
-        );
-        if (selectedProjectId && selectedChapterId) {
-          generateApi
-            .saveChapterIllustration(selectedProjectId, selectedChapterId, {
-              image_url: inner.image_url || inner.url,
-              base64: inner.base64,
-            })
-            .then(() => setChapterHasIllustration(true))
-            .catch(() => {
-              /* 落盘失败不阻断前端预览 */
-            });
+        setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: imageUrl }));
+        setAiImageHistoryByChapter((prev) => ({
+          ...prev,
+          [chapterKey]: [
+            { prompt: promptText, url: imageUrl, timestamp: Date.now() },
+            ...(prev[chapterKey] || []),
+          ].slice(0, 5),
+        }));
+      }
+      if (boundOk) {
+        if (projectId) {
+          void loadChapters(projectId);
+        }
+        if (!reqChapterId || selectedChapterIdRef.current === reqChapterId) {
+          setChapterHasIllustration(true);
+          if (imageUrl) {
+            setChapterIllustrationUrl(imageUrl);
+          }
         }
       }
+      setChapterAiImageSyncPending(chapterKey, false);
     } catch (e: unknown) {
+      if (isProjectStale()) return;
+      setChapterAiImageSyncPending(chapterKey, false);
       setError(getApiErrorMessage(e, 'AI配图生成失败'));
-    } finally {
-      setAiImageLoading(false);
     }
   };
 
@@ -2231,7 +5462,12 @@ export default function GeneratePage() {
                 <button
                   type="button"
                   onClick={() => {
-                    setOutlineNodes((prev) => removeNode(prev, node.id));
+                    const next = removeNode(outlineNodes, node.id);
+                    setOutlineNodes(next);
+                    if (next.length === 0) {
+                      setOutlineResult(null);
+                      setOutlineBasis(null);
+                    }
                     setOutlineDirty(true);
                   }}
                   className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon bm-outline-delete-btn"
@@ -2266,7 +5502,11 @@ export default function GeneratePage() {
   const mandatoryHintsCount = chapterHints?.mandatory_params?.length || 0;
   const hasChapterHints = scoringHintsCount > 0 || mandatoryHintsCount > 0;
   const inferPipelineStartStage = useCallback(
-    (gatesList: GateInfo[], resumeStage: string | null): string => {
+    (
+      gatesList: GateInfo[],
+      resumeStage: string | null,
+      workflow?: ProjectWorkflow | null,
+    ): string => {
       if (resumeStage) return resumeStage;
       const gateToNextStage: Array<[string, string]> = [
         ['interpret_review', 'outline'],
@@ -2277,12 +5517,30 @@ export default function GeneratePage() {
         ['final_review', 'export'],
       ];
       let nextStage = 'interpret';
+      let hasConfirmedGate = false;
       for (const [gateName, afterStage] of gateToNextStage) {
         const g = gatesList.find((item) => item.stage === gateName);
         if (g && g.status === 'confirmed') {
           nextStage = afterStage;
+          hasConfirmedGate = true;
         } else {
           break;
+        }
+      }
+      if (workflow) {
+        if (!hasConfirmedGate && workflow.interpret_completed && !workflow.has_outline) {
+          return 'outline';
+        }
+        if (workflow.has_outline) {
+          const allGenerated =
+            workflow.total_chapters > 0 &&
+            workflow.generated_chapters >= workflow.total_chapters;
+          if (!allGenerated && (nextStage === 'interpret' || nextStage === 'outline')) {
+            return 'content';
+          }
+          if (!hasConfirmedGate && allGenerated) {
+            return 'check';
+          }
         }
       }
       return nextStage;
@@ -2291,14 +5549,21 @@ export default function GeneratePage() {
   );
 
   const nextPipelineStartStage = useMemo(
-    () => inferPipelineStartStage(pipelineGates.length > 0 ? pipelineGates : gates, pipelineResumeStage),
-    [inferPipelineStartStage, pipelineGates, gates, pipelineResumeStage],
+    () =>
+      inferPipelineStartStage(
+        pipelineGates.length > 0 ? pipelineGates : gates,
+        pipelineResumeStage,
+        currentProjectWorkflow,
+      ),
+    [inferPipelineStartStage, pipelineGates, gates, pipelineResumeStage, currentProjectWorkflow],
   );
 
   const handleStartPipeline = async (startStage?: string) => {
     if (!selectedProjectId || pipelineRunning) return;
-    const runToken = ++pipelineRunTokenRef.current;
+    const reqSeq = projectSeqRef.current;
     const runProjectId = selectedProjectId;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== runProjectId;
     const effectiveStartStage = startStage || nextPipelineStartStage || 'interpret';
 
     setPipelineRunning(true);
@@ -2309,121 +5574,33 @@ export default function GeneratePage() {
       status: 'running',
     });
 
-    const toPct = (raw: unknown): number => {
-      const n = Number(raw ?? 0);
-      if (!Number.isFinite(n) || n <= 0) return 0;
-      return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
-    };
-
     try {
       const startRes = await generateApi.startPipeline(runProjectId, {
         start_stage: effectiveStartStage,
         skip_gates: pipelineSkipGates,
       });
-      if (pipelineRunTokenRef.current !== runToken) return;
+      if (isStale()) return;
       const taskId = startRes.data?.task_id;
       if (!taskId) {
         setPipelineMsg({ type: 'success', text: '流水线已执行完成' });
+        setPipelineRunning(false);
         await loadPipelineGates(runProjectId);
-        if (pipelineRunTokenRef.current !== runToken) return;
+        if (isStale()) return;
         await loadOutline(runProjectId);
-        if (pipelineRunTokenRef.current !== runToken) return;
+        if (isStale()) return;
         await loadChapters(runProjectId);
         return;
       }
-      for (let i = 0; i < 240; i++) {
-        if (pipelineRunTokenRef.current !== runToken) return;
-        await new Promise((r) => setTimeout(r, 2500));
-        if (pipelineRunTokenRef.current !== runToken) return;
-        try {
-          const stRes = await generateApi.getTaskStatus(taskId);
-          if (pipelineRunTokenRef.current !== runToken) return;
-          const t = stRes.data as {
-            status?: string;
-            progress?: number;
-            progress_message?: string;
-            error?: string;
-            result?: Record<string, unknown>;
-          };
-          setPipelineProgress({
-            progress: toPct(t.progress),
-            message: String(t.progress_message || '智能流水线推进中...'),
-            status: String(t.status || 'running'),
-          });
-          await loadPipelineGates(runProjectId);
-          if (pipelineRunTokenRef.current !== runToken) return;
-
-          if (t.status === 'completed') {
-            const r = (t.result || {}) as Record<string, unknown>;
-            const innerData = (r.data && typeof r.data === 'object' ? (r.data as Record<string, unknown>) : r);
-            const stageResults = (innerData.stage_results && typeof innerData.stage_results === 'object'
-              ? (innerData.stage_results as Record<string, Record<string, unknown>>)
-              : {});
-            const errorsArr = Array.isArray(innerData.errors)
-              ? (innerData.errors as Array<Record<string, unknown>>)
-              : [];
-
-            let blockedStage: string | null = null;
-            let blockedGateName = '';
-            let blockedReason = '';
-            for (const [stId, stResObj] of Object.entries(stageResults)) {
-              if (stResObj && stResObj.gate_blocked) {
-                blockedStage = stId;
-                blockedGateName = String(stResObj.gate_name || stId);
-                blockedReason = String(stResObj.error || stResObj.gate_reason || '');
-                break;
-              }
-            }
-
-            const firstErr = errorsArr[0];
-            const firstErrStage = firstErr && typeof firstErr.stage === 'string' ? firstErr.stage : null;
-            const firstErrMsg = firstErr && typeof firstErr.error === 'string' ? firstErr.error : '';
-            const failed = r.success === false || Boolean(blockedStage) || errorsArr.length > 0;
-
-            if (blockedStage) {
-              setPipelineResumeStage(blockedStage);
-              setPipelineMsg({
-                type: 'info',
-                text: blockedReason || `流水线已在「${blockedStage}」阶段暂停，等待人工审核闸门「${blockedGateName}」通过后点击「继续流水线」。`,
-              });
-            } else if (failed) {
-              setPipelineResumeStage(firstErrStage);
-              setPipelineMsg({
-                type: 'error',
-                text: firstErrMsg || String(r.error || '智能流水线未完全通过，请查看具体阶段报错后重试。'),
-              });
-            } else {
-              setPipelineResumeStage(null);
-              setPipelineMsg({
-                type: 'success',
-                text: '一键智能流水线执行完成！已同步刷新大纲、章节与闸门状态。',
-              });
-            }
-
-            await loadOutline(runProjectId);
-            if (pipelineRunTokenRef.current !== runToken) return;
-            await loadChapters(runProjectId);
-            if (pipelineRunTokenRef.current !== runToken) return;
-            await loadGates(runProjectId);
-            return;
-          }
-          if (t.status === 'failed' || t.status === 'cancelled') {
-            setPipelineMsg({ type: 'error', text: t.error || '智能流水线执行失败' });
-            return;
-          }
-        } catch {
-          // 轮询瞬时错误忽略继续
-        }
-      }
-      if (pipelineRunTokenRef.current === runToken) {
-        setPipelineMsg({ type: 'info', text: '流水线仍在后台运行，可稍后点击刷新查看最新进度' });
-      }
+      await pollPipelineTask(runProjectId, taskId, reqSeq, {
+        task_id: taskId,
+        task_type: 'multi_agent_pipeline',
+        status: (startRes.data?.status as BackgroundTaskResponse['status']) || 'running',
+        progress: 0.05,
+        progress_message: `正在从「${effectiveStartStage}」阶段推进智能流水线...`,
+      });
     } catch (e: unknown) {
-      if (pipelineRunTokenRef.current === runToken) {
+      if (!isStale()) {
         setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '启动智能流水线失败') });
-      }
-    } finally {
-      if (pipelineRunTokenRef.current === runToken) {
         setPipelineRunning(false);
       }
     }
@@ -2431,19 +5608,34 @@ export default function GeneratePage() {
 
   const handleApprovePipelineGate = async (stage: string) => {
     if (!selectedProjectId) return;
+    const readinessError = getGateReadinessError(stage);
+    if (readinessError) {
+      setPipelineMsg({ type: 'error', text: readinessError });
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     setPipelineMsg(null);
     try {
-      await generateApi.approvePipelineGate(selectedProjectId, stage, pipelineGateNotes[stage] || '');
-      await loadPipelineGates(selectedProjectId);
-      await loadGates(selectedProjectId);
+      await generateApi.approvePipelineGate(projectId, stage, pipelineGateNotes[stage] || '');
+      if (isStale()) return;
+      await Promise.all([loadPipelineGates(projectId), loadGates(projectId)]);
+      if (isStale()) return;
       setPipelineMsg({ type: 'success', text: `阶段闸门「${stage}」已批准通过，可点击「继续流水线」推进下一阶段` });
     } catch (e: unknown) {
+      if (isStale()) return;
       setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '审批闸门失败') });
     }
   };
 
   const handleResetPipelineGates = async (stage?: string) => {
     if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     setPipelineMsg(null);
     try {
       const stagesToReset = stage
@@ -2456,27 +5648,62 @@ export default function GeneratePage() {
         return;
       }
       for (const st of stagesToReset) {
-        await generateApi.resetPipelineGate(selectedProjectId, st);
+        if (isStale()) return;
+        await generateApi.resetPipelineGate(projectId, st);
       }
+      if (isStale()) return;
       setPipelineResumeStage(null);
-      await loadPipelineGates(selectedProjectId);
-      await loadGates(selectedProjectId);
+      await loadPipelineGates(projectId);
+      if (isStale()) return;
+      await loadGates(projectId);
+      if (isStale()) return;
       setPipelineMsg({
         type: 'info',
         text: stage ? `已重置闸门「${stage}」为待审核` : `已重置 ${stagesToReset.length} 个流水线人工审核闸门`,
       });
     } catch (e: unknown) {
+      if (isStale()) return;
       setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置闸门失败') });
+    }
+  };
+
+  const handleCancelExpandTask = async () => {
+    const tid = expandTaskId;
+    expandPollTokenRef.current += 1;
+    setExpandTaskId(null);
+    setExpandTaskChapterId(null);
+    setExpandLoading(false);
+    setExpandProgress(null);
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
     }
   };
 
   const handleRunChapterExpand = async (modeOverride?: 'expand' | 'polish' | 'condense' | 'quantify') => {
     if (!selectedProjectId || !selectedChapterId || !streamContent.trim() || expandLoading) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const reqExpandSeq = ++expandSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      reqExpandSeq !== expandSeqRef.current ||
+      selectedProjectIdRef.current !== projectId ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     const targetMode = modeOverride || expandMode;
     setExpandMode(targetMode);
     setExpandLoading(true);
     setExpandPreview(null);
     setExpandSelectionRange(null);
+    delete completedExpandByChapterRef.current[reqChapterId];
     setError('');
     try {
       let selectionText = '';
@@ -2492,14 +5719,46 @@ export default function GeneratePage() {
         }
       }
       const targetNum = parseInt(expandTargetWords, 10);
-      const res = await generateApi.expandChapter(selectedProjectId, selectedChapterId, {
-        mode: targetMode,
-        ...(selectionText ? { selection: selectionText } : {}),
-        ...(expandInstruction.trim() ? { instruction: expandInstruction.trim() } : {}),
-        ...(Number.isFinite(targetNum) && targetNum > 0 ? { target_words: targetNum } : {}),
-      });
+      const res = await generateApi.expandChapter(
+        projectId,
+        reqChapterId,
+        {
+          mode: targetMode,
+          ...(selectionText ? { selection: selectionText } : {}),
+          ...(expandInstruction.trim() ? { instruction: expandInstruction.trim() } : {}),
+          ...(Number.isFinite(targetNum) && targetNum > 0 ? { target_words: targetNum } : {}),
+        },
+        { asyncMode: true },
+      );
+      if (isStale()) return;
+
+      const taskId = res.data?.task_id;
+      if (taskId) {
+        void pollExpandTask(
+          projectId,
+          reqChapterId,
+          taskId,
+          reqSeq,
+          {
+            task_id: taskId,
+            task_type: 'chapter_expand',
+            status: (res.data?.status as BackgroundTaskResponse['status']) || 'pending',
+            progress: 0.1,
+            progress_message: '已提交 AI 章节精修后台任务，切章/切页仍会继续完成...',
+            meta: {
+              chapter_id: reqChapterId,
+              action: targetMode,
+              mode: targetMode,
+            },
+          },
+          selRange,
+        );
+        return;
+      }
+
       if (res.data?.success === false) {
         setError(res.data.error || 'AI 章节精修失败');
+        setExpandLoading(false);
         return;
       }
       const unwrapped: ChapterExpandData | null =
@@ -2515,22 +5774,43 @@ export default function GeneratePage() {
             : null;
       if (!unwrapped || typeof unwrapped.revised !== 'string') {
         setError('AI 精修返回结果为空，请重试');
+        setExpandLoading(false);
         return;
       }
-      setExpandSelectionRange(selRange);
-      setExpandPreview({
+      const previewObj = {
         ...unwrapped,
         original: typeof unwrapped.original === 'string' ? unwrapped.original : (selectionText || streamContent),
-      });
+      };
+      completedExpandByChapterRef.current[reqChapterId] = {
+        preview: previewObj,
+        selectionRange: selRange,
+        mode: targetMode,
+      };
+      setExpandSelectionRange(selRange);
+      setExpandPreview(previewObj);
+      setExpandLoading(false);
     } catch (e: unknown) {
+      if (isStale()) return;
       setError(getApiErrorMessage(e, 'AI 章节精修失败'));
-    } finally {
       setExpandLoading(false);
     }
   };
 
   const handleApplyExpandPreview = async () => {
     if (!selectedProjectId || !selectedChapterId || !expandPreview?.revised) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const reqExpandSeq = ++expandSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      reqExpandSeq !== expandSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
     setExpandApplying(true);
     setError('');
     try {
@@ -2544,34 +5824,45 @@ export default function GeneratePage() {
             streamContent.slice(expandSelectionRange.end)
           : expandPreview.revised;
       setStreamContent(nextContent);
-      const res = await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
+      const res = await generateApi.saveChapterContent(projectId, reqChapterId, {
         content: nextContent,
         supplement: chapterSupplement,
       });
-      const savedCh = res.data?.chapter;
-      if (Array.isArray(savedCh?.versions)) {
-        setChapterVersions(savedCh.versions);
+      if (isProjectStale()) return;
+      if (!isChapterStale()) {
+        const savedCh = res.data?.chapter;
+        if (Array.isArray(savedCh?.versions)) {
+          setChapterVersions(savedCh.versions);
+        }
+        if (Array.isArray(savedCh?.revision_history)) {
+          setRevisionHistory(savedCh.revision_history);
+        }
+        delete completedExpandByChapterRef.current[reqChapterId];
+        setContentDirty(false);
+        setExpandPreview(null);
+        setExpandSelectionRange(null);
+        setChapterSaveMsg({
+          type: 'success',
+          text: `已应用 AI 精修结果并自动保存版本快照（当前 ${nextContent.trim().length} 字）`,
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 4500);
       }
-      if (Array.isArray(savedCh?.revision_history)) {
-        setRevisionHistory(savedCh.revision_history);
-      }
-      setContentDirty(false);
-      setExpandPreview(null);
-      setExpandSelectionRange(null);
-      setChapterSaveMsg({
-        type: 'success',
-        text: `已应用 AI 精修结果并自动保存版本快照（当前 ${nextContent.trim().length} 字）`,
-      });
-      await loadChapters(selectedProjectId);
-      setTimeout(() => setChapterSaveMsg(null), 4500);
+      await loadChapters(projectId);
     } catch (e: unknown) {
+      if (isChapterStale()) return;
       setError(getApiErrorMessage(e, '应用精修结果并保存失败'));
     } finally {
-      setExpandApplying(false);
+      if (!isChapterStale()) {
+        setExpandApplying(false);
+      }
     }
   };
 
-  const pendingChaptersCount = chapters.filter((c) => c.status !== 'generated').length;
+  const pendingChaptersCount = chapters.filter((c) => !isChapterCompleted(c.status)).length;
   const confirmedGatesCount = gates.filter((g) => g.status === 'confirmed').length;
 
   return (
@@ -2587,6 +5878,8 @@ export default function GeneratePage() {
         />
       </div>
 
+      <PageHelpGuide id="generate-help-guide" moduleKey="generate" />
+
       {!selectedProjectId && (
         <div className="bm-callout bm-callout-warning" style={{ alignItems: 'center' }}>
           <AlertTriangle size={16} style={{ flexShrink: 0 }} />
@@ -2597,99 +5890,143 @@ export default function GeneratePage() {
       {/* 统一工作台阶段切换器 + 右侧次要「阶段闸门确认」 */}
       <div className="bm-toolbar">
         <div className="bm-segmented" role="tablist" aria-label="投标生成工作阶段">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSection === 'outline'}
-            onClick={() => setActiveSection('outline')}
-            className={`bm-segmented-item ${activeSection === 'outline' ? 'is-active' : ''}`}
+          <Tooltip
+            title="阶段 ①：大纲编排与评分覆盖"
+            content="先在这里生成或调整投标书章节目录，并检查目录是否 100% 对齐了招标评分项，确认不漏项后再去写正文。"
           >
-            <ListTree size={14} />
-            <span>① 大纲编排与评分覆盖</span>
-            {liveCoverageRate !== null && (
-              <span
-                className="bm-tab-count"
-                style={
-                  activeSection !== 'outline'
-                    ? liveCoverageRate >= 90
-                      ? { background: 'var(--color-success-light)', color: 'var(--color-success)' }
-                      : { background: 'var(--color-warning-light)', color: 'var(--color-warning-hover)' }
-                    : undefined
-                }
-              >
-                覆盖 {liveCoverageRate}%
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSection === 'outline'}
+              onClick={() => requestSectionChange('outline')}
+              className={`bm-segmented-item ${activeSection === 'outline' ? 'is-active' : ''}`}
+            >
+              <ListTree size={14} />
+              <span>① 大纲编排与评分覆盖</span>
+              {liveCoverageRate !== null && (
+                <span
+                  className="bm-tab-count"
+                  style={
+                    activeSection !== 'outline'
+                      ? liveCoverageRate >= 90
+                        ? { background: 'var(--color-success-light)', color: 'var(--color-success)' }
+                        : { background: 'var(--color-warning-light)', color: 'var(--color-warning-hover)' }
+                      : undefined
+                  }
+                >
+                  覆盖 {liveCoverageRate}%
+                </span>
+              )}
+            </button>
+          </Tooltip>
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSection === 'generate'}
-            disabled={chapters.length === 0 && activeSection !== 'generate'}
-            onClick={() => {
-              if (chapters.length > 0) setActiveSection('generate');
-            }}
-            title={
-              chapters.length === 0
-                ? '请先在「① 大纲编排与评分覆盖」中生成或保存标书大纲后解锁'
-                : '进入章节正文生成与精修'
+          <Tooltip
+            title="阶段 ②：章节正文生成与精修"
+            content={
+              !chaptersLoading && chapters.length === 0 && activeSection !== 'generate'
+                ? '请先在左侧「① 大纲编排与评分覆盖」里生成或保存目录，有了章节后即可解锁写正文。'
+                : '按目录逐章或一键批量撰写投标正文，支持喂入公司真实参数、按修改意见重写、扩写润色与自动配图。'
             }
-            className={`bm-segmented-item ${activeSection === 'generate' ? 'is-active' : ''}`}
-            style={{
-              cursor: chapters.length === 0 && activeSection !== 'generate' ? 'not-allowed' : 'pointer',
-              opacity: chapters.length === 0 && activeSection !== 'generate' ? 0.52 : 1,
-            }}
           >
-            {chapters.length === 0 && activeSection !== 'generate' ? <Lock size={13} /> : <PenTool size={14} />}
-            <span>② 章节正文生成与精修</span>
-            {chapters.length > 0 && (
-              <span className="bm-tab-count">
-                {completedChaptersCount}/{chapters.length} 章
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSection === 'generate'}
+              disabled={!chaptersLoading && chapters.length === 0 && activeSection !== 'generate'}
+              onClick={() => requestSectionChange('generate')}
+              className={`bm-segmented-item ${activeSection === 'generate' ? 'is-active' : ''}`}
+              style={{
+                cursor: !chaptersLoading && chapters.length === 0 && activeSection !== 'generate' ? 'not-allowed' : 'pointer',
+                opacity: !chaptersLoading && chapters.length === 0 && activeSection !== 'generate' ? 0.52 : 1,
+              }}
+            >
+              {chaptersLoading && chapters.length === 0 ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : chapters.length === 0 && activeSection !== 'generate' ? (
+                <Lock size={13} />
+              ) : (
+                <PenTool size={14} />
+              )}
+              <span>② 章节正文生成与精修</span>
+              {chapters.length > 0 && (
+                <span className="bm-tab-count">
+                  {completedChaptersCount}/{chapters.length} 章
+                </span>
+              )}
+            </button>
+          </Tooltip>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            onClick={() => {
-              setShowPipelinePanel((prev) => !prev);
-              if (selectedProjectId) void loadPipelineGates(selectedProjectId);
-            }}
-            disabled={!selectedProjectId}
-            className={`bm-btn bm-btn-sm ${showPipelinePanel ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+          <Tooltip
+            title="一键智能流水线"
+            content="大白话解释：把「招标解读 → 生成目录 → 撰写全部章节 → 合规自检」串成一条自动化流水线自动跑完；每做完一步还可以停下来等您点确认，适合想省心挂机出初稿时用。"
           >
-            <Workflow size={13} />
-            <span>一键智能流水线</span>
-            {pipelineRunning && <Loader2 size={12} className="animate-spin" />}
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowPipelinePanel((prev) => !prev);
+                if (selectedProjectId) void loadPipelineGates(selectedProjectId);
+              }}
+              disabled={!selectedProjectId}
+              className={`bm-btn bm-btn-sm ${showPipelinePanel ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+            >
+              <Workflow size={13} />
+              <span>一键智能流水线</span>
+              {pipelineRunning && <Loader2 size={12} className="animate-spin" />}
+            </button>
+          </Tooltip>
 
-          <button
-            type="button"
-            onClick={() => setActiveSection('gate')}
-            className={`bm-btn bm-btn-sm ${
-              activeSection === 'gate' ? 'bm-btn-soft' : 'bm-btn-secondary'
-            }`}
+          <Tooltip
+            title="阶段闸门确认（人工把关打卡）"
+            content="团队协作或重要项目里的「人工签字确认单」：记录解读、大纲、正文、终审 4 个节点是否已经过人工核对通过，个人快速写标时不是必填项。"
           >
-            <Shield size={13} />
-            <span>阶段闸门确认</span>
-            {gates.length > 0 && (
-              <span
-                className="bm-tab-count"
-                style={
-                  activeSection === 'gate'
-                    ? { background: '#ffffff', color: 'var(--color-primary)' }
-                    : undefined
-                }
-              >
-                {confirmedGatesCount}/{gates.length}
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => requestSectionChange('gate')}
+              className={`bm-btn bm-btn-sm ${
+                activeSection === 'gate' ? 'bm-btn-soft' : 'bm-btn-secondary'
+              }`}
+            >
+              <Shield size={13} />
+              <span>阶段闸门确认</span>
+              {gates.length > 0 && (
+                <span
+                  className="bm-tab-count"
+                  style={
+                    activeSection === 'gate'
+                      ? { background: '#ffffff', color: 'var(--color-primary)' }
+                      : undefined
+                  }
+                >
+                  {confirmedGatesCount}/{gates.length}
+                </span>
+              )}
+            </button>
+          </Tooltip>
         </div>
       </div>
+
+      {chaptersError && selectedProjectId && (activeSection !== 'generate' || chapters.length > 0) && (
+        <div
+          className="bm-callout bm-callout-danger"
+          style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+            <span>加载章节列表失败：{chaptersError}</span>
+          </div>
+          <button
+            type="button"
+            disabled={chaptersLoading}
+            onClick={() => void loadChapters(selectedProjectId)}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            <RefreshCw size={12} className={chaptersLoading ? 'animate-spin' : ''} />
+            重试加载
+          </button>
+        </div>
+      )}
 
       {/* 一键智能流水线抽屉面板（解读→大纲→正文→审查 + 人工审核闸门） */}
       {showPipelinePanel && selectedProjectId && (
@@ -2790,10 +6127,10 @@ export default function GeneratePage() {
               pipelineGates.length > 0
                 ? pipelineGates
                 : [
-                    { stage: 'interpret', label: '1. 招标解读', status: 'pending' as const },
-                    { stage: 'outline', label: '2. 大纲编排', status: 'pending' as const },
-                    { stage: 'content', label: '3. 正文生成', status: 'pending' as const },
-                    { stage: 'check', label: '4. 合规审查', status: 'pending' as const },
+                    { stage: 'interpret_review', label: '1. 招标解读审核', status: 'pending' as const },
+                    { stage: 'outline_review', label: '2. 标书大纲审核', status: 'pending' as const },
+                    { stage: 'content_review', label: '3. 标书内容审核', status: 'pending' as const },
+                    { stage: 'check_review', label: '4. 质量检查审核', status: 'pending' as const },
                   ]
             ).map((g) => {
               const isConfirmed = g.status === 'confirmed';
@@ -2884,70 +6221,78 @@ export default function GeneratePage() {
 
               {/* 严格单一主按钮层级：未修改时 AI 生成大纲为主按钮，有未保存修改时 保存大纲修改 升级为主按钮 */}
               <div className="bm-filter-bar">
-                <select
-                  value={outlineMode}
-                  onChange={(e) => setOutlineMode(e.target.value)}
-                  className="bm-select bm-select-sm"
-                  style={{ width: 'auto', minWidth: '172px' }}
+                <Tooltip
+                  title="大纲生成方式"
+                  content="「对齐评分项模式」会严格照着招标书里的打分表一节对一分排目录，让评委一眼找到得分点（强烈推荐）；「自由模式」适合招标书没有明确评分表时按行业常规结构生成。"
                 >
-                  <option value="aligned">对齐评分项模式（推荐）</option>
-                  <option value="free">自由模式</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={handleGenerateOutline}
-                  disabled={loading || !selectedProjectId}
-                  className={`bm-btn bm-btn-sm ${
-                    outlineDirty ? 'bm-btn-secondary' : 'bm-btn-primary'
-                  }`}
+                  <select
+                    value={outlineMode}
+                    onChange={(e) => setOutlineMode(e.target.value)}
+                    className="bm-select bm-select-sm"
+                    style={{ width: 'auto', minWidth: '172px' }}
+                  >
+                    <option value="aligned">对齐评分项模式（推荐）</option>
+                    <option value="free">自由模式</option>
+                  </select>
+                </Tooltip>
+                <Tooltip
+                  title="AI 生成大纲"
+                  content="根据第 1 步解读出的招标要求与评分标准，自动生成整本投标书的多级章节目录。"
                 >
-                  {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                  {loading ? generatingProgress || '生成中...' : 'AI 生成大纲'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowTemplateDrawer((v) => !v)}
-                  disabled={!selectedProjectId}
-                  className={`bm-btn bm-btn-sm ${
-                    showTemplateDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
-                  }`}
+                  <button
+                    type="button"
+                    onClick={handleGenerateOutline}
+                    disabled={loading || !selectedProjectId}
+                    className={`bm-btn bm-btn-sm ${
+                      outlineDirty ? 'bm-btn-secondary' : 'bm-btn-primary'
+                    }`}
+                  >
+                    {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                    {loading ? generatingProgress || '生成中...' : 'AI 生成大纲'}
+                  </button>
+                </Tooltip>
+                <Tooltip
+                  title="标准章节目录库"
+                  content="内置投标函、资格审查、技术标、商务标、售后服务 5 套常用标准分册模板，可一键追加或覆盖到当前大纲中。"
                 >
-                  <Layers size={13} />
-                  标准章节目录库
-                  {showTemplateDrawer ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const newId = `new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-                    const newNode: OutlineNode = {
-                      id: newId,
-                      title: '新章节',
-                      level: 1,
-                      children: [],
-                      status: 'pending',
-                    };
-                    setOutlineNodes((prev) => [...prev, newNode]);
-                    setOutlineDirty(true);
-                    setEditingNode(newId);
-                    setEditText('新章节');
-                  }}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  <button
+                    type="button"
+                    onClick={() => setShowTemplateDrawer((v) => !v)}
+                    disabled={!selectedProjectId}
+                    className={`bm-btn bm-btn-sm ${
+                      showTemplateDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
+                    }`}
+                  >
+                    <Layers size={13} />
+                    标准章节目录库
+                    {showTemplateDrawer ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </button>
+                </Tooltip>
+                <Tooltip title="手动添加一级章节" content="在大纲末尾新增一个自定义一级章，您也可以在下方目录行里随时增删改子章节或拖拽排序。">
+                  <button
+                    type="button"
+                    onClick={handleAddRootOutlineNode}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <Plus size={13} /> 添加章节
+                  </button>
+                </Tooltip>
+                <Tooltip
+                  title="保存标书大纲"
+                  content="把当前修改好的章节目录正式保存，并同步更新「② 章节正文生成」里的章节列表与下方评分覆盖率诊断。"
                 >
-                  <Plus size={13} /> 添加章节
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveOutline}
-                  disabled={outlineSaving || outlineNodes.length === 0 || !selectedProjectId}
-                  title="保存编辑后的大纲并同步章节列表及评分覆盖诊断"
-                  className={`bm-btn bm-btn-sm ${
-                    outlineDirty ? 'bm-btn-primary' : 'bm-btn-secondary'
-                  }`}
-                >
-                  {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                  {outlineSaving ? '保存中...' : outlineDirty ? '保存大纲修改' : '保存大纲'}
-                </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveOutline}
+                    disabled={outlineSaving || outlineNodes.length === 0 || !selectedProjectId}
+                    className={`bm-btn bm-btn-sm ${
+                      outlineDirty || Boolean(editingNode) ? 'bm-btn-primary' : 'bm-btn-secondary'
+                    }`}
+                  >
+                    {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                    {outlineSaving ? '保存中...' : outlineDirty || Boolean(editingNode) ? '保存大纲修改' : '保存大纲'}
+                  </button>
+                </Tooltip>
               </div>
             </div>
 
@@ -2968,6 +6313,71 @@ export default function GeneratePage() {
             )}
 
             {/* 可折叠「插入标准标书分册目录（原结构模板）」面板 */}
+            {/* 标准目录骨架后台异步生成实时进度条 */}
+            {structureProgress && (
+              <div
+                className="bm-callout bm-callout-info"
+                style={{
+                  marginBottom: '12px',
+                  flexDirection: 'column',
+                  alignItems: 'stretch',
+                  gap: '8px',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                    <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                    <span style={{ fontWeight: 600 }}>
+                      正在应用「{structureProgress.label}」
+                    </span>
+                    <span style={{ fontSize: '12.5px', opacity: 0.9 }}>
+                      {structureProgress.message}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                      {structureProgress.progress}%
+                      {structureProgress.elapsed > 0 ? ` · ${structureProgress.elapsed}s` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelStructureTask()}
+                      className="bm-btn bm-btn-danger bm-btn-sm"
+                      style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                    >
+                      <Square size={10} /> 取消
+                    </button>
+                  </div>
+                </div>
+                <div
+                  style={{
+                    height: '5px',
+                    background: 'rgba(37, 99, 235, 0.14)',
+                    borderRadius: '999px',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.max(8, structureProgress.progress))}%`,
+                      height: '100%',
+                      background: 'var(--color-primary)',
+                      borderRadius: '999px',
+                      transition: 'width 0.3s ease',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             {showTemplateDrawer && (
               <div
                 style={{
@@ -3101,6 +6511,37 @@ export default function GeneratePage() {
               </div>
             )}
 
+            {/* 大纲调整后的覆盖率过期提示 */}
+            {(outlineCoverageStale || outlineDirty) && outlineNodes.length > 0 && coverageStatus !== 'loading' && (
+              <div
+                className="bm-callout bm-callout-info"
+                style={{
+                  marginBottom: '12px',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                  padding: '9px 12px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                  <Info size={14} style={{ flexShrink: 0 }} />
+                  <span>大纲已调整，请重新评估覆盖率，确保所有评分项与 ★/▲ 条款均已承接。</span>
+                </div>
+                {selectedProjectId && (
+                  <button
+                    type="button"
+                    disabled={coverageSyncing}
+                    onClick={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
+                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    <RefreshCw size={12} /> 重新评估覆盖率
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* 大纲 coverage 映射覆盖告警（未映射评分项 / ★条款 / 缺失格式锚点） */}
             {outlineRootCoverage && (
               <div
@@ -3166,20 +6607,52 @@ export default function GeneratePage() {
                 }}
               >
                 <ListTree size={28} color="var(--color-text-muted)" />
-                <div style={{ fontSize: '13px', maxWidth: '520px', lineHeight: 1.6 }}>
+                <div style={{ fontSize: '13px', maxWidth: '540px', lineHeight: 1.6 }}>
                   {outlineResult
                     ? '大纲数据格式不匹配，请展开下方原始结果排查'
-                    : '尚未创建标书大纲：点击「AI 生成大纲」按评分细则智能编排，或展开「标准章节目录库」快速插入常用分册'}
+                    : outlineDirty && (hasSavedOutline || chapters.length > 0)
+                      ? '当前编辑区大纲已清空（尚未保存）：可重新加载已存大纲，或手动添加章节、重新 AI 生成大纲'
+                      : '尚未创建标书大纲：点击「AI 生成大纲」按评分细则智能编排，或手动添加章节、展开「标准章节目录库」快速插入常用分册'}
                 </div>
-                {!showTemplateDrawer && selectedProjectId && (
-                  <button
-                    type="button"
-                    onClick={() => setShowTemplateDrawer(true)}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                  >
-                    <Layers size={13} />
-                    展开标准章节目录库
-                  </button>
+                {selectedProjectId && (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateOutline()}
+                      disabled={loading}
+                      className="bm-btn bm-btn-primary bm-btn-sm"
+                    >
+                      {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                      AI 生成大纲
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddRootOutlineNode}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      <Plus size={13} />
+                      添加章节
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void loadOutline(selectedProjectId, true)}
+                      disabled={loading}
+                      className="bm-btn bm-btn-soft bm-btn-sm"
+                    >
+                      <RotateCcw size={13} />
+                      重新加载已存大纲
+                    </button>
+                    {!showTemplateDrawer && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTemplateDrawer(true)}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        <Layers size={13} />
+                        展开标准章节目录库
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -3269,7 +6742,7 @@ export default function GeneratePage() {
               {chapters.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setActiveSection('generate')}
+                  onClick={() => requestSectionChange('generate')}
                   className="bm-btn bm-btn-soft bm-btn-sm"
                 >
                   大纲就绪，进入「② 章节正文生成与精修」 <ArrowRight size={13} />
@@ -3394,6 +6867,38 @@ export default function GeneratePage() {
               <div style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>
                 请先在顶部选择一个项目，再进行章节正文生成与精修
               </div>
+            </div>
+          ) : chaptersLoading && chapters.length === 0 ? (
+            <div className="bm-card bm-empty" style={{ padding: '56px 24px', gap: '10px' }}>
+              <Loader2 size={28} className="animate-spin" color="var(--color-primary)" />
+              <div style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>
+                正在加载项目章节列表...
+              </div>
+            </div>
+          ) : chaptersError && chapters.length === 0 ? (
+            <div className="bm-card bm-empty" style={{ padding: '56px 24px', gap: '12px' }}>
+              <AlertTriangle size={32} color="var(--color-danger)" />
+              <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)' }}>
+                加载章节列表失败
+              </div>
+              <p
+                style={{
+                  fontSize: '13px',
+                  color: 'var(--color-text-secondary)',
+                  margin: 0,
+                  maxWidth: '460px',
+                  lineHeight: 1.6,
+                }}
+              >
+                {chaptersError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadChapters(selectedProjectId)}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <RefreshCw size={13} /> 重试加载章节
+              </button>
             </div>
           ) : chapters.length === 0 ? (
             <div className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
@@ -3528,62 +7033,276 @@ export default function GeneratePage() {
                   }}
                 >
                   <div>
-                    <label
-                      htmlFor="bm-gen-mode-select"
+                    <div
                       style={{
-                        display: 'block',
-                        fontSize: '11.5px',
-                        fontWeight: 500,
-                        color: 'var(--color-text-secondary)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
                         marginBottom: '4px',
                       }}
                     >
-                      AI 生成模式（单章与批量通用）
-                    </label>
+                      <label
+                        htmlFor="bm-gen-mode-select"
+                        style={{
+                          fontSize: '11.5px',
+                          fontWeight: 500,
+                          color: 'var(--color-text-secondary)',
+                        }}
+                      >
+                        AI 生成模式（单章与批量通用）
+                      </label>
+                      <InfoTip
+                        title="A / B / C / D 四种写标模式怎么选？"
+                        content="• A模式（最推荐）：优先引用您上传在「企业知识库」里的真实业绩资质 + 按大纲要求撰写；• B模式：严格只用知识库原文素材拼装，不自由发挥（适合资质/案例固定章节）；• C模式：还没传企业知识库时，纯按招标要求与大纲写标准行业方案；• D模式：不受模板限制自由发散构思创新亮点。"
+                      />
+                    </div>
+                    <Tooltip
+                      display="block"
+                      title="切换 AI 撰写模式"
+                      content="有企业知识库优先选 A 模式；严禁 AI 发挥的客观资质选 B 模式；没传企业资料选 C 模式；写创新亮点思路选 D 模式。"
+                    >
+                      <select
+                        id="bm-gen-mode-select"
+                        value={genMode}
+                        onChange={(e) => setGenMode(e.target.value)}
+                        disabled={isCurrentChapterStreaming || batchRunning}
+                        className="bm-select bm-select-sm"
+                      >
+                        <option value="A">A模式（知识库+大纲 · 推荐）</option>
+                        <option value="B">B模式（纯知识库 · 严谨）</option>
+                        <option value="C">C模式（纯大纲 · 无需知识库）</option>
+                        <option value="D">D模式（自由生成 · 开放构思）</option>
+                      </select>
+                    </Tooltip>
+                  </div>
+
+                  {/* 批量并发生成数选择器（持久化至 localStorage） */}
+                  <div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        marginBottom: '4px',
+                      }}
+                    >
+                      <label
+                        htmlFor="bm-batch-concurrency-select"
+                        style={{
+                          fontSize: '11.5px',
+                          fontWeight: 500,
+                          color: 'var(--color-text-secondary)',
+                        }}
+                      >
+                        批量并发生成数
+                      </label>
+                      <InfoTip
+                        title="多章并发生成数怎么选？"
+                        content="同时并发生成多个章节可显著缩短整本标书撰写耗时。默认 3 章并发兼顾速度与接口限流稳定性；若模型接口并发配额较低可调为 1~2 章，配额充足可提至 4~5 章。"
+                      />
+                    </div>
                     <select
-                      id="bm-gen-mode-select"
-                      value={genMode}
-                      onChange={(e) => setGenMode(e.target.value)}
-                      disabled={isStreaming || batchRunning}
+                      id="bm-batch-concurrency-select"
+                      value={batchConcurrency}
+                      onChange={(e) => {
+                        const next = Number.parseInt(e.target.value, 10);
+                        if (Number.isFinite(next)) {
+                          setBatchConcurrency(Math.max(1, Math.min(5, next)));
+                        }
+                      }}
+                      disabled={isCurrentChapterStreaming || batchRunning}
                       className="bm-select bm-select-sm"
                     >
-                      <option value="A">A模式（知识库+大纲）</option>
-                      <option value="B">B模式（纯知识库）</option>
-                      <option value="C">C模式（纯大纲）</option>
-                      <option value="D">D模式（自由生成）</option>
+                      <option value={1}>1章顺序</option>
+                      <option value={2}>2章并发</option>
+                      <option value={3}>3章并发（推荐）</option>
+                      <option value={4}>4章并发</option>
+                      <option value={5}>5章并发</option>
                     </select>
+                  </div>
+
+                  {/* 全局 AI 配图开关（单章与一键批量生成全部章节通用） */}
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '7px',
+                      background: 'var(--color-surface)',
+                      border: `1px solid ${
+                        enableIllustration && !aiImageStatus.effectiveConfigured
+                          ? 'var(--color-warning)'
+                          : 'var(--color-border)'
+                      }`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '5px',
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '7px',
+                        cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        color: 'var(--color-text)',
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enableIllustration}
+                        onChange={(e) => setEnableIllustration(e.target.checked)}
+                        disabled={isCurrentChapterStreaming || batchRunning}
+                        style={{
+                          width: '14px',
+                          height: '14px',
+                          marginTop: '2px',
+                          flexShrink: 0,
+                          cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
+                        }}
+                      />
+                      <span>自动生成 AI 配图（单章与批量全部章节通用）</span>
+                    </label>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '6px',
+                        flexWrap: 'wrap',
+                        paddingLeft: '21px',
+                        fontSize: '11px',
+                      }}
+                    >
+                      <span
+                        style={{
+                          color: aiImageProvidersLoading
+                            ? 'var(--color-text-muted)'
+                            : aiImageStatus.effectiveConfigured
+                              ? 'var(--color-success)'
+                              : 'var(--color-warning-hover)',
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {aiImageProvidersLoading
+                          ? '读取配图模型...'
+                          : aiImageStatus.effectiveConfigured
+                            ? `模型就绪：${
+                                aiImageStatus.selectedProviderInfo
+                                  ? aiImageStatus.selectedProviderInfo.display_name ||
+                                    aiImageStatus.selectedProviderInfo.name
+                                  : aiImageStatus.activeSummary
+                              }`
+                            : '未配置配图模型'}
+                      </span>
+                      {!aiImageProvidersLoading && !aiImageStatus.effectiveConfigured ? (
+                        <button
+                          type="button"
+                          onClick={() => navigate('/settings?tab=llm')}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            color: 'var(--color-primary)',
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            textDecoration: 'underline',
+                          }}
+                        >
+                          前往模型配置
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setActiveToolDrawer('illustration')}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            color: 'var(--color-primary)',
+                            fontSize: '11px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          配图参数
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {batchRunning ? (
                     <button
                       type="button"
-                      onClick={handleStopStream}
+                      onClick={() => void handleStopBatch()}
                       className="bm-btn bm-btn-danger bm-btn-sm"
                       style={{ width: '100%' }}
                     >
                       <Square size={12} /> 停止批量生成
-                      {batchProgress ? ` (${batchProgress.index}/${batchProgress.total})` : ''}
+                      {batchProgress ? ` (${batchProgress.completed}/${batchProgress.total})` : ''}
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleBatchGenerate()}
-                      disabled={isStreaming || pendingChaptersCount === 0}
-                      title="按顺序自动生成所有未完成章节，已完成章节自动跳过，且自动融合各章已保存的补充素材"
-                      className={`bm-btn bm-btn-sm ${
-                        pendingChaptersCount > 0 ? 'bm-btn-soft' : 'bm-btn-secondary'
-                      }`}
-                      style={{ width: '100%' }}
-                    >
-                      <Play size={12} />
-                      {pendingChaptersCount === 0
-                        ? '全部章节已生成'
-                        : `一键生成未完成章节 (${pendingChaptersCount})`}
-                    </button>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <Tooltip
+                        display="block"
+                        title="一键生成未完成章节"
+                        content="在后台按顺序把所有还没写的章节自动写完。已写好的章节不会被覆盖；每写完一章就能立刻点开看，切到别的页面后台也会继续写。"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleBatchGenerate(false)}
+                          disabled={hasActiveChapterTasks || pendingChaptersCount === 0}
+                          className={`bm-btn bm-btn-sm ${
+                            pendingChaptersCount > 0 && !hasActiveChapterTasks
+                              ? 'bm-btn-soft'
+                              : 'bm-btn-secondary'
+                          }`}
+                          style={{ width: '100%' }}
+                        >
+                          <Play size={12} />
+                          {hasActiveChapterTasks
+                            ? '单章生成中...'
+                            : pendingChaptersCount === 0
+                              ? '全部章节已生成'
+                              : `一键生成未完成章节 (${pendingChaptersCount})`}
+                        </button>
+                      </Tooltip>
+
+                      {completedChaptersCount > 0 && (
+                        <Tooltip
+                          display="block"
+                          title="重新生成全部章节"
+                          content="把整本书所有章节重新写一遍。重写前会自动把旧正文备份进各章的「历史版本」，不满意随时可以一键退回原版。"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPendingConfirmAction({ type: 'batch_force_regenerate' });
+                              setOverwriteMsg(
+                                `确定要重新生成全部 ${chapters.length} 个章节吗？\n\n系统会在重写每一章前自动将原有正文备份至「历史版本」（可随时一键回退），并在后台异步逐章重新生成${
+                                  enableIllustration ? '（已勾选自动 AI 配图，将为全部章节逐一生成配图）' : ''
+                                }。\n生成期间每完成一章即可立即点击查看，切换其他页面后台也会继续运行。`,
+                              );
+                              setShowOverwriteConfirm(true);
+                            }}
+                            disabled={hasActiveChapterTasks || chapters.length === 0}
+                            className="bm-btn bm-btn-ghost bm-btn-sm"
+                            style={{
+                              width: '100%',
+                              border: '1px dashed var(--color-border-strong)',
+                              fontSize: '12px',
+                            }}
+                          >
+                            <RefreshCw size={12} /> 重新生成全部章节 ({chapters.length})
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
                   )}
                 </div>
 
-                {/* 独立滚动章节目录列表 */}
+                {/* 独立滚动章节目录列表（生成期间始终允许自由切换查看任意章节） */}
                 <div
                   style={{
                     display: 'flex',
@@ -3597,41 +7316,81 @@ export default function GeneratePage() {
                 >
                   {chapters.map((ch, idx) => {
                     const isActive = ch.id === selectedChapterId;
-                    const isGenerated = ch.status === 'generated';
+                    const isGenerated = isChapterCompleted(ch.status);
                     const isPartial = ch.status === 'partial';
+                    const batchActiveInfo = batchRunning ? batchActiveChapterMap.get(ch.id) : undefined;
+                    const isChBatchIllustrating = Boolean(
+                      batchActiveInfo && batchActiveInfo.phase === 'illustration',
+                    );
+                    const isChBatchContent = Boolean(
+                      batchActiveInfo && batchActiveInfo.phase !== 'illustration',
+                    );
+                    const chManualImageTask = aiImageTasksByChapter[ch.id];
+                    const isChIllustrating = Boolean(isChBatchIllustrating || chManualImageTask);
+                    const isChGenerating = Boolean(
+                      ch.id in activeChapterTasks ||
+                        activeSseChapterId === ch.id ||
+                        isChBatchContent ||
+                        (batchRunning &&
+                          batchCurrentChapterId === ch.id &&
+                          !batchActiveChapterMap.has(ch.id)),
+                    );
+                    const chGeneratingLabel = isChBatchContent
+                      ? batchActiveInfo!.chars > 0
+                        ? `生成中 ${batchActiveInfo!.chars.toLocaleString()}字`
+                        : '并发生成中...'
+                      : '生成中...';
                     const showSupplementTag =
                       Boolean(ch.has_supplement) || (isActive && Boolean(chapterSupplement.trim()));
-                    const dotColor = isGenerated
-                      ? 'var(--color-success)'
-                      : isPartial
-                      ? 'var(--color-warning)'
-                      : 'var(--color-border-strong)';
+                    const showIllustrationTag =
+                      Boolean((ch as ChapterInfo & { has_illustration?: boolean }).has_illustration) ||
+                      (isActive && (chapterHasIllustration || Boolean(chapterIllustrationUrl)));
+                    const dotColor = isChGenerating
+                      ? 'var(--color-primary)'
+                      : isGenerated
+                        ? 'var(--color-success)'
+                        : isPartial
+                          ? 'var(--color-warning)'
+                          : 'var(--color-border-strong)';
 
                     return (
                       <button
                         key={ch.id}
                         type="button"
-                        disabled={isStreaming || batchRunning}
-                        onClick={() => setSelectedChapterId(ch.id)}
-                        title={isStreaming || batchRunning ? '正在生成中，停止后可切换章节' : ch.title}
+                        onClick={() => requestChapterChange(ch.id)}
+                        title={
+                          isChGenerating
+                            ? `${ch.title}（${chGeneratingLabel}，点击可查看进度）`
+                            : isChIllustrating
+                              ? `${ch.title}（正文已可读，后台正在生成 AI 配图）`
+                              : ch.title
+                        }
                         className={`bm-chapter-item${isActive ? ' is-active' : ''}`}
                         style={{
-                          opacity: (isStreaming || batchRunning) && !isActive ? 0.6 : 1,
-                          cursor: isStreaming || batchRunning ? 'not-allowed' : 'pointer',
+                          cursor: 'pointer',
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              width: '7px',
-                              height: '7px',
-                              borderRadius: '50%',
-                              background: dotColor,
-                              marginTop: '6px',
-                              flexShrink: 0,
-                            }}
-                          />
+                          {isChGenerating ? (
+                            <Loader2
+                              size={12}
+                              className="animate-spin"
+                              color="var(--color-primary)"
+                              style={{ marginTop: '4px', flexShrink: 0 }}
+                            />
+                          ) : (
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '7px',
+                                height: '7px',
+                                borderRadius: '50%',
+                                background: dotColor,
+                                marginTop: '6px',
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div
                               style={{
@@ -3668,22 +7427,68 @@ export default function GeneratePage() {
                                 style={{
                                   fontSize: '11.5px',
                                   fontVariantNumeric: 'tabular-nums',
-                                  color: isGenerated
-                                    ? 'var(--color-success)'
-                                    : isPartial
-                                    ? 'var(--color-warning-hover)'
-                                    : 'var(--color-text-muted)',
-                                  fontWeight: isGenerated || isPartial ? 500 : 400,
+                                  color: isChGenerating
+                                    ? 'var(--color-primary)'
+                                    : isGenerated
+                                      ? 'var(--color-success)'
+                                      : isPartial
+                                        ? 'var(--color-warning-hover)'
+                                        : 'var(--color-text-muted)',
+                                  fontWeight: isChGenerating || isGenerated || isPartial ? 500 : 400,
                                 }}
                               >
-                                {isGenerated
-                                  ? `已生成 · ${(ch.word_count || 0).toLocaleString()} 字`
-                                  : isPartial
-                                  ? `草稿 · ${(ch.word_count || 0).toLocaleString()} 字`
-                                  : '待生成'}
+                                {isChGenerating
+                                  ? chGeneratingLabel
+                                  : isGenerated
+                                    ? `已生成 · ${(ch.word_count || 0).toLocaleString()} 字`
+                                    : isPartial
+                                      ? `草稿（半途保存）· ${(ch.word_count || 0).toLocaleString()} 字`
+                                      : '待生成'}
                               </span>
-                              {(showSupplementTag || (ch.revision_count || 0) > 0) && (
+                              {(isChIllustrating || showSupplementTag || showIllustrationTag || (ch.revision_count || 0) > 0) && (
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                                  {isChIllustrating && (
+                                    <span
+                                      title="后台正在为本章生成 AI 配图，正文可正常阅读与编辑"
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '3px',
+                                        fontSize: '11px',
+                                        color: 'var(--color-primary)',
+                                        background: 'var(--color-primary-light)',
+                                        border: '1px solid var(--color-primary-border)',
+                                        padding: '0 6px',
+                                        borderRadius: '999px',
+                                        fontWeight: 500,
+                                        fontVariantNumeric: 'tabular-nums',
+                                      }}
+                                    >
+                                      <Loader2 size={10} className="animate-spin" />
+                                      {chManualImageTask
+                                        ? `配图中 ${chManualImageTask.progress}%`
+                                        : '配图中'}
+                                    </span>
+                                  )}
+                                  {showIllustrationTag && !isChIllustrating && (
+                                    <span
+                                      title="本章已绑定 AI 配图，导出 Word / PDF 时自动嵌入"
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '3px',
+                                        fontSize: '11px',
+                                        color: '#0369a1',
+                                        background: '#e0f2fe',
+                                        border: '1px solid #bae6fd',
+                                        padding: '0 6px',
+                                        borderRadius: '999px',
+                                        fontWeight: 500,
+                                      }}
+                                    >
+                                      <ImageIcon size={10} /> 已配图
+                                    </span>
+                                  )}
                                   {showSupplementTag && (
                                     <span
                                       style={{
@@ -3728,26 +7533,132 @@ export default function GeneratePage() {
 
               {/* 右侧栏 (1fr)：专注型章节创作与精修工作台 */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
-                {/* 批量生成进行中提示条 */}
+                {/* 后台受控并发批量生成进度卡片（不锁目录，完成一章可立即点击查看） */}
                 {batchRunning && batchProgress && (
                   <div
                     className="bm-callout bm-callout-info"
                     style={{
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
+                      flexDirection: 'column',
+                      alignItems: 'stretch',
+                      gap: '8px',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
-                      <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                        正在批量生成 第 {batchProgress.index}/{batchProgress.total} 章：
-                        <strong>{batchProgress.title}</strong>
-                      </span>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
+                        <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                        <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
+                          {batchActiveChapters.length > 0 ? (
+                            <>
+                              {' '}· 正在同时生成 <strong>{batchActiveChapters.length}</strong> 章
+                            </>
+                          ) : batchProgress.title ? (
+                            <>
+                              {' '}· 正在生成《<strong>{batchProgress.title}</strong>》
+                            </>
+                          ) : null}
+                        </span>
+                        <span
+                          className="bm-badge bm-badge-primary"
+                          style={{ height: '20px', fontSize: '11px', fontVariantNumeric: 'tabular-nums' }}
+                        >
+                          {batchProgress.concurrency || batchConcurrency}章并发
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                        <span style={{ fontSize: '12px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                          {batchProgress.progress}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleStopBatch()}
+                          className="bm-btn bm-btn-danger bm-btn-sm"
+                          style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                        >
+                          <Square size={10} /> 停止批量生成
+                        </button>
+                      </div>
                     </div>
-                    <span style={{ fontSize: '12px', opacity: 0.85 }}>
-                      点击左侧停止可随时中止，已完成章节将自动保留
-                    </span>
+                    <div
+                      style={{
+                        height: '5px',
+                        background: 'rgba(37, 99, 235, 0.14)',
+                        borderRadius: '999px',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${Math.min(100, Math.max(4, batchProgress.progress))}%`,
+                          height: '100%',
+                          background: 'var(--color-primary)',
+                          borderRadius: '999px',
+                          transition: 'width 0.3s ease',
+                        }}
+                      />
+                    </div>
+                    {batchActiveChapters.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        {batchActiveChapters.map((item) => (
+                          <button
+                            key={item.chapter_id}
+                            type="button"
+                            onClick={() => requestChapterChange(item.chapter_id)}
+                            title={`点击查看《${item.title}》实时生成进度`}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                              padding: '3px 9px',
+                              borderRadius: '999px',
+                              fontSize: '11.5px',
+                              fontWeight: 500,
+                              cursor: 'pointer',
+                              border:
+                                selectedChapterId === item.chapter_id
+                                  ? '1px solid var(--color-primary)'
+                                  : '1px solid rgba(37, 99, 235, 0.25)',
+                              background:
+                                selectedChapterId === item.chapter_id
+                                  ? 'rgba(37, 99, 235, 0.14)'
+                                  : 'var(--color-surface)',
+                              color: 'var(--color-primary-hover)',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            <Loader2 size={11} className="animate-spin" />
+                            <span
+                              style={{
+                                maxWidth: '140px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {item.title}
+                            </span>
+                            <span style={{ opacity: 0.8 }}>
+                              {item.phase === 'illustration'
+                                ? '配图中'
+                                : item.chars > 0
+                                  ? `${item.chars.toLocaleString()}字`
+                                  : '准备中'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div style={{ fontSize: '12px', opacity: 0.85 }}>
+                      多章并发生成期间，任意章节正文落库后即变绿可读，可随时点击左侧查看、编辑或复制，切换其他页面后台也会继续运行。
+                    </div>
                   </div>
                 )}
 
@@ -3781,7 +7692,7 @@ export default function GeneratePage() {
                         {selectedChapter && (
                           <span
                             className={`bm-badge ${
-                              selectedChapter.status === 'generated'
+                              isChapterCompleted(selectedChapter.status)
                                 ? 'bm-badge-success'
                                 : selectedChapter.status === 'partial'
                                 ? 'bm-badge-warning'
@@ -3789,10 +7700,10 @@ export default function GeneratePage() {
                             }`}
                             style={{ fontVariantNumeric: 'tabular-nums' }}
                           >
-                            {selectedChapter.status === 'generated'
+                            {isChapterCompleted(selectedChapter.status)
                               ? `已生成 · ${(selectedChapter.word_count || 0).toLocaleString()} 字`
                               : selectedChapter.status === 'partial'
-                              ? `草稿 · ${(selectedChapter.word_count || 0).toLocaleString()} 字`
+                              ? `草稿（半途保存）· ${(selectedChapter.word_count || 0).toLocaleString()} 字`
                               : '待生成'}
                           </span>
                         )}
@@ -3801,10 +7712,10 @@ export default function GeneratePage() {
                             <ImageIcon size={11} /> 已绑定配图
                           </span>
                         )}
-                        {contentDirty && !isStreaming && (
+                        {contentDirty && !isCurrentChapterStreaming && (
                           <span className="bm-badge bm-badge-warning">有未保存修改</span>
                         )}
-                        {isStreaming && (
+                        {isSelectedChapterStreaming && (
                           <span
                             className="bm-badge bm-badge-primary"
                             style={{ fontVariantNumeric: 'tabular-nums' }}
@@ -3813,11 +7724,30 @@ export default function GeneratePage() {
                             流式生成中（{streamContent.length.toLocaleString()} 字）
                           </span>
                         )}
+                        {!isSelectedChapterStreaming && isSelectedChapterBatchGenerating && (
+                          <span
+                            className="bm-badge bm-badge-primary"
+                            style={{ fontVariantNumeric: 'tabular-nums' }}
+                          >
+                            <Loader2 size={11} className="animate-spin" />
+                            {(selectedBatchActiveChapter?.chars || 0) > 0
+                              ? `后台并发生成中（${selectedBatchActiveChapter!.chars.toLocaleString()} 字）`
+                              : '后台并发生成中...'}
+                          </span>
+                        )}
+                        {!isSelectedChapterStreaming &&
+                          !isSelectedChapterBatchGenerating &&
+                          isSelectedChapterBatchIllustrating && (
+                            <span className="bm-badge bm-badge-primary">
+                              <Loader2 size={11} className="animate-spin" />
+                              后台配图生成中...
+                            </span>
+                          )}
                       </div>
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
-                      {!isStreaming && (streamContent || manualEditMode) && (
+                      {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty) && (
                         <button
                           type="button"
                           onClick={() => void handleSaveChapterContent()}
@@ -3835,28 +7765,41 @@ export default function GeneratePage() {
                         </button>
                       )}
 
-                      {isStreaming ? (
+                      {isSelectedChapterStreaming ? (
                         <button
                           type="button"
-                          onClick={handleStopStream}
+                          onClick={() => void handleStopChapterStream(selectedChapterId)}
                           className="bm-btn bm-btn-danger bm-btn-sm"
                         >
                           <Square size={12} /> 停止生成
                         </button>
-                      ) : (
+                      ) : isSelectedChapterBatchGenerating ? (
                         <button
                           type="button"
-                          disabled={batchRunning || !selectedChapterId}
-                          onClick={() =>
-                            void handleStreamGenerate(selectedChapterId, {
-                              useExistingContent: false,
-                            })
-                          }
-                          className="bm-btn bm-btn-primary bm-btn-sm"
+                          onClick={() => void handleStopBatch()}
+                          className="bm-btn bm-btn-danger bm-btn-sm"
                         >
-                          <Sparkles size={13} />
-                          {streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
+                          <Square size={12} /> 停止批量生成
                         </button>
+                      ) : (
+                        <Tooltip
+                          title={streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
+                          content="结合本章对应的招标打分点、★/▲ 必满足参数、您填入的补充素材与所选 A/B/C/D 模式撰写本章正文。重生成时旧正文会自动备份到历史版本。"
+                        >
+                          <button
+                            type="button"
+                            disabled={batchRunning || !selectedChapterId}
+                            onClick={() =>
+                              void handleStreamGenerate(selectedChapterId, {
+                                useExistingContent: false,
+                              })
+                            }
+                            className="bm-btn bm-btn-primary bm-btn-sm"
+                          >
+                            <Sparkles size={13} />
+                            {streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
+                          </button>
+                        </Tooltip>
                       )}
                     </div>
                   </div>
@@ -3875,160 +7818,184 @@ export default function GeneratePage() {
                     }}
                   >
                     <div className="bm-tabs-underline" style={{ borderBottom: 'none' }}>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveToolDrawer((prev) => (prev === 'hints' ? 'none' : 'hints'))
-                        }
-                        className={`bm-tab-underline ${
-                          activeToolDrawer === 'hints' ? 'is-active' : ''
-                        }`}
-                        style={{ padding: '10px 10px' }}
+                      <Tooltip
+                        title="本章关联的招标要点"
+                        content="自动列出本章必须正面回答的招标评分细则与 ★/▲ 硬性参数要求，对照检查不跑题、不漏项。"
                       >
-                        <Info size={13} />
-                        <span>招标要点</span>
-                        {hasChapterHints && (
-                          <span
-                            className="bm-tab-count"
-                            style={
-                              mandatoryHintsCount > 0 && activeToolDrawer !== 'hints'
-                                ? {
-                                    background: 'var(--color-warning-light)',
-                                    color: 'var(--color-warning-hover)',
-                                  }
-                                : undefined
-                            }
-                          >
-                            {scoringHintsCount + mandatoryHintsCount}
-                          </span>
-                        )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveToolDrawer((prev) => (prev === 'hints' ? 'none' : 'hints'))
+                          }
+                          className={`bm-tab-underline ${
+                            activeToolDrawer === 'hints' ? 'is-active' : ''
+                          }`}
+                          style={{ padding: '10px 10px' }}
+                        >
+                          <Info size={13} />
+                          <span>招标要点</span>
+                          {hasChapterHints && (
+                            <span
+                              className="bm-tab-count"
+                              style={
+                                mandatoryHintsCount > 0 && activeToolDrawer !== 'hints'
+                                  ? {
+                                      background: 'var(--color-warning-light)',
+                                      color: 'var(--color-warning-hover)',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {scoringHintsCount + mandatoryHintsCount}
+                            </span>
+                          )}
+                        </button>
+                      </Tooltip>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveToolDrawer((prev) =>
-                            prev === 'supplement' ? 'none' : 'supplement',
-                          )
-                        }
-                        className={`bm-tab-underline ${
-                          activeToolDrawer === 'supplement' ? 'is-active' : ''
-                        }`}
-                        style={{ padding: '10px 10px' }}
+                      <Tooltip
+                        title="章节补充素材（喂给 AI 的真实干货）"
+                        content="把贵司针对这一章的具体产品型号、设备实测数据、工期承诺或项目团队名单贴进来，AI 写正文时会优先把这些真实信息写进去，避免空话套话。"
                       >
-                        <FileText size={13} />
-                        <span>章节补充素材</span>
-                        {supplementDirty ? (
-                          <span
-                            className="bm-tab-count"
-                            style={{
-                              background: 'var(--color-warning-light)',
-                              color: 'var(--color-warning-hover)',
-                            }}
-                          >
-                            未保存
-                          </span>
-                        ) : chapterSupplement.trim() ? (
-                          <span className="bm-tab-count">已填</span>
-                        ) : null}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveToolDrawer((prev) =>
+                              prev === 'supplement' ? 'none' : 'supplement',
+                            )
+                          }
+                          className={`bm-tab-underline ${
+                            activeToolDrawer === 'supplement' ? 'is-active' : ''
+                          }`}
+                          style={{ padding: '10px 10px' }}
+                        >
+                          <FileText size={13} />
+                          <span>章节补充素材</span>
+                          {supplementDirty ? (
+                            <span
+                              className="bm-tab-count"
+                              style={{
+                                background: 'var(--color-warning-light)',
+                                color: 'var(--color-warning-hover)',
+                              }}
+                            >
+                              未保存
+                            </span>
+                          ) : chapterSupplement.trim() ? (
+                            <span className="bm-tab-count">已填</span>
+                          ) : null}
+                        </button>
+                      </Tooltip>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveToolDrawer((prev) =>
-                            prev === 'revision' ? 'none' : 'revision',
-                          )
-                        }
-                        className={`bm-tab-underline ${
-                          activeToolDrawer === 'revision' ? 'is-active' : ''
-                        }`}
-                        style={{ padding: '10px 10px' }}
+                      <Tooltip
+                        title="按修改建议重写"
+                        content="对初稿不满意时，用大白话输入修改要求（比如“加一个 ★ 参数点对点响应表”、“补充应急预案细节”），AI 会在保留可用内容的基础上定向改写。"
                       >
-                        <RefreshCw size={13} />
-                        <span>按修改建议重写</span>
-                        {revisionHistory.length > 0 && (
-                          <span
-                            className="bm-tab-count"
-                            title={`本章已记入 ${revisionHistory.length} 条多轮建议上下文`}
-                            style={
-                              activeToolDrawer !== 'revision'
-                                ? {
-                                    background: '#f5f3ff',
-                                    color: '#7c3aed',
-                                  }
-                                : undefined
-                            }
-                          >
-                            {revisionHistory.length} 轮
-                          </span>
-                        )}
-                        {revisionInstruction.trim() && (
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              width: '6px',
-                              height: '6px',
-                              borderRadius: '50%',
-                              background: 'var(--color-primary)',
-                            }}
-                          />
-                        )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveToolDrawer((prev) =>
+                              prev === 'revision' ? 'none' : 'revision',
+                            )
+                          }
+                          className={`bm-tab-underline ${
+                            activeToolDrawer === 'revision' ? 'is-active' : ''
+                          }`}
+                          style={{ padding: '10px 10px' }}
+                        >
+                          <RefreshCw size={13} />
+                          <span>按修改建议重写</span>
+                          {revisionHistory.length > 0 && (
+                            <span
+                              className="bm-tab-count"
+                              style={
+                                activeToolDrawer !== 'revision'
+                                  ? {
+                                      background: '#f5f3ff',
+                                      color: '#7c3aed',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {revisionHistory.length} 轮
+                            </span>
+                          )}
+                          {revisionInstruction.trim() && (
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '6px',
+                                height: '6px',
+                                borderRadius: '50%',
+                                background: 'var(--color-primary)',
+                              }}
+                            />
+                          )}
+                        </button>
+                      </Tooltip>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveToolDrawer((prev) =>
-                            prev === 'expand' ? 'none' : 'expand',
-                          )
-                        }
-                        className={`bm-tab-underline ${
-                          activeToolDrawer === 'expand' ? 'is-active' : ''
-                        }`}
-                        style={{ padding: '10px 10px' }}
+                      <Tooltip
+                        title="AI 精修（扩写 / 润色）"
+                        content="觉得字数太少不够厚实、或者语气不够像正式标书时，可一键扩写细节或润色公文措辞，并先对比新旧稿确认无误后再替换。"
                       >
-                        <Wand2 size={13} />
-                        <span>AI 精修（扩写/润色）</span>
-                        {expandPreview && (
-                          <span
-                            className="bm-tab-count"
-                            style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-                          >
-                            待确认
-                          </span>
-                        )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveToolDrawer((prev) =>
+                              prev === 'expand' ? 'none' : 'expand',
+                            )
+                          }
+                          className={`bm-tab-underline ${
+                            activeToolDrawer === 'expand' ? 'is-active' : ''
+                          }`}
+                          style={{ padding: '10px 10px' }}
+                        >
+                          <Wand2 size={13} />
+                          <span>AI 精修（扩写/润色）</span>
+                          {expandPreview && (
+                            <span
+                              className="bm-tab-count"
+                              style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
+                            >
+                              待确认
+                            </span>
+                          )}
+                        </button>
+                      </Tooltip>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveToolDrawer((prev) =>
-                            prev === 'illustration' ? 'none' : 'illustration',
-                          )
-                        }
-                        className={`bm-tab-underline ${
-                          activeToolDrawer === 'illustration' ? 'is-active' : ''
-                        }`}
-                        style={{ padding: '10px 10px' }}
+                      <Tooltip
+                        title="AI 智能配图"
+                        content="根据本章方案内容自动绘制系统架构图、业务流程图或拓扑图插入正文中，让技术标图文并茂。"
                       >
-                        <ImageIcon size={13} />
-                        <span>AI 智能配图</span>
-                        {enableIllustration && (
-                          <span
-                            className="bm-tab-count"
-                            style={{
-                              background: 'var(--color-success-light)',
-                              color: 'var(--color-success)',
-                            }}
-                          >
-                            已开
-                          </span>
-                        )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveToolDrawer((prev) =>
+                              prev === 'illustration' ? 'none' : 'illustration',
+                            )
+                          }
+                          className={`bm-tab-underline ${
+                            activeToolDrawer === 'illustration' ? 'is-active' : ''
+                          }`}
+                          style={{ padding: '10px 10px' }}
+                        >
+                          <ImageIcon size={13} />
+                          <span>AI 智能配图</span>
+                          {enableIllustration && (
+                            <span
+                              className="bm-tab-count"
+                              style={{
+                                background: 'var(--color-success-light)',
+                                color: 'var(--color-success)',
+                              }}
+                            >
+                              已开
+                            </span>
+                          )}
+                        </button>
+                      </Tooltip>
                     </div>
 
-                    {!isStreaming && (streamContent || manualEditMode || chapterVersions.length > 0) && (
+                    {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty || chapterVersions.length > 0) && (
                       <div
                         style={{
                           display: 'flex',
@@ -4038,7 +8005,7 @@ export default function GeneratePage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        {(streamContent || manualEditMode) && (
+                        {(streamContent || manualEditMode || contentDirty) && (
                           <>
                             <span
                               style={{
@@ -4075,19 +8042,23 @@ export default function GeneratePage() {
                         )}
 
                         {chapterVersions.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setShowVersionDrawer((prev) => !prev)}
-                            title="查看本章最近 5 版历史版本快照，支持预览全文与一键回退"
-                            className={`bm-btn bm-btn-sm ${
-                              showVersionDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
-                            }`}
-                            style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                          <Tooltip
+                            title="历史版本回退"
+                            content="每次重生成或大改前，系统都会自动保留最近 5 版旧正文快照。改坏了随时点这里预览并一键恢复原版。"
                           >
-                            <History size={13} />
-                            <span>历史版本 ({chapterVersions.length})</span>
-                            {showVersionDrawer ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowVersionDrawer((prev) => !prev)}
+                              className={`bm-btn bm-btn-sm ${
+                                showVersionDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
+                              }`}
+                              style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                            >
+                              <History size={13} />
+                              <span>历史版本 ({chapterVersions.length})</span>
+                              {showVersionDrawer ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                            </button>
+                          </Tooltip>
                         )}
 
                         {streamContent && (
@@ -4344,7 +8315,7 @@ export default function GeneratePage() {
                           <button
                             type="button"
                             onClick={() => void handleSaveSupplement()}
-                            disabled={supplementSaving || isStreaming || !selectedChapterId}
+                            disabled={supplementSaving || isCurrentChapterStreaming || !selectedChapterId}
                             className={`bm-btn bm-btn-sm ${
                               supplementDirty ? 'bm-btn-primary' : 'bm-btn-secondary'
                             }`}
@@ -4372,7 +8343,7 @@ export default function GeneratePage() {
                       <textarea
                         rows={3}
                         value={chapterSupplement}
-                        disabled={isStreaming}
+                        disabled={isCurrentChapterStreaming}
                         onChange={(e) => {
                           setChapterSupplement(e.target.value);
                           setSupplementDirty(true);
@@ -4414,7 +8385,7 @@ export default function GeneratePage() {
                             <button
                               type="button"
                               onClick={() => setRevisionInstruction('')}
-                              disabled={isStreaming}
+                              disabled={isCurrentChapterStreaming}
                               className="bm-btn bm-btn-ghost bm-btn-sm"
                             >
                               清空
@@ -4423,7 +8394,7 @@ export default function GeneratePage() {
                           <button
                             type="button"
                             disabled={
-                              isStreaming ||
+                              isCurrentChapterStreaming ||
                               batchRunning ||
                               !selectedChapterId ||
                               !revisionInstruction.trim()
@@ -4509,7 +8480,7 @@ export default function GeneratePage() {
                                   display: 'inline-flex',
                                   alignItems: 'center',
                                   gap: '5px',
-                                  cursor: isStreaming ? 'not-allowed' : 'pointer',
+                                  cursor: isCurrentChapterStreaming ? 'not-allowed' : 'pointer',
                                   fontSize: '12px',
                                   color: 'var(--color-text-body)',
                                   userSelect: 'none',
@@ -4518,16 +8489,16 @@ export default function GeneratePage() {
                                 <input
                                   type="checkbox"
                                   checked={applyRevisionHistory}
-                                  disabled={isStreaming}
+                                  disabled={isCurrentChapterStreaming}
                                   onChange={(e) => setApplyRevisionHistory(e.target.checked)}
-                                  style={{ width: '14px', height: '14px', cursor: isStreaming ? 'not-allowed' : 'pointer' }}
+                                  style={{ width: '14px', height: '14px', cursor: isCurrentChapterStreaming ? 'not-allowed' : 'pointer' }}
                                 />
                                 携带历史建议约束
                               </label>
 
                               <button
                                 type="button"
-                                disabled={isStreaming || revisionBusy}
+                                disabled={isCurrentChapterStreaming || revisionBusy}
                                 onClick={() => void handleClearRevisions()}
                                 className="bm-btn bm-btn-ghost bm-btn-sm"
                                 style={{
@@ -4570,7 +8541,7 @@ export default function GeneratePage() {
                               >
                                 <button
                                   type="button"
-                                  disabled={isStreaming}
+                                  disabled={isCurrentChapterStreaming}
                                   onClick={() => handleAppendRevisionChip(rev.instruction)}
                                   title={`${rev.instruction}${
                                     rev.created_at ? `\n记录时间：${formatSnapshotTime(rev.created_at)}` : ''
@@ -4582,7 +8553,7 @@ export default function GeneratePage() {
                                     background: 'transparent',
                                     border: 'none',
                                     padding: 0,
-                                    cursor: isStreaming ? 'not-allowed' : 'pointer',
+                                    cursor: isCurrentChapterStreaming ? 'not-allowed' : 'pointer',
                                     display: 'flex',
                                     alignItems: 'flex-start',
                                     gap: '6px',
@@ -4627,7 +8598,7 @@ export default function GeneratePage() {
 
                                 <button
                                   type="button"
-                                  disabled={isStreaming || revisionBusy}
+                                  disabled={isCurrentChapterStreaming || revisionBusy}
                                   onClick={() => void handleDeleteRevision(rev.id)}
                                   title="移除此条历史约束（若已过时或与新要求冲突）"
                                   aria-label={`删除第 ${idx + 1} 条历史修改建议`}
@@ -4664,7 +8635,7 @@ export default function GeneratePage() {
                           <button
                             key={chip}
                             type="button"
-                            disabled={isStreaming}
+                            disabled={isCurrentChapterStreaming}
                             onClick={() => handleAppendRevisionChip(chip)}
                             className="bm-quick-chip"
                             style={{ padding: '4px 10px', fontSize: '12px', gap: '4px' }}
@@ -4678,7 +8649,7 @@ export default function GeneratePage() {
                       <textarea
                         rows={2}
                         value={revisionInstruction}
-                        disabled={isStreaming}
+                        disabled={isCurrentChapterStreaming}
                         onChange={(e) => setRevisionInstruction(e.target.value)}
                         placeholder="输入您的修改建议（例如：补充双活容灾架构切换流程，将售后响应时间明确为 30 分钟内响应、2 小时到场）..."
                         className="bm-textarea"
@@ -4779,6 +8750,78 @@ export default function GeneratePage() {
                         </div>
                       )}
 
+                      {expandProgress && (
+                        <div
+                          className="bm-callout bm-callout-info"
+                          style={{
+                            flexDirection: 'column',
+                            alignItems: 'stretch',
+                            gap: '8px',
+                            padding: '10px 14px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '8px',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                              <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                              <span style={{ fontSize: '12.5px', fontWeight: 600 }}>
+                                {expandTaskChapterId && expandTaskChapterId !== selectedChapterId
+                                  ? '后台正在精修另一章节...'
+                                  : expandProgress.message}
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                              <span
+                                style={{
+                                  fontSize: '12px',
+                                  fontWeight: 600,
+                                  fontVariantNumeric: 'tabular-nums',
+                                }}
+                              >
+                                {expandProgress.progress}%
+                                {expandProgress.elapsed > 0 ? ` · ${expandProgress.elapsed}s` : ''}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelExpandTask()}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
+                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                              >
+                                <Square size={10} /> 取消精修
+                              </button>
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              height: '5px',
+                              background: 'rgba(37, 99, 235, 0.14)',
+                              borderRadius: '999px',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${Math.min(100, Math.max(10, expandProgress.progress))}%`,
+                                height: '100%',
+                                background: 'var(--color-primary)',
+                                borderRadius: '999px',
+                                transition: 'width 0.3s ease',
+                              }}
+                            />
+                          </div>
+                          <div style={{ fontSize: '11.5px', opacity: 0.85 }}>
+                            后台异步执行中，切换其他章节或页面不会中断，回来后自动展示精修对比预览。
+                          </div>
+                        </div>
+                      )}
+
                       {expandPreview && (
                         <div
                           style={{
@@ -4805,6 +8848,9 @@ export default function GeneratePage() {
                               <button
                                 type="button"
                                 onClick={() => {
+                                  if (selectedChapterId) {
+                                    delete completedExpandByChapterRef.current[selectedChapterId];
+                                  }
                                   setExpandPreview(null);
                                   setExpandSelectionRange(null);
                                 }}
@@ -4889,18 +8935,8 @@ export default function GeneratePage() {
                       }}
                     >
                       {(() => {
-                        const activeSummary =
-                          aiImageActiveBinding && aiImageActiveBinding.provider_id
-                            ? `${aiImageActiveBinding.provider_name || aiImageActiveBinding.provider_id}${
-                                aiImageActiveBinding.model ? ` · ${aiImageActiveBinding.model}` : ''
-                              }`
-                            : '未配置配图模型';
-                        const selectedProviderInfo = aiImageProvider
-                          ? aiImageProviders.find((p) => p.id === aiImageProvider) || null
-                          : null;
-                        const effectiveConfigured = aiImageProvider
-                          ? Boolean(selectedProviderInfo?.configured)
-                          : Boolean(aiImageActiveBinding?.provider_id && aiImageActiveBinding?.configured);
+                        const { activeSummary, effectiveConfigured } = aiImageStatus;
+                        const drawerPreviewUrl = aiImageResult || chapterIllustrationUrl;
 
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -4947,7 +8983,7 @@ export default function GeneratePage() {
                                     onChange={(e) => setEnableIllustration(e.target.checked)}
                                     style={{ width: '15px', height: '15px', cursor: 'pointer' }}
                                   />
-                                  启用 AI 配图
+                                  自动生成 AI 配图（全部章节通用）
                                 </label>
                                 <button
                                   type="button"
@@ -4960,185 +8996,283 @@ export default function GeneratePage() {
                               </div>
                             </div>
 
-                            {!enableIllustration ? (
-                              <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-                                勾选「启用 AI 配图」后，可在生成本章时自动生成专业架构/流程图，或输入描述词即时预览并绑定至本章。
-                              </div>
-                            ) : (
-                              <>
-                                <div
-                                  style={{
-                                    display: 'grid',
-                                    gridTemplateColumns: '1.3fr 1fr 1fr',
-                                    gap: '12px',
-                                  }}
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-text-secondary)',
+                                lineHeight: 1.55,
+                                padding: '8px 10px',
+                                borderRadius: '7px',
+                                background: 'var(--color-surface)',
+                                border: '1px solid var(--color-border)',
+                              }}
+                            >
+                              <strong>生效范围说明：</strong>
+                              勾选上方（或左侧批量区）「自动生成 AI 配图」后，对<strong>单章生成</strong>与<strong>一键批量生成全部章节</strong>均生效（系统会结合各章节标题自动出图并持久化保存配置）；下方自定义描述词与「{drawerPreviewUrl ? '替换本章配图' : '生成本章配图'}」仅针对<strong>当前选中章节</strong>单独定制或替换配图。
+                            </div>
+
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: '1.3fr 1fr 1fr',
+                                gap: '12px',
+                              }}
+                            >
+                              <div>
+                                <label
+                                  className="bm-label"
+                                  style={{ fontSize: '12px', marginBottom: '4px' }}
                                 >
-                                  <div>
-                                    <label
-                                      className="bm-label"
-                                      style={{ fontSize: '12px', marginBottom: '4px' }}
-                                    >
-                                      配图供应商
-                                    </label>
-                                    <select
-                                      value={aiImageProvider}
-                                      onChange={(e) => setAiImageProvider(e.target.value)}
-                                      className="bm-select bm-select-sm"
-                                    >
-                                      <option value="">跟随平台默认配置（{activeSummary}）</option>
-                                      {aiImageProviders.map((p) => (
-                                        <option key={p.id} value={p.id}>
-                                          {p.display_name || p.name}
-                                          {p.configured ? '' : '（未配置 Key）'}
-                                        </option>
-                                      ))}
-                                    </select>
-                                    {!effectiveConfigured && (
-                                      <div
-                                        style={{
-                                          fontSize: '11.5px',
-                                          color: 'var(--color-warning-hover)',
-                                          marginTop: '4px',
-                                        }}
-                                      >
-                                        该供应商尚未配置 Key，请前往模型配置完成设置
-                                      </div>
-                                    )}
-                                  </div>
-                                  <div>
-                                    <label
-                                      className="bm-label"
-                                      style={{ fontSize: '12px', marginBottom: '4px' }}
-                                    >
-                                      配图尺寸
-                                    </label>
-                                    <select
-                                      value={aiImageSize}
-                                      onChange={(e) => setAiImageSize(e.target.value)}
-                                      className="bm-select bm-select-sm"
-                                    >
-                                      <option value="landscape_16_9">横版 16:9（推荐）</option>
-                                      <option value="landscape_4_3">横版 4:3</option>
-                                      <option value="portrait_4_3">竖版 4:3</option>
-                                      <option value="portrait_16_9">竖版 16:9</option>
-                                      <option value="square_hd">方形 高清</option>
-                                      <option value="square">方形</option>
-                                    </select>
-                                  </div>
-                                  <div>
-                                    <label
-                                      className="bm-label"
-                                      style={{ fontSize: '12px', marginBottom: '4px' }}
-                                    >
-                                      去水印
-                                    </label>
-                                    <label
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '6px',
-                                        cursor: 'pointer',
-                                        fontSize: '12.5px',
-                                        color: 'var(--color-text-body)',
-                                        height: '30px',
-                                      }}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={removeWatermark}
-                                        onChange={(e) => setRemoveWatermark(e.target.checked)}
-                                        style={{ width: '15px', height: '15px', cursor: 'pointer' }}
-                                      />
-                                      自动去水印
-                                    </label>
-                                  </div>
-                                </div>
-
-                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                                  <input
-                                    type="text"
-                                    value={aiImagePrompt}
-                                    onChange={(e) => setAiImagePrompt(e.target.value)}
-                                    placeholder="自定义配图描述（留空则根据章节标题自动生成）"
-                                    className="bm-input bm-input-sm"
-                                    style={{ flex: 1 }}
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleGenerateAiImage()}
-                                    disabled={aiImageLoading || !aiImagePrompt.trim()}
-                                    className="bm-btn bm-btn-soft bm-btn-sm"
-                                  >
-                                    {aiImageLoading ? (
-                                      <Loader2 size={12} className="animate-spin" />
-                                    ) : (
-                                      <ImageIcon size={12} />
-                                    )}
-                                    {aiImageLoading ? '生成中...' : '预览配图'}
-                                  </button>
-                                </div>
-
-                                {aiImageResult && (
+                                  配图供应商（单章与批量共用）
+                                </label>
+                                <select
+                                  value={aiImageProvider}
+                                  onChange={(e) => setAiImageProvider(e.target.value)}
+                                  className="bm-select bm-select-sm"
+                                >
+                                  <option value="">跟随平台默认配置（{activeSummary}）</option>
+                                  {aiImageProviders.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.display_name || p.name}
+                                      {p.configured ? '' : '（未配置 Key）'}
+                                    </option>
+                                  ))}
+                                </select>
+                                {!effectiveConfigured && (
                                   <div
                                     style={{
-                                      display: 'flex',
-                                      gap: '12px',
-                                      alignItems: 'flex-start',
-                                      padding: '10px',
-                                      background: 'var(--color-surface)',
-                                      borderRadius: '8px',
-                                      border: '1px solid var(--color-border)',
+                                      fontSize: '11.5px',
+                                      color: 'var(--color-warning-hover)',
+                                      marginTop: '4px',
                                     }}
                                   >
-                                    <img
-                                      src={aiImageResult}
-                                      alt="AI配图预览"
-                                      style={{
-                                        width: '180px',
-                                        height: '108px',
-                                        objectFit: 'cover',
-                                        borderRadius: '6px',
-                                        border: '1px solid var(--color-border)',
-                                      }}
-                                    />
-                                    <div style={{ flex: 1 }}>
-                                      <div
-                                        style={{
-                                          fontSize: '12.5px',
-                                          color: 'var(--color-success)',
-                                          fontWeight: 500,
-                                          marginBottom: '6px',
-                                        }}
-                                      >
-                                        已绑定至当前章节，导出文档时自动插入
-                                      </div>
-                                      {aiImageHistory.length > 1 && (
-                                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                                          {aiImageHistory.slice(0, 4).map((item, idx) => (
-                                            <img
-                                              key={idx}
-                                              src={item.url}
-                                              alt={item.prompt}
-                                              onClick={() => setAiImageResult(item.url)}
-                                              style={{
-                                                width: '48px',
-                                                height: '34px',
-                                                objectFit: 'cover',
-                                                borderRadius: '4px',
-                                                cursor: 'pointer',
-                                                border:
-                                                  aiImageResult === item.url
-                                                    ? '2px solid var(--color-primary)'
-                                                    : '1px solid var(--color-border)',
-                                              }}
-                                            />
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
+                                    该供应商尚未配置 Key，请前往模型配置完成设置
                                   </div>
                                 )}
-                              </>
+                              </div>
+                              <div>
+                                <label
+                                  className="bm-label"
+                                  style={{ fontSize: '12px', marginBottom: '4px' }}
+                                >
+                                  配图尺寸
+                                </label>
+                                <select
+                                  value={aiImageSize}
+                                  onChange={(e) => setAiImageSize(e.target.value)}
+                                  className="bm-select bm-select-sm"
+                                >
+                                  <option value="landscape_16_9">横版 16:9（推荐）</option>
+                                  <option value="landscape_4_3">横版 4:3</option>
+                                  <option value="portrait_4_3">竖版 4:3</option>
+                                  <option value="portrait_16_9">竖版 16:9</option>
+                                  <option value="square_hd">方形 高清</option>
+                                  <option value="square">方形</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label
+                                  className="bm-label"
+                                  style={{ fontSize: '12px', marginBottom: '4px' }}
+                                >
+                                  去水印
+                                </label>
+                                <label
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                    cursor: 'pointer',
+                                    fontSize: '12.5px',
+                                    color: 'var(--color-text-body)',
+                                    height: '30px',
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={removeWatermark}
+                                    onChange={(e) => setRemoveWatermark(e.target.checked)}
+                                    style={{ width: '15px', height: '15px', cursor: 'pointer' }}
+                                  />
+                                  自动去水印
+                                </label>
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                              <input
+                                type="text"
+                                value={aiImagePrompt}
+                                onChange={(e) => setAiImagePrompt(e.target.value)}
+                                disabled={aiImageLoading}
+                                placeholder="为当前章节定制配图描述词（仅针对本章单独生图/替换，留空则自动按标题生成）"
+                                className="bm-input bm-input-sm"
+                                style={{ flex: 1 }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleGenerateAiImage()}
+                                disabled={aiImageLoading || (!aiImagePrompt.trim() && !selectedChapter?.title)}
+                                className="bm-btn bm-btn-soft bm-btn-sm"
+                              >
+                                {aiImageLoading ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <ImageIcon size={12} />
+                                )}
+                                {aiImageLoading
+                                  ? '生成中...'
+                                  : drawerPreviewUrl
+                                    ? '替换本章配图'
+                                    : '生成本章配图'}
+                              </button>
+                            </div>
+
+                            {aiImageProgress && (
+                              <div
+                                className="bm-callout bm-callout-info"
+                                style={{
+                                  flexDirection: 'column',
+                                  alignItems: 'stretch',
+                                  gap: '8px',
+                                  padding: '10px 14px',
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '8px',
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                                    <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                                    <span style={{ fontSize: '12.5px', fontWeight: 600 }}>
+                                      {aiImageProgress.message}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                                    <span
+                                      style={{
+                                        fontSize: '12px',
+                                        fontWeight: 600,
+                                        fontVariantNumeric: 'tabular-nums',
+                                      }}
+                                    >
+                                      {aiImageProgress.progress}%
+                                      {aiImageProgress.elapsed > 0 ? ` · ${aiImageProgress.elapsed}s` : ''}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCancelAiImageTask(selectedChapterId)}
+                                      className="bm-btn bm-btn-danger bm-btn-sm"
+                                      style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                                    >
+                                      <Square size={10} /> 取消生图
+                                    </button>
+                                  </div>
+                                </div>
+                                <div
+                                  style={{
+                                    height: '5px',
+                                    background: 'rgba(37, 99, 235, 0.14)',
+                                    borderRadius: '999px',
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: `${Math.min(100, Math.max(8, aiImageProgress.progress))}%`,
+                                      height: '100%',
+                                      background: 'var(--color-primary)',
+                                      borderRadius: '999px',
+                                      transition: 'width 0.3s ease',
+                                    }}
+                                  />
+                                </div>
+                                <div style={{ fontSize: '11.5px', opacity: 0.85 }}>
+                                  后台异步生图中，切换其他章节或页面不会中断，完成后自动落盘绑定到本章。
+                                </div>
+                              </div>
+                            )}
+
+                            {drawerPreviewUrl && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  gap: '12px',
+                                  alignItems: 'flex-start',
+                                  padding: '10px',
+                                  background: 'var(--color-surface)',
+                                  borderRadius: '8px',
+                                  border: '1px solid var(--color-border)',
+                                }}
+                              >
+                                <img
+                                  src={drawerPreviewUrl}
+                                  alt="当前章节已绑定 AI 配图预览"
+                                  style={{
+                                    width: '200px',
+                                    height: '120px',
+                                    objectFit: 'cover',
+                                    borderRadius: '6px',
+                                    border: '1px solid var(--color-border)',
+                                    flexShrink: 0,
+                                  }}
+                                />
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div
+                                    style={{
+                                      fontSize: '12.5px',
+                                      color: 'var(--color-success)',
+                                      fontWeight: 600,
+                                      marginBottom: '6px',
+                                    }}
+                                  >
+                                    当前章节已绑定 AI 配图（已自动落盘，导出 Word / PDF 时自动插入）
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: '12px',
+                                      color: 'var(--color-text-secondary)',
+                                      lineHeight: 1.5,
+                                      marginBottom: aiImageHistory.length > 1 ? '8px' : 0,
+                                    }}
+                                  >
+                                    切换其他章节或页面不会丢失该配图；如需更换，可在上方输入新描述词点击「替换本章配图」。
+                                  </div>
+                                  {aiImageHistory.length > 1 && (
+                                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                      {aiImageHistory.slice(0, 4).map((item, idx) => (
+                                        <img
+                                          key={idx}
+                                          src={item.url}
+                                          alt={item.prompt}
+                                          onClick={() =>
+                                            setAiImageResultByChapter((prev) => ({
+                                              ...prev,
+                                              [currentAiImageKey]: item.url,
+                                            }))
+                                          }
+                                          style={{
+                                            width: '48px',
+                                            height: '34px',
+                                            objectFit: 'cover',
+                                            borderRadius: '4px',
+                                            cursor: 'pointer',
+                                            border:
+                                              drawerPreviewUrl === item.url
+                                                ? '2px solid var(--color-primary)'
+                                                : '1px solid var(--color-border)',
+                                          }}
+                                        />
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
                             )}
                           </div>
                         );
@@ -5147,7 +9281,7 @@ export default function GeneratePage() {
                   )}
 
                   {/* 4. 保存/重写即时提示与流式生成质检（lint）温和提示 */}
-                  {chapterLint && !isStreaming && (() => {
+                  {chapterLint && !isCurrentChapterStreaming && (() => {
                     const bannedHitsRaw = Array.isArray(chapterLint.banned_hits)
                       ? chapterLint.banned_hits
                       : [];
@@ -5250,7 +9384,7 @@ export default function GeneratePage() {
                   )}
 
                   {/* 4.5 可折叠历史版本快照与一键回退面板 */}
-                  {showVersionDrawer && chapterVersions.length > 0 && !isStreaming && (
+                  {showVersionDrawer && chapterVersions.length > 0 && !isCurrentChapterStreaming && (
                     <div
                       style={{
                         padding: '14px 20px',
@@ -5386,7 +9520,7 @@ export default function GeneratePage() {
 
                                   <button
                                     type="button"
-                                    disabled={isStreaming || batchRunning || restoringVersionId !== null}
+                                    disabled={isCurrentChapterStreaming || restoringVersionId !== null}
                                     onClick={() => void handleRestoreVersion(ver.id)}
                                     className="bm-btn bm-btn-primary bm-btn-sm"
                                     style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
@@ -5445,13 +9579,114 @@ export default function GeneratePage() {
                     </div>
                   )}
 
+                  {/* 4.7 批量任务后台配图非阻断温和状态条（正文已落库，可正常阅读、复制、编辑与保存） */}
+                  {isSelectedChapterBatchIllustrating &&
+                    !chapterIllustrationUrl &&
+                    !isSelectedChapterBatchGenerating &&
+                    !isSelectedChapterStreaming && (
+                      <div style={{ padding: '12px 20px 0' }}>
+                        <div
+                          className="bm-callout bm-callout-info"
+                          style={{ alignItems: 'center', padding: '9px 14px', gap: '8px' }}
+                        >
+                          <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                          <span style={{ fontSize: '12.5px' }}>
+                            本章正文已落库可读（支持直接阅读、复制、编辑与保存），正在后台并发生成 AI 配图，完成后将自动在此展示。
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                  {/* 4.8 本章已绑定 AI 配图可视化预览卡片 */}
+                  {chapterIllustrationUrl &&
+                    !isSelectedChapterBatchGenerating &&
+                    !chapterLoading &&
+                    !isSelectedChapterStreaming && (
+                      <div
+                        style={{
+                          padding: '14px 20px',
+                          background: '#f8fbff',
+                          borderBottom: '1px solid var(--color-border)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '16px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0, flex: '1 1 320px' }}>
+                          <img
+                            src={chapterIllustrationUrl}
+                            alt="本章已绑定 AI 配图"
+                            style={{
+                              width: '188px',
+                              height: '108px',
+                              objectFit: 'cover',
+                              borderRadius: '8px',
+                              border: '1px solid var(--color-primary-border)',
+                              background: 'var(--color-surface)',
+                              flexShrink: 0,
+                              cursor: 'pointer',
+                            }}
+                            onClick={() => setActiveToolDrawer('illustration')}
+                            title="点击展开 AI 配图设置与自定义替换"
+                          />
+                          <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                fontSize: '13.5px',
+                                fontWeight: 600,
+                                color: 'var(--color-text)',
+                              }}
+                            >
+                              <ImageIcon size={14} color="var(--color-primary)" />
+                              <span>本章已绑定 AI 配图</span>
+                              <span className="bm-badge bm-badge-success">导出自动嵌入</span>
+                            </div>
+                            <div
+                              style={{
+                                fontSize: '12.5px',
+                                color: 'var(--color-text-secondary)',
+                                lineHeight: 1.55,
+                              }}
+                            >
+                              该插图已落盘绑定至当前章节，导出 Word / PDF 标书时将自动插入本章节；如需调整风格或内容，可自定义描述词重新生成替换。
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setActiveToolDrawer('illustration')}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ flexShrink: 0 }}
+                        >
+                          <ImageIcon size={13} /> 替换 / 自定义配图
+                        </button>
+                      </div>
+                    )}
+
                   {/* 5. 正文阅读与编辑主体区 */}
-                  {chapterLoading && !isStreaming ? (
+                  {isSelectedChapterBatchGenerating && !isSelectedChapterStreaming ? (
+                    <div className="bm-empty" style={{ padding: '76px 24px', gap: '12px' }}>
+                      <Loader2 size={24} className="animate-spin" color="var(--color-primary)" />
+                      <div style={{ fontSize: '14.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        {(selectedBatchActiveChapter?.chars || 0) > 0
+                          ? `后台并发生成中 · 本章已实时产出约 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字，落库后自动回显全文`
+                          : '后台并发生成中 · 正在撰写本章正文，落库后自动回显全文'}
+                      </div>
+                      <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '500px', lineHeight: 1.6 }}>
+                        {batchProgress?.message || '生成完成后将自动展示正文内容，您也可以随时点击左侧查看、编辑或复制其他已完成章节。'}
+                      </span>
+                    </div>
+                  ) : chapterLoading && !isSelectedChapterStreaming ? (
                     <div className="bm-empty" style={{ padding: '76px 24px', gap: '10px' }}>
                       <Loader2 size={22} className="animate-spin" color="var(--color-primary)" />
                       <span style={{ fontSize: '13px' }}>正在加载本章正文与关联招标要点...</span>
                     </div>
-                  ) : !isStreaming && !streamContent && !manualEditMode ? (
+                  ) : !isSelectedChapterStreaming && !streamContent && !manualEditMode ? (
                     <div className="bm-empty" style={{ padding: '72px 24px' }}>
                       <PenTool size={30} color="var(--color-text-muted)" style={{ marginBottom: '12px' }} />
                       <div
@@ -5508,7 +9743,7 @@ export default function GeneratePage() {
                         </button>
                       </div>
                     </div>
-                  ) : manualEditMode && !isStreaming ? (
+                  ) : manualEditMode && !isSelectedChapterStreaming ? (
                     <div style={{ padding: '20px 24px' }}>
                       <textarea
                         ref={manualEditorRef}
@@ -5544,7 +9779,7 @@ export default function GeneratePage() {
                       }}
                     >
                       {streamContent}
-                      {isStreaming && (
+                      {isSelectedChapterStreaming && (
                         <span style={{ animation: 'blink 1s infinite', color: 'var(--color-primary)' }}>
                           ▊
                         </span>
@@ -5699,7 +9934,7 @@ export default function GeneratePage() {
                                   }
                                   onClick={() => {
                                     if (preview.jumpTo === 'generate' && chapters.length === 0) return;
-                                    setActiveSection(preview.jumpTo!);
+                                    requestSectionChange(preview.jumpTo!);
                                   }}
                                   className="bm-btn bm-btn-soft bm-btn-sm"
                                   style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
@@ -5738,15 +9973,20 @@ export default function GeneratePage() {
                       >
                         {isConfirmed ? '已确认' : isBlocked ? '已阻断' : '待确认'}
                       </span>
-                      {gate.status === 'pending' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleConfirmGate(gate.stage)}
-                          className="bm-btn bm-btn-primary bm-btn-sm"
-                        >
-                          确认通过
-                        </button>
-                      )}
+                      {gate.status === 'pending' && (() => {
+                        const readinessError = getGateReadinessError(gate.stage);
+                        return (
+                          <button
+                            type="button"
+                            disabled={Boolean(readinessError)}
+                            title={readinessError || '确认该阶段产出审核通过'}
+                            onClick={() => void handleConfirmGate(gate.stage)}
+                            className="bm-btn bm-btn-primary bm-btn-sm"
+                          >
+                            {readinessError ? '待产出就绪' : '确认通过'}
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
                 );
@@ -5812,7 +10052,16 @@ export default function GeneratePage() {
               className="bm-section-title"
               style={{ fontSize: '16px', marginBottom: '10px' }}
             >
-              <AlertTriangle size={18} color="var(--color-warning)" /> 覆盖大纲确认
+              <AlertTriangle size={18} color="var(--color-warning)" />{' '}
+              {pendingConfirmAction?.type === 'save_outline'
+                ? '确认保存大纲并删除章节'
+                : pendingConfirmAction?.type === 'switch_section'
+                  ? '大纲有未保存修改'
+                  : pendingConfirmAction?.type === 'switch_chapter'
+                    ? '当前章节有未保存修改'
+                    : pendingConfirmAction?.type === 'batch_force_regenerate'
+                      ? '确认批量重新生成全部章节'
+                      : '覆盖大纲确认'}
             </h3>
             <p
               style={{
@@ -5830,27 +10079,56 @@ export default function GeneratePage() {
                 type="button"
                 onClick={() => {
                   setShowOverwriteConfirm(false);
-                  setPendingStructureType(null);
+                  setPendingConfirmAction(null);
                 }}
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                取消
+                {pendingConfirmAction?.type === 'switch_section'
+                  ? '留在大纲页'
+                  : pendingConfirmAction?.type === 'switch_chapter'
+                    ? '留在本章'
+                    : '取消'}
               </button>
               <button
                 type="button"
                 onClick={() => {
+                  const action = pendingConfirmAction;
                   setShowOverwriteConfirm(false);
-                  if (pendingStructureType) {
-                    const structureType = pendingStructureType;
-                    setPendingStructureType(null);
-                    void doApplyStructureTemplate(structureType, 'replace');
+                  setPendingConfirmAction(null);
+                  if (action?.type === 'save_outline') {
+                    void doSaveOutline(action.nodes);
+                  } else if (action?.type === 'replace_structure') {
+                    void commitReplaceStructureTemplate(
+                      action.structureType,
+                      action.tplLabel,
+                      action.nodes,
+                    );
+                  } else if (action?.type === 'replace_structure_async') {
+                    void startStructureTask(action.structureType, 'replace');
+                  } else if (action?.type === 'switch_section') {
+                    setActiveSection(action.targetSection);
+                  } else if (action?.type === 'switch_chapter') {
+                    setSelectedChapterId(action.chapterId);
+                  } else if (action?.type === 'batch_force_regenerate') {
+                    void handleBatchGenerate(true);
                   } else {
                     void doGenerateOutline();
                   }
                 }}
                 className="bm-btn bm-btn-danger bm-btn-sm"
               >
-                确认覆盖并{pendingStructureType ? '替换大纲' : '重新生成'}
+                {pendingConfirmAction?.type === 'save_outline'
+                  ? '确认删除并保存大纲'
+                  : pendingConfirmAction?.type === 'replace_structure' ||
+                      pendingConfirmAction?.type === 'replace_structure_async'
+                    ? '确认覆盖并替换大纲'
+                    : pendingConfirmAction?.type === 'switch_section'
+                      ? '继续切换'
+                      : pendingConfirmAction?.type === 'switch_chapter'
+                        ? '放弃修改并切换'
+                        : pendingConfirmAction?.type === 'batch_force_regenerate'
+                          ? '确认重新生成全部章节'
+                          : '确认覆盖并重新生成'}
               </button>
             </div>
           </div>

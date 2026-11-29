@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Upload,
   FileSearch,
@@ -33,11 +33,16 @@ import {
   Briefcase,
   Send,
   Flag,
+  Trash2,
+  StopCircle,
+  ArrowRight,
 } from 'lucide-react';
 import {
   interpretApi,
   generateApi,
+  tasksApi,
   getApiErrorMessage,
+  type BackgroundTaskResponse,
   type InterpretResult,
   type TenderKeyPoints,
   type TenderKeyPointsSummary,
@@ -53,11 +58,14 @@ import {
   type RiskAlertItem,
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
+import { useTaskStore } from '../stores/taskStore';
 import StepHeader from '../components/common/StepHeader';
+import PageHelpGuide from '../components/common/PageHelpGuide';
+import Tooltip from '../components/common/Tooltip';
 
 type Step = 'upload' | 'parse' | 'interpret' | 'done';
 type ResultTab = 'key_points' | 'mandatory' | 'scoring_matrix' | 'risk_alert' | 'dimensions';
-type QuickFilter = 'all' | 'star' | 'triangle' | 'redline' | 'evidence';
+type TechParamLevelFilter = 'all' | 'star' | 'triangle';
 type SeverityFilter = 'all' | 'critical' | 'high' | 'medium' | 'low';
 type MandatoryMarkerFilter = 'all' | 'star' | 'triangle' | 'other';
 type MandatorySectionFilter = 'all' | 'params' | 'disqualification' | 'qualifications' | 'commercial';
@@ -81,8 +89,15 @@ interface ParseResult {
 }
 
 interface TaskInfo {
+  taskId: string;
   progress: number;
   message: string;
+}
+
+interface PollInitialSnapshot {
+  progress?: number;
+  message?: string;
+  immediate?: boolean;
 }
 
 const STEP_CONFIG: Array<{ key: Step; label: string; icon: typeof Upload }> = [
@@ -206,6 +221,43 @@ function stripInternalKeys(dims: unknown): Record<string, unknown> | null {
   return Object.keys(clean).length > 0 ? clean : null;
 }
 
+function isNonEmptyDimensionFieldValue(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    return Object.keys(value as Record<string, unknown>).length > 0;
+  }
+  return true;
+}
+
+function isValidDimensionEntry(val: unknown): boolean {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const rec = val as Record<string, unknown>;
+  if ('error' in rec) return false;
+  return Object.values(rec).some(isNonEmptyDimensionFieldValue);
+}
+
+function hasValidDimensions(dims: unknown): boolean {
+  if (!dims || typeof dims !== 'object' || Array.isArray(dims)) return false;
+  return Object.entries(dims as Record<string, unknown>).some(
+    ([k, v]) => !k.startsWith('_') && isValidDimensionEntry(v),
+  );
+}
+
+function hasValidKeyPoints(kp: TenderKeyPoints | null | undefined): boolean {
+  if (!kp) return false;
+  return (
+    kp.mandatory_technical.length +
+      kp.qualification_redlines.length +
+      kp.scoring_points.length +
+      kp.commercial_contract.length +
+      kp.submission_format.length +
+      kp.risk_clarification.length >
+    0
+  );
+}
+
 function normalizeKeyPoints(raw: unknown): TenderKeyPoints | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -246,6 +298,7 @@ function normalizeKeyPoints(raw: unknown): TenderKeyPoints | null {
     commercial_contract.length +
     submission_format.length +
     risk_clarification.length;
+  if (computedTotal === 0) return null;
   const computedStar = mandatory_technical.filter(
     (x) => x.level === 'star' || (x.marker && x.marker.includes('★')),
   ).length;
@@ -261,7 +314,10 @@ function normalizeKeyPoints(raw: unknown): TenderKeyPoints | null {
 
   return {
     summary: {
-      total_points: typeof rawSummary.total_points === 'number' ? rawSummary.total_points : computedTotal,
+      total_points:
+        typeof rawSummary.total_points === 'number' && rawSummary.total_points > 0
+          ? rawSummary.total_points
+          : computedTotal,
       star_mandatory_count:
         typeof rawSummary.star_mandatory_count === 'number' ? rawSummary.star_mandatory_count : computedStar,
       triangle_important_count:
@@ -1134,6 +1190,7 @@ const DIMENSION_ORDER = Object.keys(DIMENSION_META);
 
 export default function InterpretPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [files, setFiles] = useState<File[]>([]);
   const { currentProjectId, projects, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
@@ -1153,7 +1210,9 @@ export default function InterpretPage() {
   // 工作台交互状态
   const [activeTab, setActiveTab] = useState<ResultTab>('key_points');
   const [searchQuery, setSearchQuery] = useState('');
-  const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
+  const [kpCategoryFilter, setKpCategoryFilter] = useState<'all' | KpSectionKey>('all');
+  const [kpEvidenceOnly, setKpEvidenceOnly] = useState(false);
+  const [kpTechLevelFilter, setKpTechLevelFilter] = useState<TechParamLevelFilter>('all');
   const [mandatorySearch, setMandatorySearch] = useState('');
   const [mandatoryMarkerFilter, setMandatoryMarkerFilter] = useState<MandatoryMarkerFilter>('all');
   const [mandatorySectionFilter, setMandatorySectionFilter] = useState<MandatorySectionFilter>('all');
@@ -1164,8 +1223,12 @@ export default function InterpretPage() {
   const [matrixLoading, setMatrixLoading] = useState(false);
   const [riskLoading, setRiskLoading] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<'markdown' | 'html' | null>(null);
+  const [cancellingTask, setCancellingTask] = useState(false);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [replaceInterpret, setReplaceInterpret] = useState(false);
 
   const [error, setError] = useState<string>('');
+  const [restoreError, setRestoreError] = useState<string>('');
   const [notices, setNotices] = useState<string[]>([]);
   const [taskInfo, setTaskInfo] = useState<TaskInfo | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -1178,16 +1241,28 @@ export default function InterpretPage() {
 
   const pollCancelRef = useRef(false);
   const pollSessionRef = useRef(0);
+  const taskRunSeqRef = useRef(0);
   const restoreSeqRef = useRef(0);
+  const projectSeqRef = useRef(0);
+  const pendingRouteNoticesRef = useRef<string[]>(
+    Array.isArray((location.state as { notices?: unknown } | null)?.notices)
+      ? ((location.state as { notices: unknown[] }).notices || []).map((x) => String(x)).filter(Boolean)
+      : [],
+  );
 
   useEffect(() => {
     pollCancelRef.current = false;
     return () => {
       pollCancelRef.current = true;
+      projectSeqRef.current += 1;
+      restoreSeqRef.current += 1;
+      pollSessionRef.current += 1;
+      taskRunSeqRef.current += 1;
     };
   }, []);
 
   const resetAnalysisStates = useCallback(() => {
+    setFiles([]);
     setDocuments([]);
     setParseResult(null);
     setInterpretResult(null);
@@ -1197,59 +1272,183 @@ export default function InterpretPage() {
     setScoringMatrix(null);
     setRiskFlags(null);
     setSearchQuery('');
-    setQuickFilter('all');
+    setKpCategoryFilter('all');
+    setKpEvidenceOnly(false);
+    setKpTechLevelFilter('all');
     setMandatorySearch('');
     setMandatoryMarkerFilter('all');
     setMandatorySectionFilter('all');
     setSeverityFilter('all');
     setCollapsedSections({});
     setActiveTab('key_points');
+    setKpLoading(false);
+    setMandatoryLoading(false);
+    setMatrixLoading(false);
+    setRiskLoading(false);
+    setExportingFormat(null);
+    setCancellingTask(false);
+    setDeletingDocId(null);
+    setReplaceInterpret(false);
+    setPreviewDoc(null);
     setError('');
+    setRestoreError('');
     setNotices([]);
     setTaskInfo(null);
   }, []);
 
-  const restoreProjectState = useCallback(async (projectId: string) => {
-    const seq = ++restoreSeqRef.current;
-    pollSessionRef.current += 1;
-    setRestoring(true);
-    setError('');
-    setNotices([]);
-    try {
-      const res = await interpretApi.getAnalysis(projectId);
-      if (seq !== restoreSeqRef.current) return;
-      const data = res.data;
+  const loadDocuments = useCallback(
+    async (projectId: string, expectedSeq?: number): Promise<DocInfo[]> => {
+      if (!projectId) return [];
+      const reqSeq = expectedSeq ?? projectSeqRef.current;
+      try {
+        const res = await interpretApi.listDocuments(projectId);
+        if (projectSeqRef.current !== reqSeq) return [];
+        const rawDocs: DocInfo[] = Array.isArray(res.data.documents) ? res.data.documents : [];
+        const tenderDocs = rawDocs.filter((d) => String(d.type || '').toLowerCase() !== 'bid');
+        setDocuments(tenderDocs);
+        return tenderDocs;
+      } catch {
+        return [];
+      }
+    },
+    [],
+  );
 
-      if (data.has_documents) {
-        const docRes = await interpretApi.listDocuments(projectId);
-        if (seq !== restoreSeqRef.current) return;
-        setDocuments(docRes.data.documents || []);
-      } else {
-        setDocuments([]);
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  const getReconnectSnapshot = (taskId: string): PollInitialSnapshot => {
+    const existing = useTaskStore.getState().activeTasks.find((t) => t.task_id === taskId);
+    return {
+      progress: typeof existing?.progress === 'number' ? existing.progress : undefined,
+      message: existing?.progress_message || undefined,
+      immediate: true,
+    };
+  };
+
+  /** 轮询后台任务直到完成/失败；返回 task.result，取消或切换项目时返回 null */
+  const pollTask = useCallback(
+    async (
+      taskId: string,
+      expectedSeq: number,
+      initialSnapshot?: PollInitialSnapshot,
+    ): Promise<unknown | null> => {
+      const mySession = ++pollSessionRef.current;
+      const initProgress =
+        typeof initialSnapshot?.progress === 'number' && Number.isFinite(initialSnapshot.progress)
+          ? initialSnapshot.progress
+          : 0;
+      const initMessage =
+        initialSnapshot?.message && initialSnapshot.message.trim()
+          ? initialSnapshot.message
+          : initialSnapshot?.immediate
+            ? '正在恢复任务进度...'
+            : '任务已提交，等待启动...';
+      setTaskInfo({ taskId, progress: initProgress, message: initMessage });
+
+      let networkErrors = 0;
+      const immediate = Boolean(initialSnapshot?.immediate);
+      // 最多轮询30分钟（2s x 900），覆盖大文件解析与全量深度解读
+      for (let i = 0; i < 900; i++) {
+        if (
+          pollCancelRef.current ||
+          pollSessionRef.current !== mySession ||
+          projectSeqRef.current !== expectedSeq
+        ) {
+          return null;
+        }
+        if (i > 0 || !immediate) {
+          await sleep(2000);
+          if (
+            pollCancelRef.current ||
+            pollSessionRef.current !== mySession ||
+            projectSeqRef.current !== expectedSeq
+          ) {
+            return null;
+          }
+        }
+        let t: {
+          status: string;
+          progress: number;
+          progress_message: string;
+          result: unknown;
+          error: string | null;
+        };
+        try {
+          const res = await interpretApi.getTask(taskId);
+          if (
+            pollCancelRef.current ||
+            pollSessionRef.current !== mySession ||
+            projectSeqRef.current !== expectedSeq
+          ) {
+            return null;
+          }
+          t = res.data;
+          networkErrors = 0;
+        } catch {
+          networkErrors += 1;
+          if (networkErrors >= 5) {
+            throw new Error('无法获取任务进度，请检查后端服务是否正常运行');
+          }
+          continue;
+        }
+        setTaskInfo({
+          taskId,
+          progress: typeof t.progress === 'number' ? t.progress : 0,
+          message: t.progress_message || '',
+        });
+        if (t.status === 'completed') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          return t.result;
+        }
+        if (t.status === 'failed') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          throw new Error(t.error || '任务执行失败');
+        }
+        if (t.status === 'cancelled') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          throw new Error('任务已取消');
+        }
+      }
+      throw new Error('任务执行超时，请稍后重试');
+    },
+    [],
+  );
+
+  const syncPersistedAnalysisSnapshot = useCallback(
+    async (projectId: string, reqSeq: number, options?: { includeMandatory?: boolean }) => {
+      try {
+        const syncRes = await interpretApi.getAnalysis(projectId);
+        if (projectSeqRef.current !== reqSeq) return;
+        const syncAnalysis = syncRes.data.analysis;
+        if (syncAnalysis) {
+          const syncDimsRaw = stripInternalKeys(syncAnalysis.dimensions);
+          const syncDims = hasValidDimensions(syncDimsRaw) ? syncDimsRaw : null;
+          const syncKp = normalizeKeyPoints(syncAnalysis.key_points);
+          const syncSm = normalizeScoringMatrix(syncAnalysis.scoring_matrix);
+          const syncRf = normalizeRiskFlags(syncAnalysis.risk_flags);
+          if (syncDims) setDimensions(syncDims);
+          if (syncKp) setKeyPoints(syncKp);
+          if (syncSm) setScoringMatrix(syncSm);
+          if (syncRf) setRiskFlags(syncRf);
+          if (syncDims || syncKp || syncSm || syncRf) {
+            setInterpretResult((prev) => ({
+              ...(prev || { success: true }),
+              success: true,
+              data: {
+                ...(prev?.data || {}),
+                dimensions: syncDims ?? prev?.data?.dimensions,
+                key_points: syncKp ?? prev?.data?.key_points,
+                scoring_matrix: syncSm ?? prev?.data?.scoring_matrix,
+                risk_flags: syncRf ?? prev?.data?.risk_flags,
+              },
+            }));
+          }
+        }
+      } catch {
+        /* ignore silent sync error */
       }
 
-      const sections = Array.isArray(data.analysis?.sections) ? data.analysis.sections : [];
-      const parsedObj: ParseResult | null = data.parse_info
-        ? {
-            project_id: projectId,
-            text_length: data.parse_info.text_length || 0,
-            tables_count: 0,
-            sections_count: data.parse_info.sections_count ?? sections.length,
-            sections,
-            doc_metadata: data.parse_info.doc_metadata || {},
-          }
-        : null;
-
-      // 在剥离内部键之前先提取持久化在 dimensions._mandatory_extract 中的全书深度扫描结果
-      const rawMandatory = (data.analysis?.dimensions as Record<string, unknown> | null | undefined)
-        ?._mandatory_extract;
-      let restoredMandatory: Record<string, unknown> | null =
-        rawMandatory && typeof rawMandatory === 'object' && !Array.isArray(rawMandatory)
-          ? (rawMandatory as Record<string, unknown>)
-          : null;
-
-      // 兼容后端 /interpret/analysis 剥离 '_' 内部键的场景，通过专用端点回显持久化记录
-      if (!restoredMandatory && (data.has_analysis || data.has_parsed)) {
+      if (options?.includeMandatory) {
         try {
           const maybeGetMandatory = (
             generateApi as {
@@ -1260,183 +1459,30 @@ export default function InterpretPage() {
           ).getMandatoryExtract;
           if (typeof maybeGetMandatory === 'function') {
             const mRes = await maybeGetMandatory(projectId);
-            if (seq !== restoreSeqRef.current) return;
+            if (projectSeqRef.current !== reqSeq) return;
             const mPayload = mRes.data?.data;
             if (mRes.data?.has_data && mPayload && typeof mPayload === 'object' && !Array.isArray(mPayload)) {
-              restoredMandatory = mPayload as Record<string, unknown>;
+              setMandatoryData(mPayload as Record<string, unknown>);
             }
           }
         } catch {
-          /* 忽略旧后端或暂无深度扫描记录时的请求异常 */
+          /* ignore silent mandatory sync error */
         }
       }
+    },
+    [],
+  );
 
-      const cleanDims = stripInternalKeys(data.analysis?.dimensions);
-      const kp = normalizeKeyPoints(data.analysis?.key_points);
-      const sm = normalizeScoringMatrix(data.analysis?.scoring_matrix);
-      const rf = normalizeRiskFlags(data.analysis?.risk_flags);
-
-      const hasDims = Boolean(cleanDims && Object.keys(cleanDims).length > 0);
-      const hasAnyAnalysis = Boolean((data.has_analysis && (hasDims || kp)) || hasDims || kp || restoredMandatory);
-
-      if (hasAnyAnalysis) {
-        setDimensions(cleanDims);
-        setKeyPoints(kp);
-        setMandatoryData(restoredMandatory);
-        setScoringMatrix(sm);
-        setRiskFlags(rf);
-        setInterpretResult({
-          success: true,
-          data: {
-            dimensions: cleanDims || undefined,
-            key_points: kp,
-            scoring_matrix: sm,
-            risk_flags: rf,
-          },
-        });
-        if (parsedObj) {
-          setParseResult(parsedObj);
-        }
-        setActiveTab(kp || hasDims ? 'key_points' : 'mandatory');
-        setCurrentStep('done');
-      } else if (data.has_parsed) {
-        setDimensions(null);
-        setKeyPoints(null);
-        setMandatoryData(null);
-        setScoringMatrix(sm);
-        setRiskFlags(rf);
-        setInterpretResult(null);
-        if (parsedObj) {
-          setParseResult(parsedObj);
-        }
-        setCurrentStep('interpret');
-      } else if (data.has_documents) {
-        setDimensions(null);
-        setKeyPoints(null);
-        setMandatoryData(null);
-        setScoringMatrix(null);
-        setRiskFlags(null);
-        setInterpretResult(null);
-        setParseResult(null);
-        setCurrentStep('parse');
-      } else {
-        setCurrentStep('upload');
-        setParseResult(null);
-        setInterpretResult(null);
-        setDimensions(null);
-        setKeyPoints(null);
-        setMandatoryData(null);
-        setScoringMatrix(null);
-        setRiskFlags(null);
-      }
-    } catch {
-      if (seq !== restoreSeqRef.current) return;
-      setCurrentStep('upload');
-      setParseResult(null);
-      setInterpretResult(null);
-      setDimensions(null);
-      setKeyPoints(null);
-      setMandatoryData(null);
-      setScoringMatrix(null);
-      setRiskFlags(null);
-    } finally {
-      if (seq === restoreSeqRef.current) {
-        setRestoring(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    resetAnalysisStates();
-    setCurrentStep('upload');
-    setLoading(false);
-    if (selectedProjectId) {
-      void restoreProjectState(selectedProjectId);
-    } else {
-      restoreSeqRef.current += 1;
-      pollSessionRef.current += 1;
-      setRestoring(false);
-    }
-  }, [selectedProjectId, resetAnalysisStates, restoreProjectState]);
-
-  const loadDocuments = async (projectId = selectedProjectId) => {
-    if (!projectId) return;
-    try {
-      const res = await interpretApi.listDocuments(projectId);
-      setDocuments(res.data.documents || []);
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const handleUpload = async () => {
-    if (files.length === 0 || !selectedProjectId) return;
-    setLoading(true);
-    setError('');
-    try {
-      await interpretApi.upload(selectedProjectId, files);
-      setFiles([]);
-      await loadDocuments();
-      void refreshProjects().catch(() => undefined);
-      setCurrentStep('parse');
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '上传失败'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-  /** 轮询后台任务直到完成/失败；返回 task.result，取消或切换项目时返回 null */
-  const pollTask = async (taskId: string): Promise<unknown | null> => {
-    const mySession = ++pollSessionRef.current;
-    setTaskInfo({ progress: 0, message: '任务已提交，等待启动...' });
-    let networkErrors = 0;
-    // 最多轮询30分钟（2s x 900），覆盖大文件解析与全量深度解读
-    for (let i = 0; i < 900; i++) {
-      if (pollCancelRef.current || pollSessionRef.current !== mySession) return null;
-      await sleep(2000);
-      if (pollCancelRef.current || pollSessionRef.current !== mySession) return null;
-      let t: {
-        status: string;
-        progress: number;
-        progress_message: string;
-        result: unknown;
-        error: string | null;
-      };
-      try {
-        const res = await interpretApi.getTask(taskId);
-        if (pollCancelRef.current || pollSessionRef.current !== mySession) return null;
-        t = res.data;
-        networkErrors = 0;
-      } catch {
-        networkErrors += 1;
-        if (networkErrors >= 5) {
-          throw new Error('无法获取任务进度，请检查后端服务是否正常运行');
-        }
-        continue;
-      }
-      setTaskInfo({ progress: t.progress || 0, message: t.progress_message || '' });
-      if (t.status === 'completed') return t.result;
-      if (t.status === 'failed') throw new Error(t.error || '任务执行失败');
-      if (t.status === 'cancelled') throw new Error('任务已取消');
-    }
-    throw new Error('任务执行超时，请稍后重试');
-  };
-
-  const handleParse = async () => {
-    if (!selectedProjectId) return;
-    setLoading(true);
-    setError('');
-    setNotices([]);
-    try {
-      const res = await interpretApi.parse(selectedProjectId);
-      const result = (await pollTask(res.data.task_id)) as
-        | (ParseResult & { success?: boolean; error?: string; warnings?: string[] })
-        | null;
-      if (result === null) return;
-      await loadDocuments();
+  const applyParseCompletion = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      result: (ParseResult & { success?: boolean; error?: string; warnings?: string[] }) | null,
+    ) => {
+      if (result === null || projectSeqRef.current !== reqSeq) return;
+      await loadDocuments(reqProjectId, reqSeq);
+      if (projectSeqRef.current !== reqSeq) return;
+      void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (result.success === false) {
         setError(result.error || '解析失败');
         return;
@@ -1445,29 +1491,36 @@ export default function InterpretPage() {
       if (result.warnings && result.warnings.length > 0) {
         setNotices(result.warnings);
       }
-      void refreshProjects().catch(() => undefined);
+      void useAppStore.getState().refreshProjects().catch(() => undefined);
       setCurrentStep('interpret');
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '解析失败'));
-    } finally {
-      setLoading(false);
-      setTaskInfo(null);
-    }
-  };
+    },
+    [loadDocuments],
+  );
 
-  const handleInterpret = async () => {
-    if (!selectedProjectId) return;
-    setLoading(true);
-    setError('');
-    setNotices([]);
-    try {
-      const res = await interpretApi.interpret(selectedProjectId);
-      const result = (await pollTask(res.data.task_id)) as InterpretResult | null;
-      if (result === null) return;
+  const applyInterpretCompletion = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      result: InterpretResult | null,
+      options: {
+        reqReplace: boolean;
+        prevHasValidResult: boolean;
+        prevDimensions: Record<string, unknown> | null;
+        prevKeyPoints: TenderKeyPoints | null;
+        prevScoringMatrix: ScoringMatrixData | null;
+        prevRiskFlags: RiskAlertData | null;
+      },
+    ) => {
+      if (result === null || projectSeqRef.current !== reqSeq) return;
+      void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (result.success === false) {
         setError(result.error || '解读失败');
-        setCurrentStep('done');
-        setInterpretResult({ success: false, error: result.error });
+        if (result.warnings && result.warnings.length > 0) {
+          setNotices(result.warnings);
+        }
+        if (!options.prevHasValidResult) {
+          setCurrentStep('interpret');
+        }
         return;
       }
 
@@ -1481,49 +1534,95 @@ export default function InterpretPage() {
       ) {
         setMandatoryData(payloadRawMandatory as Record<string, unknown>);
       }
-      const nextDims = stripInternalKeys(payload.dimensions);
+      const nextDimsRaw = stripInternalKeys(payload.dimensions);
+      const nextDims = hasValidDimensions(nextDimsRaw) ? nextDimsRaw : null;
       const nextKp = normalizeKeyPoints(payload.key_points);
       const nextSm = normalizeScoringMatrix(payload.scoring_matrix);
       const nextRf = normalizeRiskFlags(payload.risk_flags);
 
-      if (nextDims) setDimensions(nextDims);
-      if (nextKp) setKeyPoints(nextKp);
-      if (nextSm) setScoringMatrix(nextSm);
-      if (nextRf) setRiskFlags(nextRf);
+      const mergedDims = options.reqReplace
+        ? nextDims
+        : nextDims ?? (hasValidDimensions(options.prevDimensions) ? options.prevDimensions : null);
+      const mergedKp = options.reqReplace
+        ? nextKp
+        : nextKp ?? (hasValidKeyPoints(options.prevKeyPoints) ? options.prevKeyPoints : null);
+
+      if (!hasValidDimensions(mergedDims) && !hasValidKeyPoints(mergedKp)) {
+        setError(
+          result.error ||
+            (Array.isArray(result.warnings) && result.warnings[0]) ||
+            'AI 解读未提取到有效维度或重点条款，请检查模型配置后重试',
+        );
+        if (result.warnings && result.warnings.length > 0) {
+          setNotices(result.warnings);
+        }
+        if (!options.prevHasValidResult) {
+          setCurrentStep('interpret');
+        }
+        return;
+      }
+
+      if (options.reqReplace) {
+        setDimensions(mergedDims);
+        setKeyPoints(mergedKp);
+        setScoringMatrix(nextSm);
+        setRiskFlags(nextRf);
+        setReplaceInterpret(false);
+      } else {
+        if (nextDims) setDimensions(nextDims);
+        if (nextKp) setKeyPoints(nextKp);
+        if (nextSm) setScoringMatrix(nextSm);
+        if (nextRf) setRiskFlags(nextRf);
+      }
 
       setInterpretResult({
         ...result,
+        success: true,
         data: {
           ...payload,
-          dimensions: nextDims ?? dimensions ?? undefined,
-          key_points: nextKp ?? keyPoints,
-          scoring_matrix: nextSm ?? scoringMatrix,
-          risk_flags: nextRf ?? riskFlags,
+          dimensions: mergedDims ?? undefined,
+          key_points: mergedKp,
+          scoring_matrix: options.reqReplace ? nextSm : nextSm ?? options.prevScoringMatrix,
+          risk_flags: options.reqReplace ? nextRf : nextRf ?? options.prevRiskFlags,
         },
       });
       if (result.warnings && result.warnings.length > 0) {
         setNotices(result.warnings);
+      } else {
+        setNotices([]);
       }
-      void refreshProjects().catch(() => undefined);
+      try {
+        await useAppStore.getState().refreshProjects();
+      } catch {
+        /* ignore project list refresh error */
+      }
+      if (projectSeqRef.current !== reqSeq) return;
       setActiveTab('key_points');
       setCurrentStep('done');
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '解读失败'));
-    } finally {
-      setLoading(false);
-      setTaskInfo(null);
-    }
-  };
+    },
+    [],
+  );
 
-  const handleExtractKeyPoints = async () => {
-    if (!selectedProjectId) return;
-    setKpLoading(true);
-    setError('');
-    try {
-      const res = await interpretApi.keyPoints(selectedProjectId);
-      const body = res.data;
+  const applyKeyPointsCompletion = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      body:
+        | {
+            success?: boolean;
+            data?: TenderKeyPoints | null;
+            error?: string | null;
+            warnings?: string[];
+          }
+        | null,
+    ) => {
+      if (body === null || projectSeqRef.current !== reqSeq) return;
+      void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body.success === false) {
         setError(body.error || '重点提炼失败');
+        if (Array.isArray(body.warnings) && body.warnings.length > 0) {
+          setNotices(body.warnings);
+        }
         return;
       }
       const nextKp = normalizeKeyPoints(body.data);
@@ -1534,45 +1633,42 @@ export default function InterpretPage() {
           warnings: body.warnings || prev?.warnings,
           data: {
             ...(prev?.data || {}),
-            dimensions: dimensions || prev?.data?.dimensions,
             key_points: nextKp,
-            scoring_matrix: scoringMatrix || prev?.data?.scoring_matrix,
-            risk_flags: riskFlags || prev?.data?.risk_flags,
           },
         }));
-        // 同步刷新一次 analysis，若后端自动补建了 scoring_matrix 或 risk_flags 可立即回显
+        await syncPersistedAnalysisSnapshot(reqProjectId, reqSeq);
+        if (projectSeqRef.current !== reqSeq) return;
         try {
-          const syncRes = await interpretApi.getAnalysis(selectedProjectId);
-          const syncAnalysis = syncRes.data.analysis;
-          if (syncAnalysis) {
-            const syncSm = normalizeScoringMatrix(syncAnalysis.scoring_matrix);
-            const syncRf = normalizeRiskFlags(syncAnalysis.risk_flags);
-            if (syncSm) setScoringMatrix(syncSm);
-            if (syncRf) setRiskFlags(syncRf);
-          }
+          await useAppStore.getState().refreshProjects();
         } catch {
-          /* ignore silent sync error */
+          /* ignore project list refresh error */
         }
-        void refreshProjects().catch(() => undefined);
+        if (projectSeqRef.current !== reqSeq) return;
+        setCurrentStep('done');
+      } else {
+        setError(body.error || body.warnings?.[0] || '未提炼到有效招标重点，请检查模型配置或重试');
       }
-      if (body.warnings && body.warnings.length > 0) {
-        setNotices(body.warnings);
-      }
+      setNotices(body.warnings && body.warnings.length > 0 ? body.warnings : []);
       setActiveTab('key_points');
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '重点提炼失败'));
-    } finally {
-      setKpLoading(false);
-    }
-  };
+    },
+    [syncPersistedAnalysisSnapshot],
+  );
 
-  const handleBuildScoringMatrix = async () => {
-    if (!selectedProjectId) return;
-    setMatrixLoading(true);
-    setError('');
-    try {
-      const res = await interpretApi.scoringMatrix(selectedProjectId);
-      const body = res.data;
+  const applyScoringMatrixCompletion = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      body:
+        | {
+            success?: boolean;
+            data?: ScoringMatrixData | null;
+            error?: string | null;
+            warnings?: string[];
+          }
+        | null,
+    ) => {
+      if (body === null || projectSeqRef.current !== reqSeq) return;
+      void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body.success === false) {
         setError(body.error || '构建评分矩阵失败');
         return;
@@ -1583,25 +1679,32 @@ export default function InterpretPage() {
         setInterpretResult((prev) =>
           prev
             ? { ...prev, data: { ...(prev.data || {}), scoring_matrix: nextSm } }
-            : prev,
+            : { success: true, data: { scoring_matrix: nextSm } },
         );
+        setNotices([]);
+        await syncPersistedAnalysisSnapshot(reqProjectId, reqSeq);
       } else {
         setError('未提取到有效评分项，请检查招标文件是否包含评分标准');
       }
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '重构评分矩阵失败'));
-    } finally {
-      setMatrixLoading(false);
-    }
-  };
+    },
+    [syncPersistedAnalysisSnapshot],
+  );
 
-  const handleRiskAlert = async () => {
-    if (!selectedProjectId) return;
-    setRiskLoading(true);
-    setError('');
-    try {
-      const res = await interpretApi.riskAlert(selectedProjectId);
-      const body = res.data;
+  const applyRiskAlertCompletion = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      body:
+        | {
+            success?: boolean;
+            data?: RiskAlertData | null;
+            error?: string | null;
+            warnings?: string[];
+          }
+        | null,
+    ) => {
+      if (body === null || projectSeqRef.current !== reqSeq) return;
+      void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body.success === false) {
         setError(body.error || '风险扫描失败');
         return;
@@ -1613,28 +1716,30 @@ export default function InterpretPage() {
         setInterpretResult((prev) =>
           prev
             ? { ...prev, data: { ...(prev.data || {}), risk_flags: nextRf } }
-            : prev,
+            : { success: true, data: { risk_flags: nextRf } },
         );
+        setNotices([]);
+        await syncPersistedAnalysisSnapshot(reqProjectId, reqSeq);
       }
-    } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '全书深度风险扫描失败'));
-    } finally {
-      setRiskLoading(false);
-    }
-  };
+    },
+    [syncPersistedAnalysisSnapshot],
+  );
 
-  const handleExtractMandatory = async () => {
-    if (!selectedProjectId) return;
-    setMandatoryLoading(true);
-    setError('');
-    try {
-      const res = await generateApi.mandatoryExtract(selectedProjectId);
-      const body = res.data as {
-        success?: boolean;
-        data?: Record<string, unknown> | null;
-        error?: string;
-        warnings?: string[];
-      };
+  const applyMandatoryCompletion = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      body:
+        | {
+            success?: boolean;
+            data?: Record<string, unknown> | null;
+            error?: string | null;
+            warnings?: string[];
+          }
+        | null,
+    ) => {
+      if (body === null || projectSeqRef.current !== reqSeq) return;
+      void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body?.success === false) {
         setError(body.error || '全书 ★/▲ 深度扫描核验失败');
         return;
@@ -1642,7 +1747,7 @@ export default function InterpretPage() {
       const payload =
         body?.data && typeof body.data === 'object' && !Array.isArray(body.data)
           ? body.data
-          : body && typeof body === 'object' && !Array.isArray(body)
+          : body && typeof body === 'object' && !Array.isArray(body) && !('success' in body)
             ? (body as Record<string, unknown>)
             : null;
       if (payload) {
@@ -1650,31 +1755,775 @@ export default function InterpretPage() {
         setMandatoryMarkerFilter('all');
         setMandatorySectionFilter('all');
       } else {
-        setError('未识别到有效实质性要求数据，请确认招标文件已正确解析');
+        await syncPersistedAnalysisSnapshot(reqProjectId, reqSeq, { includeMandatory: true });
+        if (projectSeqRef.current !== reqSeq) return;
       }
-      if (Array.isArray(body?.warnings) && body.warnings.length > 0) {
-        setNotices(body.warnings);
-      }
+      setNotices(Array.isArray(body?.warnings) && body.warnings.length > 0 ? body.warnings : []);
       setActiveTab('mandatory');
+    },
+    [syncPersistedAnalysisSnapshot],
+  );
+
+  const resumeActiveTask = useCallback(
+    async (
+      projectId: string,
+      activeTask: BackgroundTaskResponse,
+      reqSeq: number,
+      ctxState: {
+        hasAnyAnalysis: boolean;
+        dimensions: Record<string, unknown> | null;
+        keyPoints: TenderKeyPoints | null;
+        scoringMatrix: ScoringMatrixData | null;
+        riskFlags: RiskAlertData | null;
+      },
+    ) => {
+      const taskType = activeTask.task_type || '';
+      const myRunToken = ++taskRunSeqRef.current;
+      const snapshot: PollInitialSnapshot = {
+        progress: typeof activeTask.progress === 'number' ? activeTask.progress : 0,
+        message: activeTask.progress_message || '',
+        immediate: true,
+      };
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: activeTask.task_id,
+        task_type: taskType,
+        project_id: projectId,
+        status: 'running',
+        progress: snapshot.progress,
+        progress_message: snapshot.message,
+      });
+
+      if (taskType === 'tender_parse') {
+        setCurrentStep('parse');
+        setLoading(true);
+        setRestoring(false);
+        try {
+          const result = (await pollTask(activeTask.task_id, reqSeq, snapshot)) as
+            | (ParseResult & { success?: boolean; error?: string; warnings?: string[] })
+            | null;
+          await applyParseCompletion(projectId, reqSeq, result);
+        } catch (e: unknown) {
+          if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+            setError(getApiErrorMessage(e, '解析失败'));
+          }
+        } finally {
+          if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+            setLoading(false);
+            setTaskInfo(null);
+            setCancellingTask(false);
+          }
+        }
+        return;
+      }
+
+      if (taskType === 'tender_interpret') {
+        setCurrentStep(ctxState.hasAnyAnalysis ? 'done' : 'interpret');
+        setLoading(true);
+        setRestoring(false);
+        try {
+          const result = (await pollTask(activeTask.task_id, reqSeq, snapshot)) as InterpretResult | null;
+          await applyInterpretCompletion(projectId, reqSeq, result, {
+            reqReplace: false,
+            prevHasValidResult: ctxState.hasAnyAnalysis,
+            prevDimensions: ctxState.dimensions,
+            prevKeyPoints: ctxState.keyPoints,
+            prevScoringMatrix: ctxState.scoringMatrix,
+            prevRiskFlags: ctxState.riskFlags,
+          });
+        } catch (e: unknown) {
+          if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+            setError(getApiErrorMessage(e, '解读失败'));
+          }
+        } finally {
+          if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+            setLoading(false);
+            setTaskInfo(null);
+            setCancellingTask(false);
+          }
+        }
+        return;
+      }
+
+      if (
+        taskType === 'interpret_key_points' ||
+        taskType === 'interpret_scoring_matrix' ||
+        taskType === 'interpret_risk_alert' ||
+        taskType === 'mandatory_extract'
+      ) {
+        setCurrentStep('done');
+        if (!ctxState.hasAnyAnalysis) {
+          setInterpretResult({
+            success: true,
+            data: {
+              dimensions: ctxState.dimensions || undefined,
+              key_points: ctxState.keyPoints,
+              scoring_matrix: ctxState.scoringMatrix,
+              risk_flags: ctxState.riskFlags,
+            },
+          });
+        }
+        if (taskType === 'interpret_key_points') {
+          setActiveTab('key_points');
+          setKpLoading(true);
+        } else if (taskType === 'interpret_scoring_matrix') {
+          setActiveTab('scoring_matrix');
+          setMatrixLoading(true);
+        } else if (taskType === 'interpret_risk_alert') {
+          setActiveTab('risk_alert');
+          setRiskLoading(true);
+        } else if (taskType === 'mandatory_extract') {
+          setActiveTab('mandatory');
+          setMandatoryLoading(true);
+        }
+        setRestoring(false);
+        try {
+          const result = await pollTask(activeTask.task_id, reqSeq, snapshot);
+          if (taskType === 'interpret_key_points') {
+            await applyKeyPointsCompletion(
+              projectId,
+              reqSeq,
+              result as { success?: boolean; data?: TenderKeyPoints | null; error?: string | null; warnings?: string[] } | null,
+            );
+          } else if (taskType === 'interpret_scoring_matrix') {
+            await applyScoringMatrixCompletion(
+              projectId,
+              reqSeq,
+              result as { success?: boolean; data?: ScoringMatrixData | null; error?: string | null; warnings?: string[] } | null,
+            );
+          } else if (taskType === 'interpret_risk_alert') {
+            await applyRiskAlertCompletion(
+              projectId,
+              reqSeq,
+              result as { success?: boolean; data?: RiskAlertData | null; error?: string | null; warnings?: string[] } | null,
+            );
+          } else if (taskType === 'mandatory_extract') {
+            await applyMandatoryCompletion(
+              projectId,
+              reqSeq,
+              result as { success?: boolean; data?: Record<string, unknown> | null; error?: string | null; warnings?: string[] } | null,
+            );
+          }
+        } catch (e: unknown) {
+          if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+            const fallbackMsg =
+              taskType === 'interpret_key_points'
+                ? '重点提炼失败'
+                : taskType === 'interpret_scoring_matrix'
+                  ? '重构评分矩阵失败'
+                  : taskType === 'interpret_risk_alert'
+                    ? '全书深度风险扫描失败'
+                    : '全书 ★/▲ 深度扫描核验失败';
+            setError(getApiErrorMessage(e, fallbackMsg));
+          }
+        } finally {
+          if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+            if (taskType === 'interpret_key_points') setKpLoading(false);
+            else if (taskType === 'interpret_scoring_matrix') setMatrixLoading(false);
+            else if (taskType === 'interpret_risk_alert') setRiskLoading(false);
+            else if (taskType === 'mandatory_extract') setMandatoryLoading(false);
+            setTaskInfo(null);
+            setCancellingTask(false);
+          }
+        }
+      }
+    },
+    [
+      pollTask,
+      applyParseCompletion,
+      applyInterpretCompletion,
+      applyKeyPointsCompletion,
+      applyScoringMatrixCompletion,
+      applyRiskAlertCompletion,
+      applyMandatoryCompletion,
+    ],
+  );
+
+  const restoreProjectState = useCallback(
+    async (projectId: string) => {
+      const seq = ++restoreSeqRef.current;
+      const reqSeq = projectSeqRef.current;
+      pollSessionRef.current += 1;
+      taskRunSeqRef.current += 1;
+      setRestoring(true);
+      setError('');
+      setRestoreError('');
+      const initialNotices = pendingRouteNoticesRef.current;
+      pendingRouteNoticesRef.current = [];
+      setNotices(initialNotices);
+      try {
+        const res = await interpretApi.getAnalysis(projectId);
+        if (seq !== restoreSeqRef.current || reqSeq !== projectSeqRef.current) return;
+        const data = res.data;
+
+        let restoredDocs: DocInfo[] = [];
+        if (data.has_documents) {
+          const docRes = await interpretApi.listDocuments(projectId);
+          if (seq !== restoreSeqRef.current || reqSeq !== projectSeqRef.current) return;
+          const rawDocs: DocInfo[] = Array.isArray(docRes.data.documents) ? docRes.data.documents : [];
+          restoredDocs = rawDocs.filter((d) => String(d.type || '').toLowerCase() !== 'bid');
+          setDocuments(restoredDocs);
+        } else {
+          setDocuments([]);
+        }
+
+        const sections = Array.isArray(data.analysis?.sections) ? data.analysis.sections : [];
+        const parsedObj: ParseResult | null = data.parse_info
+          ? {
+              project_id: projectId,
+              text_length: data.parse_info.text_length || 0,
+              tables_count: 0,
+              sections_count: data.parse_info.sections_count ?? sections.length,
+              sections,
+              doc_metadata: data.parse_info.doc_metadata || {},
+            }
+          : null;
+
+        // 在剥离内部键之前先提取持久化在 dimensions._mandatory_extract 中的全书深度扫描结果
+        const rawMandatory = (data.analysis?.dimensions as Record<string, unknown> | null | undefined)
+          ?._mandatory_extract;
+        let restoredMandatory: Record<string, unknown> | null =
+          rawMandatory && typeof rawMandatory === 'object' && !Array.isArray(rawMandatory)
+            ? (rawMandatory as Record<string, unknown>)
+            : null;
+
+        // 兼容后端 /interpret/analysis 剥离 '_' 内部键的场景，通过专用端点回显持久化记录
+        if (!restoredMandatory && (data.has_analysis || data.has_parsed)) {
+          try {
+            const maybeGetMandatory = (
+              generateApi as {
+                getMandatoryExtract?: (
+                  id: string,
+                ) => Promise<{ data?: { success?: boolean; has_data?: boolean; data?: unknown } }>;
+              }
+            ).getMandatoryExtract;
+            if (typeof maybeGetMandatory === 'function') {
+              const mRes = await maybeGetMandatory(projectId);
+              if (seq !== restoreSeqRef.current || reqSeq !== projectSeqRef.current) return;
+              const mPayload = mRes.data?.data;
+              if (mRes.data?.has_data && mPayload && typeof mPayload === 'object' && !Array.isArray(mPayload)) {
+                restoredMandatory = mPayload as Record<string, unknown>;
+              }
+            }
+          } catch {
+            /* 忽略旧后端或暂无深度扫描记录时的请求异常 */
+          }
+        }
+
+        const cleanDims = stripInternalKeys(data.analysis?.dimensions);
+        const kp = normalizeKeyPoints(data.analysis?.key_points);
+        const sm = normalizeScoringMatrix(data.analysis?.scoring_matrix);
+        const rf = normalizeRiskFlags(data.analysis?.risk_flags);
+
+        const hasDims = hasValidDimensions(cleanDims);
+        const hasKp = hasValidKeyPoints(kp);
+        const hasAnyAnalysis = hasDims || hasKp;
+        const validDims = hasDims ? cleanDims : null;
+
+        // 工作流状态自动同步：后台完成切回时立即解锁左侧步骤栏与「下一步：投标生成」
+        const currentProj = useAppStore.getState().projects.find((p) => p.id === projectId);
+        if (
+          currentProj &&
+          (hasAnyAnalysis !== Boolean(currentProj.workflow?.interpret_completed) ||
+            Boolean(data.has_parsed) !== Boolean(currentProj.workflow?.has_parsed_doc) ||
+            Boolean(data.has_documents) !== Boolean(currentProj.workflow?.has_tender_doc))
+        ) {
+          void useAppStore.getState().refreshProjects().catch(() => undefined);
+        }
+
+        if (hasAnyAnalysis) {
+          setDimensions(validDims);
+          setKeyPoints(kp);
+          setMandatoryData(restoredMandatory);
+          setScoringMatrix(sm);
+          setRiskFlags(rf);
+          setInterpretResult({
+            success: true,
+            data: {
+              dimensions: validDims || undefined,
+              key_points: kp,
+              scoring_matrix: sm,
+              risk_flags: rf,
+            },
+          });
+          if (parsedObj) {
+            setParseResult(parsedObj);
+          }
+          setActiveTab('key_points');
+          setCurrentStep('done');
+        } else if (data.has_parsed) {
+          setDimensions(null);
+          setKeyPoints(null);
+          setMandatoryData(restoredMandatory);
+          setScoringMatrix(sm);
+          setRiskFlags(rf);
+          setInterpretResult(null);
+          if (parsedObj) {
+            setParseResult(parsedObj);
+          }
+          setCurrentStep('interpret');
+        } else if (restoredDocs.length > 0) {
+          setDimensions(null);
+          setKeyPoints(null);
+          setMandatoryData(null);
+          setScoringMatrix(null);
+          setRiskFlags(null);
+          setInterpretResult(null);
+          setParseResult(null);
+          setCurrentStep('parse');
+        } else {
+          setCurrentStep('upload');
+          setParseResult(null);
+          setInterpretResult(null);
+          setDimensions(null);
+          setKeyPoints(null);
+          setMandatoryData(null);
+          setScoringMatrix(null);
+          setRiskFlags(null);
+        }
+
+        // 自动恢复进行中的后台任务（active_task）或单次恢复刚结束任务的错误/警告（latest_task）
+        const activeTask = data.active_task;
+        const isActiveRunning =
+          Boolean(activeTask?.task_id) &&
+          (activeTask?.status === 'pending' || activeTask?.status === 'running');
+
+        if (isActiveRunning && activeTask) {
+          void resumeActiveTask(projectId, activeTask, reqSeq, {
+            hasAnyAnalysis,
+            dimensions: validDims,
+            keyPoints: kp,
+            scoringMatrix: sm,
+            riskFlags: rf,
+          });
+        } else if (data.latest_task?.task_id) {
+          const latestTask = data.latest_task;
+          const taskStore = useTaskStore.getState();
+          if (!taskStore.isTaskConsumed(latestTask.task_id)) {
+            taskStore.markTaskConsumed(latestTask.task_id);
+            if (!latestTask.success && latestTask.status !== 'cancelled') {
+              setError(latestTask.error || '后台解读任务执行失败');
+            }
+            if (Array.isArray(latestTask.warnings) && latestTask.warnings.length > 0) {
+              setNotices((prev) =>
+                prev.length > 0
+                  ? Array.from(new Set([...prev, ...latestTask.warnings!]))
+                  : [...latestTask.warnings!],
+              );
+            }
+          }
+        }
+      } catch (e: unknown) {
+        if (seq !== restoreSeqRef.current || reqSeq !== projectSeqRef.current) return;
+        setRestoreError(getApiErrorMessage(e, '加载项目招标解读状态失败，请检查后端服务后重试'));
+      } finally {
+        if (seq === restoreSeqRef.current && reqSeq === projectSeqRef.current) {
+          setRestoring(false);
+        }
+      }
+    },
+    [resumeActiveTask],
+  );
+
+  useEffect(() => {
+    projectSeqRef.current += 1;
+    pollSessionRef.current += 1;
+    taskRunSeqRef.current += 1;
+    resetAnalysisStates();
+    setCurrentStep('upload');
+    setLoading(false);
+    if (selectedProjectId) {
+      void restoreProjectState(selectedProjectId);
+    } else {
+      restoreSeqRef.current += 1;
+      setRestoring(false);
+    }
+  }, [selectedProjectId, resetAnalysisStates, restoreProjectState]);
+
+  const handleUpload = async () => {
+    if (files.length === 0 || !selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const filesToUpload = [...files];
+    setLoading(true);
+    setError('');
+    try {
+      await interpretApi.upload(reqProjectId, filesToUpload);
+      if (projectSeqRef.current !== reqSeq) return;
+      setFiles([]);
+      setParseResult(null);
+      await loadDocuments(reqProjectId, reqSeq);
+      if (projectSeqRef.current !== reqSeq) return;
+      void refreshProjects().catch(() => undefined);
+      setCurrentStep('parse');
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '全书 ★/▲ 深度扫描核验失败'));
+      if (projectSeqRef.current === reqSeq) {
+        setError(getApiErrorMessage(e, '上传失败'));
+      }
     } finally {
-      setMandatoryLoading(false);
+      if (projectSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleDeleteDocument = async (docId: string, docName: string) => {
+    if (!selectedProjectId || deletingDocId || loading) return;
+    if (!window.confirm(`确定删除招标文件「${docName}」吗？删除后不可恢复。`)) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    setDeletingDocId(docId);
+    setError('');
+    try {
+      await interpretApi.deleteDocument(docId);
+      if (projectSeqRef.current !== reqSeq) return;
+      const nextDocs = await loadDocuments(reqProjectId, reqSeq);
+      if (projectSeqRef.current !== reqSeq) return;
+      if (nextDocs.length === 0) {
+        setParseResult(null);
+        if (!hasInterpretResult) {
+          setCurrentStep('upload');
+        }
+      } else if (!nextDocs.some((d) => d.parsed)) {
+        setParseResult(null);
+        if (!hasInterpretResult) {
+          setCurrentStep('parse');
+        }
+      }
+      void refreshProjects().catch(() => undefined);
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq) {
+        setError(getApiErrorMessage(e, '删除文档失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq) {
+        setDeletingDocId(null);
+      }
+    }
+  };
+
+  const handleCancelTask = async () => {
+    if (!taskInfo?.taskId || cancellingTask) return;
+    const reqSeq = projectSeqRef.current;
+    const targetTaskId = taskInfo.taskId;
+    setCancellingTask(true);
+    try {
+      await tasksApi.cancel(targetTaskId);
+      if (projectSeqRef.current !== reqSeq) return;
+      setTaskInfo((prev) =>
+        prev && prev.taskId === targetTaskId
+          ? { ...prev, message: '正在取消任务，请稍候...' }
+          : prev,
+      );
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq) {
+        setError(getApiErrorMessage(e, '取消任务失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq) {
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleParse = async () => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const myRunToken = ++taskRunSeqRef.current;
+    setLoading(true);
+    setError('');
+    setNotices([]);
+    try {
+      const res = await interpretApi.parse(reqProjectId);
+      if (projectSeqRef.current !== reqSeq) return;
+      if (res.data.task_type && res.data.task_type !== 'tender_parse') {
+        setError('当前项目正在执行 AI 解读任务，请等待完成或取消后再解析文件');
+        return;
+      }
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: res.data.task_id,
+        task_type: res.data.task_type || 'tender_parse',
+        project_id: reqProjectId,
+        status: 'running',
+      });
+      const snapshot = res.data.already_running ? getReconnectSnapshot(res.data.task_id) : undefined;
+      const result = (await pollTask(res.data.task_id, reqSeq, snapshot)) as
+        | (ParseResult & { success?: boolean; error?: string; warnings?: string[] })
+        | null;
+      await applyParseCompletion(reqProjectId, reqSeq, result);
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '解析失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleInterpret = async () => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const reqReplace = replaceInterpret;
+    const myRunToken = ++taskRunSeqRef.current;
+    setLoading(true);
+    setError('');
+    setNotices([]);
+    const prevHasValidResult =
+      Boolean(interpretResult?.success) &&
+      (hasValidDimensions(dimensions) || hasValidKeyPoints(keyPoints));
+    const prevDimensions = dimensions;
+    const prevKeyPoints = keyPoints;
+    const prevScoringMatrix = scoringMatrix;
+    const prevRiskFlags = riskFlags;
+    try {
+      const res = await interpretApi.interpret(reqProjectId, reqReplace);
+      if (projectSeqRef.current !== reqSeq) return;
+      if (res.data.task_type && res.data.task_type !== 'tender_interpret') {
+        setError('当前项目正在解析招标文件，请等待解析完成或取消后再启动 AI 解读');
+        return;
+      }
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: res.data.task_id,
+        task_type: res.data.task_type || 'tender_interpret',
+        project_id: reqProjectId,
+        status: 'running',
+      });
+      const snapshot = res.data.already_running ? getReconnectSnapshot(res.data.task_id) : undefined;
+      const result = (await pollTask(res.data.task_id, reqSeq, snapshot)) as InterpretResult | null;
+      await applyInterpretCompletion(reqProjectId, reqSeq, result, {
+        reqReplace,
+        prevHasValidResult,
+        prevDimensions,
+        prevKeyPoints,
+        prevScoringMatrix,
+        prevRiskFlags,
+      });
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '解读失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleExtractKeyPoints = async () => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const myRunToken = ++taskRunSeqRef.current;
+    setKpLoading(true);
+    setError('');
+    try {
+      const res = await interpretApi.keyPoints(reqProjectId, { asyncMode: true });
+      if (projectSeqRef.current !== reqSeq) return;
+      const body = res.data;
+      if (body.task_id) {
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: body.task_id,
+          task_type: body.task_type || 'interpret_key_points',
+          project_id: reqProjectId,
+          status: 'running',
+        });
+        const snapshot = body.already_running
+          ? getReconnectSnapshot(body.task_id)
+          : { progress: 0, message: '已提交重点提炼任务，正在启动...', immediate: false };
+        const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
+          | {
+              success?: boolean;
+              data?: TenderKeyPoints | null;
+              error?: string | null;
+              warnings?: string[];
+            }
+          | null;
+        await applyKeyPointsCompletion(reqProjectId, reqSeq, result);
+        return;
+      }
+      await applyKeyPointsCompletion(reqProjectId, reqSeq, body);
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '重点提炼失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setKpLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleBuildScoringMatrix = async () => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const myRunToken = ++taskRunSeqRef.current;
+    setMatrixLoading(true);
+    setError('');
+    try {
+      const res = await interpretApi.scoringMatrix(reqProjectId, { asyncMode: true });
+      if (projectSeqRef.current !== reqSeq) return;
+      const body = res.data;
+      if (body.task_id) {
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: body.task_id,
+          task_type: body.task_type || 'interpret_scoring_matrix',
+          project_id: reqProjectId,
+          status: 'running',
+        });
+        const snapshot = body.already_running
+          ? getReconnectSnapshot(body.task_id)
+          : { progress: 0, message: '已提交评分矩阵重构任务，正在启动...', immediate: false };
+        const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
+          | {
+              success?: boolean;
+              data?: ScoringMatrixData | null;
+              error?: string | null;
+              warnings?: string[];
+            }
+          | null;
+        await applyScoringMatrixCompletion(reqProjectId, reqSeq, result);
+        return;
+      }
+      await applyScoringMatrixCompletion(reqProjectId, reqSeq, body);
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '重构评分矩阵失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setMatrixLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleRiskAlert = async () => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const myRunToken = ++taskRunSeqRef.current;
+    setRiskLoading(true);
+    setError('');
+    try {
+      const res = await interpretApi.riskAlert(reqProjectId, { asyncMode: true });
+      if (projectSeqRef.current !== reqSeq) return;
+      const body = res.data;
+      if (body.task_id) {
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: body.task_id,
+          task_type: body.task_type || 'interpret_risk_alert',
+          project_id: reqProjectId,
+          status: 'running',
+        });
+        const snapshot = body.already_running
+          ? getReconnectSnapshot(body.task_id)
+          : { progress: 0, message: '已提交全书深度风险扫描任务，正在启动...', immediate: false };
+        const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
+          | {
+              success?: boolean;
+              data?: RiskAlertData | null;
+              error?: string | null;
+              warnings?: string[];
+            }
+          | null;
+        await applyRiskAlertCompletion(reqProjectId, reqSeq, result);
+        return;
+      }
+      await applyRiskAlertCompletion(reqProjectId, reqSeq, body);
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '全书深度风险扫描失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setRiskLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleExtractMandatory = async () => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const myRunToken = ++taskRunSeqRef.current;
+    setMandatoryLoading(true);
+    setError('');
+    try {
+      const res = await generateApi.mandatoryExtract(reqProjectId, { asyncMode: true });
+      if (projectSeqRef.current !== reqSeq) return;
+      const body = res.data as {
+        success?: boolean;
+        data?: Record<string, unknown> | null;
+        error?: string;
+        warnings?: string[];
+        task_id?: string;
+        task_type?: string;
+        status?: string;
+        already_running?: boolean;
+      };
+      if (body?.task_id) {
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: body.task_id,
+          task_type: body.task_type || 'mandatory_extract',
+          project_id: reqProjectId,
+          status: 'running',
+        });
+        const snapshot = body.already_running
+          ? getReconnectSnapshot(body.task_id)
+          : { progress: 0, message: '已提交全书 ★/▲ 深度扫描任务，正在启动...', immediate: false };
+        const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
+          | {
+              success?: boolean;
+              data?: Record<string, unknown> | null;
+              error?: string | null;
+              warnings?: string[];
+            }
+          | null;
+        await applyMandatoryCompletion(reqProjectId, reqSeq, result);
+        return;
+      }
+      await applyMandatoryCompletion(reqProjectId, reqSeq, body);
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '全书 ★/▲ 深度扫描核验失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setMandatoryLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
     }
   };
 
   const handleExport = async (format: 'markdown' | 'html') => {
     if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
     setExportingFormat(format);
     setError('');
     try {
-      const res = await interpretApi.exportReport(selectedProjectId, format);
+      const res = await interpretApi.exportReport(reqProjectId, format);
+      if (projectSeqRef.current !== reqSeq) return;
       const mimeType =
         format === 'html' ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8';
       const blob =
         res.data instanceof Blob ? res.data : new Blob([res.data], { type: mimeType });
       const url = window.URL.createObjectURL(blob);
-      const proj = projects.find((p) => p.id === selectedProjectId);
+      const proj = projects.find((p) => p.id === reqProjectId);
       const safeName = (proj?.name || '招标项目').replace(/[\\/:*?"<>|\s]+/g, '_');
       const ext = format === 'html' ? 'html' : 'md';
       const link = document.createElement('a');
@@ -1685,6 +2534,7 @@ export default function InterpretPage() {
       document.body.removeChild(link);
       window.URL.revokeObjectURL(url);
     } catch (e: unknown) {
+      if (projectSeqRef.current !== reqSeq) return;
       // responseType: 'blob' 时后端报错的 JSON detail 在 Blob 里
       let detailMsg = '';
       const errRespData = (e as { response?: { data?: unknown } })?.response?.data;
@@ -1697,43 +2547,70 @@ export default function InterpretPage() {
           /* ignore */
         }
       }
-      setError(detailMsg || getApiErrorMessage(e, '导出报告失败'));
+      if (projectSeqRef.current === reqSeq) {
+        setError(detailMsg || getApiErrorMessage(e, '导出报告失败'));
+      }
     } finally {
-      setExportingFormat(null);
+      if (projectSeqRef.current === reqSeq) {
+        setExportingFormat(null);
+      }
     }
   };
 
-  const hasInterpretResult = Boolean(interpretResult);
-  const hasParsedDocs = Boolean(parseResult || documents.some((d) => d.parsed));
+  const visibleDocuments = useMemo(
+    () => documents.filter((d) => String(d.type || '').toLowerCase() !== 'bid'),
+    [documents],
+  );
+  const parsedDocCount = useMemo(
+    () => visibleDocuments.filter((d) => d.parsed).length,
+    [visibleDocuments],
+  );
+  const unparsedDocCount = useMemo(
+    () => visibleDocuments.filter((d) => !d.parsed).length,
+    [visibleDocuments],
+  );
+  const hasUnparsedDocs = unparsedDocCount > 0;
+
+  const dimensionCount = useMemo(() => {
+    if (!dimensions) return 0;
+    return Object.entries(dimensions).filter(
+      ([key, val]) => !key.startsWith('_') && isValidDimensionEntry(val),
+    ).length;
+  }, [dimensions]);
+
+  const hasInterpretResult =
+    Boolean(interpretResult?.success) &&
+    (dimensionCount > 0 || Boolean(keyPoints && keyPoints.summary.total_points > 0));
+  const hasParsedDocs = Boolean(parseResult || visibleDocuments.some((d) => d.parsed));
 
   // 根据项目已有数据计算可访问的最高步骤，确保完成后查看前面步骤仍可随时返回「完成」页
   const maxReachableStepIndex = useMemo(() => {
     if (hasInterpretResult) return 3;
     if (hasParsedDocs) return 2;
-    if (documents.length > 0) return 1;
+    if (visibleDocuments.length > 0) return 1;
     return 0;
-  }, [hasInterpretResult, hasParsedDocs, documents.length]);
+  }, [hasInterpretResult, hasParsedDocs, visibleDocuments.length]);
 
   const isStepCompleted = useCallback(
     (stepKey: Step) => {
       switch (stepKey) {
         case 'upload':
-          return documents.length > 0 || hasParsedDocs || hasInterpretResult;
+          return visibleDocuments.length > 0 || hasParsedDocs || hasInterpretResult;
         case 'parse':
           return hasParsedDocs || hasInterpretResult;
         case 'interpret':
-          return Boolean(interpretResult?.success);
+          return hasInterpretResult;
         case 'done':
-          return Boolean(interpretResult?.success);
+          return hasInterpretResult;
         default:
           return false;
       }
     },
-    [documents.length, hasParsedDocs, hasInterpretResult, interpretResult?.success],
+    [visibleDocuments.length, hasParsedDocs, hasInterpretResult],
   );
 
   const goToStep = (step: Step) => {
-    if (loading || restoring) return;
+    if (loading || restoring || restoreError) return;
     const stepOrder: Step[] = ['upload', 'parse', 'interpret', 'done'];
     const currentIdx = stepOrder.indexOf(currentStep);
     const targetIdx = stepOrder.indexOf(step);
@@ -1745,8 +2622,10 @@ export default function InterpretPage() {
   };
 
   const handlePreviewDoc = async (docId: string, docName: string) => {
+    const reqSeq = projectSeqRef.current;
     try {
       const res = await interpretApi.getDocument(docId);
+      if (projectSeqRef.current !== reqSeq) return;
       const data = res.data;
       setPreviewDoc({
         name: docName,
@@ -1754,7 +2633,9 @@ export default function InterpretPage() {
         metadata: data.doc_metadata || {},
       });
     } catch {
-      setPreviewDoc({ name: docName, content: '加载失败', metadata: {} });
+      if (projectSeqRef.current === reqSeq) {
+        setPreviewDoc({ name: docName, content: '加载失败', metadata: {} });
+      }
     }
   };
 
@@ -1768,16 +2649,6 @@ export default function InterpretPage() {
       next[sec.key] = collapsed;
     }
     setCollapsedSections(next);
-  };
-
-  const jumpToKpSection = (key: KpSectionKey) => {
-    setCollapsedSections((prev) => ({ ...prev, [key]: false }));
-    setTimeout(() => {
-      document.getElementById(`kp-sec-${key}`)?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      });
-    }, 30);
   };
 
   const effectiveScoringMatrix = useMemo(
@@ -1862,7 +2733,7 @@ export default function InterpretPage() {
     };
   }, [effectiveMandatory, mandatorySearch, mandatoryMarkerFilter, mandatorySectionFilter]);
 
-  // Tab 1 实时搜索 + 快捷筛选计算
+  // Tab 1 实时搜索 + 佐证过滤 + 技术参数级别细分计算（分类芯片计数不受当前选中的单类过滤影响，方便随时切换）
   const filteredKeyPoints = useMemo(() => {
     if (!keyPoints) {
       return {
@@ -1872,23 +2743,15 @@ export default function InterpretPage() {
         commercial_contract: [] as CommercialContractPoint[],
         submission_format: [] as SubmissionFormatPoint[],
         risk_clarification: [] as RiskClarificationPoint[],
+        baseMatches: 0,
         totalMatches: 0,
       };
     }
 
     const kw = searchQuery.trim();
 
-    const mandatory_technical = keyPoints.mandatory_technical.filter((item) => {
-      if (quickFilter === 'star' && item.level !== 'star' && !item.marker?.includes('★')) {
-        return false;
-      }
-      if (quickFilter === 'triangle' && item.level !== 'triangle' && !item.marker?.includes('▲')) {
-        return false;
-      }
-      if (quickFilter === 'redline' && item.level !== 'star' && !item.marker?.includes('★')) {
-        return false;
-      }
-      if (quickFilter === 'evidence' && !item.evidence_required?.trim()) {
+    const mandatory_technical_base = keyPoints.mandatory_technical.filter((item) => {
+      if (kpEvidenceOnly && !item.evidence_required?.trim()) {
         return false;
       }
       return matchesSearch(kw, [
@@ -1902,10 +2765,22 @@ export default function InterpretPage() {
       ]);
     });
 
+    const mandatory_technical = mandatory_technical_base.filter((item) => {
+      if (kpTechLevelFilter === 'star') {
+        return item.level === 'star' || Boolean(item.marker?.includes('★'));
+      }
+      if (kpTechLevelFilter === 'triangle') {
+        return (
+          item.level !== 'star' &&
+          !item.marker?.includes('★') &&
+          (item.level === 'triangle' || Boolean(item.marker?.includes('▲')))
+        );
+      }
+      return true;
+    });
+
     const qualification_redlines = keyPoints.qualification_redlines.filter((item) => {
-      if (quickFilter === 'star' || quickFilter === 'triangle') return false;
-      if (quickFilter === 'redline' && !item.is_disqualification) return false;
-      if (quickFilter === 'evidence' && !item.evidence_required?.trim()) return false;
+      if (kpEvidenceOnly && !item.evidence_required?.trim()) return false;
       return matchesSearch(kw, [
         item.id,
         item.clause_no,
@@ -1917,10 +2792,7 @@ export default function InterpretPage() {
     });
 
     const scoring_points = keyPoints.scoring_points.filter((item) => {
-      if (quickFilter === 'star' || quickFilter === 'triangle' || quickFilter === 'redline') {
-        return false;
-      }
-      if (quickFilter === 'evidence' && !item.evidence_or_focus?.trim()) return false;
+      if (kpEvidenceOnly && !item.evidence_or_focus?.trim()) return false;
       return matchesSearch(kw, [
         item.id,
         item.clause_no,
@@ -1934,15 +2806,12 @@ export default function InterpretPage() {
     });
 
     const commercial_contract = keyPoints.commercial_contract.filter((item) => {
-      if (quickFilter === 'star' || quickFilter === 'triangle' || quickFilter === 'evidence') {
-        return false;
-      }
-      if (quickFilter === 'redline' && !item.is_redline) return false;
+      if (kpEvidenceOnly) return false;
       return matchesSearch(kw, [item.id, item.clause_no, item.topic, item.value, item.detail]);
     });
 
     const submission_format = keyPoints.submission_format.filter((item) => {
-      if (quickFilter !== 'all') return false;
+      if (kpEvidenceOnly) return false;
       return matchesSearch(kw, [
         item.id,
         item.clause_no,
@@ -1953,12 +2822,7 @@ export default function InterpretPage() {
     });
 
     const risk_clarification = keyPoints.risk_clarification.filter((item) => {
-      if (quickFilter === 'star' || quickFilter === 'triangle' || quickFilter === 'evidence') {
-        return false;
-      }
-      if (quickFilter === 'redline' && item.severity !== 'critical' && item.severity !== 'high') {
-        return false;
-      }
+      if (kpEvidenceOnly) return false;
       return matchesSearch(kw, [
         item.id,
         item.clause_no,
@@ -1970,6 +2834,26 @@ export default function InterpretPage() {
       ]);
     });
 
+    const baseMatches =
+      mandatory_technical.length +
+      qualification_redlines.length +
+      scoring_points.length +
+      commercial_contract.length +
+      submission_format.length +
+      risk_clarification.length;
+
+    const sectionCountsMap: Record<KpSectionKey, number> = {
+      mandatory_technical: mandatory_technical.length,
+      qualification_redlines: qualification_redlines.length,
+      scoring_points: scoring_points.length,
+      commercial_contract: commercial_contract.length,
+      submission_format: submission_format.length,
+      risk_clarification: risk_clarification.length,
+    };
+
+    const totalMatches =
+      kpCategoryFilter === 'all' ? baseMatches : sectionCountsMap[kpCategoryFilter];
+
     return {
       mandatory_technical,
       qualification_redlines,
@@ -1977,15 +2861,10 @@ export default function InterpretPage() {
       commercial_contract,
       submission_format,
       risk_clarification,
-      totalMatches:
-        mandatory_technical.length +
-        qualification_redlines.length +
-        scoring_points.length +
-        commercial_contract.length +
-        submission_format.length +
-        risk_clarification.length,
+      baseMatches,
+      totalMatches,
     };
-  }, [keyPoints, searchQuery, quickFilter]);
+  }, [keyPoints, searchQuery, kpEvidenceOnly, kpTechLevelFilter, kpCategoryFilter]);
 
   const kpSectionCounts: Record<KpSectionKey, number> = {
     mandatory_technical: filteredKeyPoints.mandatory_technical.length,
@@ -2035,15 +2914,6 @@ export default function InterpretPage() {
       highRiskCount: s ? s.high_risk_count : riskHighFallback,
     };
   }, [keyPoints, effectiveMandatory, effectiveScoringMatrix, effectiveRiskData]);
-
-  const dimensionCount = useMemo(() => {
-    if (!dimensions) return 0;
-    return Object.entries(dimensions).filter(([, val]) => {
-      if (!val || typeof val !== 'object') return false;
-      if ('error' in (val as Record<string, unknown>)) return false;
-      return Object.values(val as Record<string, unknown>).some((v) => v !== null && v !== undefined);
-    }).length;
-  }, [dimensions]);
 
   const renderValue = (value: unknown): React.ReactNode => {
     if (value === null || value === undefined) {
@@ -2219,16 +3089,10 @@ export default function InterpretPage() {
             const hasError = !!(
               value &&
               typeof value === 'object' &&
+              !Array.isArray(value) &&
               'error' in (value as Record<string, unknown>)
             );
-            const hasData = !!(
-              value &&
-              typeof value === 'object' &&
-              !hasError &&
-              Object.values(value as Record<string, unknown>).some(
-                (v) => v !== null && v !== undefined,
-              )
-            );
+            const hasData = isValidDimensionEntry(value);
 
             return (
               <div
@@ -2313,9 +3177,15 @@ export default function InterpretPage() {
     body: React.ReactNode,
     extraHeader?: React.ReactNode,
   ) => {
-    const isCollapsed = Boolean(collapsedSections[key]);
-    const isFiltering = quickFilter !== 'all' || searchQuery.trim() !== '';
-    if (isFiltering && count === 0) {
+    if (kpCategoryFilter !== 'all' && kpCategoryFilter !== key) {
+      return null;
+    }
+    const isCollapsed = kpCategoryFilter === key ? false : Boolean(collapsedSections[key]);
+    const hasKeywordOrSubFilter =
+      searchQuery.trim() !== '' ||
+      kpEvidenceOnly ||
+      (key === 'mandatory_technical' && kpTechLevelFilter !== 'all');
+    if (kpCategoryFilter === 'all' && hasKeywordOrSubFilter && count === 0) {
       return null;
     }
 
@@ -2384,7 +3254,7 @@ export default function InterpretPage() {
                   color: 'var(--color-text-muted)',
                 }}
               >
-                招标文件中未识别到此类具体条款
+                {hasKeywordOrSubFilter ? '当前筛选条件下暂无匹配条款' : '招标文件中未识别到此类具体条款'}
               </div>
             ) : (
               body
@@ -2423,7 +3293,7 @@ export default function InterpretPage() {
             <Sparkles size={22} color="var(--color-primary)" />
           </div>
           <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', marginBottom: '8px' }}>
-            尚未生成「6 大类招标重点提炼」
+            尚未生成「6 大类招标重点清单」
           </h3>
           <p
             style={{
@@ -2434,7 +3304,7 @@ export default function InterpretPage() {
               lineHeight: 1.65,
             }}
           >
-            系统将对全书招标文本执行确定性扫描与主题深挖，不漏提任何一条{' '}
+            系统将逐页通读整本招标书，精准查找不漏提任何一条{' '}
             <strong style={{ color: 'var(--color-danger)' }}>★ 实质性废标参数</strong>、
             <strong style={{ color: 'var(--color-warning-hover)' }}>▲ 重要参数</strong>
             、资格红线、评分细则、商务合同硬指标、签署递交要求与排他风险点。
@@ -2442,7 +3312,7 @@ export default function InterpretPage() {
           <button
             type="button"
             onClick={handleExtractKeyPoints}
-            disabled={kpLoading || loading}
+            disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
             className="bm-btn bm-btn-primary bm-btn-lg"
           >
             {kpLoading ? (
@@ -2454,30 +3324,22 @@ export default function InterpretPage() {
           </button>
           {dimensions && (
             <div style={{ marginTop: '14px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              您也可以先切换至「15维度全景」查看历史已解读的基础维度信息
+              您也可以先切换至「15类基础信息」查看历史已解读的基础维度信息
             </div>
           )}
         </div>
       );
     }
 
-    const quickFilterOptions: Array<{
-      key: QuickFilter;
-      label: string;
-      count?: number;
-    }> = [
-      { key: 'all', label: '全部', count: keyPoints.summary.total_points },
-      { key: 'star', label: '★ 实质性废标', count: keyPoints.summary.star_mandatory_count },
-      { key: 'triangle', label: '▲ 重要参数', count: keyPoints.summary.triangle_important_count },
-      { key: 'redline', label: '红线/高风险' },
-      { key: 'evidence', label: '需提供佐证材料' },
-    ];
-
-    const isFiltered = searchQuery.trim() !== '' || quickFilter !== 'all';
+    const isFiltered =
+      searchQuery.trim() !== '' ||
+      kpCategoryFilter !== 'all' ||
+      kpEvidenceOnly ||
+      kpTechLevelFilter !== 'all';
 
     return (
       <div>
-        {/* 搜索 + 快捷筛选 + 锚点跳转工具条 */}
+        {/* 清爽单维度工具栏：关键词搜索 + 唯一 6 大类筛选（已去除重复标签） */}
         <div
           style={{
             background: 'var(--color-surface-subtle)',
@@ -2488,7 +3350,7 @@ export default function InterpretPage() {
           }}
         >
           <div className="bm-filter-bar" style={{ justifyContent: 'space-between', marginBottom: '10px' }}>
-            <div className="bm-search-box" style={{ flex: '1 1 280px', minWidth: '220px' }}>
+            <div className="bm-search-box" style={{ flex: '1 1 320px', minWidth: '220px' }}>
               <span className="bm-search-icon">
                 <Search size={14} />
               </span>
@@ -2496,7 +3358,7 @@ export default function InterpretPage() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="按条款号、设备模块、参数指标、证明材料或风险内容实时过滤..."
+                placeholder="搜条款号、设备模块、参数指标、所需证明材料或风险内容..."
                 className="bm-input bm-input-sm"
                 style={{
                   background: 'var(--color-surface)',
@@ -2526,24 +3388,54 @@ export default function InterpretPage() {
               )}
             </div>
 
-            <div className="bm-segmented" role="tablist" aria-label="快捷筛选">
-              {quickFilterOptions.map((opt) => {
-                const active = quickFilter === opt.key;
-                return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <Tooltip
+                title="仅看需交证明材料"
+                content="打开后只显示招标书里明确要求附检测报告、资质证书扫描件、厂家授权函或同类业绩合同的条款，方便您提前盘点手头材料够不够。"
+              >
+                <button
+                  type="button"
+                  onClick={() => setKpEvidenceOnly((prev) => !prev)}
+                  className={`bm-btn bm-btn-sm ${kpEvidenceOnly ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                >
+                  <FileCheck size={13} />
+                  <span>仅看需交证明材料</span>
+                </button>
+              </Tooltip>
+
+              {isFiltered && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setKpCategoryFilter('all');
+                    setKpEvidenceOnly(false);
+                    setKpTechLevelFilter('all');
+                  }}
+                  className="bm-btn bm-btn-ghost bm-btn-sm"
+                >
+                  重置筛选
+                </button>
+              )}
+
+              {kpCategoryFilter === 'all' && (
+                <>
                   <button
-                    key={opt.key}
                     type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setQuickFilter(opt.key)}
-                    className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                    onClick={() => setAllSectionsCollapsed(false)}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
                   >
-                    <span>{opt.label}</span>
-                    {opt.count !== undefined && <span className="bm-tab-count">{opt.count}</span>}
+                    全部展开
                   </button>
-                );
-              })}
+                  <button
+                    type="button"
+                    onClick={() => setAllSectionsCollapsed(true)}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                  >
+                    全部折叠
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -2554,76 +3446,96 @@ export default function InterpretPage() {
               borderTop: '1px solid var(--color-border)',
             }}
           >
-            <div className="bm-filter-bar" style={{ gap: '6px' }}>
+            <div className="bm-filter-bar" style={{ gap: '6px' }} role="tablist" aria-label="按 6 大类筛选">
               <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
-                分类跳转：
+                按类别筛选：
               </span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kpCategoryFilter === 'all'}
+                onClick={() => setKpCategoryFilter('all')}
+                className="bm-quick-chip"
+                style={{
+                  height: '26px',
+                  padding: '0 10px',
+                  fontSize: '12px',
+                  gap: '6px',
+                  borderRadius: 'var(--radius-sm)',
+                  borderColor: kpCategoryFilter === 'all' ? 'var(--color-primary)' : undefined,
+                  background: kpCategoryFilter === 'all' ? 'var(--color-primary-light)' : undefined,
+                  color: kpCategoryFilter === 'all' ? 'var(--color-primary)' : undefined,
+                  fontWeight: kpCategoryFilter === 'all' ? 600 : 500,
+                }}
+              >
+                <span>全部 6 类</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
+                  {filteredKeyPoints.baseMatches}
+                </span>
+              </button>
               {KP_SECTIONS.map((sec) => {
                 const cnt = kpSectionCounts[sec.key];
-                const disabled = isFiltered && cnt === 0;
+                const active = kpCategoryFilter === sec.key;
+                const secTips: Record<KpSectionKey, string> = {
+                  mandatory_technical: '查看招标书里带 ★（不满足直接废标）和 ▲（不满足重点扣分）的技术与服务指标要求。',
+                  qualification_redlines: '查看营业执照、行业资质、业绩门槛、信誉查询等一票否决资格条件。',
+                  scoring_points: '查看商务、技术、价格每一项怎么打分、拿满分需要提供什么材料。',
+                  commercial_contract: '查看工期交付期、质保期、付款节点、违约金等商务合同硬性条款。',
+                  submission_format: '查看开标截止时间、保证金、签字盖章位置、正副本装订与密封要求。',
+                  risk_clarification: '查看疑似给特定厂家量身定做的排他参数、霸王条款及建议提答疑澄清的问题。',
+                };
                 return (
-                  <button
-                    key={sec.key}
-                    type="button"
-                    onClick={() => !disabled && jumpToKpSection(sec.key)}
-                    disabled={disabled}
-                    className="bm-quick-chip"
-                    style={{
-                      height: '26px',
-                      padding: '0 9px',
-                      fontSize: '12px',
-                      gap: '6px',
-                      borderRadius: 'var(--radius-sm)',
-                      opacity: disabled ? 0.5 : 1,
-                      cursor: disabled ? 'default' : 'pointer',
-                    }}
-                  >
-                    <span
+                  <Tooltip key={sec.key} title={sec.shortLabel} content={secTips[sec.key]}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setKpCategoryFilter((prev) => (prev === sec.key ? 'all' : sec.key))}
+                      className="bm-quick-chip"
                       style={{
-                        width: '6px',
-                        height: '6px',
-                        borderRadius: '50%',
-                        background: disabled ? 'var(--color-border-strong)' : sec.color,
-                        flexShrink: 0,
-                      }}
-                    />
-                    <span>{sec.shortLabel}</span>
-                    <span
-                      style={{
+                        height: '26px',
+                        padding: '0 9px',
                         fontSize: '12px',
-                        color: disabled ? 'var(--color-text-muted)' : 'var(--color-text-secondary)',
-                        fontWeight: 600,
-                        fontVariantNumeric: 'tabular-nums',
+                        gap: '6px',
+                        borderRadius: 'var(--radius-sm)',
+                        borderColor: active ? 'var(--color-primary)' : undefined,
+                        background: active ? 'var(--color-primary-light)' : undefined,
+                        color: active ? 'var(--color-primary)' : undefined,
+                        fontWeight: active ? 600 : 500,
+                        opacity: !active && cnt === 0 ? 0.6 : 1,
                       }}
                     >
-                      {cnt}
-                    </span>
-                  </button>
+                      <span
+                        style={{
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '50%',
+                          background: sec.color,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{sec.shortLabel}</span>
+                      <span
+                        style={{
+                          fontSize: '12px',
+                          color: active ? 'var(--color-primary)' : 'var(--color-text-secondary)',
+                          fontWeight: 600,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {cnt}
+                      </span>
+                    </button>
+                  </Tooltip>
                 );
               })}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              {isFiltered && (
-                <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginRight: '4px' }}>
-                  命中 <strong style={{ color: 'var(--color-text)' }}>{filteredKeyPoints.totalMatches}</strong> 条
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={() => setAllSectionsCollapsed(false)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                全部展开
-              </button>
-              <button
-                type="button"
-                onClick={() => setAllSectionsCollapsed(true)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                全部折叠
-              </button>
-            </div>
+            {isFiltered && (
+              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                当前显示 <strong style={{ color: 'var(--color-text)' }}>{filteredKeyPoints.totalMatches}</strong> 条
+              </span>
+            )}
           </div>
         </div>
 
@@ -2643,14 +3555,15 @@ export default function InterpretPage() {
               未匹配到符合条件的要点条目
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
-              当前关键词「{searchQuery || '无'}」或筛选标签下无记录，可重置筛选查看全部 {keyPoints.summary.total_points}{' '}
-              条要点。
+              当前关键词或筛选条件下无记录，可重置筛选查看全部 {keyPoints.summary.total_points} 条要点。
             </p>
             <button
               type="button"
               onClick={() => {
                 setSearchQuery('');
-                setQuickFilter('all');
+                setKpCategoryFilter('all');
+                setKpEvidenceOnly(false);
+                setKpTechLevelFilter('all');
               }}
               className="bm-btn bm-btn-secondary bm-btn-sm"
             >
@@ -2696,13 +3609,24 @@ export default function InterpretPage() {
                         }}
                       >
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
-                          <span
-                            className={`bm-badge ${
-                              isStar ? 'bm-badge-danger' : isTriangle ? 'bm-badge-warning' : 'bm-badge-neutral'
-                            }`}
+                          <Tooltip
+                            title={isStar ? '★ 实质性废标参数' : isTriangle ? '▲ 重要参数' : '一般技术参数'}
+                            content={
+                              isStar
+                                ? '一票否决硬指标：只要您的产品或方案达不到这一条（负偏离），或者漏交了它要求的检测报告，评委无需打分就会直接判废标出局。'
+                                : isTriangle
+                                  ? '重点扣分指标：达不到通常不会直接废标，但每偏离一项会扣除较高技术分，应尽量满足并附证明材料。'
+                                  : '常规技术要求：建议在技术偏离表和方案正文中逐条响应，减少无谓失分。'
+                            }
                           >
-                            {isStar ? '★ 实质性废标' : isTriangle ? '▲ 重要参数' : '一般参数'}
-                          </span>
+                            <span
+                              className={`bm-badge ${
+                                isStar ? 'bm-badge-danger' : isTriangle ? 'bm-badge-warning' : 'bm-badge-neutral'
+                              }`}
+                            >
+                              {isStar ? '★ 实质性废标' : isTriangle ? '▲ 重要参数' : '一般参数'}
+                            </span>
+                          </Tooltip>
                           {item.clause_no && (
                             <span
                               style={{
@@ -2793,6 +3717,45 @@ export default function InterpretPage() {
               </tbody>
             </table>
           </div>,
+          keyPoints.mandatory_technical.length > 0 ? (
+            <div className="bm-segmented" role="tablist" aria-label="技术参数级别过滤">
+              {(
+                [
+                  {
+                    key: 'all' as TechParamLevelFilter,
+                    label: '全部',
+                    tip: '显示本节全部技术与服务关键参数',
+                  },
+                  {
+                    key: 'star' as TechParamLevelFilter,
+                    label: `★ 废标 (${keyPoints.summary.star_mandatory_count})`,
+                    tip: '只看带 ★ 号的实质性废标参数——有一条不满足就会直接判废标',
+                  },
+                  {
+                    key: 'triangle' as TechParamLevelFilter,
+                    label: `▲ 重要 (${keyPoints.summary.triangle_important_count})`,
+                    tip: '只看带 ▲ 号的重要参数——不满足虽不直接废标，但会重点扣技术分',
+                  },
+                ]
+              ).map((lv) => {
+                const active = kpTechLevelFilter === lv.key;
+                return (
+                  <Tooltip key={lv.key} content={lv.tip}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setKpTechLevelFilter(lv.key)}
+                      className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                      style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                    >
+                      {lv.label}
+                    </button>
+                  </Tooltip>
+                );
+              })}
+            </div>
+          ) : undefined,
         )}
 
         {/* 2. 废标红线与资格门槛 */}
@@ -3419,7 +4382,7 @@ export default function InterpretPage() {
             {view && (
               <>
                 <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-primary'}`}>
-                  {isDeepScanned ? '已完成全书 ★/▲ 深度扫描核验（已持久化）' : '已从重点提炼自动汇总'}
+                  {isDeepScanned ? '已完成全书 ★/▲ 深度扫描核验（已自动保存）' : '已从重点清单自动汇总'}
                 </span>
                 <span className="bm-section-meta">
                   共 {view.totalCount} 项实质性条目
@@ -3429,21 +4392,26 @@ export default function InterpretPage() {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={handleExtractMandatory}
-            disabled={mandatoryLoading || loading}
-            className={`bm-btn bm-btn-sm ${
-              !view ? 'bm-btn-secondary' : isDeepScanned ? 'bm-btn-soft' : 'bm-btn-primary'
-            }`}
+          <Tooltip
+            title="全书 ★/▲ 深度扫描核验"
+            content="大白话解释：先用程序把上百页招标书逐行搜索 ★、▲、「废标」、「无效标」等字眼，再让 AI 逐条核对上下文。适合页数特别多、技术表格很密的标书，防止漏掉藏在角落里的废标项。"
           >
-            {mandatoryLoading ? (
-              <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-            ) : (
-              <Shield size={14} />
-            )}
-            <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}</span>
-          </button>
+            <button
+              type="button"
+              onClick={handleExtractMandatory}
+              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+              className={`bm-btn bm-btn-sm ${
+                !view ? 'bm-btn-secondary' : isDeepScanned ? 'bm-btn-soft' : 'bm-btn-primary'
+              }`}
+            >
+              {mandatoryLoading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Shield size={14} />
+              )}
+              <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}</span>
+            </button>
+          </Tooltip>
         </div>
 
         {!view ? (
@@ -3469,12 +4437,12 @@ export default function InterpretPage() {
                 lineHeight: 1.65,
               }}
             >
-              点击下方按钮即可执行全书确定性 ★/▲ 行级扫描 + AI 深度提取，完整识别强制技术参数、废标红线、硬性资格门槛与商务合同限额。
+              点击下方按钮即可执行全书逐行精准查找 + AI 深度复核，完整挑出强制技术参数、废标红线、硬性资格门槛与商务合同限额。
             </p>
             <button
               type="button"
               onClick={handleExtractMandatory}
-              disabled={mandatoryLoading || loading}
+              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
               className="bm-btn bm-btn-primary"
             >
               {mandatoryLoading ? (
@@ -3487,208 +4455,7 @@ export default function InterpretPage() {
           </div>
         ) : (
           <>
-            {/* 4 张核心汇总纯白指标卡 */}
-            <div
-              className="bm-kpi-grid"
-              style={{
-                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-                marginBottom: '16px',
-              }}
-            >
-              {/* 1. ★/▲ 强制与重要参数 */}
-              <button
-                type="button"
-                onClick={() =>
-                  setMandatorySectionFilter((prev) => (prev === 'params' ? 'all' : 'params'))
-                }
-                className={`bm-kpi-card is-interactive bm-kpi-accent-warning${
-                  mandatorySectionFilter === 'params' ? ' is-active' : ''
-                }`}
-              >
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">★/▲ 强制与重要参数</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
-                  >
-                    <Star size={14} />
-                  </span>
-                </div>
-                <div
-                  className="bm-kpi-value"
-                  style={{
-                    color:
-                      view.mandatory_params.length > 0
-                        ? 'var(--color-warning-hover)'
-                        : 'var(--color-text-muted)',
-                  }}
-                >
-                  {view.mandatory_params.length}
-                </div>
-                <div className="bm-kpi-meta" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                  <span
-                    style={{
-                      color: view.starCount > 0 ? 'var(--color-danger)' : 'var(--color-text-secondary)',
-                      fontWeight: 600,
-                    }}
-                  >
-                    ★ 强制 {view.starCount}
-                  </span>
-                  <span
-                    style={{
-                      color: view.triangleCount > 0 ? 'var(--color-warning-hover)' : 'var(--color-text-secondary)',
-                      fontWeight: 600,
-                    }}
-                  >
-                    ▲ 重要 {view.triangleCount}
-                  </span>
-                  {view.otherParamCount > 0 && <span>其他 {view.otherParamCount}</span>}
-                </div>
-              </button>
-
-              {/* 2. 废标红线条款 */}
-              <button
-                type="button"
-                onClick={() =>
-                  setMandatorySectionFilter((prev) =>
-                    prev === 'disqualification' ? 'all' : 'disqualification',
-                  )
-                }
-                className={`bm-kpi-card is-interactive bm-kpi-accent-danger${
-                  mandatorySectionFilter === 'disqualification' ? ' is-active' : ''
-                }`}
-              >
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">废标红线条款</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
-                  >
-                    <ShieldAlert size={14} />
-                  </span>
-                </div>
-                <div
-                  className="bm-kpi-value"
-                  style={{
-                    color:
-                      view.disqualification_clauses.length > 0
-                        ? 'var(--color-danger)'
-                        : 'var(--color-text-muted)',
-                  }}
-                >
-                  {view.disqualification_clauses.length}
-                </div>
-                <div className="bm-kpi-meta">
-                  {view.disqualification_clauses.length > 0
-                    ? '不满足将直接废标，须逐条回应'
-                    : '未识别到显式废标条款'}
-                </div>
-              </button>
-
-              {/* 3. 硬性资格门槛 */}
-              <button
-                type="button"
-                onClick={() =>
-                  setMandatorySectionFilter((prev) =>
-                    prev === 'qualifications' ? 'all' : 'qualifications',
-                  )
-                }
-                className={`bm-kpi-card is-interactive bm-kpi-accent-primary${
-                  mandatorySectionFilter === 'qualifications' ? ' is-active' : ''
-                }`}
-              >
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">硬性资格门槛</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-                  >
-                    <FileCheck size={14} />
-                  </span>
-                </div>
-                <div
-                  className="bm-kpi-value"
-                  style={{
-                    color:
-                      view.hard_qualifications.length > 0
-                        ? 'var(--color-text)'
-                        : 'var(--color-text-muted)',
-                  }}
-                >
-                  {view.hard_qualifications.length}
-                </div>
-                <div className="bm-kpi-meta">资质 / 业绩 / 人员 / 财务门槛</div>
-              </button>
-
-              {/* 4. 评分权重分布 */}
-              <div className="bm-kpi-card bm-kpi-accent-success">
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">评分权重分布</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
-                  >
-                    <BarChart3 size={14} />
-                  </span>
-                </div>
-                {view.scoring_weights.length > 0 ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '2px' }}>
-                    <div
-                      style={{
-                        display: 'flex',
-                        height: '7px',
-                        borderRadius: '999px',
-                        overflow: 'hidden',
-                        background: 'var(--color-surface-muted)',
-                      }}
-                    >
-                      {view.scoring_weights.map((w) => (
-                        <div
-                          key={w.key}
-                          title={`${w.label}: ${w.value}${w.scoreDetail ? ` (${w.scoreDetail})` : ''}`}
-                          style={{
-                            width: `${Math.max(6, w.pct || 100 / view.scoring_weights.length)}%`,
-                            background: w.color,
-                          }}
-                        />
-                      ))}
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
-                      {view.scoring_weights.map((w) => (
-                        <span
-                          key={w.key}
-                          title={w.scoreDetail ? `${w.label} ${w.scoreDetail}` : undefined}
-                          className="bm-badge bm-badge-neutral"
-                          style={{
-                            fontVariantNumeric: 'tabular-nums',
-                            color: 'var(--color-text-body)',
-                          }}
-                        >
-                          <span
-                            style={{
-                              width: '6px',
-                              height: '6px',
-                              borderRadius: '50%',
-                              background: w.color,
-                              flexShrink: 0,
-                            }}
-                          />
-                          <span>
-                            {w.label} {w.value}
-                          </span>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="bm-kpi-meta" style={{ marginTop: '4px' }}>
-                    暂未提取到商务/技术/价格权重占比
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 搜索与快捷筛选工具条 */}
+            {/* 单层清爽搜索与板块筛选工具条（已去除与上方重复的卡片与多排嵌套筛选） */}
             <div
               style={{
                 background: 'var(--color-surface-subtle)',
@@ -3699,7 +4466,7 @@ export default function InterpretPage() {
               }}
             >
               <div className="bm-filter-bar" style={{ justifyContent: 'space-between' }}>
-                <div className="bm-search-box" style={{ flex: '1 1 280px', minWidth: '220px' }}>
+                <div className="bm-search-box" style={{ flex: '1 1 260px', minWidth: '200px' }}>
                   <span className="bm-search-icon">
                     <Search size={14} />
                   </span>
@@ -3707,7 +4474,7 @@ export default function InterpretPage() {
                     type="text"
                     value={mandatorySearch}
                     onChange={(e) => setMandatorySearch(e.target.value)}
-                    placeholder="按编号、条款号、模块分类、★/▲ 参数要求、废标条款、资格门槛或商务限额实时搜索..."
+                    placeholder="搜编号、条款号、★/▲ 参数要求、废标条款、资格门槛或商务限额..."
                     className="bm-input bm-input-sm"
                     style={{
                       background: 'var(--color-surface)',
@@ -3737,115 +4504,71 @@ export default function InterpretPage() {
                   )}
                 </div>
 
-                {/* 板块筛选 */}
-                <div className="bm-segmented" role="tablist" aria-label="按板块筛选">
-                  {(
-                    [
-                      { key: 'all', label: '全部模块', count: view.totalCount },
-                      { key: 'params', label: '★/▲ 参数', count: view.mandatory_params.length },
-                      { key: 'disqualification', label: '废标红线', count: view.disqualification_clauses.length },
-                      { key: 'qualifications', label: '硬性资格', count: view.hard_qualifications.length },
-                      { key: 'commercial', label: '商务红线', count: view.commercial_redlines.length },
-                    ] as Array<{ key: MandatorySectionFilter; label: string; count: number }>
-                  ).map((opt) => {
-                    const active = mandatorySectionFilter === opt.key;
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setMandatorySectionFilter(opt.key)}
-                        className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                        style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                      >
-                        <span>{opt.label}</span>
-                        <span className="bm-tab-count">{opt.count}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* ★/▲ 级别细分筛选与当前命中数 */}
-              {(((mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params') &&
-                view.mandatory_params.length > 0) ||
-                isFiltered) && (
-                <div
-                  className="bm-toolbar"
-                  style={{
-                    marginTop: '10px',
-                    paddingTop: '10px',
-                    borderTop: '1px solid var(--color-border)',
-                  }}
-                >
-                  {(mandatorySectionFilter === 'all' || mandatorySectionFilter === 'params') &&
-                  view.mandatory_params.length > 0 ? (
-                    <div className="bm-filter-bar" style={{ gap: '8px' }}>
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
-                        参数级别：
-                      </span>
-                      <div className="bm-segmented" role="tablist" aria-label="按参数级别筛选">
-                        {(
-                          [
-                            { key: 'all', label: '全部参数', count: view.mandatory_params.length },
-                            { key: 'star', label: '★ 强制参数', count: view.starCount },
-                            { key: 'triangle', label: '▲ 重要参数', count: view.triangleCount },
-                            ...(view.otherParamCount > 0
-                              ? [
-                                  {
-                                    key: 'other' as MandatoryMarkerFilter,
-                                    label: '其他实质性',
-                                    count: view.otherParamCount,
-                                  },
-                                ]
-                              : []),
-                          ] as Array<{ key: MandatoryMarkerFilter; label: string; count: number }>
-                        ).map((opt) => {
-                          const active = mandatoryMarkerFilter === opt.key;
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              role="tab"
-                              aria-selected={active}
-                              onClick={() => setMandatoryMarkerFilter(opt.key)}
-                              className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                              style={{ height: '24px', padding: '0 9px', fontSize: '12px' }}
-                            >
-                              <span>{opt.label}</span>
-                              <span className="bm-tab-count">{opt.count}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : (
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                      已启用板块 / 关键词过滤
-                    </span>
-                  )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div className="bm-segmented" role="tablist" aria-label="按板块筛选">
+                    {(
+                      [
+                        { key: 'all', label: '全部', count: view.totalCount, tip: '显示本页汇总的全部硬性红线要求' },
+                        {
+                          key: 'params',
+                          label: '★/▲ 参数',
+                          count: view.mandatory_params.length,
+                          tip: '技术规格书里带 ★（不满足即废标）和 ▲（重要扣分）的具体参数指标',
+                        },
+                        {
+                          key: 'disqualification',
+                          label: '废标红线',
+                          count: view.disqualification_clauses.length,
+                          tip: '招标书里明确写着“按无效标/废标处理”或“一票否决”的禁止性条款',
+                        },
+                        {
+                          key: 'qualifications',
+                          label: '硬性资格',
+                          count: view.hard_qualifications.length,
+                          tip: '投标人必须具备的营业执照、特定资质等级、人员证书、同类业绩与无失信记录要求',
+                        },
+                        {
+                          key: 'commercial',
+                          label: '商务底线',
+                          count: view.commercial_redlines.length,
+                          tip: '不可突破的最高限价、最短质保期、最晚交货工期、付款方式等商务硬约束',
+                        },
+                      ] as Array<{ key: MandatorySectionFilter; label: string; count: number; tip: string }>
+                    ).map((opt) => {
+                      const active = mandatorySectionFilter === opt.key;
+                      return (
+                        <Tooltip key={opt.key} title={opt.label} content={opt.tip}>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setMandatorySectionFilter(opt.key)}
+                            className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                          >
+                            <span>{opt.label}</span>
+                            <span className="bm-tab-count">{opt.count}</span>
+                          </button>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
 
                   {isFiltered && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginLeft: 'auto' }}>
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                        当前命中 <strong style={{ color: 'var(--color-text)' }}>{filteredMandatory.totalMatches}</strong> 项
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMandatorySearch('');
-                          setMandatoryMarkerFilter('all');
-                          setMandatorySectionFilter('all');
-                        }}
-                        className="bm-btn bm-btn-ghost bm-btn-sm"
-                      >
-                        重置筛选
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMandatorySearch('');
+                        setMandatoryMarkerFilter('all');
+                        setMandatorySectionFilter('all');
+                      }}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                    >
+                      重置 ({filteredMandatory.totalMatches})
+                    </button>
                   )}
                 </div>
-              )}
+              </div>
             </div>
 
             {/* 筛选零命中提示 */}
@@ -3896,7 +4619,7 @@ export default function InterpretPage() {
                     gap: '8px',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                     <Star size={15} color="var(--color-danger)" />
                     <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       1. ★/▲ 强制与重要参数表
@@ -3904,10 +4627,39 @@ export default function InterpretPage() {
                     <span className="bm-badge bm-badge-danger" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.mandatory_params.length} 项
                     </span>
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                      ★ 负偏离即废标 · ▲ 偏离重点扣分
+                    </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    ★ 不可偏离（负偏离即废标） · ▲ 重要指标（偏离将重点扣分）
-                  </span>
+                  {view.mandatory_params.length > 0 && (
+                    <div className="bm-segmented" role="tablist" aria-label="按参数级别筛选">
+                      {(
+                        [
+                          { key: 'all', label: `全部 (${view.mandatory_params.length})` },
+                          { key: 'star', label: `★ 强制 (${view.starCount})` },
+                          { key: 'triangle', label: `▲ 重要 (${view.triangleCount})` },
+                          ...(view.otherParamCount > 0
+                            ? [{ key: 'other' as MandatoryMarkerFilter, label: `其他 (${view.otherParamCount})` }]
+                            : []),
+                        ] as Array<{ key: MandatoryMarkerFilter; label: string }>
+                      ).map((opt) => {
+                        const active = mandatoryMarkerFilter === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setMandatoryMarkerFilter(opt.key)}
+                            className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                            style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
@@ -4421,19 +5173,24 @@ export default function InterpretPage() {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={handleBuildScoringMatrix}
-            disabled={matrixLoading || loading}
-            className={`bm-btn bm-btn-sm ${matrix ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+          <Tooltip
+            title="AI 深度重构评分矩阵"
+            content="大白话解释：如果觉得当前评分表有缺项、小项分值加起来不对，点此按钮专门把招标书里的「评标办法/评分标准」章节重新精读拆解一遍，核准每一分的拿分条件和建议写入的投标章节。"
           >
-            {matrixLoading ? (
-              <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-            ) : (
-              <RefreshCw size={14} />
-            )}
-            <span>{matrixLoading ? '正在重构评分矩阵...' : 'AI 深度重构评分矩阵'}</span>
-          </button>
+            <button
+              type="button"
+              onClick={handleBuildScoringMatrix}
+              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+              className={`bm-btn bm-btn-sm ${matrix ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+            >
+              {matrixLoading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <RefreshCw size={14} />
+              )}
+              <span>{matrixLoading ? '正在重构评分矩阵...' : 'AI 深度重构评分矩阵'}</span>
+            </button>
+          </Tooltip>
         </div>
 
         {!matrix ? (
@@ -4456,7 +5213,7 @@ export default function InterpretPage() {
             <button
               type="button"
               onClick={handleBuildScoringMatrix}
-              disabled={matrixLoading || loading}
+              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
               className="bm-btn bm-btn-primary"
             >
               {matrixLoading ? (
@@ -4737,21 +5494,26 @@ export default function InterpretPage() {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={handleRiskAlert}
-            disabled={riskLoading || loading}
-            className={`bm-btn bm-btn-sm ${
-              !riskData ? 'bm-btn-secondary' : isDerivedOnly ? 'bm-btn-primary' : 'bm-btn-soft'
-            }`}
+          <Tooltip
+            title="全书深度风险扫描"
+            content="大白话解释：专门通读全书排查有没有“给某家内定厂商量身定制”的排他性指标、不合理的苛刻付款/违约霸王条款或高主观分，并直接给出法规依据和向业主提答疑澄清的话术建议。"
           >
-            {riskLoading ? (
-              <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-            ) : (
-              <Shield size={14} />
-            )}
-            <span>{riskLoading ? '正在全书深度扫描...' : '全书深度风险扫描'}</span>
-          </button>
+            <button
+              type="button"
+              onClick={handleRiskAlert}
+              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+              className={`bm-btn bm-btn-sm ${
+                !riskData ? 'bm-btn-secondary' : isDerivedOnly ? 'bm-btn-primary' : 'bm-btn-soft'
+              }`}
+            >
+              {riskLoading ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Shield size={14} />
+              )}
+              <span>{riskLoading ? '正在全书深度扫描...' : '全书深度风险扫描'}</span>
+            </button>
+          </Tooltip>
         </div>
 
         {!riskData ? (
@@ -4782,7 +5544,7 @@ export default function InterpretPage() {
             <button
               type="button"
               onClick={handleRiskAlert}
-              disabled={riskLoading || loading}
+              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
               className="bm-btn bm-btn-primary"
             >
               {riskLoading ? (
@@ -4800,6 +5562,12 @@ export default function InterpretPage() {
               {sevCards.map((card) => {
                 const meta = SEVERITY_META[card.key];
                 const active = severityFilter === card.key;
+                const sevTips: Record<Exclude<SeverityFilter, 'all'>, string> = {
+                  critical: '可能导致直接废标、无法参与投标或存在明显违法排他控标的严重问题，需第一时间决策或发函澄清。',
+                  high: '可能导致大幅丢分、履约亏损或严苛罚款的高风险条款，需重点评估与准备应对方案。',
+                  medium: '存在口径模糊、前后矛盾或常规商务不利条件，建议在答疑期确认或在标书中明确边界。',
+                  low: '轻微表述瑕疵或常规提醒事项，写标书时顺带留意即可。',
+                };
                 const valueColor =
                   card.count > 0
                     ? card.key === 'critical'
@@ -4809,33 +5577,35 @@ export default function InterpretPage() {
                         : 'var(--color-text)'
                     : 'var(--color-text-muted)';
                 return (
-                  <button
-                    key={card.key}
-                    type="button"
-                    onClick={() => setSeverityFilter((prev) => (prev === card.key ? 'all' : card.key))}
-                    className={`bm-kpi-card is-interactive ${meta.accentClass}${active ? ' is-active' : ''}`}
-                  >
-                    <div className="bm-kpi-head">
-                      <span className="bm-kpi-label">{card.label}</span>
-                      {active && <span className="bm-badge bm-badge-primary">已筛选</span>}
-                    </div>
-                    <div className="bm-kpi-value" style={{ color: valueColor }}>
-                      {card.count}
-                      <span
-                        style={{
-                          fontSize: '12px',
-                          fontWeight: 500,
-                          marginLeft: '4px',
-                          color: 'var(--color-text-secondary)',
-                        }}
-                      >
+                  <Tooltip key={card.key} display="block" title={`点击只看「${card.label}」`} content={sevTips[card.key]}>
+                    <button
+                      type="button"
+                      onClick={() => setSeverityFilter((prev) => (prev === card.key ? 'all' : card.key))}
+                      className={`bm-kpi-card is-interactive ${meta.accentClass}${active ? ' is-active' : ''}`}
+                      style={{ width: '100%' }}
+                    >
+                      <div className="bm-kpi-head">
+                        <span className="bm-kpi-label">{card.label}</span>
+                        {active && <span className="bm-badge bm-badge-primary">已筛选</span>}
+                      </div>
+                      <div className="bm-kpi-value" style={{ color: valueColor }}>
+                        {card.count}
+                        <span
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 500,
+                            marginLeft: '4px',
+                            color: 'var(--color-text-secondary)',
+                          }}
+                        >
                         条
                       </span>
                     </div>
                     <div className="bm-kpi-meta">
                       {active ? '再次点击取消筛选' : '点击筛选此级别风险'}
-                    </div>
-                  </button>
+                      </div>
+                    </button>
+                  </Tooltip>
                 );
               })}
             </div>
@@ -5030,9 +5800,10 @@ export default function InterpretPage() {
   };
 
   const renderDoneWorkbench = () => {
-    if (!interpretResult) return null;
+    const anyBusy = loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading;
+    if (!interpretResult && !anyBusy) return null;
 
-    if (!interpretResult.success) {
+    if (interpretResult && !interpretResult.success && !anyBusy) {
       return (
         <>
           <div className="bm-callout bm-callout-danger">
@@ -5069,16 +5840,24 @@ export default function InterpretPage() {
       );
     }
 
-    const tabs: Array<{ key: ResultTab; label: string; icon: React.ReactNode; badge?: string | number }> = [
+    const tabs: Array<{
+      key: ResultTab;
+      label: string;
+      desc: string;
+      icon: React.ReactNode;
+      badge?: string | number;
+    }> = [
       {
         key: 'key_points',
-        label: '重点提炼（6大类具体点）',
+        label: '重点清单（6大类）',
+        desc: '按技术参数、资格红线、评分点、商务合同、签署递交、排他风险 6 大类别一站式查看具体条款。',
         icon: <ListChecks size={15} />,
         badge: keyPoints ? keyPoints.summary.total_points : '待提炼',
       },
       {
         key: 'mandatory',
-        label: '实质性要求与红线',
+        label: '必满足红线核验',
+        desc: '专门汇总不可偏离的 ★/▲ 参数、废标条款、硬性资格与商务底线（可点右侧按钮做全书逐行核验防漏）。',
         icon: <Shield size={15} />,
         badge:
           effectiveMandatory && effectiveMandatory.totalCount > 0
@@ -5089,38 +5868,28 @@ export default function InterpretPage() {
       },
       {
         key: 'scoring_matrix',
-        label: '评分矩阵',
+        label: '评分细则表',
+        desc: '展示商务、技术、价格分值占比，以及每一个打分项的拿满分标准和建议写入的标书章节。',
         icon: <BarChart3 size={15} />,
         badge: effectiveScoringMatrix ? `${effectiveScoringMatrix.rows.length}项` : 0,
       },
       {
         key: 'risk_alert',
-        label: '风险预警',
+        label: '控标与风险预警',
+        desc: '排查疑似倾向某厂家的排他参数、苛刻付款/违约霸王条款，并给出答疑澄清与应对建议。',
         icon: <ShieldAlert size={15} />,
         badge: effectiveRiskData ? effectiveRiskData.total_risks ?? effectiveRiskData.risks?.length ?? 0 : 0,
       },
       {
         key: 'dimensions',
-        label: '15维度全景',
+        label: '15类基础信息',
+        desc: '查看项目名称、预算限价、工期、保证金账户、开标时间地点、业主及代理机构联系方式等全景卡片。',
         icon: <BookOpen size={15} />,
         badge: dimensionCount,
       },
     ];
 
-    const anyBusy = loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading;
-
-    const isTotalActive = activeTab === 'key_points' && quickFilter === 'all';
-    const isStarActive =
-      (activeTab === 'key_points' && quickFilter === 'star') ||
-      (activeTab === 'mandatory' && mandatorySectionFilter === 'params' && mandatoryMarkerFilter === 'star');
-    const isTriangleActive =
-      (activeTab === 'key_points' && quickFilter === 'triangle') ||
-      (activeTab === 'mandatory' && mandatorySectionFilter === 'params' && mandatoryMarkerFilter === 'triangle');
-    const isRedlineActive =
-      (activeTab === 'key_points' && quickFilter === 'redline') ||
-      (activeTab === 'mandatory' && mandatorySectionFilter === 'disqualification');
-    const isScoringActive = activeTab === 'scoring_matrix';
-    const isRiskActive = activeTab === 'risk_alert';
+    const activeTabMeta = tabs.find((t) => t.key === activeTab) || tabs[0];
 
     return (
       <div>
@@ -5143,7 +5912,7 @@ export default function InterpretPage() {
                 全书 {parseResult.text_length.toLocaleString()} 字
               </span>
             ) : null}
-            {interpretResult.warnings && interpretResult.warnings.length > 0 && (
+            {interpretResult?.warnings && interpretResult.warnings.length > 0 && (
               <span className="bm-badge bm-badge-warning" style={{ fontVariantNumeric: 'tabular-nums' }}>
                 {interpretResult.warnings.length} 条提示
               </span>
@@ -5151,66 +5920,86 @@ export default function InterpretPage() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              onClick={handleInterpret}
-              disabled={anyBusy}
-              className="bm-btn bm-btn-primary bm-btn-sm"
+            <Tooltip
+              title="重新全量解读"
+              content="从头完整分析整本招标书，一次性刷新「15类基础信息 + 6大类重点清单 + 评分细则 + 风险初筛」。适合刚补充上传了答疑补遗文件、或更换了招标书后使用。"
             >
-              {loading ? (
-                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <RefreshCw size={13} />
-              )}
-              <span>重新全量解读</span>
-            </button>
+              <button
+                type="button"
+                onClick={handleInterpret}
+                disabled={anyBusy}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                {loading ? (
+                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <RefreshCw size={13} />
+                )}
+                <span>重新全量解读</span>
+              </button>
+            </Tooltip>
 
-            <button
-              type="button"
-              onClick={handleExtractKeyPoints}
-              disabled={anyBusy}
-              className="bm-btn bm-btn-soft bm-btn-sm"
+            <Tooltip
+              title="单独刷新重点提炼"
+              content="大白话解释：保留已提取好的「15类基础信息」（预算、开标时间、业主信息等不动），只单独重新跑一遍「重点清单（6大类）」。比重新全量解读快一半，适合只想刷新重点条款时点。"
             >
-              {kpLoading ? (
-                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Sparkles size={13} />
-              )}
-              <span>单独刷新重点提炼</span>
-            </button>
+              <button
+                type="button"
+                onClick={handleExtractKeyPoints}
+                disabled={anyBusy}
+                className="bm-btn bm-btn-soft bm-btn-sm"
+              >
+                {kpLoading ? (
+                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <Sparkles size={13} />
+                )}
+                <span>单独刷新重点提炼</span>
+              </button>
+            </Tooltip>
 
-            <button
-              type="button"
-              onClick={() => handleExport('markdown')}
-              disabled={exportingFormat !== null}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
+            <Tooltip
+              title="导出 Markdown"
+              content="把本页全部招标解读结果下载为 .md 纯文本笔记文件，方便发给同事或粘贴到飞书、钉钉、Notion 文档中。"
             >
-              {exportingFormat === 'markdown' ? (
-                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Download size={13} />
-              )}
-              <span>导出 Markdown</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => handleExport('markdown')}
+                disabled={exportingFormat !== null}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                {exportingFormat === 'markdown' ? (
+                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <Download size={13} />
+                )}
+                <span>导出 Markdown</span>
+              </button>
+            </Tooltip>
 
-            <button
-              type="button"
-              onClick={() => handleExport('html')}
-              disabled={exportingFormat !== null}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
+            <Tooltip
+              title="导出 HTML 网页报告"
+              content="把解读结果下载为带排版的单文件网页报告，发给领导或销售同事后双击就能直接用浏览器打开查看，也可直接打印成 PDF。"
             >
-              {exportingFormat === 'html' ? (
-                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Download size={13} />
-              )}
-              <span>导出 HTML</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => handleExport('html')}
+                disabled={exportingFormat !== null}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                {exportingFormat === 'html' ? (
+                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <Download size={13} />
+                )}
+                <span>导出 HTML</span>
+              </button>
+            </Tooltip>
           </div>
         </div>
 
-        {/* 重跑全量解读时的内联进度条 */}
-        {loading && taskInfo && (
+        {/* 全量解读及 4 类单项后台任务的内联进度条 */}
+        {anyBusy && taskInfo && (
           <div
             className="bm-callout bm-callout-info"
             style={{
@@ -5226,6 +6015,7 @@ export default function InterpretPage() {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                gap: '10px',
                 fontSize: '13px',
                 fontWeight: 600,
                 fontVariantNumeric: 'tabular-nums',
@@ -5233,9 +6023,32 @@ export default function InterpretPage() {
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                <span>{taskInfo.message || '正在重新执行全量深度解读...'}</span>
+                <span>
+                  {taskInfo.message ||
+                    (kpLoading
+                      ? '正在全书提炼 6 大类重点...'
+                      : matrixLoading
+                        ? '正在 AI 深度重构评分矩阵...'
+                        : riskLoading
+                          ? '正在执行全书深度风险扫描...'
+                          : mandatoryLoading
+                            ? '正在执行全书 ★/▲ 深度扫描核验...'
+                            : '正在重新执行全量深度解读...')}
+                </span>
               </span>
-              <span>{Math.round((taskInfo.progress || 0) * 100)}%</span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                <span>{Math.round((taskInfo.progress || 0) * 100)}%</span>
+                <button
+                  type="button"
+                  onClick={() => void handleCancelTask()}
+                  disabled={cancellingTask}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                >
+                  <StopCircle size={12} />
+                  <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
+                </button>
+              </div>
             </div>
             <div
               style={{
@@ -5258,259 +6071,190 @@ export default function InterpretPage() {
           </div>
         )}
 
-        {/* 6 张人因纯白核心指标概览卡片（去彩虹满铺，左侧 3px 语义色条） */}
-        <div
-          className="bm-kpi-grid"
-          style={{
-            gridTemplateColumns: 'repeat(auto-fit, minmax(172px, 1fr))',
-            marginBottom: '18px',
-          }}
-        >
-          {/* 1. 提炼总要点 */}
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('key_points');
-              setQuickFilter('all');
-            }}
-            className={`bm-kpi-card is-interactive bm-kpi-accent-primary${isTotalActive ? ' is-active' : ''}`}
+        {/* 4 格纯只读关键体检数字速览（悬浮可看通俗含义，不与下方标签页抢导航） */}
+        <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
+          <Tooltip
+            display="block"
+            title="重点条款总数"
+            content="AI 从整本招标书里挑出来的关键要求总条数（包含技术参数、资格红线、打分点、商务合同、装订递交和排他风险 6 大类），在下方「重点清单（6大类）」中可逐条查看。"
           >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">提炼总要点</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-              >
-                <Layers size={14} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                color: kpiMetrics.totalPoints !== null ? 'var(--color-text)' : 'var(--color-text-muted)',
-              }}
-            >
-              {kpiMetrics.totalPoints !== null ? kpiMetrics.totalPoints : '-'}
-            </div>
-            <div className="bm-kpi-meta">
-              {kpiMetrics.totalPoints !== null ? '6大类条目级覆盖' : '点击下方一键提炼'}
-            </div>
-          </button>
-
-          {/* 2. ★ 实质性废标参数 */}
-          <button
-            type="button"
-            onClick={() => {
-              if (keyPoints) {
-                setActiveTab('key_points');
-                setQuickFilter('star');
-              } else {
-                setActiveTab('mandatory');
-                setMandatorySectionFilter('params');
-                setMandatoryMarkerFilter('star');
-              }
-            }}
-            className={`bm-kpi-card is-interactive bm-kpi-accent-danger${isStarActive ? ' is-active' : ''}`}
-          >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">★ 实质性废标参数</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
-              >
-                <Star size={14} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                color:
-                  kpiMetrics.starCount !== null && kpiMetrics.starCount > 0
-                    ? 'var(--color-danger)'
-                    : kpiMetrics.starCount === 0
-                      ? 'var(--color-text)'
-                      : 'var(--color-text-muted)',
-              }}
-            >
-              {kpiMetrics.starCount !== null ? kpiMetrics.starCount : '-'}
-            </div>
-            <div className="bm-kpi-meta">不满足将直接废标</div>
-          </button>
-
-          {/* 3. ▲ 重要技术参数 */}
-          <button
-            type="button"
-            onClick={() => {
-              if (keyPoints) {
-                setActiveTab('key_points');
-                setQuickFilter('triangle');
-              } else {
-                setActiveTab('mandatory');
-                setMandatorySectionFilter('params');
-                setMandatoryMarkerFilter('triangle');
-              }
-            }}
-            className={`bm-kpi-card is-interactive bm-kpi-accent-warning${isTriangleActive ? ' is-active' : ''}`}
-          >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">▲ 重要技术参数</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
-              >
-                <AlertTriangle size={14} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                color:
-                  kpiMetrics.triangleCount !== null && kpiMetrics.triangleCount > 0
-                    ? 'var(--color-warning-hover)'
-                    : kpiMetrics.triangleCount === 0
-                      ? 'var(--color-text)'
-                      : 'var(--color-text-muted)',
-              }}
-            >
-              {kpiMetrics.triangleCount !== null ? kpiMetrics.triangleCount : '-'}
-            </div>
-            <div className="bm-kpi-meta">负偏离将重点扣分</div>
-          </button>
-
-          {/* 4. 资格与废标红线 */}
-          <button
-            type="button"
-            onClick={() => {
-              if (keyPoints) {
-                setActiveTab('key_points');
-                setQuickFilter('redline');
-              } else {
-                setActiveTab('mandatory');
-                setMandatorySectionFilter('disqualification');
-              }
-            }}
-            className={`bm-kpi-card is-interactive bm-kpi-accent-danger${isRedlineActive ? ' is-active' : ''}`}
-          >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">资格与废标红线</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
-              >
-                <ShieldAlert size={14} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                color:
-                  kpiMetrics.disqCount !== null && kpiMetrics.disqCount > 0
-                    ? 'var(--color-danger)'
-                    : kpiMetrics.disqCount === 0
-                      ? 'var(--color-text)'
-                      : 'var(--color-text-muted)',
-              }}
-            >
-              {kpiMetrics.disqCount !== null ? kpiMetrics.disqCount : '-'}
-            </div>
-            <div className="bm-kpi-meta">
-              {kpiMetrics.qualTotalCount !== null
-                ? `共 ${kpiMetrics.qualTotalCount} 条资格门槛`
-                : '资格与符合性红线'}
-            </div>
-          </button>
-
-          {/* 5. 评分细则（项/分） */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('scoring_matrix')}
-            className={`bm-kpi-card is-interactive bm-kpi-accent-success${isScoringActive ? ' is-active' : ''}`}
-          >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">评分细则（项/分）</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
-              >
-                <Award size={14} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                fontSize: '20px',
-                color: kpiMetrics.scoringCount > 0 ? 'var(--color-text)' : 'var(--color-text-muted)',
-              }}
-            >
-              {kpiMetrics.scoringCount} 项
-              <span
+            <div className="bm-kpi-card bm-kpi-accent-primary">
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">重点条款总数</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
+                >
+                  <Layers size={14} />
+                </span>
+              </div>
+              <div
+                className="bm-kpi-value"
                 style={{
-                  fontSize: '13px',
-                  fontWeight: 600,
-                  marginLeft: '5px',
-                  color: kpiMetrics.scoringTotal > 0 ? 'var(--color-success)' : 'var(--color-text-muted)',
+                  color: kpiMetrics.totalPoints !== null ? 'var(--color-text)' : 'var(--color-text-muted)',
                 }}
               >
-                / {formatScore(kpiMetrics.scoringTotal)}分
-              </span>
+                {kpiMetrics.totalPoints !== null ? kpiMetrics.totalPoints : '-'}
+              </div>
+              <div className="bm-kpi-meta">覆盖技术/资格/评分/商务/递交/风险</div>
             </div>
-            <div className="bm-kpi-meta">点击查看评分矩阵</div>
-          </button>
+          </Tooltip>
 
-          {/* 6. 排他/高风险预警 */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('risk_alert')}
-            className={`bm-kpi-card is-interactive bm-kpi-accent-warning${isRiskActive ? ' is-active' : ''}`}
+          <Tooltip
+            display="block"
+            title="★ 实质性废标参数 / ▲ 重要参数"
+            content="招投标最关键的两个符号：带 ★ 号是硬性死命令，只要有一条达不到或漏交报告就会直接判废标；带 ▲ 号是重要打分指标，不满足虽不废标但会重点扣技术分。"
           >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">排他/高风险预警</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
+            <div className="bm-kpi-card bm-kpi-accent-danger">
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">★ 废标参数 / ▲ 重要参数</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
+                >
+                  <Star size={14} />
+                </span>
+              </div>
+              <div className="bm-kpi-value" style={{ fontSize: '19px', display: 'flex', alignItems: 'baseline', gap: '8px' }}>
+                <span
+                  style={{
+                    color:
+                      kpiMetrics.starCount !== null && kpiMetrics.starCount > 0
+                        ? 'var(--color-danger)'
+                        : 'var(--color-text)',
+                  }}
+                >
+                  ★ {kpiMetrics.starCount !== null ? kpiMetrics.starCount : '-'}
+                </span>
+                <span style={{ color: 'var(--color-border-strong)', fontWeight: 400 }}>/</span>
+                <span
+                  style={{
+                    color:
+                      kpiMetrics.triangleCount !== null && kpiMetrics.triangleCount > 0
+                        ? 'var(--color-warning-hover)'
+                        : 'var(--color-text-secondary)',
+                    fontSize: '16px',
+                  }}
+                >
+                  ▲ {kpiMetrics.triangleCount !== null ? kpiMetrics.triangleCount : '-'}
+                </span>
+              </div>
+              <div className="bm-kpi-meta">★ 不满足即废标 · ▲ 偏离重点扣分</div>
+            </div>
+          </Tooltip>
+
+          <Tooltip
+            display="block"
+            title="资格与废标红线"
+            content="开标第一关（资格审查与符合性审查）的一票否决项数量，比如营业执照范围、特定行业资质证书、项目经理社保、保证金与未超最高限价等，写标书前必须先核对公司是否具备。"
+          >
+            <div className="bm-kpi-card bm-kpi-accent-warning">
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">资格与废标红线</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
+                >
+                  <ShieldAlert size={14} />
+                </span>
+              </div>
+              <div
+                className="bm-kpi-value"
+                style={{
+                  color:
+                    kpiMetrics.disqCount !== null && kpiMetrics.disqCount > 0
+                      ? 'var(--color-danger)'
+                      : 'var(--color-text)',
+                }}
               >
-                <Flag size={14} />
-              </span>
+                {kpiMetrics.disqCount !== null ? kpiMetrics.disqCount : '-'}
+              </div>
+              <div className="bm-kpi-meta">
+                {kpiMetrics.qualTotalCount !== null
+                  ? `共 ${kpiMetrics.qualTotalCount} 条资质/业绩/合规门槛`
+                  : '开标资格与符合性一票否决项'}
+              </div>
             </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                color:
-                  kpiMetrics.highRiskCount > 0
-                    ? 'var(--color-warning-hover)'
-                    : 'var(--color-text-secondary)',
-              }}
-            >
-              {kpiMetrics.highRiskCount}
+          </Tooltip>
+
+          <Tooltip
+            display="block"
+            title="评分细则 & 高风险预警"
+            content="展示评委打分的细则项数与总分值，以及疑似倾向特定厂家（控标）或苛刻合同风险的预警条数。评分项会直接用于下一步生成投标目录。"
+          >
+            <div className="bm-kpi-card bm-kpi-accent-success">
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">评分细则 & 高风险预警</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
+                >
+                  <Award size={14} />
+                </span>
+              </div>
+              <div className="bm-kpi-value" style={{ fontSize: '19px' }}>
+                {kpiMetrics.scoringCount} 项
+                <span
+                  style={{
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    marginLeft: '5px',
+                    color: kpiMetrics.scoringTotal > 0 ? 'var(--color-success)' : 'var(--color-text-muted)',
+                  }}
+                >
+                  / {formatScore(kpiMetrics.scoringTotal)}分
+                </span>
+              </div>
+              <div className="bm-kpi-meta">
+                排他及高风险预警：
+                <strong
+                  style={{
+                    color: kpiMetrics.highRiskCount > 0 ? 'var(--color-warning-hover)' : 'var(--color-text-secondary)',
+                  }}
+                >
+                  {kpiMetrics.highRiskCount} 条
+                </strong>
+              </div>
             </div>
-            <div className="bm-kpi-meta">致命及高风险条款</div>
-          </button>
+          </Tooltip>
         </div>
 
-        {/* 5 个结果视图切换标签页（统一 .bm-tabs-underline） */}
-        <div
-          className="bm-tabs-underline"
-          role="tablist"
-          aria-label="招标解读结果视图"
-          style={{ marginBottom: '18px' }}
-        >
-          {tabs.map((tab) => {
-            const active = activeTab === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setActiveTab(tab.key)}
-                className={`bm-tab-underline${active ? ' is-active' : ''}`}
-              >
-                {tab.icon}
-                <span>{tab.label}</span>
-                {tab.badge !== undefined && <span className="bm-tab-count">{tab.badge}</span>}
-              </button>
-            );
-          })}
+        {/* 全工作台唯一主视图导航：5 个清晰标签页 + 一句话当前视图说明 */}
+        <div style={{ marginBottom: '14px' }}>
+          <div
+            className="bm-tabs-underline"
+            role="tablist"
+            aria-label="招标解读结果视图"
+          >
+            {tabs.map((tab) => {
+              const active = activeTab === tab.key;
+              return (
+                <Tooltip key={tab.key} title={tab.label} content={tab.desc}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setActiveTab(tab.key)}
+                    className={`bm-tab-underline${active ? ' is-active' : ''}`}
+                  >
+                    {tab.icon}
+                    <span>{tab.label}</span>
+                    {tab.badge !== undefined && <span className="bm-tab-count">{tab.badge}</span>}
+                  </button>
+                </Tooltip>
+              );
+            })}
+          </div>
+          <div
+            style={{
+              fontSize: '12.5px',
+              color: 'var(--color-text-secondary)',
+              padding: '8px 2px 0',
+              lineHeight: 1.5,
+            }}
+          >
+            {activeTabMeta.desc}
+          </div>
         </div>
 
         {/* 当前激活标签页主体内容 */}
@@ -5527,6 +6271,8 @@ export default function InterpretPage() {
             marginTop: '22px',
             paddingTop: '14px',
             borderTop: '1px solid var(--color-border)',
+            flexWrap: 'wrap',
+            gap: '12px',
           }}
         >
           <button
@@ -5537,9 +6283,17 @@ export default function InterpretPage() {
             <ChevronLeft size={14} />
             <span>返回上一步</span>
           </button>
-          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-            重点提炼、实质性要求与评分矩阵已持久化，将自动同步至「Step 2 投标生成」与「标书合规审查」
+          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flex: '1 1 260px' }}>
+            解读出的重点清单、必满足红线与评分细则均已自动保存，下一步「投标生成」与「标书合规审查」将自动引用
           </div>
+          <button
+            type="button"
+            onClick={() => navigate('/generate')}
+            className="bm-btn bm-btn-primary"
+          >
+            <span>下一步：前往投标文件生成</span>
+            <ArrowRight size={15} />
+          </button>
         </div>
       </div>
     );
@@ -5558,6 +6312,8 @@ export default function InterpretPage() {
             nextLabel="下一步：投标生成"
           />
         </div>
+
+        <PageHelpGuide id="interpret-help-guide" moduleKey="interpret" />
 
         <div className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
           <AlertCircle size={32} color="var(--color-warning)" style={{ marginBottom: '12px' }} />
@@ -5600,58 +6356,121 @@ export default function InterpretPage() {
         />
       </div>
 
+      <PageHelpGuide id="interpret-help-guide" moduleKey="interpret" />
+
       {/* 子步骤轻量分段切换（克制低噪，不与 StepHeader 争抢焦点） */}
       <div className="bm-toolbar">
         <div className="bm-segmented" role="tablist" aria-label="招标解读子步骤">
           {STEP_CONFIG.map((step, i) => {
             const isCurrent = i === stepIndex;
             const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
-            const isReachable = !loading && !restoring && i <= reachableMax;
+            const isReachable = !loading && !restoring && !restoreError && i <= reachableMax;
             const isDone = isStepCompleted(step.key);
             const canClick = isReachable && !isCurrent;
             const Icon = step.icon;
+            const stepDescMap: Record<Step, string> = {
+              upload: '第 1 步：上传招标书主文件及答疑补遗附件（支持 Word / PDF）',
+              parse: '第 2 步：自动提取文档里的正文文字、表格与章节结构',
+              interpret: '第 3 步：让 AI 通读招标书，自动提炼废标红线、打分标准与关键要求',
+              done: '第 4 步：在解读工作台中按分类核对条款，或进入下一步投标生成',
+            };
             return (
-              <button
+              <Tooltip
                 key={step.key}
-                type="button"
-                role="tab"
-                aria-selected={isCurrent}
-                disabled={!isReachable && !isCurrent}
-                onClick={() => canClick && goToStep(step.key)}
-                title={
-                  isCurrent
-                    ? `当前步骤：${step.label}`
-                    : canClick
-                      ? `点击切换到「${step.label}」`
-                      : loading || restoring
-                        ? '正在处理中，请稍候'
-                        : '请先完成前置步骤'
+                title={step.label}
+                content={
+                  !isReachable && !isCurrent
+                    ? `${stepDescMap[step.key]}（请先完成前面的步骤）`
+                    : stepDescMap[step.key]
                 }
-                className={`bm-segmented-item${isCurrent ? ' is-active' : ''}`}
-                style={{
-                  cursor: canClick ? 'pointer' : isCurrent ? 'default' : 'not-allowed',
-                }}
               >
-                {!isCurrent && isDone ? (
-                  <CheckCircle2 size={14} color="var(--color-success)" />
-                ) : (
-                  <Icon size={14} />
-                )}
-                <span>{step.label}</span>
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isCurrent}
+                  disabled={!isReachable && !isCurrent}
+                  onClick={() => canClick && goToStep(step.key)}
+                  className={`bm-segmented-item${isCurrent ? ' is-active' : ''}`}
+                  style={{
+                    cursor: canClick ? 'pointer' : isCurrent ? 'default' : 'not-allowed',
+                  }}
+                >
+                  {!isCurrent && isDone ? (
+                    <CheckCircle2 size={14} color="var(--color-success)" />
+                  ) : (
+                    <Icon size={14} />
+                  )}
+                  <span>{step.label}</span>
+                </button>
+              </Tooltip>
             );
           })}
         </div>
 
-        {documents.length > 0 && (
+        {visibleDocuments.length > 0 && (
           <span className="bm-section-meta" style={{ fontVariantNumeric: 'tabular-nums' }}>
-            已关联 {documents.length} 份招标文档
+            已关联 {visibleDocuments.length} 份招标文档
             {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
           </span>
         )}
       </div>
 
       <div className="bm-card bm-card-pad">
+        {!restoring && !restoreError && hasUnparsedDocs && (
+          <div
+            className="bm-callout bm-callout-warning"
+            style={{
+              marginBottom: '16px',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 260px' }}>
+              <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+              <span>
+                {parsedDocCount > 0 ? (
+                  <>
+                    当前存在 <strong>{parsedDocCount}</strong> 份已解析与 <strong>{unparsedDocCount}</strong>{' '}
+                    份未解析招标文件，未解析内容尚未纳入 AI 解读，请先解析后再执行解读。
+                  </>
+                ) : (
+                  <>
+                    存在新上传未解析招标文件（共 <strong>{unparsedDocCount}</strong> 份），请先解析后再执行 AI 解读以纳入最新内容。
+                  </>
+                )}
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+              {currentStep !== 'parse' ? (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    setCurrentStep('parse');
+                    setError('');
+                  }}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <FileSearch size={13} />
+                  <span>前往解析文件</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleParse()}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <FileSearch size={13} />
+                  <span>开始解析</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {restoring ? (
           <div className="bm-empty">
             <Loader2
@@ -5662,6 +6481,46 @@ export default function InterpretPage() {
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
               正在恢复项目状态...
             </p>
+          </div>
+        ) : restoreError ? (
+          <div className="bm-empty" style={{ padding: '44px 24px' }}>
+            <div
+              style={{
+                width: '44px',
+                height: '44px',
+                borderRadius: '12px',
+                background: 'var(--color-danger-light)',
+                color: 'var(--color-danger)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginBottom: '12px',
+              }}
+            >
+              <AlertCircle size={22} />
+            </div>
+            <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+              项目招标解读状态加载失败
+            </div>
+            <p
+              style={{
+                fontSize: '13px',
+                color: 'var(--color-text-secondary)',
+                marginBottom: '18px',
+                maxWidth: '460px',
+                lineHeight: 1.6,
+              }}
+            >
+              {restoreError}
+            </p>
+            <button
+              type="button"
+              onClick={() => void restoreProjectState(selectedProjectId)}
+              className="bm-btn bm-btn-primary"
+            >
+              <RefreshCw size={14} />
+              <span>重试加载</span>
+            </button>
           </div>
         ) : (
           currentStep === 'upload' && (
@@ -5792,7 +6651,7 @@ export default function InterpretPage() {
                 </div>
               )}
 
-              {documents.length > 0 && (
+              {visibleDocuments.length > 0 && (
                 <div
                   style={{
                     marginTop: '18px',
@@ -5806,7 +6665,7 @@ export default function InterpretPage() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <CheckCircle2 size={15} color="var(--color-success)" />
                       <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                        已上传 {documents.length} 个文件
+                        已上传 {visibleDocuments.length} 个文件
                       </span>
                     </div>
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -5814,7 +6673,9 @@ export default function InterpretPage() {
                         type="button"
                         onClick={() => goToStep('parse')}
                         className={`bm-btn bm-btn-sm ${
-                          files.length === 0 && !hasInterpretResult ? 'bm-btn-primary' : 'bm-btn-secondary'
+                          files.length === 0 && (hasUnparsedDocs || !hasInterpretResult)
+                            ? 'bm-btn-primary'
+                            : 'bm-btn-secondary'
                         }`}
                       >
                         <span>前往解析文件</span>
@@ -5824,7 +6685,9 @@ export default function InterpretPage() {
                         <button
                           type="button"
                           onClick={() => goToStep('done')}
-                          className={`bm-btn bm-btn-sm ${files.length === 0 ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+                          className={`bm-btn bm-btn-sm ${
+                            files.length === 0 && !hasUnparsedDocs ? 'bm-btn-primary' : 'bm-btn-soft'
+                          }`}
                         >
                           <CheckCircle2 size={14} />
                           <span>返回解读结果</span>
@@ -5833,7 +6696,7 @@ export default function InterpretPage() {
                     </div>
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    {documents.map((d) => (
+                    {visibleDocuments.map((d) => (
                       <div
                         key={d.id}
                         style={{
@@ -5844,12 +6707,29 @@ export default function InterpretPage() {
                           gap: '8px',
                         }}
                       >
-                        <FileText size={13} color="var(--color-text-secondary)" />
-                        <span>{d.file_name}</span>
-                        <span style={{ color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                        <FileText size={13} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />
+                        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {d.file_name}
+                        </span>
+                        <span style={{ color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
                           ({formatFileSize(d.file_size)})
                         </span>
-                        {d.parsed && <span className="bm-badge bm-badge-success">已解析</span>}
+                        {d.parsed ? (
+                          <span className="bm-badge bm-badge-success">已解析</span>
+                        ) : (
+                          <span className="bm-badge bm-badge-warning">待解析</span>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`删除 ${d.file_name}`}
+                          disabled={loading || deletingDocId === d.id}
+                          onClick={() => void handleDeleteDocument(d.id, d.file_name)}
+                          className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
+                          style={{ color: 'var(--color-danger)', flexShrink: 0 }}
+                          title="删除该招标文件"
+                        >
+                          <Trash2 size={13} />
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -5859,14 +6739,14 @@ export default function InterpretPage() {
           )
         )}
 
-        {!restoring && currentStep === 'parse' && (
+        {!restoring && !restoreError && currentStep === 'parse' && (
           <>
             <div style={{ marginBottom: '16px' }}>
               <h4 style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '10px' }}>
-                已上传文件 ({documents.length})
+                已上传文件 ({visibleDocuments.length})
               </h4>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {documents.map((d) => (
+                {visibleDocuments.map((d) => (
                   <div
                     key={d.id}
                     style={{
@@ -5900,7 +6780,7 @@ export default function InterpretPage() {
                         {formatFileSize(d.file_size)}
                       </div>
                     </div>
-                    <span className={`bm-badge ${d.parsed ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
+                    <span className={`bm-badge ${d.parsed ? 'bm-badge-success' : 'bm-badge-warning'}`}>
                       {d.parsed ? '已解析' : '待解析'}
                     </span>
                     <button
@@ -5910,6 +6790,17 @@ export default function InterpretPage() {
                     >
                       <Eye size={13} />
                       <span>预览</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteDocument(d.id, d.file_name)}
+                      disabled={loading || deletingDocId === d.id}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ color: 'var(--color-danger)' }}
+                      title="删除该招标文件"
+                    >
+                      <Trash2 size={13} />
+                      <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
                     </button>
                   </div>
                 ))}
@@ -5945,9 +6836,29 @@ export default function InterpretPage() {
                         }}
                       />
                     </div>
-                    <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
-                      {taskInfo.message || '处理中...'}
-                    </p>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        marginTop: '8px',
+                      }}
+                    >
+                      <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: 0, textAlign: 'left' }}>
+                        {taskInfo.message || '处理中...'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelTask()}
+                        disabled={cancellingTask}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
+                      >
+                        <StopCircle size={12} />
+                        <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
                 <p style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '10px' }}>
@@ -6023,14 +6934,17 @@ export default function InterpretPage() {
                   <button
                     type="button"
                     onClick={handleParse}
-                    className="bm-btn bm-btn-soft"
+                    className={`bm-btn ${hasUnparsedDocs ? 'bm-btn-primary' : 'bm-btn-soft'}`}
                   >
-                    <span>重新解析</span>
+                    {hasUnparsedDocs && <FileSearch size={14} />}
+                    <span>{hasUnparsedDocs ? '开始解析' : '重新解析'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => goToStep('interpret')}
-                    className={`bm-btn ${hasInterpretResult ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
+                    className={`bm-btn ${
+                      hasUnparsedDocs || hasInterpretResult ? 'bm-btn-secondary' : 'bm-btn-primary'
+                    }`}
                   >
                     <span>前往 AI 解读</span>
                     <ChevronRight size={14} />
@@ -6039,7 +6953,7 @@ export default function InterpretPage() {
                     <button
                       type="button"
                       onClick={() => goToStep('done')}
-                      className="bm-btn bm-btn-primary"
+                      className={`bm-btn ${hasUnparsedDocs ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
                     >
                       <CheckCircle2 size={14} />
                       <span>返回解读结果</span>
@@ -6076,7 +6990,7 @@ export default function InterpretPage() {
           </>
         )}
 
-        {!restoring && currentStep === 'interpret' && (
+        {!restoring && !restoreError && currentStep === 'interpret' && (
           <>
             {parseResult && (
               <div className="bm-callout bm-callout-success" style={{ marginBottom: '16px' }}>
@@ -6093,7 +7007,7 @@ export default function InterpretPage() {
                 已解析文件
               </h4>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {documents
+                {visibleDocuments
                   .filter((d) => d.parsed)
                   .map((d) => (
                     <div
@@ -6117,6 +7031,17 @@ export default function InterpretPage() {
                       >
                         <Eye size={13} />
                         <span>查看内容</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteDocument(d.id, d.file_name)}
+                        disabled={loading || deletingDocId === d.id}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ color: 'var(--color-danger)' }}
+                        title="删除该招标文件"
+                      >
+                        <Trash2 size={13} />
+                        <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
                       </button>
                     </div>
                   ))}
@@ -6152,21 +7077,66 @@ export default function InterpretPage() {
                         }}
                       />
                     </div>
-                    <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
-                      {taskInfo.message || '处理中...'}
-                    </p>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        marginTop: '8px',
+                      }}
+                    >
+                      <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: 0, textAlign: 'left' }}>
+                        {taskInfo.message || '处理中...'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelTask()}
+                        disabled={cancellingTask}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
+                      >
+                        <StopCircle size={12} />
+                        <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
                 <p style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '10px' }}>
-                  此过程可能需要 1-3 分钟；重跑解读会非破坏合并，不会丢失已提取的关键信息
+                  此过程可能需要 1-3 分钟；{replaceInterpret ? '已勾选覆盖模式，将以新结果替换历史解读' : '重跑解读会非破坏合并，不会丢失已提取的关键信息'}
                 </p>
               </div>
             ) : (
               <div className="bm-empty" style={{ padding: '28px 20px' }}>
                 <FileSearch size={30} color="var(--color-primary)" style={{ marginBottom: '10px' }} />
-                <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '18px' }}>
+                <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
                   文件解析完成，点击下方按钮执行全书深度 AI 重点解读
                 </p>
+                <Tooltip
+                  title="覆盖历史解读结果"
+                  content="平时补传澄清补遗文件时不要勾选（系统会自动把新要求合并进已有结果）；只有当您把旧招标书删掉、彻底换了一本全新的招标文件时才勾选，用来清空旧数据。"
+                >
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      fontSize: '12.5px',
+                      color: 'var(--color-text-secondary)',
+                      marginBottom: '18px',
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={replaceInterpret}
+                      onChange={(e) => setReplaceInterpret(e.target.checked)}
+                      style={{ accentColor: 'var(--color-primary)' }}
+                    />
+                    <span>覆盖历史解读结果（更换招标文件时勾选）</span>
+                  </label>
+                </Tooltip>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
                     type="button"
@@ -6200,7 +7170,7 @@ export default function InterpretPage() {
           </>
         )}
 
-        {!restoring && currentStep === 'done' && renderDoneWorkbench()}
+        {!restoring && !restoreError && currentStep === 'done' && renderDoneWorkbench()}
 
         {notices.length > 0 && (
           <div

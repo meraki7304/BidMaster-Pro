@@ -23,7 +23,12 @@ from core.settings import (
     reset_settings,
 )
 from services.database import get_db, is_db_ready
-from services.llm_factory import get_llm_gateway, reset_llm_gateway
+from services.llm_factory import (
+    AGENT_KEYS,
+    DEFAULT_AGENT_SPECS,
+    get_llm_gateway,
+    reset_llm_gateway,
+)
 from services.middleware.rbac_middleware import get_current_user
 from services.model_hub import (
     CAPABILITIES,
@@ -57,78 +62,8 @@ class AgentModelConfig(BaseModel):
     enabled: bool = True
 
 
-DEFAULT_AGENTS = [
-    {
-        "name": "interpret",
-        "display_name": "招标解读Agent",
-        "description": "解读招标文件，提取关键信息、评分标准、资质要求",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.3,
-        "max_tokens": 8192,
-        "enabled": True,
-    },
-    {
-        "name": "outline",
-        "display_name": "大纲生成Agent",
-        "description": "根据解读结果生成投标大纲，对齐评分项",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.5,
-        "max_tokens": 4096,
-        "enabled": True,
-    },
-    {
-        "name": "content",
-        "display_name": "内容生成Agent",
-        "description": "根据大纲逐章节生成标书内容",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.7,
-        "max_tokens": 8192,
-        "enabled": True,
-    },
-    {
-        "name": "check",
-        "display_name": "质量检查Agent",
-        "description": "对生成内容进行合规性、一致性、完整性检查",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.2,
-        "max_tokens": 4096,
-        "enabled": True,
-    },
-    {
-        "name": "format",
-        "display_name": "格式排版Agent",
-        "description": "对文档进行格式排版和美化",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.1,
-        "max_tokens": 2048,
-        "enabled": True,
-    },
-    {
-        "name": "final_check",
-        "display_name": "终审Agent",
-        "description": "最终全面检查，确保无遗漏",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.1,
-        "max_tokens": 4096,
-        "enabled": True,
-    },
-    {
-        "name": "export",
-        "display_name": "导出Agent",
-        "description": "导出最终投标文件",
-        "provider_id": "",
-        "model": "",
-        "temperature": 0.0,
-        "max_tokens": 2048,
-        "enabled": True,
-    },
-]
+DEFAULT_AGENTS = [dict(item) for item in DEFAULT_AGENT_SPECS]
+_DEFAULT_AGENTS_MAP = {item["name"]: item for item in DEFAULT_AGENTS}
 
 
 @router.get("/agent-models")
@@ -145,8 +80,8 @@ async def list_agent_models(db: AsyncSession = Depends(get_db)):
             cfg = db_map[agent_name].config or {}
             agents.append({
                 "name": agent_name,
-                "display_name": cfg.get("display_name", default["display_name"]),
-                "description": cfg.get("description", default["description"]),
+                "display_name": cfg.get("display_name") or default["display_name"],
+                "description": cfg.get("description") or default["description"],
                 "provider_id": cfg.get("provider_id", ""),
                 "model": cfg.get("model", ""),
                 "temperature": cfg.get("temperature", default["temperature"]),
@@ -165,16 +100,44 @@ async def update_agent_model(
     config: AgentModelConfig,
     db: AsyncSession = Depends(get_db),
 ):
+    if agent_name not in AGENT_KEYS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的 Agent 名称: {agent_name}（合法值: {', '.join(AGENT_KEYS)}）",
+        )
+    if not (0.0 <= config.temperature <= 2.0):
+        raise HTTPException(
+            status_code=400,
+            detail="temperature 必须在 0 到 2 之间",
+        )
+    if not (256 <= config.max_tokens <= 65536):
+        raise HTTPException(
+            status_code=400,
+            detail="max_tokens 必须在 256 到 65536 之间",
+        )
+
+    pid = (config.provider_id or "").strip()
+    if pid.lower() == "default":
+        pid = ""
+    if pid:
+        await _ensure_hub_seeded(db)
+        provider = (
+            await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
+        ).scalar_one_or_none()
+        if provider is None:
+            raise HTTPException(status_code=400, detail=f"指定的供应商不存在: {pid}")
+
     result = await db.execute(
         select(AgentConfig).where(AgentConfig.name == agent_name)
     )
     agent = result.scalar_one_or_none()
+    default_spec = _DEFAULT_AGENTS_MAP[agent_name]
 
     config_dict = {
-        "display_name": config.display_name,
-        "description": config.description,
-        "provider_id": (config.provider_id or "").strip(),
-        "model": config.model,
+        "display_name": (config.display_name or "").strip() or default_spec["display_name"],
+        "description": (config.description or "").strip() or default_spec["description"],
+        "provider_id": pid,
+        "model": (config.model or "").strip(),
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
     }
@@ -1007,6 +970,18 @@ async def delete_model_provider(
         raise HTTPException(
             status_code=400,
             detail=f"该供应商正被默认「{labels}」绑定使用，请先切换默认绑定后再删除",
+        )
+
+    agent_rows = (await db.execute(select(AgentConfig))).scalars().all()
+    referencing_agents = [
+        (a.config or {}).get("display_name") or a.name
+        for a in agent_rows
+        if isinstance(a.config, dict) and (a.config.get("provider_id") or "").strip() == provider_id
+    ]
+    if referencing_agents:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该供应商正被 Agent「{'、'.join(referencing_agents)}」引用，请先切换或清空对应 Agent 的供应商配置后再删除",
         )
 
     await db.delete(provider)

@@ -7,10 +7,54 @@ from core.skill_engine.registry import SkillRegistry
 from core.skill_engine.base import SkillContext
 from services.database import get_db
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access, require_permission
-from services.llm_factory import get_llm_gateway
+from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.models import User
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
+
+_SKILL_NAME_AGENT_MAP: dict[str, str] = {
+    "full_check": "final_check",
+    "outline_gen": "outline",
+    "structure_template": "outline",
+    "score_coverage": "outline",
+    "mandatory_req_extract": "interpret",
+    "bid_docx_export": "export",
+    "pdf_export": "export",
+    "bid_package": "export",
+    "docx_format": "format",
+    "revision": "format",
+}
+
+_SKILL_CATEGORY_AGENT_MAP: dict[str, str] = {
+    "interpret": "interpret",
+    "outline": "outline",
+    "generate": "content",
+    "content": "content",
+    "check": "check",
+    "final_check": "final_check",
+    "format": "format",
+    "export": "export",
+}
+
+# 按 C1 契约：停用开关仅拦截调用 LLM 的入口；纯确定性无 LLM 技能不受停用阻断
+_NON_LLM_SKILLS: frozenset[str] = frozenset({
+    "selfcheck_list",
+    "risk_score",
+    "check_report_export",
+    "bid_docx_export",
+    "pdf_export",
+    "bid_package",
+    "revision",
+    "interpret_export",
+    "whitelist_filter",
+})
+
+
+def _resolve_skill_agent_key(skill_name: str, category: str) -> str | None:
+    if skill_name in _SKILL_NAME_AGENT_MAP:
+        return _SKILL_NAME_AGENT_MAP[skill_name]
+    cat = (category or "").strip().lower()
+    return _SKILL_CATEGORY_AGENT_MAP.get(cat)
 
 
 @router.get("/")
@@ -60,8 +104,17 @@ async def execute_skill(
     if target_project_id:
         await load_project_with_access(db, target_project_id, current_user)
 
-    gateway = get_llm_gateway()
     skill_cls = registry.get(skill_name)
+    agent_key = _resolve_skill_agent_key(skill_name, getattr(skill_cls, "category", ""))
+    if agent_key:
+        gateway = await get_agent_llm(
+            agent_key,
+            db,
+            require_enabled=(skill_name not in _NON_LLM_SKILLS),
+            fallback_gateway=get_llm_gateway(),
+        )
+    else:
+        gateway = get_llm_gateway()
     skill = skill_cls()
     ctx = SkillContext(
         project_id=target_project_id,

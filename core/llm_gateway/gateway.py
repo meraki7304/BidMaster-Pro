@@ -415,6 +415,7 @@ class LLMGateway:
         tool_choice: str = "auto",
         model: str | None = None,
         temperature: float = 0.3,
+        max_tokens: int | None = None,
     ) -> ToolCallResponse:
         """支持多协议 function calling 的聊天接口。"""
         last_error: Exception | None = None
@@ -431,6 +432,7 @@ class LLMGateway:
                         tools=tools,
                         tool_choice=tool_choice,
                         temperature=temperature,
+                        max_tokens=max_tokens,
                     )
                 if attempt_protocol == "openai_responses":
                     return await self._chat_with_tools_openai_responses(
@@ -441,6 +443,7 @@ class LLMGateway:
                         tools=tools,
                         tool_choice=tool_choice,
                         temperature=temperature,
+                        max_tokens=max_tokens,
                     )
                 if attempt_protocol == "anthropic":
                     return await self._chat_with_tools_anthropic(
@@ -451,6 +454,7 @@ class LLMGateway:
                         tools=tools,
                         tool_choice=tool_choice,
                         temperature=temperature,
+                        max_tokens=max_tokens,
                     )
                 raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
             except Exception as e:
@@ -545,12 +549,15 @@ class LLMGateway:
         tools: list[dict] | None,
         tool_choice: str,
         temperature: float,
+        max_tokens: int | None = None,
     ) -> ToolCallResponse:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
         }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
@@ -850,6 +857,7 @@ class LLMGateway:
         tools: list[dict] | None,
         tool_choice: str,
         temperature: float,
+        max_tokens: int | None = None,
     ) -> ToolCallResponse:
         url = self._build_responses_url(api_base)
         headers = {
@@ -862,6 +870,8 @@ class LLMGateway:
             "input": input_items,
             "temperature": temperature,
         }
+        if max_tokens is not None:
+            payload["max_output_tokens"] = max_tokens
         if instructions:
             payload["instructions"] = instructions
         if tools:
@@ -1161,6 +1171,7 @@ class LLMGateway:
         tools: list[dict] | None,
         tool_choice: str,
         temperature: float,
+        max_tokens: int | None = None,
     ) -> ToolCallResponse:
         url = self._build_anthropic_url(api_base)
         headers = {
@@ -1172,7 +1183,7 @@ class LLMGateway:
         payload: dict[str, Any] = {
             "model": model,
             "messages": anthropic_messages,
-            "max_tokens": 4096,
+            "max_tokens": max_tokens or 4096,
             "temperature": temperature,
         }
         if system_prompt:

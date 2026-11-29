@@ -31,7 +31,8 @@ class BidPackageSkill(Skill):
         from services.models import Project
 
         project_id = str(ctx.parameters.get("project_id") or ctx.project_id or "").strip()
-        template = normalize_template_name(ctx.parameters.get("template"))
+        raw_template = ctx.parameters.get("template")
+        copy_type = str(ctx.parameters.get("copy_type") or "").strip() or None
         include_pdf = bool(ctx.parameters.get("include_pdf", True))
         fresh_export = bool(ctx.parameters.get("fresh_export", False))
 
@@ -44,6 +45,10 @@ class BidPackageSkill(Skill):
         project = result.scalar_one_or_none()
         if not project:
             return SkillResult(success=False, error="项目不存在")
+
+        if not raw_template and isinstance(project.config, dict) and project.config.get("export_template"):
+            raw_template = project.config.get("export_template")
+        template = normalize_template_name(raw_template)
 
         safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
         export_dir = get_settings().get_exports_dir()
@@ -58,12 +63,15 @@ class BidPackageSkill(Skill):
         if docx_path is None:
             from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
 
+            gen_params: dict = {"project_id": project_id, "template": template}
+            if copy_type:
+                gen_params["copy_type"] = copy_type
             gen = await BidDocxExportSkill().safe_execute(
                 SkillContext(
                     project_id=project_id,
                     db=ctx.db,
                     llm=ctx.llm,
-                    parameters={"project_id": project_id, "template": template},
+                    parameters=gen_params,
                 )
             )
             if not gen.success:

@@ -43,6 +43,49 @@ _RE_PLACEHOLDER = re.compile(r"^[\[【].*插图.*[\]】]$")
 _RE_NUMERIC_CELL = re.compile(r"^(?:[¥￥$]?\s*[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|元|万元|亿元)?)$")
 
 
+def _to_upper_roman(num: int) -> str:
+    """将正整数转换为大写罗马数字（用于目录节页码）。"""
+    n = max(1, int(num))
+    pairs = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    )
+    parts: list[str] = []
+    for val, sym in pairs:
+        while n >= val:
+            parts.append(sym)
+            n -= val
+    return "".join(parts)
+
+
+def _extract_section_meta(doc: Any) -> list[dict[str, Any]]:
+    """读取 Word 文档各节的页码格式、起始页与页眉文本。"""
+    from docx.oxml.ns import qn
+
+    metas: list[dict[str, Any]] = []
+    for sec in doc.sections:
+        pg_el = sec._sectPr.find(qn("w:pgNumType"))
+        fmt = pg_el.get(qn("w:fmt")) if pg_el is not None else None
+        start_raw = pg_el.get(qn("w:start")) if pg_el is not None else None
+        try:
+            start = int(start_raw) if start_raw is not None else None
+        except ValueError:
+            start = None
+        hdr_text = ""
+        try:
+            if not sec.header.is_linked_to_previous:
+                hdr_text = " ".join(p.text.strip() for p in sec.header.paragraphs if p.text.strip())
+        except Exception:
+            pass
+        metas.append({
+            "fmt": fmt,
+            "start": start,
+            "header_text": hdr_text,
+        })
+    return metas
+
+
 def _normalize_toc_hierarchy(raw_toc: list[list[Any]]) -> list[list[Any]]:
     """规范化 PyMuPDF set_toc 书签层级：首项必须为 1 级，后续相邻层级跨度不超过 +1。"""
     if not raw_toc:
@@ -72,12 +115,14 @@ class PdfExportSkill(Skill):
     triggers = ["PDF导出", "转PDF", "Word转PDF", "导出PDF"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
-        from services.format.skills.docx_format_skill import normalize_template_name
+        from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
         input_path = str(ctx.parameters.get("input_path", "") or "").strip()
         output_dir = str(ctx.parameters.get("output_dir", "") or "").strip()
         template = normalize_template_name(ctx.parameters.get("template"))
         prefer_engine = str(ctx.parameters.get("prefer_engine", "") or "").strip().lower()
+        tpl_cfg = DocxFormatSkill._load_template_config(template) if template and template != "none" else {}
+        strip_metadata = bool(tpl_cfg.get("strip_metadata", False))
 
         if not input_path:
             return SkillResult(success=False, error="未提供输入文件路径(input_path)")
@@ -107,7 +152,11 @@ class PdfExportSkill(Skill):
         output_path = conversion_result["output_path"]
         method_used = conversion_result["method"]
 
-        page_count, pdf_bookmarks = self._inspect_or_backfill_pdf(output_path, docx_bookmarks)
+        page_count, pdf_bookmarks = self._inspect_or_backfill_pdf(
+            output_path,
+            docx_bookmarks,
+            strip_metadata=strip_metadata,
+        )
         bookmark_info = pdf_bookmarks or self._build_bookmark_info(docx_bookmarks)
 
         return SkillResult(
@@ -403,9 +452,11 @@ class PdfExportSkill(Skill):
         )
 
         font_dirs, font_files = self._discover_system_fonts()
+        section_meta = _extract_section_meta(doc)
+        is_multi_section = len(section_meta) > 1
 
         with tempfile.TemporaryDirectory(prefix="bid_pdf_assets_") as asset_dir:
-            chunks, headings_meta = self._build_story_chunks(
+            chunks, chunk_sections, headings_meta = self._build_story_chunks(
                 doc=doc,
                 cfg=cfg,
                 asset_dir=asset_dir,
@@ -414,28 +465,46 @@ class PdfExportSkill(Skill):
             )
             if not chunks:
                 chunks = ["<p class='body'> </p>"]
+                chunk_sections = [0]
 
             archive = self._create_archive(pymupdf, font_dirs + [asset_dir])
             css = self._build_story_css(cfg, font_files)
 
-            # 第 1 遍预排版：精确计算每个标题所在页码，用于填充目录页点线页码
+            # 第 1 遍预排版：精确计算每个标题所在物理页码与各节起始页，用于填充目录页点线页码
             prelim_toc_html = self._render_toc_html(headings_meta, {})
-            heading_pages = self._measure_heading_pages(
+            heading_pages, section_start_pages, _ = self._measure_heading_pages(
                 pymupdf=pymupdf,
                 chunks=chunks,
+                chunk_sections=chunk_sections,
                 toc_html=prelim_toc_html,
                 css=css,
                 archive=archive,
                 content_rect=content_rect,
             )
 
+            # 多节正式标书：目录显示的正文页码需扣除封面与目录节页码偏移
+            body_sec_idx = len(section_meta) - 1 if is_multi_section else 0
+            if is_multi_section:
+                for si in range(1, len(section_meta)):
+                    if section_meta[si].get("fmt") == "decimal":
+                        body_sec_idx = si
+                        break
+            body_start_page = section_start_pages.get(body_sec_idx, 1) if is_multi_section else 1
+            body_start_num = (section_meta[body_sec_idx].get("start") or 1) if is_multi_section else 1
+
             # 第 2 遍正式输出：写入真实目录页码并生成 PDF 页面流
-            final_toc_html = self._render_toc_html(headings_meta, heading_pages)
+            final_toc_html = self._render_toc_html(
+                headings_meta,
+                heading_pages,
+                body_start_page=body_start_page,
+                body_start_num=body_start_num,
+            )
             raw_pdf_path = os.path.join(asset_dir, "raw_story.pdf")
-            final_heading_pages = self._write_story_pdf(
+            final_heading_pages, final_section_starts, page_sections = self._write_story_pdf(
                 pymupdf=pymupdf,
                 raw_pdf_path=raw_pdf_path,
                 chunks=chunks,
+                chunk_sections=chunk_sections,
                 toc_html=final_toc_html,
                 css=css,
                 archive=archive,
@@ -443,7 +512,7 @@ class PdfExportSkill(Skill):
                 content_rect=content_rect,
             )
 
-            # 后处理：加盖页脚页码（— 1 —）并写入 PDF 大纲书签（Outline/Bookmarks）
+            # 后处理：加盖页脚页码（单节保持“— 1 —”，多节按封面跳过/目录罗马/正文阿拉伯盖印）并写入书签
             try:
                 pdf_doc = pymupdf.open(raw_pdf_path)
                 self._stamp_page_numbers(
@@ -455,6 +524,10 @@ class PdfExportSkill(Skill):
                     margin_left_pt=margin_left_pt,
                     margin_right_pt=margin_right_pt,
                     footer_dist_pt=footer_dist_pt,
+                    section_meta=section_meta if is_multi_section else None,
+                    section_start_pages=final_section_starts if is_multi_section else None,
+                    page_sections=page_sections if is_multi_section else None,
+                    body_sec_idx=body_sec_idx,
                 )
 
                 raw_toc: list[list[Any]] = []
@@ -470,6 +543,9 @@ class PdfExportSkill(Skill):
                 norm_toc = _normalize_toc_hierarchy(raw_toc)
                 if norm_toc:
                     pdf_doc.set_toc(norm_toc)
+
+                if cfg.get("strip_metadata", False):
+                    pdf_doc.set_metadata({})
 
                 pdf_doc.save(pdf_path, garbage=3, deflate=True)
                 pdf_doc.close()
@@ -522,17 +598,31 @@ class PdfExportSkill(Skill):
             "simhei.ttf", "msyh.ttc", "notosanscjk-bold.ttc",
             "notosanscjk-regular.ttc", "wqy-zenhei.ttc", "wqy-microhei.ttc",
         ]) or song
+        yahei = _pick([
+            "msyh.ttc", "msyh.ttf", "deng.ttf",
+            "notosanscjk-regular.ttc", "wqy-microhei.ttc",
+        ]) or hei
+        yahei_bd = _pick([
+            "msyhbd.ttc", "msyhbd.ttf", "dengb.ttf",
+            "notosanscjk-bold.ttc",
+        ]) or yahei
         fang = _pick(["simfang.ttf", "stfangso.ttf"]) or song
         kai = _pick(["simkai.ttf", "stkaiti.ttf"]) or song
         xiaobiaosong = _pick(["fzxbsjw.ttf", "stzhongs.ttf"]) or song
         times = _pick(["times.ttf", "liberationserif-regular.ttf", "dejavuserif.ttf"])
         times_bd = _pick(["timesbd.ttf", "liberationserif-bold.ttf", "dejavuserif-bold.ttf"]) or times
+        arial = _pick(["arial.ttf", "liberationsans-regular.ttf", "dejavusans.ttf"]) or times
+        arial_bd = _pick(["arialbd.ttf", "liberationsans-bold.ttf", "dejavusans-bold.ttf"]) or arial
 
         resolved: dict[str, tuple[str, str]] = {}
         if song:
             resolved["Songti"] = song
         if hei:
             resolved["Heiti"] = hei
+        if yahei:
+            resolved["Yahei"] = yahei
+        if yahei_bd:
+            resolved["YaheiBold"] = yahei_bd
         if fang:
             resolved["Fangsong"] = fang
         if kai:
@@ -543,6 +633,10 @@ class PdfExportSkill(Skill):
             resolved["TimesNewRoman"] = times
         if times_bd:
             resolved["TimesNewRomanBold"] = times_bd
+        if arial:
+            resolved["Arial"] = arial
+        if arial_bd:
+            resolved["ArialBold"] = arial_bd
 
         return all_dirs, resolved
 
@@ -562,19 +656,28 @@ class PdfExportSkill(Skill):
         return arch
 
     @staticmethod
-    def _map_css_font(cn_name: str, use_en_font: bool, has_times: bool) -> str:
+    def _map_css_font(
+        cn_name: str,
+        use_en_font: bool,
+        has_en_font: bool,
+        en_family: str = "TimesNewRoman",
+    ) -> str:
         name = (cn_name or "").strip()
-        en_tail = ', TimesNewRoman' if (use_en_font and has_times) else ""
+        en_tail = f", {en_family}" if (use_en_font and has_en_font and en_family) else ""
         if any(k in name for k in ("小标宋", "中宋")):
             return f"Xiaobiaosong, Songti{en_tail}, serif"
-        if any(k in name for k in ("黑体", "雅黑", "等线")):
+        if any(k in name for k in ("雅黑", "等线")):
+            return f"Yahei, Heiti, Songti{en_tail}, sans-serif"
+        if "黑体" in name or "黑" in name:
             return f"Heiti, Songti{en_tail}, sans-serif"
         if "仿宋" in name:
             return f"Fangsong, Songti{en_tail}, serif"
         if "楷" in name:
             return f"Kaiti, Songti{en_tail}, serif"
-        if name in ("Times New Roman", "Arial", "Calibri", "Cambria"):
-            return "TimesNewRoman, Songti, serif"
+        if name == "Arial":
+            return "Arial, Yahei, Songti, sans-serif"
+        if name in ("Times New Roman", "Calibri", "Cambria"):
+            return f"{en_family or 'TimesNewRoman'}, Songti, serif"
         return f"Songti{en_tail}, serif"
 
     def _build_story_css(
@@ -583,10 +686,15 @@ class PdfExportSkill(Skill):
         font_files: dict[str, tuple[str, str]],
     ) -> str:
         face_rules: list[str] = []
+        bold_alias_map = {
+            "TimesNewRomanBold": "TimesNewRoman",
+            "YaheiBold": "Yahei",
+            "ArialBold": "Arial",
+        }
         for family, (fname, _full) in font_files.items():
-            if family == "TimesNewRomanBold":
+            if family in bold_alias_map:
                 face_rules.append(
-                    f"@font-face {{ font-family: TimesNewRoman; src: url({fname}); font-weight: bold; }}"
+                    f"@font-face {{ font-family: {bold_alias_map[family]}; src: url({fname}); font-weight: bold; }}"
                 )
             else:
                 face_rules.append(
@@ -594,15 +702,27 @@ class PdfExportSkill(Skill):
                 )
 
         use_en = bool(cfg.get("use_custom_english_font", True))
-        has_times = "TimesNewRoman" in font_files
+        cfg_en = str(cfg.get("english_font", "Times New Roman") or "").strip()
+        if "arial" in cfg_en.lower() and "Arial" in font_files:
+            en_family = "Arial"
+            has_en_font = True
+        elif "TimesNewRoman" in font_files:
+            en_family = "TimesNewRoman"
+            has_en_font = True
+        elif "Arial" in font_files:
+            en_family = "Arial"
+            has_en_font = True
+        else:
+            en_family = ""
+            has_en_font = False
 
-        body_ff = self._map_css_font(str(cfg.get("body_font", "仿宋")), use_en, has_times)
-        title_ff = self._map_css_font(str(cfg.get("title_font", "宋体")), use_en, has_times)
-        sub_ff = self._map_css_font(str(cfg.get("subtitle_font", "楷体")), use_en, has_times)
-        tbl_ff = self._map_css_font(str(cfg.get("table_font", "仿宋")), use_en, has_times)
-        tbl_hdr_ff = self._map_css_font(str(cfg.get("table_header_font", "仿宋")), use_en, has_times)
-        fig_cap_ff = self._map_css_font(str(cfg.get("figure_caption_font", "宋体")), use_en, has_times)
-        tbl_cap_ff = self._map_css_font(str(cfg.get("table_caption_font", "宋体")), use_en, has_times)
+        body_ff = self._map_css_font(str(cfg.get("body_font", "仿宋")), use_en, has_en_font, en_family)
+        title_ff = self._map_css_font(str(cfg.get("title_font", "宋体")), use_en, has_en_font, en_family)
+        sub_ff = self._map_css_font(str(cfg.get("subtitle_font", "楷体")), use_en, has_en_font, en_family)
+        tbl_ff = self._map_css_font(str(cfg.get("table_font", "仿宋")), use_en, has_en_font, en_family)
+        tbl_hdr_ff = self._map_css_font(str(cfg.get("table_header_font", "仿宋")), use_en, has_en_font, en_family)
+        fig_cap_ff = self._map_css_font(str(cfg.get("figure_caption_font", "宋体")), use_en, has_en_font, en_family)
+        tbl_cap_ff = self._map_css_font(str(cfg.get("table_caption_font", "宋体")), use_en, has_en_font, en_family)
 
         body_size = float(cfg.get("body_size", 12))
         line_spacing = float(cfg.get("line_spacing", 28))
@@ -623,7 +743,7 @@ class PdfExportSkill(Skill):
 
         heading_css: list[str] = []
         for lvl in range(1, 9):
-            h_ff = self._map_css_font(str(cfg.get(f"h{lvl}_font", "黑体")), use_en, has_times)
+            h_ff = self._map_css_font(str(cfg.get(f"h{lvl}_font", "黑体")), use_en, has_en_font, en_family)
             h_sz = float(cfg.get(f"h{lvl}_size", 12))
             h_bold = "bold" if cfg.get(f"h{lvl}_bold", True) else "normal"
             h_sb = float(cfg.get(f"h{min(lvl, 5)}_space_before", 6))
@@ -648,12 +768,21 @@ class PdfExportSkill(Skill):
             f".doc-subtitle {{ font-family: {sub_ff}; font-size: {float(cfg.get('subtitle_size', 16))}pt; "
             f"text-align: center; line-height: {float(cfg.get('subtitle_line_spacing', 26))}pt; "
             f"margin-top: 4pt; margin-bottom: 14pt; color: #000000; }}",
-            f".toc-heading {{ font-family: {self._map_css_font(str(cfg.get('h1_font', '黑体')), use_en, has_times)}; "
+            ".cover-badge-wrap { text-align: right; margin-top: 0; margin-bottom: 36pt; }",
+            f".cover-badge {{ display: inline-block; font-family: {self._map_css_font('黑体', use_en, has_en_font, en_family)}; "
+            "font-size: 16pt; font-weight: bold; border: 1.2pt solid #000000; padding: 3pt 10pt; }",
+            f".cover-main-title {{ font-family: {self._map_css_font('黑体', use_en, has_en_font, en_family)}; font-size: 34pt; "
+            "font-weight: bold; text-align: center; letter-spacing: 6pt; margin-top: 20pt; margin-bottom: 48pt; color: #000000; }",
+            f".cover-meta {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 14pt; "
+            "line-height: 28pt; margin-left: 48pt; margin-bottom: 10pt; color: #000000; }",
+            f".cover-date {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 14pt; "
+            "text-align: center; margin-top: 42pt; color: #000000; }",
+            f".toc-heading {{ font-family: {self._map_css_font(str(cfg.get('h1_font', '黑体')), use_en, has_en_font, en_family)}; "
             f"font-size: 16pt; font-weight: bold; text-align: center; margin-top: 12pt; margin-bottom: 12pt; }}",
             ".toc-table { width: 100%; border-collapse: collapse; margin-top: 4pt; margin-bottom: 12pt; }",
-            f".toc-cell-title {{ font-family: {self._map_css_font('宋体', use_en, has_times)}; font-size: 12pt; "
+            f".toc-cell-title {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 12pt; "
             "line-height: 22pt; padding: 2pt 0; border: none; text-align: left; }",
-            f".toc-cell-page {{ font-family: {self._map_css_font('宋体', use_en, has_times)}; font-size: 12pt; "
+            f".toc-cell-page {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 12pt; "
             "line-height: 22pt; padding: 2pt 0; border: none; text-align: right; width: 42pt; }",
             *heading_css,
             f"p.body {{ font-family: {body_ff}; font-size: {body_size}pt; line-height: {body_lh}; "
@@ -689,22 +818,26 @@ class PdfExportSkill(Skill):
         asset_dir: str,
         max_img_w_pt: float,
         max_img_h_pt: float,
-    ) -> tuple[list[str], list[tuple[str, int, str]]]:
-        """按 XML 真实顺序遍历段落与表格，提取图片并按分页符切分为 HTML 块。"""
+    ) -> tuple[list[str], list[int], list[tuple[str, int, str]]]:
+        """按 XML 真实顺序遍历段落与表格，提取图片并按分页符/分节符切分为 HTML 块。"""
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
         from docx.oxml.ns import qn
         from docx.table import Table
         from docx.text.paragraph import Paragraph
 
         chunks: list[str] = []
+        chunk_sections: list[int] = []
         cur_items: list[str] = []
         headings_meta: list[tuple[str, int, str]] = []
         img_counter = 0
         bm_counter = 0
+        current_section_idx = 0
 
-        def _flush_chunk():
+        def _flush_chunk(sec_idx: int | None = None):
             nonlocal cur_items
             if cur_items:
                 chunks.append("\n".join(cur_items))
+                chunk_sections.append(current_section_idx if sec_idx is None else sec_idx)
                 cur_items = []
 
         for child in doc.element.body:
@@ -713,6 +846,7 @@ class PdfExportSkill(Skill):
                 para = Paragraph(child, doc)
                 p_el = para._p
                 pPr = p_el.find(qn("w:pPr"))
+                has_sect_break = pPr is not None and pPr.find(qn("w:sectPr")) is not None
 
                 # 检测段前分页或显式分页符
                 has_pb_before = bool(para.paragraph_format.page_break_before)
@@ -734,7 +868,10 @@ class PdfExportSkill(Skill):
                 fld_simples = [el.get(qn("w:instr"), "") for el in p_el.findall(".//" + qn("w:fldSimple"))]
                 if any("TOC" in t.upper() for t in instr_texts + fld_simples):
                     cur_items.append("<!--TOC_PLACEHOLDER-->")
-                    if has_inline_pb:
+                    if has_sect_break:
+                        _flush_chunk()
+                        current_section_idx += 1
+                    elif has_inline_pb:
                         _flush_chunk()
                     continue
 
@@ -759,17 +896,30 @@ class PdfExportSkill(Skill):
 
                 raw_text = para.text.strip()
                 if not raw_text:
-                    if has_inline_pb and cur_items:
+                    if has_sect_break:
+                        _flush_chunk()
+                        current_section_idx += 1
+                    elif has_inline_pb and cur_items:
                         _flush_chunk()
                     continue
 
                 style_name = para.style.name if para.style else ""
 
-                if style_name in ("Title", "标题"):
+                if style_name == "BidCover":
+                    compact = re.sub(r"\s+", "", raw_text)
+                    if compact in ("正本", "副本") or (para.alignment == WD_ALIGN_PARAGRAPH.RIGHT and len(compact) <= 8):
+                        cur_items.append(f'<div class="cover-badge-wrap"><span class="cover-badge">{html.escape(raw_text)}</span></div>')
+                    elif compact == "投标文件":
+                        cur_items.append(f'<div class="cover-main-title">{html.escape(raw_text)}</div>')
+                    elif para.alignment == WD_ALIGN_PARAGRAPH.CENTER and ("年" in raw_text and "月" in raw_text):
+                        cur_items.append(f'<div class="cover-date">{html.escape(raw_text)}</div>')
+                    else:
+                        cur_items.append(f'<div class="cover-meta">{self._runs_to_html(para)}</div>')
+                elif style_name in ("Title", "标题"):
                     cur_items.append(f'<div class="doc-title">{html.escape(raw_text)}</div>')
                 elif style_name in ("Subtitle", "副标题"):
                     cur_items.append(f'<div class="doc-subtitle">{html.escape(raw_text)}</div>')
-                elif raw_text in ("目  录", "目 录", "目录") and len(chunks) == 0:
+                elif raw_text in ("目  录", "目 录", "目录") and current_section_idx <= 1:
                     cur_items.append(f'<div class="toc-heading">{html.escape(raw_text)}</div>')
                 else:
                     lvl = WORD_HEADING_LEVELS.get(style_name, 0)
@@ -805,7 +955,10 @@ class PdfExportSkill(Skill):
                         p_cls = "no-indent" if (first_ind is not None and first_ind.pt == 0) else "body"
                         cur_items.append(f'<p class="{p_cls}">{self._runs_to_html(para)}</p>')
 
-                if has_inline_pb and cur_items:
+                if has_sect_break:
+                    _flush_chunk()
+                    current_section_idx += 1
+                elif has_inline_pb and cur_items:
                     _flush_chunk()
 
             elif tag.endswith("}tbl"):
@@ -815,7 +968,7 @@ class PdfExportSkill(Skill):
                     cur_items.append(tbl_html)
 
         _flush_chunk()
-        return chunks, headings_meta
+        return chunks, chunk_sections, headings_meta
 
     @staticmethod
     def _runs_to_html(para: Any) -> str:
@@ -938,6 +1091,9 @@ class PdfExportSkill(Skill):
     def _render_toc_html(
         headings_meta: list[tuple[str, int, str]],
         heading_pages: dict[str, int],
+        *,
+        body_start_page: int = 1,
+        body_start_num: int = 1,
     ) -> str:
         toc_entries = [(bm_id, lvl, title) for bm_id, lvl, title in headings_meta if lvl <= 3]
         if not toc_entries:
@@ -946,8 +1102,12 @@ class PdfExportSkill(Skill):
         for bm_id, lvl, title in toc_entries:
             indent_pt = (lvl - 1) * 18
             weight = "font-weight: bold;" if lvl == 1 else ""
-            pno = heading_pages.get(bm_id, "")
-            pno_str = str(pno) if pno else ""
+            raw_pno = heading_pages.get(bm_id)
+            if raw_pno:
+                disp_pno = max(1, int(raw_pno) - body_start_page + body_start_num)
+                pno_str = str(disp_pno)
+            else:
+                pno_str = ""
             rows.append(
                 f"<tr>"
                 f'<td class="toc-cell-title" style="padding-left: {indent_pt}pt; {weight}">{html.escape(title)}</td>'
@@ -965,16 +1125,22 @@ class PdfExportSkill(Skill):
         css: str,
         archive: Any,
         content_rect: Any,
-    ) -> dict[str, int]:
+        chunk_sections: list[int] | None = None,
+    ) -> tuple[dict[str, int], dict[int, int], list[int]]:
         heading_pages: dict[str, int] = {}
+        section_start_pages: dict[int, int] = {}
+        page_sections: list[int] = []
         page_no = 0
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
+            sec_idx = chunk_sections[idx] if chunk_sections and idx < len(chunk_sections) else 0
             full_html = f"<html><body>{chunk.replace('<!--TOC_PLACEHOLDER-->', toc_html)}</body></html>"
             story = pymupdf.Story(html=full_html, user_css=css, archive=archive)
             more = 1
             chunk_start_page = page_no + 1
+            section_start_pages.setdefault(sec_idx, chunk_start_page)
             while more:
                 page_no += 1
+                page_sections.append(sec_idx)
                 more, _ = story.place(content_rect)
                 current_p = page_no
                 try:
@@ -990,7 +1156,7 @@ class PdfExportSkill(Skill):
             # 兜底：若 element_positions 未捕获块内锚点，用块起始页填充
             for m in re.finditer(r'id="(bm_\d+)"', chunk):
                 heading_pages.setdefault(m.group(1), chunk_start_page)
-        return heading_pages
+        return heading_pages, section_start_pages, page_sections
 
     @staticmethod
     def _write_story_pdf(
@@ -1002,18 +1168,24 @@ class PdfExportSkill(Skill):
         archive: Any,
         mediabox: Any,
         content_rect: Any,
-    ) -> dict[str, int]:
+        chunk_sections: list[int] | None = None,
+    ) -> tuple[dict[str, int], dict[int, int], list[int]]:
         writer = pymupdf.DocumentWriter(raw_pdf_path)
         heading_pages: dict[str, int] = {}
+        section_start_pages: dict[int, int] = {}
+        page_sections: list[int] = []
         page_no = 0
         try:
-            for chunk in chunks:
+            for idx, chunk in enumerate(chunks):
+                sec_idx = chunk_sections[idx] if chunk_sections and idx < len(chunk_sections) else 0
                 full_html = f"<html><body>{chunk.replace('<!--TOC_PLACEHOLDER-->', toc_html)}</body></html>"
                 story = pymupdf.Story(html=full_html, user_css=css, archive=archive)
                 more = 1
                 chunk_start_page = page_no + 1
+                section_start_pages.setdefault(sec_idx, chunk_start_page)
                 while more:
                     page_no += 1
+                    page_sections.append(sec_idx)
                     dev = writer.begin_page(mediabox)
                     more, _ = story.place(content_rect)
                     current_p = page_no
@@ -1033,7 +1205,7 @@ class PdfExportSkill(Skill):
                     heading_pages.setdefault(m.group(1), chunk_start_page)
         finally:
             writer.close()
-        return heading_pages
+        return heading_pages, section_start_pages, page_sections
 
     @staticmethod
     def _stamp_page_numbers(
@@ -1045,68 +1217,158 @@ class PdfExportSkill(Skill):
         margin_left_pt: float,
         margin_right_pt: float,
         footer_dist_pt: float,
+        *,
+        section_meta: list[dict[str, Any]] | None = None,
+        section_start_pages: dict[int, int] | None = None,
+        page_sections: list[int] | None = None,
+        body_sec_idx: int = 0,
     ) -> None:
         pnum_font_cfg = str(cfg.get("page_number_font", "宋体"))
         pnum_size = float(cfg.get("page_number_size", 12))
-        pnum_align = str(cfg.get("page_number_align", "居中"))
+        pnum_align = str(cfg.get("page_number_align", "居中") or "").strip()
+        strip_metadata = bool(cfg.get("strip_metadata", False))
 
         font_key = "Songti"
-        if "黑" in pnum_font_cfg:
+        if any(k in pnum_font_cfg for k in ("雅黑", "等线")):
+            font_key = "Yahei"
+        elif "黑" in pnum_font_cfg:
             font_key = "Heiti"
         elif "仿宋" in pnum_font_cfg:
             font_key = "Fangsong"
         elif "楷" in pnum_font_cfg:
             font_key = "Kaiti"
+        elif "arial" in pnum_font_cfg.lower():
+            font_key = "Arial"
 
         font_entry = font_files.get(font_key) or font_files.get("Songti") or next(iter(font_files.values()), None)
         font_obj = pymupdf.Font(fontfile=font_entry[1]) if font_entry else pymupdf.Font("helv")
 
         y_pos = mediabox.height - max(footer_dist_pt, 24.0)
-        for idx, page in enumerate(pdf_doc):
-            # 隔离 DocumentWriter 遗留的顶向下 CTM 矩阵，确保页码正立盖在页面底部页脚区
-            page.wrap_contents()
-            label = f"— {idx + 1} —" if font_entry else f"- {idx + 1} -"
-            text_w = font_obj.text_length(label, fontsize=pnum_size)
-            if pnum_align == "左对齐":
-                x_pos = margin_left_pt
-            elif pnum_align == "右对齐":
-                x_pos = max(margin_left_pt, mediabox.width - margin_right_pt - text_w)
-            else:
-                x_pos = (mediabox.width - text_w) / 2.0
 
+        # 单节文档：无页码跳过，纯数字居中盖纯阿拉伯数字，其余保持“— 1 —”
+        if not section_meta or len(section_meta) <= 1:
+            if pnum_align == "无页码":
+                return
+            for idx, page in enumerate(pdf_doc):
+                # 隔离 DocumentWriter 遗留的顶向下 CTM 矩阵，确保页码正立盖在页面底部页脚区
+                page.wrap_contents()
+                if pnum_align == "纯数字居中":
+                    label = f"{idx + 1}"
+                else:
+                    label = f"— {idx + 1} —" if font_entry else f"- {idx + 1} -"
+                text_w = font_obj.text_length(label, fontsize=pnum_size)
+                if pnum_align == "左对齐":
+                    x_pos = margin_left_pt
+                elif pnum_align == "右对齐":
+                    x_pos = max(margin_left_pt, mediabox.width - margin_right_pt - text_w)
+                else:
+                    x_pos = (mediabox.width - text_w) / 2.0
+
+                tw = pymupdf.TextWriter(page.rect)
+                tw.append((x_pos, y_pos), label, font=font_obj, fontsize=pnum_size)
+                tw.write_text(page, color=(0, 0, 0))
+            return
+
+        # 多节正式标书：第 0 节封面不盖页码；目录节盖罗马数字；正文节按页码模式盖印并按脱敏开关决定是否绘制页眉
+        sec_starts = section_start_pages or {}
+        p_secs = page_sections or []
+        body_total = sum(1 for s in p_secs if s == body_sec_idx) or 1
+        header_y = max(32.0, min(48.0, float(cfg.get("margin_top", 2.6)) * _PT_PER_CM * 0.55))
+
+        for idx, page in enumerate(pdf_doc):
+            phys_page = idx + 1
+            sec_idx = p_secs[idx] if idx < len(p_secs) else (len(section_meta) - 1)
+            if sec_idx == 0:
+                continue
+
+            sec_info = section_meta[sec_idx] if sec_idx < len(section_meta) else {}
+            sec_start_phys = sec_starts.get(sec_idx, phys_page)
+            start_num = sec_info.get("start") or 1
+            rel_page = max(1, phys_page - sec_start_phys + start_num)
+
+            draw_pnum = pnum_align != "无页码"
+            hdr_text = "" if strip_metadata else str(sec_info.get("header_text") or "").strip()
+            if not draw_pnum and not hdr_text:
+                continue
+
+            page.wrap_contents()
             tw = pymupdf.TextWriter(page.rect)
-            tw.append((x_pos, y_pos), label, font=font_obj, fontsize=pnum_size)
+
+            if draw_pnum:
+                if pnum_align == "纯数字居中":
+                    label = f"{rel_page}"
+                elif sec_info.get("fmt") == "upperRoman":
+                    roman = _to_upper_roman(rel_page)
+                    label = f"— {roman} —" if font_entry else f"- {roman} -"
+                else:
+                    label = f"第 {rel_page} 页 共 {max(body_total, rel_page)} 页"
+
+                text_w = font_obj.text_length(label, fontsize=pnum_size)
+                if pnum_align == "左对齐":
+                    x_pos = margin_left_pt
+                elif pnum_align == "右对齐":
+                    x_pos = max(margin_left_pt, mediabox.width - margin_right_pt - text_w)
+                else:
+                    x_pos = (mediabox.width - text_w) / 2.0
+                tw.append((x_pos, y_pos), label, font=font_obj, fontsize=pnum_size)
+
+            if hdr_text:
+                hdr_size = 9.0
+                hdr_w = font_obj.text_length(hdr_text, fontsize=hdr_size)
+                hdr_x = (mediabox.width - hdr_w) / 2.0
+                tw.append((hdr_x, header_y), hdr_text, font=font_obj, fontsize=hdr_size)
+                shape = page.new_shape()
+                shape.draw_line(
+                    pymupdf.Point(margin_left_pt, header_y + 4.0),
+                    pymupdf.Point(mediabox.width - margin_right_pt, header_y + 4.0),
+                )
+                shape.finish(color=(0.5, 0.5, 0.5), width=0.5)
+                shape.commit()
+
             tw.write_text(page, color=(0, 0, 0))
 
     def _inspect_or_backfill_pdf(
         self,
         pdf_path: str,
         docx_bookmarks: list[dict[str, Any]],
+        *,
+        strip_metadata: bool = False,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """读取生成后的 PDF 页数与真实书签；若外部转换器未写入书签则自动补齐。"""
+        """读取生成后的 PDF 页数与真实书签；若外部转换器未写入书签则自动补齐，暗标模式下同步清空元数据。"""
         try:
             import pymupdf
 
             doc = pymupdf.open(pdf_path)
             page_count = doc.page_count
             toc = doc.get_toc()
+            needs_resave = False
+            final_toc = toc
+
             if not toc and docx_bookmarks and page_count > 0:
                 fallback_raw = [[bm["level"], bm["title"], 1] for bm in docx_bookmarks]
                 norm_toc = _normalize_toc_hierarchy(fallback_raw)
                 if norm_toc:
                     doc.set_toc(norm_toc)
-                    tmp_out = pdf_path + ".bm_tmp"
-                    doc.save(tmp_out, garbage=2, deflate=True)
-                    doc.close()
-                    os.replace(tmp_out, pdf_path)
-                    return page_count, [
-                        {"level": item[0], "title": item[1], "page": item[2]}
-                        for item in norm_toc
-                    ]
-            doc.close()
+                    final_toc = norm_toc
+                    needs_resave = True
+
+            if strip_metadata:
+                meta = doc.metadata or {}
+                if any(meta.get(k) for k in ("author", "title", "subject", "keywords", "creator", "producer")):
+                    doc.set_metadata({})
+                    needs_resave = True
+
+            if needs_resave:
+                tmp_out = pdf_path + ".bm_tmp"
+                doc.save(tmp_out, garbage=2, deflate=True)
+                doc.close()
+                os.replace(tmp_out, pdf_path)
+            else:
+                doc.close()
+
             return page_count, [
                 {"level": item[0], "title": item[1], "page": item[2]}
-                for item in toc
+                for item in final_toc
             ]
         except Exception as e:
             logger.debug("PDF书签检查跳过: %s", e)

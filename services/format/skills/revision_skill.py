@@ -62,14 +62,10 @@ class RevisionSkill(Skill):
 
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
-            output_path = os.path.join(
-                output_dir,
-                Path(original_path).stem + "_revised.docx",
-            )
+            output_path = str(Path(output_dir) / f"{Path(original_path).stem}_revised.docx")
         else:
-            output_path = str(
-                Path(original_path).with_suffix("") + "_revised.docx"
-            )
+            orig_p = Path(original_path)
+            output_path = str(orig_p.with_name(f"{orig_p.stem}_revised.docx"))
 
         try:
             output_doc.save(output_path)
@@ -147,6 +143,7 @@ class RevisionSkill(Skill):
                             "type": "deleted",
                             "original_idx": k,
                             "revised_idx": None,
+                            "anchor_revised_idx": j1,
                             "original_text": original_paras[k]["text"],
                             "revised_text": "",
                         })
@@ -164,6 +161,7 @@ class RevisionSkill(Skill):
                         "type": "deleted",
                         "original_idx": k,
                         "revised_idx": None,
+                        "anchor_revised_idx": j1,
                         "original_text": original_paras[k]["text"],
                         "revised_text": "",
                     })
@@ -219,33 +217,48 @@ class RevisionSkill(Skill):
         diff_ops: list[dict[str, Any]],
         author: str,
     ) -> Any:
-        from docx import Document
         from docx.oxml.ns import qn
-        from docx.oxml import OxmlElement
 
-        output_doc = deepcopy(revised_doc)
+        # 直接基于新加载的 revised_doc 构建修订文档，避免 deepcopy 导致 python-docx Part 与 element 脱钩
+        output_doc = revised_doc
+        rev_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
         self._enable_revision_tracking(output_doc, author)
 
         body = output_doc.element.body
-        existing_paras = list(body.iterchildren(qn("w:p")))
+        # 快照修订版原始段落元素列表，后续按原始索引锚点精确插入/标记，避免索引漂移
+        revised_para_els = [p._element for p in output_doc.paragraphs]
 
-        deleted_ops = [op for op in diff_ops if op["type"] == "deleted"]
         modified_ops = [op for op in diff_ops if op["type"] == "modified"]
-
-        for op in deleted_ops:
-            del_para = self._create_deleted_paragraph(
-                op["original_text"], author
-            )
-            if existing_paras:
-                body.insert(0, del_para)
-            else:
-                body.append(del_para)
+        added_ops = [op for op in diff_ops if op["type"] == "added"]
+        deleted_ops = [op for op in diff_ops if op["type"] == "deleted"]
 
         for op in modified_ops:
-            self._apply_modified_paragraph_markup(
-                output_doc, op, author
+            rev_idx = op.get("revised_idx")
+            if rev_idx is not None and 0 <= rev_idx < len(revised_para_els):
+                self._apply_modified_paragraph_markup(
+                    revised_para_els[rev_idx], op, author, rev_date
+                )
+
+        for op in added_ops:
+            rev_idx = op.get("revised_idx")
+            if rev_idx is not None and 0 <= rev_idx < len(revised_para_els):
+                self._apply_added_paragraph_markup(
+                    revised_para_els[rev_idx], author, rev_date
+                )
+
+        sect_pr = body.find(qn("w:sectPr"))
+        for op in deleted_ops:
+            del_para = self._create_deleted_paragraph(
+                op["original_text"], author, rev_date
             )
+            anchor_idx = op.get("anchor_revised_idx")
+            if anchor_idx is not None and 0 <= anchor_idx < len(revised_para_els):
+                revised_para_els[anchor_idx].addprevious(del_para)
+            elif sect_pr is not None:
+                sect_pr.addprevious(del_para)
+            else:
+                body.append(del_para)
 
         return output_doc
 
@@ -261,11 +274,12 @@ class RevisionSkill(Skill):
             settings_element.append(track_changes)
 
     def _create_deleted_paragraph(
-        self, text: str, author: str
+        self, text: str, author: str, rev_date: str | None = None
     ) -> Any:
         from docx.oxml.ns import qn
         from docx.oxml import OxmlElement
 
+        date_str = rev_date or REVISION_DATE
         p = OxmlElement("w:p")
 
         pPr = OxmlElement("w:pPr")
@@ -274,7 +288,7 @@ class RevisionSkill(Skill):
         del_elem = OxmlElement("w:del")
         del_elem.set(qn("w:id"), str(self._next_id()))
         del_elem.set(qn("w:author"), author)
-        del_elem.set(qn("w:date"), REVISION_DATE)
+        del_elem.set(qn("w:date"), date_str)
 
         rPr_change.append(del_elem)
         pPr.append(rPr_change)
@@ -284,7 +298,7 @@ class RevisionSkill(Skill):
             del_run = OxmlElement("w:del")
             del_run.set(qn("w:id"), str(self._next_id()))
             del_run.set(qn("w:author"), author)
-            del_run.set(qn("w:date"), REVISION_DATE)
+            del_run.set(qn("w:date"), date_str)
 
             r = OxmlElement("w:r")
             rPr = OxmlElement("w:rPr")
@@ -300,26 +314,64 @@ class RevisionSkill(Skill):
 
         return p
 
+    def _apply_added_paragraph_markup(
+        self,
+        p_element: Any,
+        author: str,
+        rev_date: str | None = None,
+    ) -> None:
+        """为新增段落补充标准 Word w:ins 修订标记（含段落标记与正文 run）。"""
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        date_str = rev_date or REVISION_DATE
+
+        pPr = p_element.find(qn("w:pPr"))
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            p_element.insert(0, pPr)
+        p_rPr = pPr.find(qn("w:rPr"))
+        if p_rPr is None:
+            p_rPr = OxmlElement("w:rPr")
+            pPr.append(p_rPr)
+        p_ins = OxmlElement("w:ins")
+        p_ins.set(qn("w:id"), str(self._next_id()))
+        p_ins.set(qn("w:author"), author)
+        p_ins.set(qn("w:date"), date_str)
+        p_rPr.append(p_ins)
+
+        run_children = [
+            child for child in list(p_element)
+            if (child.tag.split("}")[-1] if "}" in child.tag else child.tag) == "r"
+        ]
+        if not run_children:
+            return
+
+        ins_elem = OxmlElement("w:ins")
+        ins_elem.set(qn("w:id"), str(self._next_id()))
+        ins_elem.set(qn("w:author"), author)
+        ins_elem.set(qn("w:date"), date_str)
+
+        first_run = run_children[0]
+        first_run.addprevious(ins_elem)
+        for r in run_children:
+            p_element.remove(r)
+            ins_elem.append(r)
+
     def _apply_modified_paragraph_markup(
         self,
-        doc: Any,
+        p_element: Any,
         op: dict[str, Any],
         author: str,
+        rev_date: str | None = None,
     ) -> None:
         from docx.oxml.ns import qn
         from docx.oxml import OxmlElement
 
+        date_str = rev_date or REVISION_DATE
         char_diff = op.get("char_diff", [])
         if not char_diff:
             return
-
-        paras = doc.paragraphs
-        revised_idx = op.get("revised_idx")
-        if revised_idx is None or revised_idx >= len(paras):
-            return
-
-        target_para = paras[revised_idx]
-        p_element = target_para._element
 
         for child in list(p_element):
             tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
@@ -349,7 +401,7 @@ class RevisionSkill(Skill):
                 del_elem = OxmlElement("w:del")
                 del_elem.set(qn("w:id"), str(self._next_id()))
                 del_elem.set(qn("w:author"), author)
-                del_elem.set(qn("w:date"), REVISION_DATE)
+                del_elem.set(qn("w:date"), date_str)
 
                 r = OxmlElement("w:r")
                 rPr = OxmlElement("w:rPr")
@@ -367,7 +419,7 @@ class RevisionSkill(Skill):
                 ins_elem = OxmlElement("w:ins")
                 ins_elem.set(qn("w:id"), str(self._next_id()))
                 ins_elem.set(qn("w:author"), author)
-                ins_elem.set(qn("w:date"), REVISION_DATE)
+                ins_elem.set(qn("w:date"), date_str)
 
                 r = OxmlElement("w:r")
                 rPr = OxmlElement("w:rPr")

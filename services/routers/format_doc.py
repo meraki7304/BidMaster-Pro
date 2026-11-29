@@ -7,15 +7,47 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import REPO_ROOT, get_bundle_root, get_settings
 from services.database import get_db
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from services.models import User
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
+
+
+async def _get_format_llm(db: AsyncSession):
+    """接入 C1 Agent 级模型配置与停用拦截（未落地前安全回退默认网关）。"""
+    try:
+        from services.llm_factory import get_agent_llm
+
+        return await get_agent_llm("format", db, fallback_gateway=get_llm_gateway())
+    except ImportError:
+        return get_llm_gateway()
+
+
+class BidCoverPayload(BaseModel):
+    bidder_name: str | None = None
+    legal_rep: str | None = None
+    authorized_rep: str | None = None
+    bid_date: str | None = None
+    lot_no: str | None = None
+    project_code: str | None = None
+    copy_type: str | None = None
+
+
+class ExportTemplatePayload(BaseModel):
+    template: str
+
+
+class ProjectFormatCheckPayload(BaseModel):
+    template: str | None = None
+    copy_type: str | None = None
 
 
 def _get_upload_dir(*, ensure: bool = False) -> Path:
@@ -114,7 +146,7 @@ async def format_document(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    gateway = get_llm_gateway()
+    gateway = await _get_format_llm(db)
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -158,7 +190,7 @@ async def check_format(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    gateway = get_llm_gateway()
+    gateway = await _get_format_llm(db)
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -191,7 +223,7 @@ async def diff_format(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    gateway = get_llm_gateway()
+    gateway = await _get_format_llm(db)
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -223,7 +255,7 @@ async def beautify_document(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill
 
-    gateway = get_llm_gateway()
+    gateway = await _get_format_llm(db)
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -259,11 +291,12 @@ async def export_uploaded_docx_to_pdf(
     normalized_template = normalize_template_name(template)
     target_docx = str(temp_path)
     if normalized_template and normalized_template != "none":
+        gateway = await _get_format_llm(db)
         fmt_res = await DocxFormatSkill().safe_execute(
             SkillContext(
                 project_id="",
                 db=db,
-                llm=get_llm_gateway(),
+                llm=gateway,
                 parameters={
                     "file_path": str(temp_path),
                     "template": normalized_template,
@@ -311,6 +344,8 @@ async def list_templates():
         {"name": "通用标准标书", "description": "仿宋小四正文+黑体标题+五号表格，通用商务与技术标规范"},
         {"name": "政府采购标书", "description": "GB/T 9704公文版心+黑楷仿宋分级+五号页码表格，政采与公文规范"},
         {"name": "工程建设标书", "description": "宋体紧凑正文(23磅)+黑体标题+五号宽表小五页码，施工组织与工程规范"},
+        {"name": "技术标暗标", "description": "全篇黑体+宋体+固定28磅+无页码+自动脱敏去封面去页眉，盲评防废标专用"},
+        {"name": "信息化现代标书", "description": "全套微软雅黑+Arial+11pt正文22磅行距+10pt紧凑表，软件/算力电子标规范"},
     ]
     skip_names = set(BUILTIN_TEMPLATE_NAMES) | set(LEGACY_TEMPLATE_ALIASES.keys())
 
@@ -393,3 +428,181 @@ async def delete_template(template_name: str):
         template_path.unlink()
         return {"success": True}
     return {"success": False, "error": "模板不存在"}
+
+
+@router.get("/project/{project_id}/cover")
+async def get_project_cover(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from services.format.skills.bid_docx_export_skill import resolve_project_cover
+    from services.format.skills.docx_format_skill import normalize_template_name
+
+    project = await load_project_with_access(db, project_id, current_user)
+
+    cover = await resolve_project_cover(db, project)
+    raw_tpl = (project.config or {}).get("export_template") if isinstance(project.config, dict) else None
+    export_template = "none" if raw_tpl == "none" else normalize_template_name(raw_tpl)
+    return {
+        "project_id": project_id,
+        "cover": cover,
+        "export_template": export_template,
+    }
+
+
+@router.put("/project/{project_id}/cover")
+async def update_project_cover(
+    project_id: str,
+    payload: BidCoverPayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from services.format.skills.bid_docx_export_skill import resolve_project_cover
+
+    project = await load_project_with_access(db, project_id, current_user)
+
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    existing = dict(cfg.get("bid_cover") or {}) if isinstance(cfg.get("bid_cover"), dict) else {}
+    updates = payload.model_dump(exclude_none=True)
+    for key, val in updates.items():
+        existing[key] = str(val).strip()
+    cfg["bid_cover"] = existing
+    project.config = cfg
+    await db.commit()
+
+    cover = await resolve_project_cover(db, project)
+    return {"success": True, "project_id": project_id, "cover": cover}
+
+
+@router.put("/project/{project_id}/export-template")
+async def update_project_export_template(
+    project_id: str,
+    payload: ExportTemplatePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from services.format.skills.docx_format_skill import normalize_template_name
+
+    project = await load_project_with_access(db, project_id, current_user)
+
+    raw_tpl = (payload.template or "").strip()
+    normalized = "none" if raw_tpl == "none" else normalize_template_name(raw_tpl)
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    cfg["export_template"] = normalized
+    project.config = cfg
+    await db.commit()
+    return {"success": True, "project_id": project_id, "export_template": normalized}
+
+
+@router.post("/project/{project_id}/check")
+async def check_project_format(
+    project_id: str,
+    payload: ProjectFormatCheckPayload | None = None,
+    template: str | None = Query(None, description="排版模板，缺省读取项目配置"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """导出项目当前标书并执行真实版式合规检查，返回问题明细与合规率。"""
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+
+    project = await load_project_with_access(db, project_id, current_user)
+
+    req_tpl = template or (payload.template if payload else None)
+    if not req_tpl and isinstance(project.config, dict):
+        req_tpl = project.config.get("export_template")
+    target_tpl = normalize_template_name(req_tpl) if req_tpl != "none" else "通用标准标书"
+    copy_type = payload.copy_type if payload and payload.copy_type else None
+
+    export_params: dict = {
+        "project_id": project_id,
+        "template": target_tpl,
+        "include_cover": True,
+    }
+    if copy_type:
+        export_params["copy_type"] = copy_type
+
+    exp_res = await BidDocxExportSkill().safe_execute(
+        SkillContext(
+            project_id=project_id,
+            db=db,
+            llm=None,
+            parameters=export_params,
+        )
+    )
+    if not exp_res.success or not exp_res.data:
+        raise HTTPException(status_code=400, detail=exp_res.error or "项目标书导出失败，无法检查版式")
+
+    output_path = str(exp_res.data.get("output_path") or "")
+    chk_res = await DocxFormatSkill().safe_execute(
+        SkillContext(
+            project_id=project_id,
+            db=db,
+            llm=None,
+            parameters={
+                "file_path": output_path,
+                "template": target_tpl,
+                "mode": "check",
+                "config": {"heading_level_shift": 1},
+            },
+        )
+    )
+    if not chk_res.success:
+        return {"success": False, "error": chk_res.error or "版式合规检查失败"}
+
+    return {
+        "success": True,
+        "project_id": project_id,
+        "template": target_tpl,
+        "output_path": output_path,
+        "generated_chapters": exp_res.data.get("generated_chapters", ""),
+        "format_warning": exp_res.data.get("format_warning"),
+        "data": chk_res.data,
+    }
+
+
+@router.post("/revision")
+async def compare_docx_revisions(
+    original: UploadFile = File(...),
+    revised: UploadFile = File(...),
+    author: str = Query("BidMaster-Pro", description="修订作者名"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """上传原版与修改版 .docx，生成带标准 Word 修订痕迹（w:ins / w:del）的对比文档。"""
+    from services.format.skills.revision_skill import RevisionSkill
+
+    orig_bytes = await original.read()
+    rev_bytes = await revised.read()
+    if not orig_bytes or not rev_bytes:
+        raise HTTPException(status_code=400, detail="请同时上传原版与修改版 .docx 文档")
+
+    orig_path = _safe_upload_path(original.filename or "original.docx", prefix="rev_orig_")
+    rev_path = _safe_upload_path(revised.filename or "revised.docx", prefix="rev_new_")
+    orig_path.write_bytes(orig_bytes)
+    rev_path.write_bytes(rev_bytes)
+
+    skill = RevisionSkill()
+    res = await skill.safe_execute(
+        SkillContext(
+            project_id="",
+            db=db,
+            llm=None,
+            parameters={
+                "original_path": str(orig_path),
+                "revised_path": str(rev_path),
+                "output_dir": str(_get_upload_dir(ensure=True)),
+                "author": author,
+            },
+        )
+    )
+    if res.success and res.data:
+        data = dict(res.data)
+        out_p = str(data.get("output_path", ""))
+        if out_p and Path(out_p).exists():
+            orig_stem = Path(original.filename or "document").stem
+            data["file_name"] = f"{orig_stem}_修订对比.docx"
+        return {"success": True, "data": data}
+
+    return {"success": False, "error": res.error or "修订对比文档生成失败"}

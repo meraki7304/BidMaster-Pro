@@ -63,6 +63,7 @@ DEFAULT_INDENT_H5 = 480
 
 DEFAULT_FORMAT_CONFIG = {
     'page_number_align': '居中',
+    'strip_metadata': False,
     'footer_distance': 1.5,
     'line_spacing': 25,
     'line_spacing_mode': '固定值(磅)',
@@ -149,11 +150,13 @@ DEFAULT_FORMAT_CONFIG = {
 
 
 DEFAULT_TEMPLATE_NAME = "通用标准标书"
-BUILTIN_TEMPLATE_NAMES = ("通用标准标书", "政府采购标书", "工程建设标书")
+BUILTIN_TEMPLATE_NAMES = ("通用标准标书", "政府采购标书", "工程建设标书", "技术标暗标", "信息化现代标书")
 LEGACY_TEMPLATE_ALIASES = {
     "default": "通用标准标书",
     "government": "政府采购标书",
     "engineering": "工程建设标书",
+    "blind": "技术标暗标",
+    "modern": "信息化现代标书",
 }
 _CANONICAL_TO_LEGACY_ALIAS = {v: k for k, v in LEGACY_TEMPLATE_ALIASES.items()}
 
@@ -256,7 +259,7 @@ class DocxFormatSkill(Skill):
 
             # 与排版同一套判定（样式优先+编号正则），检查结果才和实际排版一致
             expected_label = self._detect_para_label(para, text, heading_shift, config)
-            if expected_label == "toc":
+            if expected_label in ("toc", "cover"):
                 continue
             expected_rules = self._get_rules_for_label(expected_label, config)
 
@@ -414,7 +417,11 @@ class DocxFormatSkill(Skill):
 
         stats = {"paragraphs": 0, "headings": 0, "body": 0, "tables": 0, "margins_fixed": 0}
 
-        for section in doc.sections:
+        is_multi_section = len(doc.sections) > 1
+        page_align_str = str(config.get("page_number_align", "居中") or "").strip()
+        strip_metadata = bool(config.get("strip_metadata", False))
+
+        for sec_idx, section in enumerate(doc.sections):
             section.top_margin = Cm(config["margin_top"])
             section.bottom_margin = Cm(config["margin_bottom"])
             section.left_margin = Cm(config["margin_left"])
@@ -425,17 +432,52 @@ class DocxFormatSkill(Skill):
                 section.page_height = Cm(29.7)
             stats["margins_fixed"] += 1
 
-            page_align_str = str(config.get("page_number_align", "居中") or "").strip()
-            if page_align_str in ("居中", "左对齐", "右对齐"):
+            # 暗标全量去痕：清空所有节的页眉（含首页/偶数页页眉）文本与底边框横线
+            if strip_metadata:
+                self._clear_header_footer(section.header, remove_borders=True)
+                self._clear_header_footer(section.first_page_header, remove_borders=True)
+                self._clear_header_footer(section.even_page_header, remove_borders=True)
+
+            # 无页码模式：彻底清空所有节的页脚文本与页码域
+            if page_align_str == "无页码":
+                self._clear_header_footer(section.footer, remove_borders=strip_metadata)
+                self._clear_header_footer(section.first_page_footer, remove_borders=strip_metadata)
+                self._clear_header_footer(section.even_page_footer, remove_borders=strip_metadata)
+                continue
+
+            # 多节正式标书：第 0 节封面不写页脚页码；其余节仅写入独立页脚（非 linked_to_previous）
+            if is_multi_section and sec_idx == 0:
+                continue
+
+            if page_align_str in ("居中", "左对齐", "右对齐", "纯数字居中"):
                 footer = section.footer
+                if is_multi_section and footer.is_linked_to_previous:
+                    continue
+                if not footer.is_linked_to_previous:
+                    self._clear_header_footer(footer, remove_borders=strip_metadata)
                 p = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
                 p.clear()
-                p.alignment = {
-                    "居中": WD_ALIGN_PARAGRAPH.CENTER,
-                    "左对齐": WD_ALIGN_PARAGRAPH.LEFT,
-                    "右对齐": WD_ALIGN_PARAGRAPH.RIGHT,
-                }[page_align_str]
-                self._create_page_number(p, config)
+                if page_align_str == "纯数字居中":
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    self._create_page_number(p, config, plain=True)
+                else:
+                    p.alignment = {
+                        "居中": WD_ALIGN_PARAGRAPH.CENTER,
+                        "左对齐": WD_ALIGN_PARAGRAPH.LEFT,
+                        "右对齐": WD_ALIGN_PARAGRAPH.RIGHT,
+                    }[page_align_str]
+                    if is_multi_section:
+                        pg_num_el = section._sectPr.find(qn("w:pgNumType"))
+                        pg_fmt = pg_num_el.get(qn("w:fmt")) if pg_num_el is not None else "decimal"
+                        if pg_fmt == "upperRoman":
+                            self._create_page_number(p, config)
+                        else:
+                            self._create_page_number_with_total(p, config)
+                    else:
+                        self._create_page_number(p, config)
+
+        if strip_metadata:
+            self._strip_document_metadata(doc)
 
         # 显式指定的 heading_level_shift 优先；未指定时自动检测
         if "heading_level_shift" in config:
@@ -456,7 +498,7 @@ class DocxFormatSkill(Skill):
             stats["paragraphs"] += 1
 
             label = self._detect_para_label(para, text, heading_shift, config)
-            if label == "toc":
+            if label in ("toc", "cover"):
                 continue
             rules = self._get_rules_for_label(label, config)
 
@@ -623,6 +665,8 @@ class DocxFormatSkill(Skill):
         except Exception:
             style_name = ""
 
+        if style_name == "BidCover":
+            return "cover"
         if style_name in ("Title", "标题"):
             return "title"
         if style_name in ("Subtitle", "副标题"):
@@ -958,7 +1002,75 @@ class DocxFormatSkill(Skill):
                 pPr.append(outlineLvl)
             outlineLvl.set(qn('w:val'), str(level - 1))
 
-    def _create_page_number(self, paragraph, config: dict):
+    @staticmethod
+    def _clear_header_footer(hf, *, remove_borders: bool = False) -> None:
+        """清空页眉/页脚全部段落文本、域、子元素、内嵌表格及可选底边框横线。"""
+        if hf is None or hf.is_linked_to_previous:
+            return
+        from docx.oxml.ns import qn
+
+        for tbl in list(hf.tables):
+            parent = tbl._element.getparent()
+            if parent is not None:
+                parent.remove(tbl._element)
+
+        for idx, para in enumerate(list(hf.paragraphs)):
+            if idx > 0:
+                parent = para._element.getparent()
+                if parent is not None:
+                    parent.remove(para._element)
+                continue
+            for child in list(para._p):
+                if child.tag != qn("w:pPr"):
+                    para._p.remove(child)
+            if remove_borders:
+                pPr = para._p.find(qn("w:pPr"))
+                if pPr is not None:
+                    pBdr = pPr.find(qn("w:pBdr"))
+                    if pBdr is not None:
+                        pPr.remove(pBdr)
+
+    @staticmethod
+    def _strip_document_metadata(doc) -> None:
+        """暗标全量去痕：清空 Word 核心作者元数据、扩展属性公司/管理者字段及 Header 样式底边框。"""
+        from docx.oxml.ns import qn
+
+        cp = doc.core_properties
+        for attr in ("author", "last_modified_by", "comments", "subject", "keywords", "category", "title"):
+            try:
+                setattr(cp, attr, "")
+            except Exception:
+                pass
+
+        for style_name in ("Header", "页眉"):
+            try:
+                if style_name in doc.styles:
+                    pPr = doc.styles[style_name].element.find(qn("w:pPr"))
+                    if pPr is not None:
+                        pBdr = pPr.find(qn("w:pBdr"))
+                        if pBdr is not None:
+                            pPr.remove(pBdr)
+            except Exception:
+                pass
+
+        try:
+            from lxml import etree
+
+            for part in doc.part.package.parts:
+                if str(getattr(part, "partname", "")) == "/docProps/app.xml":
+                    root = etree.fromstring(part.blob)
+                    modified = False
+                    for elem in root:
+                        if etree.QName(elem).localname in ("Company", "Manager") and (elem.text or "").strip():
+                            elem.text = ""
+                            modified = True
+                    if modified:
+                        part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                    break
+        except Exception as e:
+            logger.debug(f"清理 Word 扩展属性(app.xml)失败(忽略): {e}")
+
+    def _create_page_number(self, paragraph, config: dict, *, plain: bool = False):
         from docx.oxml import OxmlElement
         from docx.oxml.ns import qn
         from docx.shared import Pt, RGBColor
@@ -977,8 +1089,9 @@ class DocxFormatSkill(Skill):
             rFonts.set(qn('w:ascii'), en_font)
             rFonts.set(qn('w:hAnsi'), en_font)
 
-        run_prefix = paragraph.add_run('— ')
-        _fmt_pn_run(run_prefix)
+        if not plain:
+            run_prefix = paragraph.add_run('— ')
+            _fmt_pn_run(run_prefix)
 
         run_field = paragraph.add_run()
         _fmt_pn_run(run_field)
@@ -987,13 +1100,54 @@ class DocxFormatSkill(Skill):
         fldChar1.set(qn('w:fldCharType'), 'begin')
         instrText = OxmlElement('w:instrText')
         instrText.set(qn('xml:space'), 'preserve')
-        instrText.text = 'PAGE'
+        instrText.text = ' PAGE '
+        fldCharSep = OxmlElement('w:fldChar')
+        fldCharSep.set(qn('w:fldCharType'), 'separate')
         fldChar2 = OxmlElement('w:fldChar')
         fldChar2.set(qn('w:fldCharType'), 'end')
-        run_field._r.extend([fldChar1, instrText, fldChar2])
+        run_field._r.extend([fldChar1, instrText, fldCharSep, fldChar2])
 
-        run_suffix = paragraph.add_run(' —')
-        _fmt_pn_run(run_suffix)
+        if not plain:
+            run_suffix = paragraph.add_run(' —')
+            _fmt_pn_run(run_suffix)
+
+    def _create_page_number_with_total(self, paragraph, config: dict):
+        """多节正式标书正文节页脚：第 PAGE 页 共 NUMPAGES 页（或按模板字体字号校准）。"""
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.shared import Pt, RGBColor
+
+        font_name = config.get('page_number_font', '宋体')
+        en_font = config.get('english_font', 'Times New Roman') if config.get('use_custom_english_font', True) else font_name
+        font_size = config.get('page_number_size', 10.5)
+
+        def _fmt_pn_run(r):
+            r.font.size = Pt(font_size)
+            r.font.color.rgb = RGBColor(0, 0, 0)
+            r.font.name = en_font
+            rPr = r._element.get_or_add_rPr()
+            rFonts = rPr.get_or_add_rFonts()
+            rFonts.set(qn('w:eastAsia'), font_name)
+            rFonts.set(qn('w:ascii'), en_font)
+            rFonts.set(qn('w:hAnsi'), en_font)
+
+        def _add_fld(instr_name: str):
+            rf = paragraph.add_run()
+            _fmt_pn_run(rf)
+            fc1 = OxmlElement('w:fldChar')
+            fc1.set(qn('w:fldCharType'), 'begin')
+            it = OxmlElement('w:instrText')
+            it.set(qn('xml:space'), 'preserve')
+            it.text = f' {instr_name} '
+            fc2 = OxmlElement('w:fldChar')
+            fc2.set(qn('w:fldCharType'), 'end')
+            rf._r.extend([fc1, it, fc2])
+
+        _fmt_pn_run(paragraph.add_run('第 '))
+        _add_fld('PAGE')
+        _fmt_pn_run(paragraph.add_run(' 页 共 '))
+        _add_fld('NUMPAGES')
+        _fmt_pn_run(paragraph.add_run(' 页'))
 
     def _format_table(self, table, config: dict):
         from docx.shared import Pt, Cm

@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,43 +128,19 @@ def get_bundle_root() -> Path:
 
 
 class Settings(BaseSettings):
-    app_name: str = "BidMaster Pro"
     debug: bool = True
-    host: str = "0.0.0.0"
-    port: int = 8000
 
     db_type: str = "sqlite"
     auth_enabled: str = "auto"
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster"
     sqlite_path: str = "./data/bidmaster.db"
 
+    data_dir: str = ""
     chroma_dir: str = "./chroma_db"
     projects_root: str = "./projects"
     uploads_dir: str = "./uploads"
     exports_dir: str = "./exports"
     checkpoints_dir: str = "./checkpoints"
-
-    llm_protocol: str = "openai"
-    llm_default_model: str = "deepseek/deepseek-chat"
-    llm_api_key: str = ""
-    llm_api_base: str = "https://api.deepseek.com"
-    llm_fallback_modes: str = ""
-    llm_max_retries: int = 3
-
-    embedding_protocol: str = "openai"
-    embedding_model: str = "text-embedding-v3"
-    embedding_api_key: str = ""
-    embedding_api_base: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-
-    @field_validator("llm_protocol", mode="before")
-    @classmethod
-    def _validate_llm_protocol(cls, v: object) -> str:
-        return normalize_llm_protocol(None if v is None else str(v))
-
-    @field_validator("embedding_protocol", mode="before")
-    @classmethod
-    def _validate_embedding_protocol(cls, v: object) -> str:
-        return normalize_embedding_protocol(None if v is None else str(v))
 
     model_config = {
         "env_file": ".env",
@@ -180,6 +155,9 @@ class Settings(BaseSettings):
         if p.is_absolute():
             return p.resolve()
         if p == Path(default_value):
+            raw_data_dir = (self.data_dir or "").strip()
+            if raw_data_dir:
+                return (Path(raw_data_dir).expanduser().resolve() / p).resolve()
             return (REPO_ROOT / p).resolve()
         return p.resolve()
 
@@ -277,10 +255,10 @@ def get_settings() -> Settings:
 
 
 def reset_settings() -> Settings:
-    """丢弃缓存的配置单例并按当前 .env/环境变量重建。
+    """丢弃缓存的配置单例并按当前环境变量 / .env 文件重建。
 
-    运行期修改 LLM 配置（写 .env 后）需要重建 settings 才能立即生效，
-    否则 get_llm_gateway() 重建后仍读到旧值，表现为"改配置必须重启进程"。
+    主要用于单元测试隔离或在运行期变更基础设施环境变量（如 BMP_DATA_DIR、
+    BMP_DB_TYPE、BMP_AUTH_ENABLED 等）后立即生效。
     """
     global _settings
     _settings = Settings(_env_file=_resolve_env_file())

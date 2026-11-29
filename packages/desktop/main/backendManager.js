@@ -319,13 +319,7 @@ class BackendManager {
       }
 
       env.BMP_DB_TYPE = 'sqlite';
-      env.BMP_SQLITE_PATH = path.join(dataDir, 'bidmaster.db');
-      env.BMP_ENV_FILE = path.join(userData, '.env');
-      env.BMP_CHROMA_DIR = chromaDir;
-      env.BMP_PROJECTS_ROOT = projectsRoot;
-      env.BMP_UPLOADS_DIR = uploadsDir;
-      env.BMP_EXPORTS_DIR = exportsDir;
-      env.BMP_CHECKPOINTS_DIR = checkpointsDir;
+      env.BMP_DATA_DIR = userData;
     } else {
       const hasExplicitDb =
         Boolean((process.env.BMP_DB_TYPE || '').trim()) ||

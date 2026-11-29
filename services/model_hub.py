@@ -7,12 +7,11 @@
 
 本模块维护线程安全的只读内存快照，便于同步工厂（``llm_factory``、``knowledge``）及
 Skill（``AiImageSkill``）在无需持有 DB 会话的场景下快速读取最新配置；若快照尚未初始化
-（如孤立单测或 DB 不可用），自动安全回退读取 ``Settings`` / ``os.environ``。
+（如孤立单测或 DB 不可用），自动回退到内置默认供应商预设与空密钥默认绑定。
 """
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,12 +22,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import services.database as database_module
-from core.settings import get_settings, normalize_custom_headers, normalize_llm_protocol
+from core.settings import normalize_custom_headers, normalize_llm_protocol
 from services.models import AgentConfig, ModelBinding, ModelProvider
 
 logger = logging.getLogger(__name__)
 
 CAPABILITIES: tuple[str, ...] = ("llm", "embedding", "image")
+
+DEFAULT_LLM_PROVIDER_ID: str = "deepseek"
+DEFAULT_LLM_MODEL: str = "deepseek/deepseek-chat"
+DEFAULT_LLM_API_BASE: str = "https://api.deepseek.com"
+DEFAULT_EMBEDDING_PROVIDER_ID: str = "dashscope"
+DEFAULT_EMBEDDING_MODEL: str = "text-embedding-v3"
+DEFAULT_EMBEDDING_API_BASE: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 RETIRED_BUILTIN_PROVIDER_IDS: frozenset[str] = frozenset({
     "google",
@@ -259,23 +265,6 @@ def match_host_to_provider_id(
     return None
 
 
-def _read_bare_env_value(key: str) -> str:
-    """优先读进程环境变量，缺失时回退读取当前隔离 .env 文件中的裸键（如 VOLCENGINE_API_KEY）。"""
-    val = (os.getenv(key) or "").strip()
-    if val:
-        return val
-    try:
-        env_path = get_settings().get_env_file_path()
-        if env_path.is_file():
-            from dotenv import dotenv_values
-
-            values = dotenv_values(env_path)
-            return str(values.get(key) or "").strip()
-    except Exception:
-        pass
-    return ""
-
-
 # ==================== 线程安全内存快照 ====================
 
 @dataclass
@@ -413,10 +402,9 @@ def _merge_binding_config(cap: str, raw: dict[str, Any] | None) -> dict[str, Any
     return dict(raw or {})
 
 
-# ==================== 未初始化时的安全回退（Settings / os.environ） ====================
+# ==================== 未初始化时的内置预设回退 ====================
 
 def _build_fallback_provider_records() -> tuple[dict[str, _ProviderRecord], dict[str, _BindingRecord]]:
-    settings = get_settings()
     providers: dict[str, _ProviderRecord] = {}
     for preset in BUILTIN_PROVIDERS:
         providers[preset["id"]] = _ProviderRecord(
@@ -434,93 +422,25 @@ def _build_fallback_provider_records() -> tuple[dict[str, _ProviderRecord], dict
             extra=dict(preset.get("extra") or {}),
         )
 
-    # LLM
-    llm_base = (settings.llm_api_base or "").strip()
-    llm_key = (settings.llm_api_key or "").strip()
-    llm_proto = normalize_llm_protocol(settings.llm_protocol)
-    llm_model = (settings.llm_default_model or "").strip()
-    llm_pid = match_host_to_provider_id(llm_base, BUILTIN_PROVIDERS)
-    if llm_pid and llm_pid in providers:
-        p = providers[llm_pid]
-        p.llm_protocol = llm_proto
-        if llm_base:
-            p.api_base = llm_base
-        if llm_key:
-            p.api_key = llm_key
-        if "llm" not in p.capabilities:
-            p.capabilities.append("llm")
-    else:
-        llm_pid = "custom-llm"
-        providers[llm_pid] = _ProviderRecord(
-            id=llm_pid,
-            name="自定义对话供应商",
-            api_base=llm_base,
-            api_key=llm_key,
-            llm_protocol=llm_proto,
-            image_protocol="",
-            capabilities=["llm"],
-            models={"llm": [], "embedding": [], "image": []},
-            is_builtin=False,
-            enabled=True,
-            sort_order=90,
-            extra={},
-        )
-
-    # Embedding
-    emb_base = (settings.embedding_api_base or "").strip()
-    emb_key = (settings.embedding_api_key or "").strip()
-    emb_model = (settings.embedding_model or "").strip()
-    emb_pid: str | None = None
-    llm_rec = providers[llm_pid]
-    if emb_base and extract_host(emb_base) and extract_host(emb_base) == extract_host(llm_rec.api_base):
-        if not emb_key or not llm_rec.api_key or emb_key == llm_rec.api_key:
-            emb_pid = llm_pid
-            if emb_key and not llm_rec.api_key:
-                llm_rec.api_key = emb_key
-            if "embedding" not in llm_rec.capabilities:
-                llm_rec.capabilities.append("embedding")
-    if emb_pid is None:
-        matched_emb = match_host_to_provider_id(emb_base, BUILTIN_PROVIDERS)
-        if matched_emb and matched_emb in providers:
-            ep = providers[matched_emb]
-            if not emb_key or not ep.api_key or ep.api_key == emb_key:
-                emb_pid = matched_emb
-                if emb_base:
-                    ep.api_base = emb_base
-                if emb_key and not ep.api_key:
-                    ep.api_key = emb_key
-                if "embedding" not in ep.capabilities:
-                    ep.capabilities.append("embedding")
-    if emb_pid is None:
-        emb_pid = "custom-embedding"
-        providers[emb_pid] = _ProviderRecord(
-            id=emb_pid,
-            name="自定义向量供应商",
-            api_base=emb_base,
-            api_key=emb_key,
-            llm_protocol="openai",
-            image_protocol="",
-            capabilities=["embedding"],
-            models={"llm": [], "embedding": [], "image": []},
-            is_builtin=False,
-            enabled=True,
-            sort_order=91,
-            extra={},
-        )
-
-    # Image
-    volc_key = _read_bare_env_value("VOLCENGINE_API_KEY")
-    if volc_key and not providers["volcengine"].api_key:
-        providers["volcengine"].api_key = volc_key
-
-    img_pid = "volcengine" if volc_key else ""
-
     bindings = {
-        "llm": _BindingRecord("llm", llm_pid, llm_model, {}),
-        "embedding": _BindingRecord(
-            "embedding", emb_pid, emb_model, {"protocol": "openai"}
+        "llm": _BindingRecord(
+            "llm",
+            DEFAULT_LLM_PROVIDER_ID if DEFAULT_LLM_PROVIDER_ID in providers else "",
+            DEFAULT_LLM_MODEL,
+            {},
         ),
-        "image": _BindingRecord("image", img_pid, "", dict(DEFAULT_IMAGE_BINDING_CONFIG)),
+        "embedding": _BindingRecord(
+            "embedding",
+            DEFAULT_EMBEDDING_PROVIDER_ID if DEFAULT_EMBEDDING_PROVIDER_ID in providers else "",
+            DEFAULT_EMBEDDING_MODEL,
+            {"protocol": "openai"},
+        ),
+        "image": _BindingRecord(
+            "image",
+            "",
+            "",
+            dict(DEFAULT_IMAGE_BINDING_CONFIG),
+        ),
     }
     return providers, bindings
 
@@ -758,11 +678,11 @@ async def _seed_builtin_providers(db: AsyncSession) -> dict[str, ModelProvider]:
     return provider_map
 
 
-async def _migrate_env_to_model_hub(
+async def _seed_default_bindings(
     db: AsyncSession,
     provider_map: dict[str, ModelProvider],
 ) -> None:
-    """首次启动时（对应能力尚无绑定记录）自动从现有 .env / Settings 迁移配置。"""
+    """首次启动时（对应能力尚无绑定记录）初始化内置默认能力绑定（纯数据库，不读 .env/环境变量）。"""
     existing_bindings = {
         b.capability: b
         for b in (await db.execute(select(ModelBinding))).scalars().all()
@@ -770,163 +690,31 @@ async def _migrate_env_to_model_hub(
     if all(cap in existing_bindings for cap in CAPABILITIES):
         return
 
-    settings = get_settings()
-    all_providers_ordered = sorted(
-        provider_map.values(), key=lambda p: (not bool(p.is_builtin), p.sort_order or 100, p.id)
-    )
-
-    llm_provider: ModelProvider | None = None
-
-    # 1. 迁移 LLM 绑定
     if "llm" not in existing_bindings:
-        llm_base = (settings.llm_api_base or "").strip()
-        llm_key = (settings.llm_api_key or "").strip()
-        llm_proto = normalize_llm_protocol(settings.llm_protocol)
-        llm_model = (settings.llm_default_model or "").strip()
-
-        matched_pid = match_host_to_provider_id(llm_base, all_providers_ordered)
-        if matched_pid and matched_pid in provider_map:
-            llm_provider = provider_map[matched_pid]
-            llm_provider.llm_protocol = llm_proto
-            if llm_base:
-                llm_provider.api_base = llm_base
-            if llm_key and not (llm_provider.api_key or "").strip():
-                llm_provider.api_key = llm_key
-            caps = normalize_capabilities(llm_provider.capabilities)
-            if "llm" not in caps:
-                caps.append("llm")
-                llm_provider.capabilities = caps
-            llm_provider.updated_at = datetime.now()
-        else:
-            cid = "custom-llm"
-            if cid in provider_map:
-                llm_provider = provider_map[cid]
-                llm_provider.api_base = llm_base
-                llm_provider.llm_protocol = llm_proto
-                if llm_key:
-                    llm_provider.api_key = llm_key
-                llm_provider.updated_at = datetime.now()
-            else:
-                llm_provider = ModelProvider(
-                    id=cid,
-                    name="自定义对话供应商",
-                    api_base=llm_base,
-                    api_key=llm_key,
-                    llm_protocol=llm_proto,
-                    image_protocol="",
-                    capabilities=["llm"],
-                    models={"llm": [], "embedding": [], "image": []},
-                    is_builtin=False,
-                    enabled=True,
-                    sort_order=90,
-                    extra={"description": "从历史 .env 自动迁移的对话模型供应商"},
-                )
-                db.add(llm_provider)
-                provider_map[cid] = llm_provider
-                all_providers_ordered.append(llm_provider)
-
         db.add(
             ModelBinding(
                 capability="llm",
-                provider_id=llm_provider.id,
-                model=llm_model,
+                provider_id=DEFAULT_LLM_PROVIDER_ID if DEFAULT_LLM_PROVIDER_ID in provider_map else "",
+                model=DEFAULT_LLM_MODEL,
                 config={},
             )
         )
-    else:
-        llm_provider = provider_map.get(existing_bindings["llm"].provider_id)
 
-    # 2. 迁移 Embedding 绑定（若与 LLM 同 host 且 Key 相同或为空，直接复用同一供应商）
     if "embedding" not in existing_bindings:
-        emb_base = (settings.embedding_api_base or "").strip()
-        emb_key = (settings.embedding_api_key or "").strip()
-        emb_model = (settings.embedding_model or "").strip()
-        emb_provider: ModelProvider | None = None
-
-        if (
-            llm_provider is not None
-            and emb_base
-            and extract_host(emb_base)
-            and extract_host(emb_base) == extract_host(llm_provider.api_base)
-        ):
-            llm_existing_key = (llm_provider.api_key or "").strip()
-            if not emb_key or not llm_existing_key or emb_key == llm_existing_key:
-                emb_provider = llm_provider
-                if emb_key and not llm_existing_key:
-                    emb_provider.api_key = emb_key
-                caps = normalize_capabilities(emb_provider.capabilities)
-                if "embedding" not in caps:
-                    caps.append("embedding")
-                    emb_provider.capabilities = caps
-                emb_provider.updated_at = datetime.now()
-
-        if emb_provider is None:
-            matched_pid = match_host_to_provider_id(emb_base, all_providers_ordered)
-            if matched_pid and matched_pid in provider_map:
-                cand = provider_map[matched_pid]
-                cand_key = (cand.api_key or "").strip()
-                if not emb_key or not cand_key or cand_key == emb_key:
-                    emb_provider = cand
-                    if emb_base:
-                        emb_provider.api_base = emb_base
-                    if emb_key and not cand_key:
-                        emb_provider.api_key = emb_key
-                    caps = normalize_capabilities(emb_provider.capabilities)
-                    if "embedding" not in caps:
-                        caps.append("embedding")
-                        emb_provider.capabilities = caps
-                    emb_provider.updated_at = datetime.now()
-
-        if emb_provider is None:
-            cid = "custom-embedding"
-            if cid in provider_map:
-                emb_provider = provider_map[cid]
-                emb_provider.api_base = emb_base
-                if emb_key:
-                    emb_provider.api_key = emb_key
-                emb_provider.updated_at = datetime.now()
-            else:
-                emb_provider = ModelProvider(
-                    id=cid,
-                    name="自定义向量供应商",
-                    api_base=emb_base,
-                    api_key=emb_key,
-                    llm_protocol="openai",
-                    image_protocol="",
-                    capabilities=["embedding"],
-                    models={"llm": [], "embedding": [], "image": []},
-                    is_builtin=False,
-                    enabled=True,
-                    sort_order=91,
-                    extra={"description": "从历史 .env 自动迁移的向量模型供应商"},
-                )
-                db.add(emb_provider)
-                provider_map[cid] = emb_provider
-
         db.add(
             ModelBinding(
                 capability="embedding",
-                provider_id=emb_provider.id,
-                model=emb_model,
+                provider_id=DEFAULT_EMBEDDING_PROVIDER_ID if DEFAULT_EMBEDDING_PROVIDER_ID in provider_map else "",
+                model=DEFAULT_EMBEDDING_MODEL,
                 config={"protocol": "openai"},
             )
         )
 
-    # 3. 迁移 AI 配图绑定（读取 VOLCENGINE_API_KEY，否则留空待用户配置）
     if "image" not in existing_bindings:
-        volc_key = _read_bare_env_value("VOLCENGINE_API_KEY")
-
-        if volc_key and "volcengine" in provider_map:
-            if not (provider_map["volcengine"].api_key or "").strip():
-                provider_map["volcengine"].api_key = volc_key
-                provider_map["volcengine"].updated_at = datetime.now()
-
-        image_pid = "volcengine" if (volc_key and "volcengine" in provider_map) else ""
-
         db.add(
             ModelBinding(
                 capability="image",
-                provider_id=image_pid,
+                provider_id="",
                 model="",
                 config=dict(DEFAULT_IMAGE_BINDING_CONFIG),
             )
@@ -935,8 +723,24 @@ async def _migrate_env_to_model_hub(
     await db.flush()
 
 
+def _reset_downstream_runtime_caches() -> None:
+    """Model Hub 快照刷新后联动清理 LLMGateway 与 Embedder 单例缓存。"""
+    try:
+        from services.llm_factory import reset_llm_gateway
+
+        reset_llm_gateway()
+    except Exception:
+        logger.debug("联动重置 LLMGateway 缓存失败", exc_info=True)
+    try:
+        from services.routers.knowledge import reset_embedder
+
+        reset_embedder()
+    except Exception:
+        logger.debug("联动重置 Embedder 缓存失败", exc_info=True)
+
+
 async def reload_model_hub(db: AsyncSession | None = None) -> None:
-    """从数据库全量刷新内存快照。"""
+    """从数据库全量刷新内存快照，并联动清理下游运行时单例缓存。"""
     if db is not None:
         providers = (
             await db.execute(
@@ -945,6 +749,7 @@ async def reload_model_hub(db: AsyncSession | None = None) -> None:
         ).scalars().all()
         bindings = (await db.execute(select(ModelBinding))).scalars().all()
         _set_snapshot_from_orm(list(providers), list(bindings), from_db=True)
+        _reset_downstream_runtime_caches()
         return
 
     if not database_module.is_db_ready():
@@ -959,25 +764,26 @@ async def reload_model_hub(db: AsyncSession | None = None) -> None:
         ).scalars().all()
         bindings = (await session.execute(select(ModelBinding))).scalars().all()
         _set_snapshot_from_orm(list(providers), list(bindings), from_db=True)
+        _reset_downstream_runtime_caches()
 
 
 async def init_model_hub(db: AsyncSession | None = None) -> None:
-    """初始化内置供应商预设、执行首次 .env 迁移并加载内存快照。"""
+    """初始化内置供应商预设、写入默认能力绑定并加载内存快照。"""
     if db is not None:
         provider_map = await _seed_builtin_providers(db)
-        await _migrate_env_to_model_hub(db, provider_map)
+        await _seed_default_bindings(db, provider_map)
         await reload_model_hub(db=db)
         return
 
     if not database_module.is_db_ready():
-        logger.warning("数据库未就绪，Model Hub 将使用 Settings/环境变量回退模式")
+        logger.warning("数据库未就绪，Model Hub 将使用内置预设回退模式")
         return
 
     session_factory = database_module.async_session()
     async with session_factory() as session:
         try:
             provider_map = await _seed_builtin_providers(session)
-            await _migrate_env_to_model_hub(session, provider_map)
+            await _seed_default_bindings(session, provider_map)
             await session.commit()
             await reload_model_hub(db=session)
             logger.info("Model Hub 初始化完成")
@@ -1007,10 +813,9 @@ async def upsert_provider_api_key(provider_id: str, api_key: str) -> None:
                 await session.execute(select(ModelProvider).where(ModelProvider.id == pid))
             ).scalar_one_or_none()
             if row is None and pid in _BUILTIN_MAP:
-                await _seed_builtin_providers(session)
-                row = (
-                    await session.execute(select(ModelProvider).where(ModelProvider.id == pid))
-                ).scalar_one_or_none()
+                provider_map = await _seed_builtin_providers(session)
+                await _seed_default_bindings(session, provider_map)
+                row = provider_map.get(pid)
             if row is None:
                 logger.warning(f"upsert_provider_api_key: 未知供应商 {pid}，跳过入库")
                 return

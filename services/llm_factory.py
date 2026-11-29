@@ -9,8 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.llm_gateway.gateway import LLMGateway
-from core.settings import get_settings
-from services.model_hub import resolve_capability
+from core.settings import normalize_llm_protocol
+from services.model_hub import DEFAULT_LLM_API_BASE, DEFAULT_LLM_MODEL, resolve_capability
 
 logger = logging.getLogger(__name__)
 
@@ -274,26 +274,47 @@ class AgentScopedLLM:
         return getattr(self._gateway, name)
 
 
+def _parse_fallback_models(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        items = [str(item) for item in raw]
+    else:
+        return []
+    return [
+        m.strip()
+        for m in items
+        if m.strip() and not m.strip().lower().startswith("ollama/")
+    ]
+
+
+def _parse_max_retries(raw: Any, default: int = 3) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _build_gateway_for_resolved(
     provider_id: str | None = None,
     model: str | None = None,
     *,
     include_fallbacks: bool = True,
 ) -> LLMGateway:
-    settings = get_settings()
     cfg = resolve_capability("llm", provider_id=provider_id, model=model)
-    protocol = cfg.llm_protocol or settings.llm_protocol
-    api_base = cfg.api_base or settings.llm_api_base
-    default_model = cfg.model or settings.llm_default_model
+    b_cfg = cfg.binding_config if isinstance(cfg.binding_config, dict) else {}
+    protocol = normalize_llm_protocol(cfg.llm_protocol)
+    api_base = cfg.api_base or DEFAULT_LLM_API_BASE
+    default_model = cfg.model or DEFAULT_LLM_MODEL
     fallback_models = (
-        [
-            m.strip()
-            for m in settings.llm_fallback_modes.split(",")
-            if m.strip() and not m.strip().lower().startswith("ollama/")
-        ]
+        _parse_fallback_models(b_cfg.get("fallback_models"))
         if include_fallbacks
         else []
     )
+    max_retries = _parse_max_retries(b_cfg.get("max_retries"), default=3)
     return LLMGateway({
         "protocol": protocol,
         "providers": [
@@ -306,7 +327,7 @@ def _build_gateway_for_resolved(
         ],
         "default_model": default_model,
         "fallback_models": fallback_models,
-        "max_retries": settings.llm_max_retries,
+        "max_retries": max_retries,
     })
 
 
@@ -430,7 +451,3 @@ def reset_llm_gateway():
     global _gateway
     _gateway = None
     _provider_gateways.clear()
-    # 同步重建 settings：配置写入 .env 后需重新读取，新的 gateway 才能拿到新值
-    from core.settings import reset_settings
-
-    reset_settings()

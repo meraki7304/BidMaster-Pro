@@ -184,23 +184,23 @@ def get_env_file_path() -> Path:
 
 
 def check_env_file(env_path: Path, *, create_if_missing: bool = True) -> bool:
-    """检查 .env 文件；默认路径缺失时从 .env.example 自动创建"""
-    if not env_path.exists():
-        print(f"⚠️ 环境配置文件不存在: {env_path}")
-        if env_path == BASE_DIR / ".env":
-            example_path = BASE_DIR / ".env.example"
-            if example_path.exists():
-                if not create_if_missing:
-                    print("   [dry-run] 实际启动时将从 .env.example 创建 .env")
-                    return True
-                print("   正在从 .env.example 创建 .env...")
-                shutil.copy(example_path, env_path)
-                print("✅ 已创建 .env 文件（默认启用 SQLite 单机模式），请按需填写 API Key")
-                return True
-            print("❌ .env.example 也不存在")
-        return False
-    print(f"✅ 环境配置文件存在: {env_path.name}")
-    return True
+    """检查 .env 文件；默认路径缺失时使用内置默认配置，不再自动复制 .env.example。"""
+    _ = create_if_missing  # 保留参数以兼容外部调用
+    if env_path.exists():
+        print(f"✅ 环境配置文件存在: {env_path.name}")
+        return True
+
+    custom_env = os.environ.get("BMP_ENV_FILE", "").strip()
+    is_default_path = (
+        env_path == BASE_DIR / ".env"
+        or env_path.resolve() == (BASE_DIR / ".env").resolve()
+    )
+    if is_default_path and not custom_env:
+        print("ℹ️ 未检测到 .env，将使用内置默认配置")
+        return True
+
+    print(f"❌ 指定的环境配置文件不存在: {env_path}")
+    return False
 
 
 def load_env_file_values(env_path: Path) -> dict[str, str]:
@@ -1043,10 +1043,9 @@ def main(argv: list[str] | None = None) -> int:
     if mode.start_backend:
         print()
         env_path = get_env_file_path()
-        check_env_file(env_path, create_if_missing=not args.dry_run)
+        if not check_env_file(env_path, create_if_missing=not args.dry_run):
+            sys.exit(1)
         env_values = load_env_file_values(env_path)
-        if not env_values and not env_path.exists() and (BASE_DIR / ".env.example").exists():
-            env_values = load_env_file_values(BASE_DIR / ".env.example")
 
         print()
         db_resolution = resolve_database_runtime(

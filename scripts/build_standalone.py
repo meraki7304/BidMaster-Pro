@@ -283,8 +283,17 @@ def build_smoke_test_env(
 ) -> dict[str, str]:
     """构造与 Electron 打包态一致的隔离 SQLite 运行环境变量，并创建临时目录。"""
     env = dict(os.environ if base_env is None else base_env)
-    # 清除外部数据库连接串，确保测试完全隔离在临时 SQLite 文件中
-    env.pop("BMP_DATABASE_URL", None)
+    # 清除外部数据库连接串与分散路径覆写，确保测试完全通过 BMP_DATA_DIR 隔离在临时目录中
+    for key in (
+        "BMP_DATABASE_URL",
+        "BMP_SQLITE_PATH",
+        "BMP_CHROMA_DIR",
+        "BMP_PROJECTS_ROOT",
+        "BMP_UPLOADS_DIR",
+        "BMP_EXPORTS_DIR",
+        "BMP_CHECKPOINTS_DIR",
+    ):
+        env.pop(key, None)
 
     data_dir = user_data_dir / "data"
     chroma_dir = user_data_dir / "chroma_db"
@@ -309,13 +318,7 @@ def build_smoke_test_env(
             "BMP_HOST": host,
             "BMP_PORT": str(port),
             "BMP_DB_TYPE": "sqlite",
-            "BMP_SQLITE_PATH": str(data_dir / "bidmaster.db"),
-            "BMP_ENV_FILE": str(user_data_dir / ".env"),
-            "BMP_CHROMA_DIR": str(chroma_dir),
-            "BMP_PROJECTS_ROOT": str(projects_root),
-            "BMP_UPLOADS_DIR": str(uploads_dir),
-            "BMP_EXPORTS_DIR": str(exports_dir),
-            "BMP_CHECKPOINTS_DIR": str(checkpoints_dir),
+            "BMP_DATA_DIR": str(user_data_dir),
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
         }
@@ -745,7 +748,7 @@ def run_build(args: argparse.Namespace) -> int:
     elif args.dry_run:
         print(
             f"  [dry-run] 将选取本机随机空闲端口与临时隔离 userData 目录，启动 {backend_exe}\n"
-            "  [dry-run] 注入 BMP_DB_TYPE=sqlite 及全套 BMP_* 临时路径，轮询 GET /api/health\n"
+            "  [dry-run] 注入 BMP_DB_TYPE=sqlite 及 BMP_DATA_DIR 临时数据目录，轮询 GET /api/health\n"
             "  [dry-run] 校验 status=='ok' && db_type=='sqlite' && db_ready==True 后清理进程树与临时目录"
         )
     else:

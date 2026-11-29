@@ -36,8 +36,8 @@ from services.routers import projects, interpret, generate, check, format_doc, s
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 把 .env 的裸键（VOLCENGINE_API_KEY 等运行期写入的配置）载入进程环境；
-    # 已存在的环境变量不覆盖。BMP_ 前缀键由 pydantic Settings 自行读取
+    # 把 .env 的非 Settings 键（如 BMP_ADMIN_PASSWORD、BIDMASTER_WEBHOOK_URL 等部署配置）载入进程环境；
+    # 已存在的环境变量不覆盖。BMP_ 基础设施字段由 pydantic Settings 自行读取
     from dotenv import load_dotenv
 
     settings = get_settings()

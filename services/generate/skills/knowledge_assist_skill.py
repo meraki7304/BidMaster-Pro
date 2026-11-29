@@ -17,17 +17,24 @@ async def search_all_knowledge(query: str, top_k: int = 5) -> list[dict]:
         from core.rag_engine.vector_store import VectorStore
         from core.rag_engine.embedder import Embedder
         from core.rag_engine.retriever import HybridRetriever
+        from core.settings import get_settings, normalize_embedding_protocol
+        from services.model_hub import DEFAULT_EMBEDDING_API_BASE, DEFAULT_EMBEDDING_MODEL, resolve_capability
 
-        from core.settings import get_settings
-        from services.model_hub import resolve_capability
-
-        settings = get_settings()
         emb_cfg = resolve_capability("embedding")
-        vector_store = VectorStore(persist_dir=str(settings.get_chroma_dir()))
+        if not emb_cfg.configured:
+            return []
+
+        vector_store = VectorStore(persist_dir=str(get_settings().get_chroma_dir()))
+        protocol = normalize_embedding_protocol(
+            emb_cfg.binding_config.get("protocol")
+            if isinstance(emb_cfg.binding_config, dict)
+            else "openai"
+        )
         embedder = Embedder({
-            "model": (emb_cfg.model or "").strip() or settings.embedding_model,
-            "api_key": (emb_cfg.api_key or "").strip() or settings.embedding_api_key,
-            "api_base": (emb_cfg.api_base or "").strip() or settings.embedding_api_base,
+            "protocol": protocol,
+            "model": (emb_cfg.model or "").strip() or DEFAULT_EMBEDDING_MODEL,
+            "api_key": (emb_cfg.api_key or "").strip(),
+            "api_base": (emb_cfg.api_base or "").strip() or DEFAULT_EMBEDDING_API_BASE,
             "custom_headers": emb_cfg.custom_headers,
         })
         retriever = HybridRetriever(vector_store=vector_store, embedder=embedder)

@@ -49,18 +49,7 @@ if errorlevel 1 (
 )
 echo [√] Python 核心依赖已安装
 
-REM 检查 .env 文件（仅缺失时从模板初始化，不覆盖已有配置）
-if not exist ".env" (
-    if exist ".env.example" (
-        echo [!] .env 文件不存在，正在从 .env.example 创建...
-        copy .env.example .env >nul
-        echo [√] 已创建 .env 文件（默认启用 SQLite 单机模式）
-        echo [!] 请按需编辑 .env 文件填写 API Key
-    ) else (
-        echo [!] 未找到 .env 与 .env.example，将继续由启动脚本处理
-    )
-)
-
+REM 本地单机开发使用内置默认配置，不强制从 .env.example 创建 .env
 echo.
 python start.py %*
 set "EXIT_CODE=%errorlevel%"

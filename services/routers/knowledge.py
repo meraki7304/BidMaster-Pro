@@ -60,14 +60,13 @@ def reset_vector_store() -> None:
 def _get_embedder() -> Embedder:
     global _embedder_instance
     if _embedder_instance is None:
-        settings = get_settings()
         cfg = resolve_capability("embedding")
         protocol = normalize_embedding_protocol(
-            cfg.binding_config.get("protocol") if isinstance(cfg.binding_config, dict) else settings.embedding_protocol
+            cfg.binding_config.get("protocol") if isinstance(cfg.binding_config, dict) else "openai"
         )
         api_base = _normalize_api_base(cfg.api_base) if cfg.api_base else ""
         api_key = (cfg.api_key or "").strip()
-        model = (cfg.model or "").strip() or settings.embedding_model or "text-embedding-v3"
+        model = (cfg.model or "").strip() or "text-embedding-v3"
         _embedder_instance = Embedder({
             "protocol": protocol,
             "model": model,
@@ -169,7 +168,7 @@ async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depe
     effective_embedding_model = (
         (kb.embedding_model or "").strip()
         or (resolved_emb.model or "").strip()
-        or get_settings().embedding_model
+        or "text-embedding-v3"
     )
     new_kb = KnowledgeBaseModel(
         name=kb.name,

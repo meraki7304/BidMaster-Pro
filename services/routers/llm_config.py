@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import os
 import re
 import time
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -17,25 +15,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.rag_engine import Embedder
 from core.settings import (
-    get_settings,
     merge_http_headers,
     normalize_custom_headers,
     normalize_embedding_protocol,
     normalize_llm_protocol,
     redact_custom_header_secrets,
-    reset_settings,
 )
-from services.database import get_db, is_db_ready
+from services.database import async_session, get_db, is_db_ready
 from services.llm_factory import (
     AGENT_KEYS,
     DEFAULT_AGENT_SPECS,
     get_llm_gateway,
-    reset_llm_gateway,
 )
 from services.middleware.rbac_middleware import get_current_user
 from services.model_hub import (
     CAPABILITIES,
+    DEFAULT_EMBEDDING_API_BASE,
+    DEFAULT_EMBEDDING_MODEL,
     DEFAULT_IMAGE_BINDING_CONFIG,
+    DEFAULT_LLM_API_BASE,
+    DEFAULT_LLM_MODEL,
     IMAGE_PROTOCOLS,
     RETIRED_BUILTIN_PROVIDER_IDS,
     init_model_hub,
@@ -48,7 +47,6 @@ from services.model_hub import (
     resolve_capability,
 )
 from services.models import AgentConfig, ModelBinding, ModelProvider
-from services.routers.knowledge import reset_embedder
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -445,39 +443,6 @@ def _normalize_anthropic_base(api_base: str) -> str:
     return base
 
 
-def _write_env_updates(env_path: Path, updates: dict[str, str]) -> None:
-    lines: list[str] = []
-    if env_path.exists():
-        with open(env_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-    updated_keys: set[str] = set()
-    new_lines: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.partition("=")[0].strip()
-            if key in updates:
-                if key not in updated_keys:
-                    new_lines.append(f"{key}={updates[key]}\n")
-                    updated_keys.add(key)
-                continue
-        new_lines.append(line if line.endswith("\n") else f"{line}\n")
-
-    for key, value in updates.items():
-        if key not in updated_keys:
-            new_lines.append(f"{key}={value}\n")
-
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
-
-    # 同步进程环境变量：环境变量优先级高于 .env 文件，
-    # 不同步会导致 docker/显式 env 场景下热更新永不生效
-    for key, value in updates.items():
-        os.environ[key] = value
-
-
 def _extract_model_ids(payload: Any) -> list[str]:
     items: list[Any] = []
     if isinstance(payload, dict):
@@ -785,40 +750,6 @@ async def _fetch_remote_model_ids(
         custom_headers=custom_headers,
     )
     return raw_models, err
-
-
-def _sync_env_for_llm_binding(provider: ModelProvider, model: str) -> None:
-    env_path = get_settings().get_env_file_path()
-    updates: dict[str, str] = {
-        "BMP_LLM_PROTOCOL": normalize_llm_protocol(provider.llm_protocol),
-        "BMP_LLM_API_BASE": (provider.api_base or "").strip(),
-        "BMP_LLM_API_KEY": (provider.api_key or "").strip(),
-    }
-    if (model or "").strip():
-        updates["BMP_LLM_DEFAULT_MODEL"] = model.strip()
-    _write_env_updates(env_path, updates)
-    reset_llm_gateway()
-
-
-def _sync_env_for_embedding_binding(provider: ModelProvider, model: str) -> None:
-    env_path = get_settings().get_env_file_path()
-    updates: dict[str, str] = {
-        "BMP_EMBEDDING_PROTOCOL": "openai",
-        "BMP_EMBEDDING_API_BASE": (provider.api_base or "").strip(),
-        "BMP_EMBEDDING_API_KEY": (provider.api_key or "").strip(),
-    }
-    if (model or "").strip():
-        updates["BMP_EMBEDDING_MODEL"] = model.strip()
-    _write_env_updates(env_path, updates)
-    reset_settings()
-    reset_embedder()
-
-
-def _sync_env_for_image_provider(provider: ModelProvider) -> None:
-    env_path = get_settings().get_env_file_path()
-    key = (provider.api_key or "").strip()
-    if provider.id == "volcengine":
-        _write_env_updates(env_path, {"VOLCENGINE_API_KEY": key})
 
 
 async def _ensure_hub_seeded(db: AsyncSession) -> None:
@@ -1130,13 +1061,10 @@ async def update_model_provider(
     if req.api_base is not None:
         provider.api_base = req.api_base.strip()
 
-    key_changed = False
     if req.clear_api_key:
         provider.api_key = ""
-        key_changed = True
     elif req.api_key is not None and req.api_key.strip():
         provider.api_key = req.api_key.strip()
-        key_changed = True
 
     if req.llm_protocol is not None:
         provider.llm_protocol = normalize_llm_protocol(req.llm_protocol)
@@ -1170,26 +1098,6 @@ async def update_model_provider(
     provider.updated_at = datetime.now()
     await db.flush()
     await reload_model_hub(db=db)
-
-    # 若该供应商已被默认绑定为 llm / embedding，同步刷新运行时工厂与 .env
-    active_bindings = (
-        await db.execute(select(ModelBinding).where(ModelBinding.provider_id == provider_id))
-    ).scalars().all()
-    bound_caps = {b.capability for b in active_bindings}
-    for binding in active_bindings:
-        if binding.capability == "llm":
-            _sync_env_for_llm_binding(provider, binding.model)
-        elif binding.capability == "embedding":
-            _sync_env_for_embedding_binding(provider, binding.model)
-
-    # 非默认绑定的供应商变更后也清理网关/向量缓存（避免按 Agent 缓存的独立网关残留旧 Key）
-    if "llm" not in bound_caps:
-        reset_llm_gateway()
-    if "embedding" not in bound_caps:
-        reset_embedder()
-
-    if key_changed and provider.id == "volcengine":
-        _sync_env_for_image_provider(provider)
 
     return {"success": True, "provider": _serialize_provider(provider)}
 
@@ -1386,13 +1294,6 @@ async def update_model_binding(
     await db.flush()
     await reload_model_hub(db=db)
 
-    if cap == "llm":
-        _sync_env_for_llm_binding(provider, model)
-    elif cap == "embedding":
-        _sync_env_for_embedding_binding(provider, model)
-    elif cap == "image" and provider.id == "volcengine" and (provider.api_key or "").strip():
-        _sync_env_for_image_provider(provider)
-
     return {
         "success": True,
         "binding": _serialize_binding(cap, binding),
@@ -1549,29 +1450,43 @@ async def _sync_legacy_llm_to_hub(
     ).scalars().all()
     provider_map = {p.id: p for p in all_providers}
 
-    effective_base = api_base or get_settings().llm_api_base
-    matched_pid = match_host_to_provider_id(effective_base, list(all_providers))
-    if matched_pid and matched_pid in provider_map:
-        provider = provider_map[matched_pid]
+    binding = (
+        await db.execute(select(ModelBinding).where(ModelBinding.capability == "llm"))
+    ).scalar_one_or_none()
+    current_provider = (
+        provider_map.get(binding.provider_id)
+        if binding is not None and binding.provider_id
+        else None
+    )
+
+    cleaned_base = (api_base or "").strip()
+    if not cleaned_base and current_provider is not None:
+        provider = current_provider
+        effective_base = (current_provider.api_base or "").strip() or DEFAULT_LLM_API_BASE
     else:
-        cid = "custom-llm"
-        provider = provider_map.get(cid)
-        if provider is None:
-            provider = ModelProvider(
-                id=cid,
-                name="自定义对话供应商",
-                api_base=effective_base,
-                api_key="",
-                llm_protocol=protocol,
-                image_protocol="",
-                capabilities=["llm"],
-                models={"llm": [], "embedding": [], "image": []},
-                is_builtin=False,
-                enabled=True,
-                sort_order=90,
-                extra={},
-            )
-            db.add(provider)
+        effective_base = cleaned_base or DEFAULT_LLM_API_BASE
+        matched_pid = match_host_to_provider_id(effective_base, list(all_providers))
+        if matched_pid and matched_pid in provider_map:
+            provider = provider_map[matched_pid]
+        else:
+            cid = "custom-llm"
+            provider = provider_map.get(cid)
+            if provider is None:
+                provider = ModelProvider(
+                    id=cid,
+                    name="自定义对话供应商",
+                    api_base=effective_base,
+                    api_key="",
+                    llm_protocol=normalize_llm_protocol(protocol) if protocol else "openai",
+                    image_protocol="",
+                    capabilities=["llm"],
+                    models={"llm": [], "embedding": [], "image": []},
+                    is_builtin=False,
+                    enabled=True,
+                    sort_order=90,
+                    extra={},
+                )
+                db.add(provider)
 
     if effective_base:
         provider.api_base = effective_base
@@ -1587,9 +1502,6 @@ async def _sync_legacy_llm_to_hub(
         provider.capabilities = caps
     provider.updated_at = datetime.now()
 
-    binding = (
-        await db.execute(select(ModelBinding).where(ModelBinding.capability == "llm"))
-    ).scalar_one_or_none()
     if binding is None:
         db.add(ModelBinding(capability="llm", provider_id=provider.id, model=model, config={}))
     else:
@@ -1598,6 +1510,7 @@ async def _sync_legacy_llm_to_hub(
         binding.updated_at = datetime.now()
 
     await db.flush()
+    await db.commit()
     await reload_model_hub(db=db)
 
 
@@ -1608,6 +1521,7 @@ async def _sync_legacy_embedding_to_hub(
     api_base: str,
     api_key: str,
     clear_api_key: bool,
+    protocol: str = "openai",
 ) -> None:
     await _ensure_hub_seeded(db)
     all_providers = (
@@ -1617,29 +1531,43 @@ async def _sync_legacy_embedding_to_hub(
     ).scalars().all()
     provider_map = {p.id: p for p in all_providers}
 
-    effective_base = api_base or get_settings().embedding_api_base
-    matched_pid = match_host_to_provider_id(effective_base, list(all_providers))
-    if matched_pid and matched_pid in provider_map:
-        provider = provider_map[matched_pid]
+    binding = (
+        await db.execute(select(ModelBinding).where(ModelBinding.capability == "embedding"))
+    ).scalar_one_or_none()
+    current_provider = (
+        provider_map.get(binding.provider_id)
+        if binding is not None and binding.provider_id
+        else None
+    )
+
+    cleaned_base = (api_base or "").strip()
+    if not cleaned_base and current_provider is not None:
+        provider = current_provider
+        effective_base = (current_provider.api_base or "").strip() or DEFAULT_EMBEDDING_API_BASE
     else:
-        cid = "custom-embedding"
-        provider = provider_map.get(cid)
-        if provider is None:
-            provider = ModelProvider(
-                id=cid,
-                name="自定义向量供应商",
-                api_base=effective_base,
-                api_key="",
-                llm_protocol="openai",
-                image_protocol="",
-                capabilities=["embedding"],
-                models={"llm": [], "embedding": [], "image": []},
-                is_builtin=False,
-                enabled=True,
-                sort_order=91,
-                extra={},
-            )
-            db.add(provider)
+        effective_base = cleaned_base or DEFAULT_EMBEDDING_API_BASE
+        matched_pid = match_host_to_provider_id(effective_base, list(all_providers))
+        if matched_pid and matched_pid in provider_map:
+            provider = provider_map[matched_pid]
+        else:
+            cid = "custom-embedding"
+            provider = provider_map.get(cid)
+            if provider is None:
+                provider = ModelProvider(
+                    id=cid,
+                    name="自定义向量供应商",
+                    api_base=effective_base,
+                    api_key="",
+                    llm_protocol="openai",
+                    image_protocol="",
+                    capabilities=["embedding"],
+                    models={"llm": [], "embedding": [], "image": []},
+                    is_builtin=False,
+                    enabled=True,
+                    sort_order=91,
+                    extra={},
+                )
+                db.add(provider)
 
     if effective_base:
         provider.api_base = effective_base
@@ -1653,40 +1581,38 @@ async def _sync_legacy_embedding_to_hub(
         provider.capabilities = caps
     provider.updated_at = datetime.now()
 
-    binding = (
-        await db.execute(select(ModelBinding).where(ModelBinding.capability == "embedding"))
-    ).scalar_one_or_none()
+    norm_proto = normalize_embedding_protocol(protocol)
     if binding is None:
         db.add(
             ModelBinding(
                 capability="embedding",
                 provider_id=provider.id,
                 model=model,
-                config={"protocol": "openai"},
+                config={"protocol": norm_proto},
             )
         )
     else:
         binding.provider_id = provider.id
         binding.model = model
-        binding.config = {"protocol": "openai"}
+        binding.config = {"protocol": norm_proto}
         binding.updated_at = datetime.now()
 
     await db.flush()
+    await db.commit()
     await reload_model_hub(db=db)
 
 
 @router.get("/providers")
 async def list_providers():
-    settings = get_settings()
     resolved = resolve_capability("llm")
     api_key = resolved.api_key
     return {
         "protocols": PROTOCOLS,
         "providers": LLM_PROVIDERS,
         "current": {
-            "protocol": resolved.llm_protocol or settings.llm_protocol,
-            "model": resolved.model or settings.llm_default_model,
-            "api_base": resolved.api_base or settings.llm_api_base,
+            "protocol": normalize_llm_protocol(resolved.llm_protocol),
+            "model": resolved.model or DEFAULT_LLM_MODEL,
+            "api_base": resolved.api_base or DEFAULT_LLM_API_BASE,
             "has_api_key": bool(api_key),
             "api_key_masked": _mask_key(api_key),
         },
@@ -1695,7 +1621,6 @@ async def list_providers():
 
 @router.post("/fetch-models")
 async def fetch_models(req: FetchModelsRequest):
-    settings = get_settings()
     kind = (req.kind or "llm").strip().lower()
     if kind not in ("llm", "embedding", "image"):
         kind = "llm"
@@ -1704,7 +1629,11 @@ async def fetch_models(req: FetchModelsRequest):
     if kind == "embedding":
         saved_base = resolved.api_base
         saved_key = resolved.api_key
-        saved_protocol = settings.embedding_protocol
+        saved_protocol = normalize_embedding_protocol(
+            resolved.binding_config.get("protocol")
+            if isinstance(resolved.binding_config, dict)
+            else "openai"
+        )
     elif kind == "image":
         saved_base = resolved.api_base
         saved_key = resolved.api_key
@@ -1712,7 +1641,7 @@ async def fetch_models(req: FetchModelsRequest):
     else:
         saved_base = resolved.api_base
         saved_key = resolved.api_key
-        saved_protocol = resolved.llm_protocol or settings.llm_protocol
+        saved_protocol = normalize_llm_protocol(resolved.llm_protocol)
 
     preset = _find_preset(req.provider_id, kind) if kind in ("llm", "embedding") else None
 
@@ -1791,13 +1720,12 @@ async def test_connection(config: dict):
     try:
         from core.llm_gateway import LLMGateway
 
-        settings = get_settings()
         resolved = resolve_capability("llm")
         saved_base = resolved.api_base
         saved_key = resolved.api_key
-        saved_protocol = resolved.llm_protocol or settings.llm_protocol
+        saved_protocol = normalize_llm_protocol(resolved.llm_protocol)
 
-        model = (config.get("model") or "").strip() or resolved.model or settings.llm_default_model or "deepseek/deepseek-chat"
+        model = (config.get("model") or "").strip() or resolved.model or DEFAULT_LLM_MODEL
         raw_api_base = (config.get("api_base") or "").strip()
         api_base = raw_api_base or saved_base
         api_key = (config.get("api_key") or "").strip()
@@ -1845,52 +1773,56 @@ async def set_default_model(config: dict, db: AsyncSession = Depends(get_db)):
     if not model:
         return {"success": False, "error": "模型不能为空"}
 
-    env_path = get_settings().get_env_file_path()
-    updates: dict[str, str] = {"BMP_LLM_DEFAULT_MODEL": model}
-    effective_proto = ""
-    if raw_protocol:
-        effective_proto = normalize_llm_protocol(raw_protocol)
-        updates["BMP_LLM_PROTOCOL"] = effective_proto
-    if clear_api_key:
-        updates["BMP_LLM_API_KEY"] = ""
-    elif api_key:
-        updates["BMP_LLM_API_KEY"] = api_key
-    if api_base:
-        updates["BMP_LLM_API_BASE"] = api_base
+    effective_proto = normalize_llm_protocol(raw_protocol) if raw_protocol else ""
 
-    _write_env_updates(env_path, updates)
-    reset_llm_gateway()
-
-    new_settings = get_settings()
-    if db is not None and is_db_ready():
+    if db is not None:
         await _sync_legacy_llm_to_hub(
             db,
             model=model,
-            api_base=api_base or new_settings.llm_api_base,
+            api_base=api_base,
             api_key=api_key,
-            protocol=effective_proto or new_settings.llm_protocol,
+            protocol=effective_proto,
             clear_api_key=clear_api_key,
+        )
+    elif is_db_ready():
+        async with async_session()() as session:
+            await _sync_legacy_llm_to_hub(
+                session,
+                model=model,
+                api_base=api_base,
+                api_key=api_key,
+                protocol=effective_proto,
+                clear_api_key=clear_api_key,
+            )
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail="数据库暂不可用，无法保存默认对话模型配置",
         )
 
     resolved = resolve_capability("llm")
     return {
         "success": True,
-        "protocol": resolved.llm_protocol or new_settings.llm_protocol,
-        "model": resolved.model or new_settings.llm_default_model,
-        "api_base": resolved.api_base or new_settings.llm_api_base,
-        "has_api_key": bool(resolved.api_key if (db is not None and is_db_ready()) else new_settings.llm_api_key),
+        "protocol": normalize_llm_protocol(resolved.llm_protocol),
+        "model": resolved.model or DEFAULT_LLM_MODEL,
+        "api_base": resolved.api_base or DEFAULT_LLM_API_BASE,
+        "has_api_key": bool(resolved.api_key),
     }
 
 
 @router.get("/embedding-config")
 async def get_embedding_config():
-    settings = get_settings()
     resolved = resolve_capability("embedding")
     api_key = resolved.api_key
+    protocol = normalize_embedding_protocol(
+        resolved.binding_config.get("protocol")
+        if isinstance(resolved.binding_config, dict)
+        else "openai"
+    )
     return {
-        "protocol": settings.embedding_protocol,
-        "model": resolved.model or settings.embedding_model,
-        "api_base": resolved.api_base or settings.embedding_api_base,
+        "protocol": protocol,
+        "model": resolved.model or DEFAULT_EMBEDDING_MODEL,
+        "api_base": resolved.api_base or DEFAULT_EMBEDDING_API_BASE,
         "has_api_key": bool(api_key),
         "api_key_masked": _mask_key(api_key),
         "presets": EMBEDDING_PRESETS,
@@ -1909,41 +1841,45 @@ async def update_embedding_config(
     api_base = (req.api_base or "").strip()
     api_key = (req.api_key or "").strip()
     raw_protocol = (req.protocol or "").strip()
+    effective_proto = normalize_embedding_protocol(raw_protocol) if raw_protocol else "openai"
 
-    env_path = get_settings().get_env_file_path()
-    updates: dict[str, str] = {
-        "BMP_EMBEDDING_MODEL": model,
-    }
-    if raw_protocol:
-        updates["BMP_EMBEDDING_PROTOCOL"] = normalize_embedding_protocol(raw_protocol)
-    if api_base:
-        updates["BMP_EMBEDDING_API_BASE"] = api_base
-    if req.clear_api_key:
-        updates["BMP_EMBEDDING_API_KEY"] = ""
-    elif api_key:
-        updates["BMP_EMBEDDING_API_KEY"] = api_key
-
-    _write_env_updates(env_path, updates)
-    reset_settings()
-    reset_embedder()
-
-    new_settings = get_settings()
-    if db is not None and is_db_ready():
+    if db is not None:
         await _sync_legacy_embedding_to_hub(
             db,
             model=model,
-            api_base=api_base or new_settings.embedding_api_base,
+            api_base=api_base,
             api_key=api_key,
             clear_api_key=req.clear_api_key,
+            protocol=effective_proto,
+        )
+    elif is_db_ready():
+        async with async_session()() as session:
+            await _sync_legacy_embedding_to_hub(
+                session,
+                model=model,
+                api_base=api_base,
+                api_key=api_key,
+                clear_api_key=req.clear_api_key,
+                protocol=effective_proto,
+            )
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail="数据库暂不可用，无法保存 Embedding 模型配置",
         )
 
     resolved = resolve_capability("embedding")
-    effective_key = resolved.api_key if (db is not None and is_db_ready()) else new_settings.embedding_api_key
+    effective_key = resolved.api_key
+    protocol = normalize_embedding_protocol(
+        resolved.binding_config.get("protocol")
+        if isinstance(resolved.binding_config, dict)
+        else effective_proto
+    )
     return {
         "success": True,
-        "protocol": new_settings.embedding_protocol,
-        "model": resolved.model or new_settings.embedding_model,
-        "api_base": resolved.api_base or new_settings.embedding_api_base,
+        "protocol": protocol,
+        "model": resolved.model or DEFAULT_EMBEDDING_MODEL,
+        "api_base": resolved.api_base or DEFAULT_EMBEDDING_API_BASE,
         "has_api_key": bool(effective_key),
         "api_key_masked": _mask_key(effective_key),
     }
@@ -1952,12 +1888,16 @@ async def update_embedding_config(
 @router.post("/embedding-test")
 async def test_embedding(req: EmbeddingTestRequest):
     try:
-        settings = get_settings()
         resolved = resolve_capability("embedding")
         saved_base = resolved.api_base
         saved_key = resolved.api_key
+        saved_protocol = normalize_embedding_protocol(
+            resolved.binding_config.get("protocol")
+            if isinstance(resolved.binding_config, dict)
+            else "openai"
+        )
 
-        model = (req.model or resolved.model or settings.embedding_model or "text-embedding-v3").strip()
+        model = (req.model or resolved.model or DEFAULT_EMBEDDING_MODEL).strip()
         raw_api_base = (req.api_base or "").strip()
         api_base = raw_api_base or saved_base
         api_key = (req.api_key or "").strip()
@@ -1966,7 +1906,7 @@ async def test_embedding(req: EmbeddingTestRequest):
         if raw_protocol:
             protocol = normalize_embedding_protocol(raw_protocol)
         elif not raw_api_base or _is_same_host(raw_api_base, saved_base):
-            protocol = settings.embedding_protocol
+            protocol = saved_protocol
         else:
             protocol = "openai"
 

@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from core.settings import get_settings
 from core.skill_engine.base import SkillContext
 from services.generate.skills.ai_image_skill import AiImageSkill
 from services.llm_factory import get_llm_gateway
@@ -183,13 +181,6 @@ async def list_providers():
 
 @router.put("/config")
 async def save_provider_config(config: ProviderConfig):
-    env_path = get_settings().get_env_file_path()
-    lines: list[str] = []
-
-    if env_path.exists():
-        with open(env_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
     volcengine_val = config.volcengine_api_key
     other_provider_key: tuple[str, str] | None = None
 
@@ -197,33 +188,6 @@ async def save_provider_config(config: ProviderConfig):
         volcengine_val = config.api_key
     elif config.provider and config.api_key is not None:
         other_provider_key = (config.provider.strip(), config.api_key)
-
-    # 仅更新本次显式提供的密钥，绝不清空另一供应商已有配置
-    keys_to_set: dict[str, str] = {}
-    if volcengine_val is not None:
-        keys_to_set["VOLCENGINE_API_KEY"] = volcengine_val
-
-    updated_keys: set[str] = set()
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        for key, value in keys_to_set.items():
-            if stripped.startswith(f"{key}="):
-                lines[i] = f"{key}={value}\n"
-                updated_keys.add(key)
-                break
-
-    for key, value in keys_to_set.items():
-        if key not in updated_keys:
-            lines.append(f"{key}={value}\n")
-
-    if keys_to_set:
-        env_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(env_path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-
-    if volcengine_val is not None:
-        os.environ["VOLCENGINE_API_KEY"] = volcengine_val
 
     if model_hub is not None:
         sync_targets: list[tuple[str, str]] = []
@@ -240,5 +204,5 @@ async def save_provider_config(config: ProviderConfig):
     return {
         "success": True,
         "message": "API配置已保存",
-        "volcengine_configured": bool(os.getenv("VOLCENGINE_API_KEY", "")) or bool(volc_snap and volc_snap.api_key),
+        "volcengine_configured": bool(volc_snap and (volc_snap.api_key or "").strip()),
     }

@@ -228,7 +228,7 @@ python start.py
 # 仅启动后端服务：      python start.py --backend-only
 ```
 
-> 桌面端默认处于 **本地单机模式**（免登录直进工作台）；若本机已有后端运行会自动复用，未运行则自动拉起本地 SQLite 后端子进程。需要连接团队服务端时，可在「平台设置 → 服务连接」切换，切过去后会自动停掉本地后端。
+> 个人单机版与源码开发模式均使用内置默认配置，**无需创建 `.env`**；桌面端默认处于 **本地单机模式**（免登录直进工作台），若本机已有后端运行会自动复用，未运行则自动拉起本地 SQLite 后端子进程。对话大模型、向量模型与 AI 配图均在启动后通过界面「平台设置 → 模型配置」统一管理并持久化到数据库。需要连接团队服务端时，可在「平台设置 → 服务连接」切换，切过去后会自动停掉本地后端。
 
 #### 2. 一键构建单机桌面安装包（推荐）
 
@@ -264,7 +264,7 @@ npm run build
 npm run electron:build
 ```
 
-> 打包态运行期数据（`data/bidmaster.db`、`.env`、`chroma_db/`、`projects/`）会自动保存在操作系统应用数据目录（Electron `userData`）下，避免写入只读安装目录。
+> 打包态运行期数据（`data/bidmaster.db`、`chroma_db/`、`projects/`、`uploads/`、`exports/`、`checkpoints/`）通过 `BMP_DATA_DIR` 自动保存在操作系统应用数据目录（Electron `userData`）下，无需 `.env` 且避免写入只读安装目录。
 
 ---
 
@@ -275,18 +275,18 @@ npm run electron:build
 `docker-compose.yml` 仅包含 **`postgres` + `api`** 两个核心服务，构建镜像时会自动编译 Web 端并由 FastAPI 同源托管；容器内固定 `BMP_DB_TYPE=postgresql`（自动开启团队账号登录与 RBAC 权限）：
 
 ```bash
-# 1. 克隆项目并准备环境变量
+# 1. 克隆项目并准备服务端环境变量（仅团队服务端部署需要）
 git clone <repository-url>
 cd BidMaster-Pro
 cp .env.example .env
-# 编辑 .env，填写 BMP_LLM_API_KEY、BMP_ADMIN_PASSWORD 等配置（也可部署后在网页设置页配置模型）
+# 编辑 .env，修改生产环境 POSTGRES_PASSWORD 与 BMP_ADMIN_PASSWORD（保持 BMP_DEBUG=false）
 
 # 2. 构建并启动服务端 + Web 端
 docker compose up -d --build
 ```
 
 部署完成后：
-- **Web 端界面（团队成员直接浏览器打开）**：`http://<server>:8000`
+- **Web 端界面（团队成员直接浏览器打开）**：`http://<server>:8000`（首次登录后在「平台设置 → 模型配置」配置对话大模型、向量模型与 AI 配图，统一保存在 PostgreSQL 数据库中）
 - **API 文档 / 健康检查**：`http://<server>:8000/docs` / `http://<server>:8000/api/health`
 - **桌面端连接团队服务端**：打开单机桌面版，在「平台设置 → 服务连接」切到**远程团队服务器**，填入 `http://<server>:8000` 保存即可（本地 FastAPI 会自动停止，后续启动直接连远程服务端）。
 - **PostgreSQL 映射端口**：宿主 `15432` → 容器 `5432`
@@ -297,7 +297,7 @@ docker compose up -d --build
 # 1. （可选）构建 Web 端静态产物，使后端同时托管 Web 端
 cd packages/desktop && npm install && npm run build && cd ../..
 
-# 2. 编辑 .env 启用 PostgreSQL 连接串后启动纯后端服务：
+# 2. 复制 .env.example 为 .env，取消注释并配置 BMP_DB_TYPE=postgresql 与 BMP_DATABASE_URL 后启动纯后端服务：
 python start.py --backend-only --db postgresql
 ```
 
@@ -305,26 +305,24 @@ python start.py --backend-only --db postgresql
 
 ## ⚙️ 配置说明
 
-### 核心环境变量
+> **配置分层说明**：
+> - **个人单机桌面版与本地源码开发（SQLite）**：全程使用内置默认配置，**无需创建 `.env`**。
+> - **团队服务端部署（Docker Compose / 宿主机 PostgreSQL）**：仅服务端部署需要复制 `.env.example` 为 `.env` 并设置生产密钥与数据库连接。
+> - **模型配置统一入库**：对话大模型（LLM）、知识库向量模型（Embedding）与 AI 配图模型均在启动后通过界面「平台设置 → 模型配置」统一管理并持久化在数据库中，不再通过环境变量配置。
+
+### 服务端核心环境变量
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `BMP_DEBUG` | 调试模式 | `true`（Docker 默认 `false`） |
-| `BMP_HOST` | 服务监听地址 | `0.0.0.0` |
-| `BMP_PORT` | 服务端口 | `8000` |
+| `BMP_DEBUG` | 调试模式（生产环境务必设为 `false`） | 代码默认 `true`（`.env.example` / Docker 默认 `false`） |
+| `POSTGRES_PASSWORD` | Docker Compose PostgreSQL 数据库密码（生产环境务必修改） | `postgres` |
+| `BMP_ADMIN_PASSWORD` | 团队服务端首次空库启动自动创建的管理员初始密码（账号 `admin@bidmaster.pro`） | `admin123` |
 | `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql`） | `sqlite`（Docker 固定 `postgresql`） |
-| `BMP_SQLITE_PATH` | SQLite 数据库文件路径（`BMP_DB_TYPE=sqlite` 时生效） | `./data/bidmaster.db` |
-| `BMP_DATABASE_URL` | PostgreSQL 连接串（`BMP_DB_TYPE=postgresql` 时生效） | `postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster` |
+| `BMP_DATABASE_URL` | PostgreSQL 连接串（宿主机直接连接 PostgreSQL 时生效） | `postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster` |
+| `BMP_DATA_DIR` | 可选：统一数据存储根目录（自动解析其下 `data/bidmaster.db`、`chroma_db`、`projects`、`uploads`、`exports`、`checkpoints`；桌面打包态自动指向 `userData`） | 仓库根目录 |
+| `BMP_AUTH_ENABLED` | 可选：登录与 RBAC 鉴权开关（`auto` / `true` / `false`；`auto` 下 SQLite 免登录、PostgreSQL 强鉴权） | `auto` |
 | `BMP_WEB_DIST_DIR` | 可选：服务端托管的 Web 端静态产物目录 | 自动探测 `web_dist` / `packages/desktop/dist` |
-| `BMP_ENV_FILE` | 可选：自定义运行期 `.env` 文件路径（单机打包态自动指向 `userData/.env`） | `.env` |
-| `BMP_CHROMA_DIR` | ChromaDB 存储路径 | `./chroma_db` |
-| `BMP_PROJECTS_ROOT` | 项目文件存储根目录 | `./projects` |
-| `BMP_LLM_DEFAULT_MODEL` | 默认 LLM 模型 | `deepseek/deepseek-chat` |
-| `BMP_LLM_API_KEY` | LLM API Key | - |
-| `BMP_LLM_API_BASE` | LLM API 地址 | `https://api.deepseek.com` |
-| `BMP_LLM_FALLBACK_MODES` | 降级模型列表（逗号分隔，可选） | - |
-| `BMP_EMBEDDING_MODEL` | 嵌入模型（在线 OpenAI 兼容 API） | `text-embedding-v3` |
-| `BMP_ADMIN_PASSWORD` | 首次启动自动创建的管理员密码（账号 `admin@bidmaster.pro`） | `admin123` |
+| `BMP_ENV_FILE` | 可选：服务端自定义 `.env` 文件路径 | `.env` |
 
 > MinerU OCR 集成（`BMP_MINERU_*` 配置）为规划功能，当前版本未实现。
 

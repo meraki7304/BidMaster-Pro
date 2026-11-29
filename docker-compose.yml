@@ -43,14 +43,6 @@ services:
       BMP_UPLOADS_DIR: /app/uploads
       BMP_EXPORTS_DIR: /app/exports
       BMP_CHECKPOINTS_DIR: /app/checkpoints
-      BMP_LLM_DEFAULT_MODEL: ${BMP_LLM_DEFAULT_MODEL:-${LLM_MODEL:-deepseek/deepseek-chat}}
-      BMP_LLM_API_KEY: ${BMP_LLM_API_KEY:-${LLM_API_KEY:-}}
-      BMP_LLM_API_BASE: ${BMP_LLM_API_BASE:-${LLM_API_BASE:-https://api.deepseek.com}}
-      BMP_LLM_FALLBACK_MODES: ${BMP_LLM_FALLBACK_MODES:-}
-      BMP_LLM_MAX_RETRIES: ${BMP_LLM_MAX_RETRIES:-3}
-      BMP_EMBEDDING_MODEL: ${BMP_EMBEDDING_MODEL:-text-embedding-v3}
-      BMP_EMBEDDING_API_KEY: ${BMP_EMBEDDING_API_KEY:-}
-      BMP_EMBEDDING_API_BASE: ${BMP_EMBEDDING_API_BASE:-https://dashscope.aliyuncs.com/compatible-mode/v1}
     depends_on:
       postgres:
         condition: service_healthy

@@ -6,26 +6,26 @@ from typing import List
 from core.settings import normalize_custom_headers, normalize_embedding_protocol
 
 
+DEFAULT_EMBEDDING_PROTOCOL = "openai"
+DEFAULT_EMBEDDING_MODEL = "text-embedding-v3"
+DEFAULT_EMBEDDING_API_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+
 class Embedder:
     def __init__(self, config: dict | None = None):
         config = config or {}
 
         raw_protocol = config.get("protocol")
         if raw_protocol is None or not str(raw_protocol).strip():
-            try:
-                from core.settings import get_settings
-
-                raw_protocol = get_settings().embedding_protocol
-            except Exception:
-                raw_protocol = "openai"
+            raw_protocol = DEFAULT_EMBEDDING_PROTOCOL
         self.protocol = normalize_embedding_protocol(str(raw_protocol))
 
         # 兼容 "model"（knowledge.py 等调用方）与 "model_name" 两种键名
         self.model_name = (
-            config.get("model_name") or config.get("model", "text-embedding-v3")
+            config.get("model_name") or config.get("model") or DEFAULT_EMBEDDING_MODEL
         )
         self.api_key = config.get("api_key", "")
-        self.api_base = config.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.api_base = config.get("api_base", DEFAULT_EMBEDDING_API_BASE)
         self.custom_headers = normalize_custom_headers(config.get("custom_headers"))
 
     async def embed(self, texts: List[str]) -> List[List[float]]:

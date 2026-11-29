@@ -224,12 +224,31 @@ def _derive_summary(data: dict[str, Any]) -> dict[str, Any]:
             "warning": data.get("warning", 0),
         }
     if "total_items" in data and "passed_items" in data:
+        total_items = int(data.get("total_items", 0) or 0)
+        passed_items = int(data.get("passed_items", 0) or 0)
+        failed_items = int(data.get("failed_items", 0) or 0)
+        pending_items = int(data.get("pending_items", 0) or 0)
+        manual_items = int(data.get("manual_items", 0) or 0)
+        can_submit = (
+            data["can_submit"]
+            if isinstance(data.get("can_submit"), bool)
+            else (failed_items == 0 and pending_items == 0)
+        )
+        all_passed = (
+            data["all_passed"]
+            if isinstance(data.get("all_passed"), bool)
+            else (total_items > 0 and passed_items == total_items)
+        )
         return {
-            "total": data.get("total_items", 0),
-            "passed": data.get("passed_items", 0),
-            "failed": data.get("failed_items", 0),
-            "pending": data.get("pending_items", 0),
-            "manual": data.get("manual_items", 0),
+            "total": total_items,
+            "passed": passed_items,
+            "failed": failed_items,
+            "pending": pending_items,
+            "manual": manual_items,
+            "all_passed": all_passed,
+            "can_submit": can_submit,
+            "blocking_reasons": list(data.get("blocking_reasons") or []),
+            "manual_confirm_required": list(data.get("manual_confirm_required") or []),
         }
     if "composite_score" in data:
         return {

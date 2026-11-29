@@ -17,7 +17,7 @@ from core.agent_framework.supervisor import SupervisorAgent
 from core.agent_framework.tool import ToolRegistry
 from core.agent_framework.types import AgentContext
 from core.llm_gateway.gateway import LLMGateway
-from core.task_manager import AsyncTask, TaskManager
+from core.task_manager import AsyncTask, TaskManager, ensure_task_access
 from services.agents.agent_bootstrap import (
     create_agent_registry,
     register_all_tools,
@@ -40,6 +40,13 @@ router = APIRouter(tags=["agent"], dependencies=[Depends(get_current_user)])
 
 # 记录 task_id -> project_id 以便 GET /task/{task_id} 做项目归属校验
 _AGENT_TASK_PROJECTS: dict[str, str] = {}
+
+_AGENT_PIPELINE_TASK_TYPES: set[str] = {
+    "agent_pipeline",
+    "agent_pipeline_resume",
+    "agent_run",
+    "agent_resume",
+}
 
 _DEFAULT_SPECS_MAP: dict[str, dict[str, Any]] = {
     item["name"]: item for item in DEFAULT_AGENT_SPECS
@@ -255,15 +262,32 @@ async def run_pipeline(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """异步启动完整的多Agent流程，立即返回 task_id。"""
+    """异步启动完整的多Agent流程，立即返回 task_id（同项目运行中则幂等复用）。"""
     await load_project_with_access(db, req.project_id, current_user)
-    task = await TaskManager.instance().submit(
+    tm = TaskManager.instance()
+    existing = tm.get_active_task(
+        project_id=str(req.project_id),
+        task_types=_AGENT_PIPELINE_TASK_TYPES,
+    )
+    if existing is not None:
+        return {
+            "task_id": existing.task_id,
+            "status": existing.status.value,
+            "project_id": req.project_id,
+            "pipeline_type": existing.meta.get("pipeline_type", req.pipeline_type),
+            "already_running": True,
+        }
+
+    task = await tm.submit(
         "agent_pipeline",
         _execute_pipeline_task,
         req.project_id,
         req.pipeline_type,
         req.params,
         pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=str(req.project_id),
+        meta={"pipeline_type": req.pipeline_type},
     )
     _AGENT_TASK_PROJECTS[task.task_id] = req.project_id
     return {
@@ -271,6 +295,7 @@ async def run_pipeline(
         "status": "pending",
         "project_id": req.project_id,
         "pipeline_type": req.pipeline_type,
+        "already_running": False,
     }
 
 
@@ -284,8 +309,9 @@ async def get_agent_task(
     task = TaskManager.instance().get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await ensure_task_access(task, db, current_user)
     pid = _AGENT_TASK_PROJECTS.get(task_id)
-    if pid:
+    if pid and not task.project_id:
         await load_project_with_access(db, pid, current_user)
     return task.to_dict()
 
@@ -331,13 +357,23 @@ async def get_agent_status(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """查询Agent执行状态"""
+    """查询Agent执行状态（附带 TaskManager 活跃任务实时信息）"""
     await load_project_with_access(db, project_id, current_user)
     try:
+        active_task = TaskManager.instance().get_active_task(
+            project_id=str(project_id),
+            task_types=_AGENT_PIPELINE_TASK_TYPES,
+        )
+        active_task_dict = active_task.to_dict() if active_task is not None else None
         checkpoint = CheckpointManager()
         data = await checkpoint.load_latest(project_id)
         if data is None:
-            return {"success": True, "status": "not_started", "data": None}
+            return {
+                "success": True,
+                "status": active_task.status.value if active_task is not None else "not_started",
+                "data": None,
+                "active_task": active_task_dict,
+            }
         return {
             "success": True,
             "status": data.get("status", "unknown"),
@@ -346,6 +382,7 @@ async def get_agent_status(
             "errors": data.get("errors", []),
             "step_log": data.get("step_log", []),
             "updated_at": data.get("updated_at"),
+            "active_task": active_task_dict,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -357,24 +394,43 @@ async def resume_pipeline(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """异步从检查点恢复执行，自动跳过 completed_steps。"""
+    """异步从检查点恢复执行，自动跳过 completed_steps（同项目运行中则幂等复用）。"""
     await load_project_with_access(db, project_id, current_user)
+    tm = TaskManager.instance()
+    existing = tm.get_active_task(
+        project_id=str(project_id),
+        task_types=_AGENT_PIPELINE_TASK_TYPES,
+    )
+    if existing is not None:
+        return {
+            "task_id": existing.task_id,
+            "status": existing.status.value,
+            "project_id": project_id,
+            "pipeline_type": existing.meta.get("pipeline_type", "bid_generation"),
+            "already_running": True,
+        }
+
     checkpoint = CheckpointManager()
     cp = await checkpoint.load_latest(project_id)
     if not cp:
         raise HTTPException(status_code=404, detail="无检查点可恢复")
 
-    task = await TaskManager.instance().submit(
+    pipeline_type = cp.get("pipeline_type", "bid_generation")
+    task = await tm.submit(
         "agent_pipeline_resume",
         _resume_pipeline_task,
         project_id,
         cp,
         pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=str(project_id),
+        meta={"pipeline_type": pipeline_type},
     )
     _AGENT_TASK_PROJECTS[task.task_id] = project_id
     return {
         "task_id": task.task_id,
         "status": "pending",
         "project_id": project_id,
-        "pipeline_type": cp.get("pipeline_type", "bid_generation"),
+        "pipeline_type": pipeline_type,
+        "already_running": False,
     }

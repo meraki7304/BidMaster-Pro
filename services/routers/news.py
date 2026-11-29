@@ -8,6 +8,7 @@ import re
 import uuid
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
+from core.task_manager import AsyncTask, TaskManager
 from services.database import async_session, get_db
 from services.llm_factory import get_llm_gateway, get_llm_gateway_for_provider
 from services.middleware.rbac_middleware import get_current_user, require_permission
@@ -49,6 +51,9 @@ logger = logging.getLogger(__name__)
 _ORIG_GET_LLM_GATEWAY = get_llm_gateway
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
+
+# 一键立项进程内按 (user_id, notice_id) 互斥锁，防止慢附件下载期间并发重复建项
+_NOTICE_TO_PROJECT_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
 
 DEFAULT_DIRECT_TASK_NAME = "六张网源头直采"
 MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024
@@ -233,21 +238,50 @@ def _extract_row_budget_wan(row: CrawlResult) -> float | None:
     return _parse_budget_str_to_wan(row.budget)
 
 
-def _estimate_crawl_total_sources(source_ids: list[str], biz_nets: list[str]) -> int:
+_DEFAULT_CRAWL_SOURCE_IDS = (
+    "ccgp_gov",
+    "ggzy_gov",
+    "csg_supply",
+    "chnenergy_bid",
+    "sinochem_ebid",
+    "chinapost_11185",
+)
+
+
+def _resolve_crawl_targets(source_ids: list[str], biz_nets: list[str]) -> list[str]:
+    """解析本次多源采集的实际目标列表（标准 source_id + 最多 5 个自定义 URL）。"""
+    ordered_specs: list[str] = []
     seen_spec_ids: set[str] = set()
     extra_urls: list[str] = []
+
     for net_id in biz_nets or []:
         for s in list_sources(net_id):
-            seen_spec_ids.add(s.id)
+            if s.id not in seen_spec_ids:
+                seen_spec_ids.add(s.id)
+                ordered_specs.append(s.id)
+
     for token in source_ids or []:
         resolved = resolve_source_by_url_or_id(token)
         if resolved:
-            seen_spec_ids.add(resolved.id)
+            if resolved.id not in seen_spec_ids:
+                seen_spec_ids.add(resolved.id)
+                ordered_specs.append(resolved.id)
         elif token and token.strip().startswith(("http://", "https://")):
-            extra_urls.append(token.strip())
-    if not seen_spec_ids and not extra_urls:
-        return 6
-    return len(seen_spec_ids) + min(len(extra_urls), 5)
+            url_str = token.strip()
+            if url_str not in extra_urls:
+                extra_urls.append(url_str)
+
+    if not ordered_specs and not extra_urls:
+        for default_id in _DEFAULT_CRAWL_SOURCE_IDS:
+            if get_source(default_id) is not None:
+                ordered_specs.append(default_id)
+
+    return ordered_specs + extra_urls[:5]
+
+
+def _estimate_crawl_total_sources(source_ids: list[str], biz_nets: list[str]) -> int:
+    targets = _resolve_crawl_targets(source_ids, biz_nets)
+    return len(targets) if targets else 6
 
 
 def _clean_filename(filename: str | None, fallback_prefix: str = "file") -> str:
@@ -753,9 +787,168 @@ async def delete_monitor_task(
     return {"success": True}
 
 
+def _find_active_monitor_bg_task(
+    owner_id: str,
+    task_type: str,
+    monitor_task_id: str,
+) -> AsyncTask | None:
+    """按 (owner_id, task_type, monitor_task_id) 查找当前活跃的后台任务，实现同任务防重入复用。"""
+    tm = TaskManager.instance()
+    active_list = tm.list_tasks(
+        owner_id=owner_id,
+        task_types={task_type},
+        active_only=True,
+        projectless_only=True,
+    )
+    target_mid = str(monitor_task_id)
+    for bg in active_list:
+        if str(bg.meta.get("monitor_task_id") or "") == target_mid:
+            return bg
+    return None
+
+
+async def _do_monitor_task_run(
+    task: AsyncTask,
+    *,
+    monitor_task_id: str,
+    task_name: str,
+    owner_user_id: str,
+    keywords: str,
+    exclude_keywords: str,
+    must_contain_keywords: str,
+    sites: list[str],
+    biz_nets: list[str],
+    lookback_hours: int,
+    max_pages: int,
+) -> dict[str, Any]:
+    """监控任务「立即采集」后台执行体：独立会话、逐源增量写库、细粒度进度与快速取消。"""
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    targets = _resolve_crawl_targets(sites, biz_nets)
+    total_sources = max(1, len(targets))
+    task.progress = 0.10
+    task.progress_message = f"正在准备任务「{task_name}」的采集源（共 {len(targets)} 个站点）..."
+    task.meta.update({
+        "monitor_task_id": monitor_task_id,
+        "task_name": task_name,
+        "total_sources": len(targets),
+        "completed_sources": 0,
+        "crawled_count": 0,
+        "saved_count": 0,
+    })
+    await asyncio.sleep(0)
+
+    async with async_session()() as read_db:
+        existing_fps = await _get_user_fingerprints(read_db, owner_user_id)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    crawled_acc = 0
+    saved_acc = 0
+
+    async def _on_event(ev: dict[str, Any]) -> None:
+        nonlocal crawled_acc, saved_acc
+        if task.cancel_event.is_set():
+            return
+        ev_type = ev.get("type")
+        if ev_type == "source_start":
+            completed = int(ev.get("completed") or 0)
+            site = str(ev.get("site") or "")
+            ratio = 0.15 + 0.70 * (min(completed, total_sources) / total_sources)
+            task.progress = round(min(0.85, max(0.15, ratio)), 3)
+            task.meta["current_site"] = site
+            task.progress_message = (
+                f"正在采集任务「{task_name}」：{site}"
+                f"（已完成 {completed}/{len(targets)} 个站点，累计抓取 {crawled_acc} 条）"
+            )
+        elif ev_type == "source_done":
+            completed = int(ev.get("completed") or 0)
+            crawled_cnt = int(ev.get("crawled_count") or 0)
+            saved_cnt = int(ev.get("saved_count") or 0)
+            crawled_acc += crawled_cnt
+            saved_acc += saved_cnt
+            ratio = 0.15 + 0.70 * (min(completed, total_sources) / total_sources)
+            task.progress = round(min(0.85, max(0.15, ratio)), 3)
+            task.meta.update({
+                "completed_sources": completed,
+                "crawled_count": crawled_acc,
+                "saved_count": saved_acc,
+            })
+            task.progress_message = (
+                f"正在采集任务「{task_name}」：已完成 {completed}/{len(targets)} 个站点"
+                f"（累计抓取 {crawled_acc} 条）"
+            )
+
+    req = DirectCrawlRequest(
+        source_ids=list(sites or []),
+        biz_nets=list(biz_nets or []),
+        keywords=keywords or "",
+        exclude_keywords=exclude_keywords or "",
+        must_contain_keywords=must_contain_keywords or "",
+        lookback_hours=lookback_hours or 72,
+        max_pages=max_pages or 2,
+        pace="fast",
+        task_id=monitor_task_id,
+        strict_filter=True,
+    )
+
+    task.progress = 0.15
+    task.progress_message = f"正在采集任务「{task_name}」：已完成 0/{len(targets)} 个站点（累计抓取 0 条）"
+
+    report = await _run_incremental_crawl(
+        req=req,
+        used_task_id=monitor_task_id,
+        owner_user_id=owner_user_id,
+        existing_fps=existing_fps,
+        on_event=_on_event,
+        cancel_event=task.cancel_event,
+    )
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    task.progress = 0.92
+    task.progress_message = f"正在过滤与保存任务「{task_name}」的新增标讯..."
+    await asyncio.sleep(0)
+
+    total_crawled = int(report.get("total_crawled") or crawled_acc)
+    saved_count = int(report.get("saved_count") or saved_acc)
+    task.meta.update({
+        "completed_sources": len(targets),
+        "crawled_count": total_crawled,
+        "saved_count": saved_count,
+    })
+    task.progress = 1.0
+    task.progress_message = (
+        f"任务「{task_name}」采集完成：扫描 {total_crawled} 条，新增入库 {saved_count} 条"
+    )
+    response_data = {
+        "task_id": monitor_task_id,
+        "total_crawled": total_crawled,
+        "after_filter": int(report.get("after_filter") or 0),
+        "keyword_matched_count": int(report.get("keyword_matched_count") or 0),
+        "duplicates_skipped": int(report.get("duplicates_skipped") or 0),
+        "sources_used": report.get("sources_used") or targets,
+        "results": report.get("results") or [],
+        "blocked_sites": report.get("blocked_sites") or [],
+        "manual_portal_sites": report.get("manual_portal_sites") or [],
+        "errors": report.get("errors") or [],
+        "saved_count": saved_count,
+        "crawled_at": report.get("crawled_at"),
+    }
+    return {
+        "success": True,
+        "data": response_data,
+        "error": None,
+    }
+
+
 @router.post("/tasks/{task_id}/run")
 async def run_monitor_task(
     task_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -768,6 +961,55 @@ async def run_monitor_task(
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
+
+    if async_mode:
+        uid = str(current_user.id)
+        existing = _find_active_monitor_bg_task(uid, "news_task_run", task_id)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+
+        task_name = task.name or "监控任务"
+        sites_snap = list(task.sites or [])
+        biz_nets_snap = list(task.biz_nets or [])
+        keywords_snap = task.keywords or ""
+        exclude_snap = task.exclude_keywords or ""
+        must_contain_snap = task.must_contain_keywords or ""
+        lookback_snap = int(task.lookback_hours or 72)
+        max_pages_snap = int(task.max_pages or 2)
+
+        tm = TaskManager.instance()
+        bg_task = await tm.submit(
+            "news_task_run",
+            _do_monitor_task_run,
+            monitor_task_id=task_id,
+            task_name=task_name,
+            owner_user_id=uid,
+            keywords=keywords_snap,
+            exclude_keywords=exclude_snap,
+            must_contain_keywords=must_contain_snap,
+            sites=sites_snap,
+            biz_nets=biz_nets_snap,
+            lookback_hours=lookback_snap,
+            max_pages=max_pages_snap,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={
+                "monitor_task_id": task_id,
+                "task_name": task_name,
+            },
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
 
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
@@ -903,12 +1145,238 @@ def _apply_ai_scores_to_rows(
     return updated_count, matched_rows
 
 
+async def _do_monitor_semantic_filter(
+    task: AsyncTask,
+    *,
+    monitor_task_id: str,
+    task_name: str,
+    owner_user_id: str,
+    company_profile: str,
+    threshold: float,
+    keywords: str,
+    exclude_keywords: str,
+    must_contain_keywords: str,
+    sites: list[str],
+    biz_nets: list[str],
+    lookback_hours: int,
+    max_pages: int,
+) -> dict[str, Any]:
+    """监控任务「AI 语义过滤」后台执行体：独立会话、分批 LLM 评分、批次间取消与精确进度。"""
+    from services.news.skills.news_crawler_skill import (
+        AISemanticFilterSkill,
+        NewsCrawlerSkill,
+    )
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    task.progress = 0.08
+    task.progress_message = f"正在读取任务「{task_name}」的候选标讯..."
+    task.meta.update({
+        "monitor_task_id": monitor_task_id,
+        "task_name": task_name,
+        "threshold": threshold,
+        "total_evaluated": 0,
+        "evaluated_count": 0,
+        "matched_count": 0,
+    })
+    await asyncio.sleep(0)
+
+    # 短只读事务：先读候选标讯快照并释放会话，避免跨 LLM 慢调用持有 SQLite 连接
+    async with async_session()() as read_db:
+        existing_rows = (
+            await read_db.execute(
+                select(CrawlResult)
+                .where(CrawlResult.task_id == monitor_task_id)
+                .order_by(CrawlResult.created_at.desc())
+                .limit(50)
+            )
+        ).scalars().all()
+        candidate_ids = [str(r.id) for r in existing_rows]
+        skill_items = [
+            {
+                "id": str(r.id),
+                "title": r.title or "",
+                "url": r.url or "",
+                "purchaser": r.purchaser or "",
+                "budget": r.budget or "",
+                "area": r.area or "全国",
+                "content": r.content or "",
+                "extra_meta": dict(r.extra_meta) if isinstance(r.extra_meta, dict) else {},
+            }
+            for r in existing_rows
+        ]
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    gateway = _get_news_llm_gateway()
+    filter_skill = AISemanticFilterSkill()
+    from_cache = True
+
+    if not skill_items:
+        from_cache = False
+        task.progress = 0.15
+        task.progress_message = f"任务「{task_name}」暂无本地标讯，正在先行采集最新公告..."
+        crawler_skill = NewsCrawlerSkill()
+        crawl_ctx = SkillContext(
+            project_id="",
+            db=None,
+            llm=gateway,
+            parameters={
+                "task_id": monitor_task_id,
+                "keywords": keywords,
+                "exclude_keywords": exclude_keywords,
+                "must_contain_keywords": must_contain_keywords,
+                "sites": sites,
+                "biz_nets": biz_nets,
+                "lookback_hours": lookback_hours or 72,
+                "max_pages": max_pages or 2,
+            },
+        )
+        crawl_result = await crawler_skill.safe_execute(crawl_ctx)
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if not crawl_result.success:
+            return {
+                "success": False,
+                "data": None,
+                "error": crawl_result.error or "采集任务标讯失败",
+            }
+        skill_items = list((crawl_result.data or {}).get("results") or [])
+        if not skill_items:
+            task.progress = 1.0
+            task.progress_message = f"任务「{task_name}」暂无可评估标讯"
+            return {
+                "success": True,
+                "data": {
+                    "filtered": [],
+                    "total_evaluated": 0,
+                    "total": 0,
+                    "relevant": 0,
+                    "threshold": threshold,
+                    "saved_count": 0,
+                    "from_cache": False,
+                },
+                "error": None,
+            }
+
+    total_evaluated = len(skill_items)
+    batch_size = 10
+    batches = [skill_items[i : i + batch_size] for i in range(0, total_evaluated, batch_size)]
+    all_filtered: list[dict[str, Any]] = []
+    evaluated_so_far = 0
+    failed_batches = 0
+    last_err = ""
+
+    progress_start = 0.15 if from_cache else 0.40
+    progress_span = 0.88 - progress_start
+    task.meta["total_evaluated"] = total_evaluated
+    task.progress = progress_start
+    task.progress_message = (
+        f"AI 语义评分中（已评估 0/{total_evaluated} 条 · 当前命中 0 条高相关商机）"
+    )
+
+    for batch in batches:
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+
+        filter_ctx = SkillContext(
+            project_id="",
+            db=None,
+            llm=gateway,
+            parameters={
+                "items": batch,
+                "company_profile": company_profile,
+                "threshold": threshold,
+            },
+        )
+        res = await filter_skill.safe_execute(filter_ctx)
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+
+        if not res.success:
+            failed_batches += 1
+            last_err = res.error or "AI 模型调用失败"
+        else:
+            all_filtered.extend((res.data or {}).get("filtered", []))
+
+        evaluated_so_far += len(batch)
+        matched_so_far = len(all_filtered)
+        task.meta.update({
+            "evaluated_count": evaluated_so_far,
+            "matched_count": matched_so_far,
+        })
+        task.progress = round(
+            min(0.88, progress_start + progress_span * (evaluated_so_far / max(1, total_evaluated))),
+            3,
+        )
+        task.progress_message = (
+            f"AI 语义评分中（已评估 {evaluated_so_far}/{total_evaluated} 条 · "
+            f"当前命中 {matched_so_far} 条高相关商机）"
+        )
+
+    if failed_batches == len(batches):
+        return {
+            "success": False,
+            "data": None,
+            "error": last_err or "AI 模型调用失败，请检查模型配置",
+        }
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    task.progress = 0.94
+    task.progress_message = f"正在回写任务「{task_name}」的 AI 语义评分结果..."
+
+    async with async_session()() as write_db:
+        if from_cache:
+            rows_to_update = (
+                await write_db.execute(
+                    select(CrawlResult).where(CrawlResult.id.in_(candidate_ids))
+                )
+            ).scalars().all()
+            updated_count, matched_rows = _apply_ai_scores_to_rows(
+                list(rows_to_update), skill_items, all_filtered, threshold
+            )
+            await write_db.commit()
+            serialized = [_serialize_notice(r, include_full_content=False) for r in matched_rows]
+            saved_count = 0
+        else:
+            saved_count = await _save_crawl_results(write_db, monitor_task_id, all_filtered)
+            await write_db.commit()
+            persisted = await _resolve_persisted_results(write_db, owner_user_id, all_filtered)
+            serialized = persisted if persisted else all_filtered
+            updated_count = 0
+
+    task.meta["matched_count"] = len(serialized)
+    task.progress = 1.0
+    task.progress_message = (
+        f"AI 语义过滤完成：已评估 {total_evaluated} 条，命中 {len(serialized)} 条高相关商机"
+    )
+    return {
+        "success": True,
+        "data": {
+            "filtered": serialized,
+            "total_evaluated": total_evaluated,
+            "total": total_evaluated,
+            "relevant": len(serialized),
+            "threshold": threshold,
+            "saved_count": saved_count,
+            "updated_count": updated_count,
+            "from_cache": from_cache,
+        },
+        "error": None,
+    }
+
+
 @router.post("/tasks/{task_id}/semantic-filter")
 async def semantic_filter_results(
     task_id: str,
     body: SemanticFilterRequest | None = Body(default=None),
     company_profile: str = Query(default=""),
     threshold: float = Query(default=0.6),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -932,6 +1400,59 @@ async def semantic_filter_results(
         if (body is not None and body.threshold is not None)
         else threshold
     )
+
+    if async_mode:
+        uid = str(current_user.id)
+        clamped_threshold = max(0.0, min(float(eff_threshold if eff_threshold is not None else 0.6), 1.0))
+        existing = _find_active_monitor_bg_task(uid, "news_semantic_filter", task_id)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+
+        task_name = task.name or "监控任务"
+        sites_snap = list(task.sites or [])
+        biz_nets_snap = list(task.biz_nets or [])
+        keywords_snap = task.keywords or ""
+        exclude_snap = task.exclude_keywords or ""
+        must_contain_snap = task.must_contain_keywords or ""
+        lookback_snap = int(task.lookback_hours or 72)
+        max_pages_snap = int(task.max_pages or 2)
+
+        tm = TaskManager.instance()
+        bg_task = await tm.submit(
+            "news_semantic_filter",
+            _do_monitor_semantic_filter,
+            monitor_task_id=task_id,
+            task_name=task_name,
+            owner_user_id=uid,
+            company_profile=(eff_profile or "").strip(),
+            threshold=clamped_threshold,
+            keywords=keywords_snap,
+            exclude_keywords=exclude_snap,
+            must_contain_keywords=must_contain_snap,
+            sites=sites_snap,
+            biz_nets=biz_nets_snap,
+            lookback_hours=lookback_snap,
+            max_pages=max_pages_snap,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={
+                "monitor_task_id": task_id,
+                "task_name": task_name,
+                "threshold": clamped_threshold,
+            },
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
 
     from services.news.skills.news_crawler_skill import (
         AISemanticFilterSkill,
@@ -1146,11 +1667,201 @@ async def get_today_hot(
     }
 
 
+async def _do_refresh_hot_task(
+    task: AsyncTask,
+    *,
+    current_user_id: str,
+    current_user_role: str,
+) -> dict[str, Any]:
+    """刷新今日热点/商机后台执行体：独立会话、按源平滑进度回写与快速取消。"""
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    task.progress = 0.08
+    task.progress_message = "正在加载已启用的监控任务与热点采集源..."
+    task.meta.update({
+        "label": "刷新今日热点商机",
+        "total_sources": 0,
+        "completed_sources": 0,
+        "tasks_count": 0,
+        "items_count": 0,
+    })
+    await asyncio.sleep(0)
+
+    async with async_session()() as read_db:
+        stmt = select(MonitoringTask).where(MonitoringTask.enabled == True)
+        if current_user_role != "admin":
+            stmt = stmt.where(MonitoringTask.user_id == current_user_id)
+        rows = (await read_db.execute(stmt)).scalars().all()
+        task_snapshots = [
+            {
+                "id": str(t.id),
+                "user_id": str(t.user_id),
+                "name": t.name or "监控任务",
+                "keywords": t.keywords or "",
+                "exclude_keywords": t.exclude_keywords or "",
+                "must_contain_keywords": t.must_contain_keywords or "",
+                "sites": list(t.sites or []),
+                "biz_nets": list(t.biz_nets or []),
+                "lookback_hours": int(t.lookback_hours or 72),
+                "max_pages": int(t.max_pages or 2),
+            }
+            for t in rows
+        ]
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    if not task_snapshots:
+        task.progress = 1.0
+        task.progress_message = "没有启用的监控任务"
+        return {
+            "success": True,
+            "message": "没有启用的监控任务",
+            "tasks_count": 0,
+            "items_count": 0,
+        }
+
+    targets_per_task = [
+        _resolve_crawl_targets(snap["sites"], snap["biz_nets"])
+        for snap in task_snapshots
+    ]
+    grand_total_sources = max(1, sum(len(t) for t in targets_per_task))
+    global_completed_sources = 0
+    total_new = 0
+
+    task.meta.update({
+        "total_sources": grand_total_sources,
+        "completed_sources": 0,
+        "tasks_count": len(task_snapshots),
+        "items_count": 0,
+    })
+    task.progress = 0.15
+    task.progress_message = f"正在刷新今日热点源 (0/{grand_total_sources})..."
+
+    for snap in task_snapshots:
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+
+        try:
+            async with async_session()() as fp_db:
+                existing_fps = await _get_user_fingerprints(fp_db, snap["user_id"])
+
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError()
+
+            async def _on_event(ev: dict[str, Any]) -> None:
+                nonlocal global_completed_sources, total_new
+                if task.cancel_event.is_set():
+                    return
+                ev_type = ev.get("type")
+                if ev_type == "source_start":
+                    site = str(ev.get("site") or "")
+                    task.meta["current_site"] = site
+                    task.progress_message = (
+                        f"正在刷新今日热点源 ({global_completed_sources}/{grand_total_sources})：{site}..."
+                    )
+                elif ev_type == "source_done":
+                    global_completed_sources += 1
+                    saved_cnt = int(ev.get("saved_count") or 0)
+                    total_new += saved_cnt
+                    ratio = 0.15 + 0.70 * (min(global_completed_sources, grand_total_sources) / grand_total_sources)
+                    task.progress = round(min(0.85, max(0.15, ratio)), 3)
+                    task.meta.update({
+                        "completed_sources": global_completed_sources,
+                        "items_count": total_new,
+                    })
+                    task.progress_message = (
+                        f"正在刷新今日热点源 ({global_completed_sources}/{grand_total_sources})..."
+                    )
+
+            req = DirectCrawlRequest(
+                source_ids=snap["sites"],
+                biz_nets=snap["biz_nets"],
+                keywords=snap["keywords"],
+                exclude_keywords=snap["exclude_keywords"],
+                must_contain_keywords=snap["must_contain_keywords"],
+                lookback_hours=snap["lookback_hours"],
+                max_pages=snap["max_pages"],
+                pace="fast",
+                task_id=snap["id"],
+                strict_filter=True,
+            )
+            await _run_incremental_crawl(
+                req=req,
+                used_task_id=snap["id"],
+                owner_user_id=snap["user_id"],
+                existing_fps=existing_fps,
+                on_event=_on_event,
+                cancel_event=task.cancel_event,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("后台刷新热点任务 %s 失败: %s", snap["id"], exc)
+            continue
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+
+    task.progress = 0.94
+    task.progress_message = "正在整理今日热点与商机列表..."
+    await asyncio.sleep(0)
+
+    task.meta.update({
+        "completed_sources": grand_total_sources,
+        "items_count": total_new,
+    })
+    task.progress = 1.0
+    task.progress_message = f"已刷新 {len(task_snapshots)} 个监控任务，新增 {total_new} 条热点商机"
+    return {
+        "success": True,
+        "message": f"已刷新 {len(task_snapshots)} 个监控任务，新增 {total_new} 条结果",
+        "tasks_count": len(task_snapshots),
+        "items_count": total_new,
+    }
+
+
 @router.post("/refresh-hot")
 async def refresh_today_hot(
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if async_mode:
+        uid = str(current_user.id)
+        role = str(current_user.role)
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(
+            owner_id=uid,
+            task_types={"news_refresh_hot"},
+            projectless_only=True,
+        )
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+
+        bg_task = await tm.submit(
+            "news_refresh_hot",
+            _do_refresh_hot_task,
+            current_user_id=uid,
+            current_user_role=role,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"label": "刷新今日热点商机"},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     stmt = select(MonitoringTask).where(MonitoringTask.enabled == True)
     if current_user.role != "admin":
         stmt = stmt.where(MonitoringTask.user_id == current_user.id)
@@ -1339,13 +2050,466 @@ async def get_scheduler_status(
     }
 
 
+async def _run_incremental_crawl(
+    *,
+    req: DirectCrawlRequest,
+    used_task_id: str,
+    owner_user_id: str,
+    existing_fps: set[str],
+    on_event: Any = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """按源并发采集并在每个源完成后立即增量落库，避免中断或断连导致已采数据丢失。"""
+    from services.news.skills.news_crawler_skill import NewsCrawlerSkill
+
+    targets = _resolve_crawl_targets(req.source_ids, req.biz_nets)
+    total_sources = len(targets)
+    lookback_hours = max(1, min(int(req.lookback_hours or 72), 24 * 90))
+    max_pages = max(1, min(int(req.max_pages or 2), 10))
+    pace = req.pace or "fast"
+    strict_filter = bool(req.strict_filter)
+    gateway = _get_news_llm_gateway()
+    skill = NewsCrawlerSkill()
+
+    sem = asyncio.Semaphore(4)
+    save_lock = asyncio.Lock()
+    state_lock = asyncio.Lock()
+
+    seen_fps: set[str] = set(existing_fps)
+    completed_count = 0
+    total_saved = 0
+    total_crawled = 0
+    total_after_filter = 0
+    total_keyword_matched = 0
+    total_duplicates = 0
+    all_filtered_items: list[dict[str, Any]] = []
+    sources_used: list[str] = []
+    blocked_sites: list[dict[str, Any]] = []
+    manual_portal_sites: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    async def _emit(payload: dict[str, Any]) -> None:
+        if on_event is None:
+            return
+        try:
+            res = on_event(payload)
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as exc:
+            logger.debug("增量采集进度回调忽略异常: %s", exc)
+
+    async def _crawl_one_target(target: str) -> dict[str, Any]:
+        nonlocal completed_count, total_saved, total_crawled, total_after_filter
+        nonlocal total_keyword_matched, total_duplicates
+
+        if cancel_event is not None and cancel_event.is_set():
+            return {"cancelled": True}
+
+        spec = resolve_source_by_url_or_id(target)
+        default_source_id = spec.id if spec else "custom"
+        default_site = spec.name if spec else target
+        default_home = (spec.home_url or spec.origin) if spec else target
+
+        async with sem:
+            if cancel_event is not None and cancel_event.is_set():
+                return {"cancelled": True}
+
+            emitted_start = False
+            captured_done: dict[str, Any] | None = None
+
+            async def _on_single_progress(ev: dict[str, Any]) -> None:
+                nonlocal emitted_start, captured_done
+                if not isinstance(ev, dict):
+                    return
+                ev_type = ev.get("type")
+                if ev_type == "source_start":
+                    emitted_start = True
+                    await _emit({
+                        **ev,
+                        "completed": completed_count,
+                        "total_sources": total_sources,
+                    })
+                elif ev_type == "source_done":
+                    captured_done = dict(ev)
+
+            ctx = SkillContext(
+                project_id="",
+                db=None,
+                llm=gateway,
+                parameters={
+                    "task_id": used_task_id,
+                    "sites": [target],
+                    "biz_nets": [],
+                    "channels": req.channels,
+                    "keywords": req.keywords,
+                    "exclude_keywords": req.exclude_keywords,
+                    "must_contain_keywords": req.must_contain_keywords,
+                    "lookback_hours": lookback_hours,
+                    "max_pages": max_pages,
+                    "pace": pace,
+                    "strict_filter": strict_filter,
+                    "concurrency": 1,
+                    "progress_callback": _on_single_progress,
+                    "existing_fingerprints": set(seen_fps),
+                },
+            )
+
+            batch_saved = 0
+            source_data: dict[str, Any] = {}
+            source_error_text = ""
+
+            try:
+                skill_result = await skill.safe_execute(ctx)
+                if not emitted_start:
+                    emitted_start = True
+                    await _emit({
+                        "type": "source_start",
+                        "source_id": default_source_id,
+                        "site": default_site,
+                        "completed": completed_count,
+                        "total_sources": total_sources,
+                    })
+
+                if not skill_result.success:
+                    source_error_text = skill_result.error or "采集失败"
+                    source_data = {
+                        "total_crawled": 0,
+                        "after_filter": 0,
+                        "keyword_matched_count": 0,
+                        "duplicates_skipped": 0,
+                        "sources_used": [target],
+                        "results": [],
+                        "blocked_sites": [],
+                        "manual_portal_sites": [],
+                        "errors": [{
+                            "source_id": default_source_id,
+                            "site": default_site,
+                            "home_url": default_home,
+                            "error": source_error_text,
+                        }],
+                    }
+                else:
+                    source_data = dict(skill_result.data or {})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                source_error_text = str(exc) or "采集异常"
+                if not emitted_start:
+                    emitted_start = True
+                    await _emit({
+                        "type": "source_start",
+                        "source_id": default_source_id,
+                        "site": default_site,
+                        "completed": completed_count,
+                        "total_sources": total_sources,
+                    })
+                source_data = {
+                    "total_crawled": 0,
+                    "after_filter": 0,
+                    "keyword_matched_count": 0,
+                    "duplicates_skipped": 0,
+                    "sources_used": [target],
+                    "results": [],
+                    "blocked_sites": [],
+                    "manual_portal_sites": [],
+                    "errors": [{
+                        "source_id": default_source_id,
+                        "site": default_site,
+                        "home_url": default_home,
+                        "error": source_error_text,
+                    }],
+                }
+
+            raw_items = list(source_data.get("results") or [])
+            deduped_items: list[dict[str, Any]] = []
+            cross_dup_count = 0
+
+            async with state_lock:
+                for item in raw_items:
+                    fp = str(item.get("content_id") or "") or content_id(str(item.get("title") or ""))
+                    if fp and fp in seen_fps:
+                        cross_dup_count += 1
+                        continue
+                    if fp:
+                        seen_fps.add(fp)
+                    deduped_items.append(item)
+
+            if deduped_items:
+                async with save_lock:
+                    session_factory = async_session()
+                    async with session_factory() as save_db:
+                        batch_saved = await _save_crawl_results(save_db, used_task_id, deduped_items)
+                        await save_db.commit()
+
+            async with state_lock:
+                completed_count += 1
+                cur_completed = completed_count
+                total_saved += batch_saved
+                total_crawled += int(source_data.get("total_crawled") or len(raw_items))
+                total_after_filter += len(deduped_items)
+                total_keyword_matched += int(source_data.get("keyword_matched_count") or 0)
+                total_duplicates += int(source_data.get("duplicates_skipped") or 0) + cross_dup_count
+                all_filtered_items.extend(deduped_items)
+                for su in source_data.get("sources_used") or [target]:
+                    if su not in sources_used:
+                        sources_used.append(su)
+                blocked_sites.extend(source_data.get("blocked_sites") or [])
+                manual_portal_sites.extend(source_data.get("manual_portal_sites") or [])
+                errors.extend(source_data.get("errors") or [])
+
+            done_payload: dict[str, Any]
+            if captured_done is not None:
+                done_payload = {
+                    **captured_done,
+                    "completed": cur_completed,
+                    "total_sources": total_sources,
+                    "saved_count": batch_saved,
+                }
+            else:
+                status_val = "error" if source_error_text else "ok"
+                if not source_error_text:
+                    if source_data.get("blocked_sites"):
+                        status_val = "blocked"
+                    elif source_data.get("manual_portal_sites"):
+                        status_val = "manual"
+                done_payload = {
+                    "type": "source_done",
+                    "source_id": default_source_id,
+                    "site": default_site,
+                    "completed": cur_completed,
+                    "total_sources": total_sources,
+                    "crawled_count": len(deduped_items),
+                    "saved_count": batch_saved,
+                    "duplicates": int(source_data.get("duplicates_skipped") or 0) + cross_dup_count,
+                    "status": status_val,
+                    "message": source_error_text or (f"采集 {len(deduped_items)} 条" if deduped_items else "暂无新公告"),
+                }
+
+            await _emit(done_payload)
+            return {
+                "target": target,
+                "saved_count": batch_saved,
+                "items_count": len(deduped_items),
+            }
+
+    if targets:
+        await asyncio.gather(*(_crawl_one_target(t) for t in targets))
+
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "success": False,
+            "cancelled": True,
+            "task_id": used_task_id,
+            "saved_count": total_saved,
+            "total_crawled": total_crawled,
+            "after_filter": total_after_filter,
+            "keyword_matched_count": total_keyword_matched,
+            "duplicates_skipped": total_duplicates,
+            "sources_used": sources_used or targets,
+            "results": [],
+            "blocked_sites": _ensure_site_home_urls(blocked_sites),
+            "manual_portal_sites": _ensure_site_home_urls(manual_portal_sites),
+            "errors": _ensure_site_home_urls(errors),
+            "crawled_at": datetime.now().isoformat(),
+        }
+
+    session_factory = async_session()
+    async with session_factory() as final_db:
+        task_row = (
+            await final_db.execute(
+                select(MonitoringTask).where(MonitoringTask.id == used_task_id)
+            )
+        ).scalar_one_or_none()
+        if task_row is not None:
+            task_row.last_run_at = datetime.now()
+            await final_db.commit()
+
+        persisted_results = await _resolve_persisted_results(final_db, owner_user_id, all_filtered_items)
+
+    return {
+        "success": True,
+        "task_id": used_task_id,
+        "saved_count": total_saved,
+        "total_crawled": total_crawled,
+        "after_filter": total_after_filter,
+        "keyword_matched_count": total_keyword_matched,
+        "duplicates_skipped": total_duplicates,
+        "sources_used": sources_used or targets,
+        "results": persisted_results,
+        "blocked_sites": _ensure_site_home_urls(blocked_sites),
+        "manual_portal_sites": _ensure_site_home_urls(manual_portal_sites),
+        "errors": _ensure_site_home_urls(errors),
+        "crawled_at": datetime.now().isoformat(),
+    }
+
+
+async def _do_async_crawl(
+    task: AsyncTask,
+    req: DirectCrawlRequest,
+    used_task_id: str,
+    owner_user_id: str,
+    existing_fps: set[str],
+) -> dict[str, Any]:
+    """后台异步多源直采任务：每完成一个源增量写库并同步更新 TaskManager 进度与元信息。"""
+    targets = _resolve_crawl_targets(req.source_ids, req.biz_nets)
+    total_sources = max(1, len(targets))
+    source_statuses: list[dict[str, Any]] = []
+    crawled_acc = 0
+    saved_acc = 0
+    dup_acc = 0
+
+    task.progress = 0.02
+    task.progress_message = f"正在初始化 {len(targets)} 个招投标源头采集..."
+    task.meta.update({
+        "total_sources": len(targets),
+        "completed_sources": 0,
+        "crawled_count": 0,
+        "saved_count": 0,
+        "duplicates_skipped": 0,
+        "current_site": "",
+        "source_statuses": [],
+    })
+
+    async def _on_event(ev: dict[str, Any]) -> None:
+        nonlocal crawled_acc, saved_acc, dup_acc
+        ev_type = ev.get("type")
+        if ev_type == "source_start":
+            site = str(ev.get("site") or "")
+            completed = int(ev.get("completed") or 0)
+            task.meta["current_site"] = site
+            task.meta["completed_sources"] = completed
+            task.progress = min(0.95, max(0.02, completed / total_sources))
+            task.progress_message = f"正在采集：{site}（已完成 {completed}/{len(targets)} 个源）"
+        elif ev_type == "source_done":
+            completed = int(ev.get("completed") or 0)
+            crawled_cnt = int(ev.get("crawled_count") or 0)
+            saved_cnt = int(ev.get("saved_count") or 0)
+            dups = int(ev.get("duplicates") or 0)
+            crawled_acc += crawled_cnt
+            saved_acc += saved_cnt
+            dup_acc += dups
+            entry = {
+                "source_id": str(ev.get("source_id") or ""),
+                "site": str(ev.get("site") or ""),
+                "status": str(ev.get("status") or "ok"),
+                "crawled_count": crawled_cnt,
+                "saved_count": saved_cnt,
+                "duplicates": dups,
+                "message": str(ev.get("message") or ""),
+            }
+            source_statuses.append(entry)
+            task.meta.update({
+                "total_sources": len(targets),
+                "completed_sources": completed,
+                "crawled_count": crawled_acc,
+                "saved_count": saved_acc,
+                "duplicates_skipped": dup_acc,
+                "current_site": entry["site"],
+                "source_statuses": list(source_statuses[-30:]),
+            })
+            task.progress = min(0.98, max(0.05, completed / total_sources))
+            task.progress_message = (
+                f"已完成 {completed}/{len(targets)} 个源 · "
+                f"累计采集 {crawled_acc} 条 / 已入库 {saved_acc} 条"
+            )
+
+    report = await _run_incremental_crawl(
+        req=req,
+        used_task_id=used_task_id,
+        owner_user_id=owner_user_id,
+        existing_fps=existing_fps,
+        on_event=_on_event,
+        cancel_event=task.cancel_event,
+    )
+    task.meta.update({
+        "total_sources": len(targets),
+        "completed_sources": len(targets),
+        "crawled_count": int(report.get("total_crawled") or crawled_acc),
+        "saved_count": int(report.get("saved_count") or saved_acc),
+        "duplicates_skipped": int(report.get("duplicates_skipped") or dup_acc),
+        "source_statuses": list(source_statuses[-30:]),
+    })
+    task.progress_message = (
+        f"采集完成：共采集 {report.get('total_crawled', 0)} 条，"
+        f"新增入库 {report.get('saved_count', 0)} 条"
+    )
+    return report
+
+
+@router.post("/crawl/async")
+async def start_async_direct_crawl(
+    req: DirectCrawlRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """后台异步多源定向直采：切走标签页不断连，每源增量写库，支持按用户幂等复用与主动取消。"""
+    tm = TaskManager.instance()
+    existing = tm.get_active_task(
+        owner_id=str(current_user.id),
+        task_types={"news_crawl"},
+        projectless_only=True,
+    )
+    if existing is not None:
+        return {
+            "task_id": existing.task_id,
+            "task_type": existing.task_type,
+            "status": existing.status.value,
+            "already_running": True,
+        }
+
+    task_row: MonitoringTask | None = None
+    if req.task_id:
+        task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
+        if current_user.role != "admin":
+            task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
+        task_row = (await db.execute(task_stmt)).scalar_one_or_none()
+
+    if task_row is None:
+        task_row = await _get_or_create_default_task(db, current_user)
+
+    used_task_id = str(task_row.id)
+    owner_user_id = str(task_row.user_id)
+    existing_fps = await _get_user_fingerprints(db, owner_user_id)
+    await db.commit()
+
+    targets = _resolve_crawl_targets(req.source_ids, req.biz_nets)
+    bg_task = await tm.submit(
+        "news_crawl",
+        _do_async_crawl,
+        req,
+        used_task_id,
+        owner_user_id,
+        existing_fps,
+        pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=None,
+        meta={
+            "total_sources": len(targets),
+            "completed_sources": 0,
+            "crawled_count": 0,
+            "saved_count": 0,
+            "duplicates_skipped": 0,
+            "current_site": "",
+            "source_statuses": [],
+            "keywords": req.keywords or "",
+            "monitor_task_id": used_task_id,
+        },
+    )
+    return {
+        "task_id": bg_task.task_id,
+        "task_type": bg_task.task_type,
+        "status": bg_task.status.value,
+        "already_running": False,
+    }
+
+
 @router.post("/crawl/stream")
 async def stream_direct_crawl_notices(
     req: DirectCrawlRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """SSE 流式定向直采：实时推送每个源头的开始/完成进度，结束时落库并返回带真实 DB id 的标讯列表。"""
+    """SSE 流式定向直采：每源完成后立即增量落库并实时推送进度，断连也不会丢失已采完源的数据。"""
     task: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
@@ -1362,10 +2526,6 @@ async def stream_direct_crawl_notices(
     await db.commit()
 
     total_sources = _estimate_crawl_total_sources(req.source_ids, req.biz_nets)
-    lookback_hours = max(1, min(int(req.lookback_hours or 72), 24 * 90))
-    max_pages = max(1, min(int(req.max_pages or 2), 10))
-    pace = req.pace or "fast"
-    strict_filter = bool(req.strict_filter)
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'init', 'total_sources': total_sources}, ensure_ascii=False)}\n\n"
@@ -1378,64 +2538,16 @@ async def stream_direct_crawl_notices(
 
         async def _worker() -> None:
             try:
-                from services.news.skills.news_crawler_skill import NewsCrawlerSkill
-
-                gateway = _get_news_llm_gateway()
-                skill = NewsCrawlerSkill()
-                ctx = SkillContext(
-                    project_id="",
-                    db=None,
-                    llm=gateway,
-                    parameters={
-                        "task_id": used_task_id,
-                        "sites": req.source_ids,
-                        "biz_nets": req.biz_nets,
-                        "channels": req.channels,
-                        "keywords": req.keywords,
-                        "exclude_keywords": req.exclude_keywords,
-                        "must_contain_keywords": req.must_contain_keywords,
-                        "lookback_hours": lookback_hours,
-                        "max_pages": max_pages,
-                        "pace": pace,
-                        "strict_filter": strict_filter,
-                        "concurrency": 4,
-                        "progress_callback": _on_progress,
-                        "existing_fingerprints": existing_fps,
-                    },
+                report = await _run_incremental_crawl(
+                    req=req,
+                    used_task_id=used_task_id,
+                    owner_user_id=owner_user_id,
+                    existing_fps=existing_fps,
+                    on_event=_on_progress,
                 )
-                skill_result = await skill.safe_execute(ctx)
-                if not skill_result.success:
-                    await queue.put({"type": "error", "error": skill_result.error or "采集失败"})
-                    return
-
-                data = dict(skill_result.data or {})
-                items = data.get("results", [])
-
-                session_factory = async_session()
-                async with session_factory() as save_db:
-                    saved_count = await _save_crawl_results(save_db, used_task_id, items)
-                    task_row = (
-                        await save_db.execute(
-                            select(MonitoringTask).where(MonitoringTask.id == used_task_id)
-                        )
-                    ).scalar_one_or_none()
-                    if task_row is not None:
-                        task_row.last_run_at = datetime.now()
-                    await save_db.commit()
-
-                    data["results"] = await _resolve_persisted_results(save_db, owner_user_id, items)
-
-                for key in ("blocked_sites", "errors", "manual_portal_sites"):
-                    data[key] = _ensure_site_home_urls(data.get(key))
-
                 await queue.put({
                     "type": "complete",
-                    "data": {
-                        "success": True,
-                        "task_id": used_task_id,
-                        "saved_count": saved_count,
-                        **data,
-                    },
+                    "data": report,
                 })
             except asyncio.CancelledError:
                 raise
@@ -1910,9 +3022,131 @@ async def search_notices(
     }
 
 
+async def _do_ai_pick_task(
+    task: AsyncTask,
+    *,
+    body: NoticeAIPickRequest,
+    current_user_id: str,
+    current_user_role: str,
+) -> dict[str, Any]:
+    from services.news.skills.news_crawler_skill import AISemanticFilterSkill
+
+    user_actor = SimpleNamespace(id=current_user_id, role=current_user_role)
+    company_profile = (body.company_profile or "").strip()
+    threshold = max(0.0, min(float(body.threshold if body.threshold is not None else 0.6), 1.0))
+    limit = max(1, min(int(body.limit or 30), 60))
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.12
+    task.progress_message = "正在从标讯库筛选候选公告..."
+    await asyncio.sleep(0)
+
+    async with async_session()() as bg_db:
+        _, candidates = await _query_notices_filtered(
+            bg_db,
+            user_actor,  # type: ignore[arg-type]
+            q=body.q,
+            biz_net=body.biz_net,
+            source_id=body.source_id,
+            notice_type=body.notice_type,
+            area=body.area,
+            only_unexpired=bool(body.only_unexpired),
+            sort_by="pub_date",
+            max_rows=limit,
+        )
+
+        if not candidates:
+            task.progress_message = "当前筛选条件下暂无可评估标讯"
+            return {
+                "success": True,
+                "scanned_count": 0,
+                "matched_count": 0,
+                "threshold": threshold,
+                "items": [],
+            }
+
+        skill_items = [
+            {
+                "id": str(r.id),
+                "title": r.title or "",
+                "url": r.url or "",
+                "purchaser": r.purchaser or "",
+                "budget": r.budget or "",
+                "area": r.area or "全国",
+                "content": r.content or "",
+                "extra_meta": dict(r.extra_meta) if isinstance(r.extra_meta, dict) else {},
+            }
+            for r in candidates
+        ]
+
+        gateway = _get_news_llm_gateway()
+        filter_skill = AISemanticFilterSkill()
+        batch_size = 10
+        batches = [skill_items[i : i + batch_size] for i in range(0, len(skill_items), batch_size)]
+        total_batches = max(1, len(batches))
+        all_filtered: list[dict[str, Any]] = []
+        failed_batches = 0
+        last_err = ""
+
+        task.meta.update({"scanned_count": len(candidates), "total_batches": total_batches, "completed_batches": 0})
+        for b_idx, batch in enumerate(batches, start=1):
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError()
+            task.progress = round(0.20 + 0.65 * ((b_idx - 1) / total_batches), 3)
+            task.progress_message = f"AI 正在评估标讯匹配度（第 {b_idx}/{total_batches} 批，共 {len(candidates)} 条）..."
+            filter_ctx = SkillContext(
+                project_id="",
+                db=bg_db,
+                llm=gateway,
+                parameters={
+                    "items": batch,
+                    "company_profile": company_profile,
+                    "threshold": threshold,
+                },
+            )
+            res = await filter_skill.safe_execute(filter_ctx)
+            if not res.success:
+                failed_batches += 1
+                last_err = res.error or "AI 模型调用失败"
+            else:
+                all_filtered.extend((res.data or {}).get("filtered", []))
+            task.meta["completed_batches"] = b_idx
+            task.progress = round(0.20 + 0.65 * (b_idx / total_batches), 3)
+
+        if failed_batches == len(batches):
+            return {
+                "success": False,
+                "scanned_count": len(candidates),
+                "matched_count": 0,
+                "threshold": threshold,
+                "items": [],
+                "error": last_err or "AI 模型调用失败，请检查模型配置",
+            }
+
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        task.progress = 0.92
+        task.progress_message = "正在回写匹配评分与推荐理由..."
+
+        _, matched_rows = _apply_ai_scores_to_rows(candidates, skill_items, all_filtered, threshold)
+        await bg_db.commit()
+        serialized = [_serialize_notice(r, include_full_content=False) for r in matched_rows]
+
+    task.progress_message = f"AI 智能挑标完成：评估 {len(candidates)} 条，命中 {len(serialized)} 条"
+    return {
+        "success": True,
+        "scanned_count": len(candidates),
+        "matched_count": len(serialized),
+        "threshold": threshold,
+        "items": serialized,
+    }
+
+
 @router.post("/notices/ai-pick")
 async def ai_pick_notices(
     body: NoticeAIPickRequest,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1923,6 +3157,36 @@ async def ai_pick_notices(
 
     threshold = max(0.0, min(float(body.threshold if body.threshold is not None else 0.6), 1.0))
     limit = max(1, min(int(body.limit or 30), 60))
+
+    if async_mode:
+        uid = str(current_user.id)
+        role = str(current_user.role)
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"news_ai_pick"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "news_ai_pick",
+            _do_ai_pick_task,
+            body=body,
+            current_user_id=uid,
+            current_user_role=role,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"threshold": threshold, "limit": limit},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
 
     _, candidates = await _query_notices_filtered(
         db,
@@ -2198,155 +3462,368 @@ async def delete_notice(
     return {"success": True}
 
 
+async def _convert_notice_to_project_impl(
+    *,
+    notice_id_key: str,
+    body: NoticeToProjectRequest | None,
+    current_user_id: str,
+    current_user_role: str,
+    task: AsyncTask | None = None,
+) -> dict[str, Any]:
+    """核心一键立项执行体（支持同步直接调用与 TaskManager 后台带进度调用）。"""
+    user_actor = SimpleNamespace(id=current_user_id, role=current_user_role)
+
+    def _set_progress(ratio: float, msg: str) -> None:
+        if task is not None:
+            task.progress = ratio
+            task.progress_message = msg
+
+    lock_key = (current_user_id, notice_id_key)
+    lock = _NOTICE_TO_PROJECT_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _NOTICE_TO_PROJECT_LOCKS[lock_key] = lock
+
+    async with lock:
+        _set_progress(0.10, "正在核验标讯权限与历史立项记录...")
+        # 锁内开启独立新会话，保证后入锁请求一定读取到前序请求 commit 后的最新 WAL 快照（杜绝 SQLITE_BUSY_SNAPSHOT）
+        session_factory = async_session()
+        async with session_factory() as op_db:
+            row = await _load_notice_with_access(op_db, notice_id_key, user_actor)  # type: ignore[arg-type]
+            notice_id_str = str(row.id)
+            if task is not None:
+                task.meta["notice_title"] = row.title or ""
+
+            # 1. 幂等防重：检查当前用户下是否已存在由同一条标讯创建的项目
+            existing_projects = (
+                await op_db.execute(
+                    select(Project)
+                    .where(Project.user_id == current_user_id)
+                    .order_by(Project.created_at.desc())
+                )
+            ).scalars().all()
+            existing_project: Project | None = None
+            for proj in existing_projects:
+                cfg = proj.config if isinstance(proj.config, dict) else {}
+                if str(cfg.get("from_notice_id") or "") == notice_id_str:
+                    existing_project = proj
+                    break
+
+            if existing_project is not None:
+                existing_pid = str(existing_project.id)
+                docs_count = (
+                    await op_db.execute(
+                        select(func.count(Document.id)).where(Document.project_id == existing_pid)
+                    )
+                ).scalar() or 0
+                existing_status = (
+                    existing_project.status.value
+                    if isinstance(existing_project.status, ProjectStatus)
+                    else str(existing_project.status)
+                )
+                from services.routers.projects import _build_projects_workflow, _empty_workflow
+
+                workflow_map = await _build_projects_workflow(op_db, [existing_pid])
+                workflow = workflow_map.get(existing_pid, _empty_workflow(has_tender_doc=docs_count > 0))
+                _set_progress(1.0, "该标讯已立项，已定位既有项目")
+                return {
+                    "success": True,
+                    "already_exists": True,
+                    "project_id": existing_pid,
+                    "name": existing_project.name,
+                    "status": existing_status,
+                    "created_at": existing_project.created_at.isoformat() if existing_project.created_at else None,
+                    "workflow": workflow,
+                    "documents_count": int(docs_count),
+                    "warnings": [],
+                }
+
+            _set_progress(0.25, "正在创建投标项目并生成主公告招标文档...")
+            requested_name = body.project_name if body is not None else None
+            download_attachments = body.download_attachments if body is not None else True
+
+            proj_name = ((requested_name or row.title or "").strip()[:180]) or "未命名招标项目"
+            project = Project(
+                name=proj_name,
+                status=ProjectStatus.CREATED.value,
+                user_id=current_user_id,
+                config={
+                    "from_notice_id": notice_id_str,
+                    "source_url": row.url,
+                    "source": row.source,
+                    "budget": row.budget,
+                    "purchaser": row.purchaser,
+                    "tender_end_time": row.tender_end_time,
+                },
+            )
+            op_db.add(project)
+            await op_db.flush()
+
+            project_dir = get_settings().get_projects_dir() / str(project.id)
+            project_dir.mkdir(parents=True, exist_ok=True)
+
+            md_text = _render_notice_markdown(row)
+            md_bytes = md_text.encode("utf-8")
+            base_name = _clean_filename(proj_name, fallback_prefix="tender_notice")[:80]
+            orig_md_name = f"{base_name}.md"
+            md_path = project_dir / f"{uuid.uuid4().hex[:8]}_{orig_md_name}"
+            md_path.write_bytes(md_bytes)
+
+            primary_doc = Document(
+                project_id=project.id,
+                type=DocumentType.TENDER.value,
+                file_path=str(md_path),
+                original_name=orig_md_name,
+                file_size=len(md_bytes),
+                parsed_content=md_text,
+                doc_metadata={
+                    "source": "tender_notice",
+                    "notice_id": notice_id_str,
+                    "source_url": row.url,
+                },
+            )
+            op_db.add(primary_doc)
+            await op_db.flush()
+            project.tender_doc_id = primary_doc.id
+            if md_text.strip():
+                project.status = ProjectStatus.INTERPRETING.value
+
+            # 短事务：先提交项目与主公告文档释放 SQLite 写锁，再执行外部附件网络下载与解析
+            project_id_str = str(project.id)
+            project_name_str = project.name
+            project_status_str = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status)
+            project_created_iso = project.created_at.isoformat() if project.created_at else None
+            file_urls = list(row.file_urls) if isinstance(row.file_urls, list) else []
+            await op_db.commit()
+
+            docs_count = 1
+            warnings: list[str] = []
+            pending_attach_docs: list[dict[str, Any]] = []
+
+            target_attach_urls = file_urls[:3] if (download_attachments and file_urls) else []
+            total_att = len(target_attach_urls)
+
+            if target_attach_urls:
+                try:
+                    from core.doc_engine import get_parser
+                except Exception:
+                    get_parser = None
+
+                async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                    for idx, raw_url in enumerate(target_attach_urls, start=1):
+                        if task is not None and task.cancel_event.is_set():
+                            warnings.append("用户已中断剩余附件拉取，已完成立项与主公告保存")
+                            break
+                        _set_progress(
+                            round(0.35 + 0.50 * ((idx - 1) / max(1, total_att)), 3),
+                            f"正在下载附件 {idx}/{total_att}...",
+                        )
+                        file_url = str(raw_url or "").strip()
+                        if not file_url.startswith(("http://", "https://")):
+                            warnings.append(f"附件 {idx} 链接协议不支持，已跳过: {file_url[:80]}")
+                            continue
+                        try:
+                            resp = await client.get(file_url)
+                            if resp.status_code != 200:
+                                warnings.append(f"附件 {idx} 下载返回 HTTP {resp.status_code}，已跳过")
+                                continue
+
+                            cl_header = resp.headers.get("content-length") if resp.headers else None
+                            if cl_header and cl_header.isdigit() and int(cl_header) > MAX_ATTACHMENT_BYTES:
+                                warnings.append(f"附件 {idx} 超过 30MB 大小限制，已跳过")
+                                continue
+
+                            data = resp.content or b""
+                            if not data:
+                                warnings.append(f"附件 {idx} 内容为空，已跳过")
+                                continue
+                            if len(data) > MAX_ATTACHMENT_BYTES:
+                                warnings.append(f"附件 {idx} 超过 30MB 大小限制，已跳过")
+                                continue
+
+                            ctype = resp.headers.get("content-type", "") if resp.headers else ""
+                            if _is_html_intercept(data, ctype):
+                                warnings.append(f"附件 {idx} 返回 HTML 登录或拦截页面，已跳过")
+                                continue
+
+                            orig_name, ext = _extract_attachment_filename(file_url, resp.headers, idx)
+                            if ext not in ALLOWED_ATTACHMENT_EXTS:
+                                warnings.append(f"附件 {idx} ({orig_name}) 格式不受支持，已跳过")
+                                continue
+
+                            safe_attach = _clean_filename(orig_name, fallback_prefix=f"attachment_{idx}")
+                            if not safe_attach.lower().endswith(ext):
+                                safe_attach = f"{safe_attach}{ext}"
+                            attach_path = project_dir / f"{uuid.uuid4().hex[:8]}_{safe_attach}"
+                            attach_path.write_bytes(data)
+
+                            _set_progress(
+                                round(0.35 + 0.50 * ((idx - 0.5) / max(1, total_att)), 3),
+                                f"正在解析招标附件 {idx}/{total_att}（{orig_name}）...",
+                            )
+
+                            parsed_text: str | None = None
+                            doc_meta: dict[str, Any] = {
+                                "source": "notice_attachment",
+                                "notice_id": notice_id_str,
+                                "source_url": file_url,
+                            }
+                            if ext in {".txt", ".md"}:
+                                try:
+                                    parsed_text = data.decode("utf-8")
+                                except UnicodeDecodeError:
+                                    parsed_text = data.decode("gbk", errors="ignore")
+                            elif get_parser is not None:
+                                try:
+                                    parser = get_parser(ext)
+                                    parsed_obj = await asyncio.to_thread(parser.parse, str(attach_path))
+                                    if parsed_obj and getattr(parsed_obj, "text", "").strip():
+                                        parsed_text = parsed_obj.text
+                                        if getattr(parsed_obj, "metadata", None):
+                                            doc_meta["parsed_meta"] = parsed_obj.metadata
+                                    else:
+                                        warnings.append(
+                                            f"附件 {idx} ({orig_name}) 自动解析未提取到文本，请在招标解读页手动解析或转换格式"
+                                        )
+                                except Exception as parse_exc:
+                                    logger.debug("附件预解析跳过 %s: %s", orig_name, parse_exc)
+                                    warnings.append(
+                                        f"附件 {idx} ({orig_name}) 自动解析失败，请在招标解读页手动解析或转换格式"
+                                    )
+                            else:
+                                warnings.append(
+                                    f"附件 {idx} ({orig_name}) 自动解析失败，请在招标解读页手动解析或转换格式"
+                                )
+
+                            pending_attach_docs.append({
+                                "file_path": str(attach_path),
+                                "original_name": orig_name[:255],
+                                "file_size": len(data),
+                                "parsed_content": parsed_text,
+                                "doc_metadata": doc_meta,
+                            })
+                            docs_count += 1
+                        except Exception as exc:
+                            warnings.append(f"附件 {idx} 下载失败: {str(exc)[:100]}")
+
+            _set_progress(0.92, "正在保存招标文档并初始化工作流...")
+            if pending_attach_docs:
+                has_parsed_attach = False
+                for item in pending_attach_docs:
+                    if item["parsed_content"] and item["parsed_content"].strip():
+                        has_parsed_attach = True
+                    op_db.add(
+                        Document(
+                            project_id=project_id_str,
+                            type=DocumentType.TENDER.value,
+                            file_path=item["file_path"],
+                            original_name=item["original_name"],
+                            file_size=item["file_size"],
+                            parsed_content=item["parsed_content"],
+                            doc_metadata=item["doc_metadata"],
+                        )
+                    )
+                if has_parsed_attach and project_status_str == ProjectStatus.CREATED.value:
+                    proj_row = (await op_db.execute(select(Project).where(Project.id == project_id_str))).scalar_one_or_none()
+                    if proj_row is not None:
+                        proj_row.status = ProjectStatus.INTERPRETING.value
+                        project_status_str = ProjectStatus.INTERPRETING.value
+                await op_db.commit()
+
+            from services.routers.projects import _build_projects_workflow, _empty_workflow
+
+            workflow_map = await _build_projects_workflow(op_db, [project_id_str])
+            workflow = workflow_map.get(project_id_str, _empty_workflow(has_tender_doc=True))
+            _set_progress(1.0, "立项完成")
+            return {
+                "success": True,
+                "already_exists": False,
+                "project_id": project_id_str,
+                "name": project_name_str,
+                "status": project_status_str,
+                "created_at": project_created_iso,
+                "workflow": workflow,
+                "documents_count": docs_count,
+                "warnings": warnings,
+            }
+
+
+async def _do_convert_notice_task(
+    task: AsyncTask,
+    *,
+    notice_id_key: str,
+    body: NoticeToProjectRequest | None,
+    current_user_id: str,
+    current_user_role: str,
+) -> dict[str, Any]:
+    return await _convert_notice_to_project_impl(
+        notice_id_key=notice_id_key,
+        body=body,
+        current_user_id=current_user_id,
+        current_user_role=current_user_role,
+        task=task,
+    )
+
+
 @router.post("/notices/{notice_id}/to-project")
 async def convert_notice_to_project(
     notice_id: str,
     body: NoticeToProjectRequest | None = Body(default=None),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("project.create")),
 ):
-    """一键将标讯转化为投标项目并生成初始招标文档（附带公开附件自动拉取）。"""
-    row = await _load_notice_with_access(db, notice_id, current_user)
+    """一键将标讯转化为投标项目并生成初始招标文档（带同源防重、WAL 快照隔离保护与 async_mode 进度）。"""
+    # 在进入锁/释放依赖读事务前先固化用户标量字段，避免 ORM 对象过期触发延迟加载
+    current_user_id = str(current_user.id)
+    current_user_role = str(current_user.role)
 
-    requested_name = body.project_name if body is not None else None
-    download_attachments = body.download_attachments if body is not None else True
+    # 释放 FastAPI 依赖注入阶段在请求级 db 上开启的只读事务，避免并发等待锁期间持有旧 SQLite WAL 快照
+    if db.in_transaction() and not db.new and not db.dirty and not db.deleted:
+        await db.rollback()
 
-    proj_name = ((requested_name or row.title or "").strip()[:180]) or "未命名招标项目"
-    project = Project(
-        name=proj_name,
-        status=ProjectStatus.CREATED.value,
-        user_id=current_user.id,
-        config={
-            "from_notice_id": str(row.id),
-            "source_url": row.url,
-            "source": row.source,
-            "budget": row.budget,
-            "purchaser": row.purchaser,
-            "tender_end_time": row.tender_end_time,
-        },
+    notice_id_key = str(notice_id).strip()
+
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(
+            owner_id=current_user_id,
+            task_types={"news_to_project"},
+            projectless_only=True,
+        )
+        if existing is not None and str(existing.meta.get("notice_id") or "") == notice_id_key:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "news_to_project",
+            _do_convert_notice_task,
+            notice_id_key=notice_id_key,
+            body=body,
+            current_user_id=current_user_id,
+            current_user_role=current_user_role,
+            pass_task=True,
+            owner_id=current_user_id,
+            project_id=None,
+            meta={
+                "notice_id": notice_id_key,
+                "project_name": (body.project_name if body and body.project_name else ""),
+            },
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
+    return await _convert_notice_to_project_impl(
+        notice_id_key=notice_id_key,
+        body=body,
+        current_user_id=current_user_id,
+        current_user_role=current_user_role,
+        task=None,
     )
-    db.add(project)
-    await db.flush()
-
-    project_dir = get_settings().get_projects_dir() / str(project.id)
-    project_dir.mkdir(parents=True, exist_ok=True)
-
-    md_text = _render_notice_markdown(row)
-    md_bytes = md_text.encode("utf-8")
-    base_name = _clean_filename(proj_name, fallback_prefix="tender_notice")[:80]
-    orig_md_name = f"{base_name}.md"
-    md_path = project_dir / f"{uuid.uuid4().hex[:8]}_{orig_md_name}"
-    md_path.write_bytes(md_bytes)
-
-    primary_doc = Document(
-        project_id=project.id,
-        type=DocumentType.TENDER.value,
-        file_path=str(md_path),
-        original_name=orig_md_name,
-        file_size=len(md_bytes),
-        parsed_content=md_text,
-        doc_metadata={
-            "source": "tender_notice",
-            "notice_id": str(row.id),
-            "source_url": row.url,
-        },
-    )
-    db.add(primary_doc)
-    await db.flush()
-    project.tender_doc_id = primary_doc.id
-
-    docs_count = 1
-    warnings: list[str] = []
-    file_urls = row.file_urls if isinstance(row.file_urls, list) else []
-
-    if download_attachments and file_urls:
-        try:
-            from core.doc_engine import get_parser
-        except Exception:
-            get_parser = None
-
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            for idx, raw_url in enumerate(file_urls[:3], start=1):
-                file_url = str(raw_url or "").strip()
-                if not file_url.startswith(("http://", "https://")):
-                    warnings.append(f"附件 {idx} 链接协议不支持，已跳过: {file_url[:80]}")
-                    continue
-                try:
-                    resp = await client.get(file_url)
-                    if resp.status_code != 200:
-                        warnings.append(f"附件 {idx} 下载返回 HTTP {resp.status_code}，已跳过")
-                        continue
-
-                    cl_header = resp.headers.get("content-length") if resp.headers else None
-                    if cl_header and cl_header.isdigit() and int(cl_header) > MAX_ATTACHMENT_BYTES:
-                        warnings.append(f"附件 {idx} 超过 30MB 大小限制，已跳过")
-                        continue
-
-                    data = resp.content or b""
-                    if not data:
-                        warnings.append(f"附件 {idx} 内容为空，已跳过")
-                        continue
-                    if len(data) > MAX_ATTACHMENT_BYTES:
-                        warnings.append(f"附件 {idx} 超过 30MB 大小限制，已跳过")
-                        continue
-
-                    ctype = resp.headers.get("content-type", "") if resp.headers else ""
-                    if _is_html_intercept(data, ctype):
-                        warnings.append(f"附件 {idx} 返回 HTML 登录或拦截页面，已跳过")
-                        continue
-
-                    orig_name, ext = _extract_attachment_filename(file_url, resp.headers, idx)
-                    if ext not in ALLOWED_ATTACHMENT_EXTS:
-                        warnings.append(f"附件 {idx} ({orig_name}) 格式不受支持，已跳过")
-                        continue
-
-                    safe_attach = _clean_filename(orig_name, fallback_prefix=f"attachment_{idx}")
-                    if not safe_attach.lower().endswith(ext):
-                        safe_attach = f"{safe_attach}{ext}"
-                    attach_path = project_dir / f"{uuid.uuid4().hex[:8]}_{safe_attach}"
-                    attach_path.write_bytes(data)
-
-                    parsed_text: str | None = None
-                    doc_meta: dict[str, Any] = {
-                        "source": "notice_attachment",
-                        "notice_id": str(row.id),
-                        "source_url": file_url,
-                    }
-                    if ext in {".txt", ".md"}:
-                        try:
-                            parsed_text = data.decode("utf-8")
-                        except UnicodeDecodeError:
-                            parsed_text = data.decode("gbk", errors="ignore")
-                    elif get_parser is not None:
-                        try:
-                            parser = get_parser(ext)
-                            parsed_obj = await asyncio.to_thread(parser.parse, str(attach_path))
-                            if parsed_obj and getattr(parsed_obj, "text", "").strip():
-                                parsed_text = parsed_obj.text
-                                if getattr(parsed_obj, "metadata", None):
-                                    doc_meta["parsed_meta"] = parsed_obj.metadata
-                        except Exception as parse_exc:
-                            logger.debug("附件预解析跳过 %s: %s", orig_name, parse_exc)
-
-                    attach_doc = Document(
-                        project_id=project.id,
-                        type=DocumentType.TENDER.value,
-                        file_path=str(attach_path),
-                        original_name=orig_name[:255],
-                        file_size=len(data),
-                        parsed_content=parsed_text,
-                        doc_metadata=doc_meta,
-                    )
-                    db.add(attach_doc)
-                    docs_count += 1
-                except Exception as exc:
-                    warnings.append(f"附件 {idx} 下载失败: {str(exc)[:100]}")
-
-    await db.flush()
-    return {
-        "success": True,
-        "project_id": str(project.id),
-        "name": project.name,
-        "documents_count": docs_count,
-        "warnings": warnings,
-    }

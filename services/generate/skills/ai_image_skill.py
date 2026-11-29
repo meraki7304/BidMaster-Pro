@@ -364,6 +364,24 @@ class AiImageSkill(Skill):
         if not prompt:
             return SkillResult(success=False, error="缺少图片描述prompt")
 
+        progress_cb = ctx.parameters.get("progress_callback")
+        cancel_event = ctx.parameters.get("cancel_event")
+
+        async def _report_progress(prog: float, msg: str) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("AI 配图任务已取消")
+            if callable(progress_cb):
+                try:
+                    maybe_coro = progress_cb(prog, msg)
+                    if asyncio.iscoroutine(maybe_coro):
+                        await maybe_coro
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+        await _report_progress(0.15, "正在解析配图模型配置与优化提示词...")
+
         raw_provider_id = ctx.parameters.get("provider_id")
         raw_provider = ctx.parameters.get("provider")
         requested_raw = raw_provider_id if raw_provider_id not in (None, "") else raw_provider
@@ -455,6 +473,7 @@ class AiImageSkill(Skill):
             )
 
         enhanced_prompt = self._enhance_prompt(prompt, chapter_title, style_hint)
+        await _report_progress(0.32, f"提示词优化完成，准备向「{provider_name or provider_id}」提交生图请求...")
 
         try:
             result = await self._dispatch_protocol(
@@ -467,7 +486,11 @@ class AiImageSkill(Skill):
                 prompt=enhanced_prompt,
                 image_size=image_size,
                 custom_headers=custom_headers,
+                progress_cb=_report_progress,
+                cancel_event=cancel_event,
             )
+        except asyncio.CancelledError:
+            raise
         except httpx.HTTPStatusError as e:
             result = SkillResult(
                 success=False,
@@ -489,8 +512,15 @@ class AiImageSkill(Skill):
                 error=f"{provider_name or provider_id} 生图调用异常: {_redact_sensitive_text(str(e), api_key, custom_headers)}",
             )
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("AI 配图任务已取消")
+
         if result.success and remove_watermark:
-            result = await self._apply_watermark_removal(result)
+            await _report_progress(0.88, "正在下载图像并执行去水印核验...")
+            result = await self._apply_watermark_removal(result, cancel_event=cancel_event)
+
+        if result.success:
+            await _report_progress(0.95, "高清配图处理完成，正在保存结果...")
 
         return result
 
@@ -506,6 +536,8 @@ class AiImageSkill(Skill):
         prompt: str,
         image_size: str,
         custom_headers: dict[str, str] | None = None,
+        progress_cb: Any = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> SkillResult:
         if image_protocol == "openai_image":
             return await self._generate_openai_image(
@@ -518,6 +550,8 @@ class AiImageSkill(Skill):
                 image_size=image_size,
                 reported_protocol="openai_image",
                 custom_headers=custom_headers,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
 
         if image_protocol == "siliconflow_image":
@@ -530,6 +564,8 @@ class AiImageSkill(Skill):
                 prompt=prompt,
                 image_size=image_size,
                 custom_headers=custom_headers,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
 
         if image_protocol == "volcengine_ark":
@@ -542,6 +578,8 @@ class AiImageSkill(Skill):
                 prompt=prompt,
                 image_size=image_size,
                 custom_headers=custom_headers,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
 
         if image_protocol == "dashscope_image":
@@ -554,6 +592,8 @@ class AiImageSkill(Skill):
                 prompt=prompt,
                 image_size=image_size,
                 custom_headers=custom_headers,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
 
         return SkillResult(success=False, error=f"不支持的 AI 配图协议: {image_protocol}")
@@ -614,9 +654,17 @@ class AiImageSkill(Skill):
         parts.append("No text overlay, no watermark, no logo, no copyright mark, clean professional image")
         return ". ".join(parts)
 
-    async def _apply_watermark_removal(self, result: SkillResult) -> SkillResult:
+    async def _apply_watermark_removal(
+        self,
+        result: SkillResult,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> SkillResult:
         if not result.data:
             return result
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("AI 配图任务已取消")
 
         image_url = result.data.get("image_url", "")
         base64_data = result.data.get("base64", "")
@@ -634,6 +682,9 @@ class AiImageSkill(Skill):
                     if resp.status_code == 200:
                         image_bytes = resp.content
 
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("AI 配图任务已取消")
+
             if not image_bytes:
                 return result
 
@@ -646,6 +697,8 @@ class AiImageSkill(Skill):
                 result.data["watermark_removed"] = False
                 result.data["watermark_removal_method"] = "none_needed"
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.warning(f"Watermark removal failed: {e}")
             result.data["watermark_removed"] = False
@@ -747,6 +800,20 @@ class AiImageSkill(Skill):
         img.save(output, format=fmt if fmt.upper() in ("PNG", "JPEG", "WEBP") else "PNG", quality=95)
         return output.getvalue()
 
+    @staticmethod
+    async def _emit_step(
+        progress_cb: Any,
+        cancel_event: asyncio.Event | None,
+        progress: float,
+        message: str,
+    ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("AI 配图任务已取消")
+        if callable(progress_cb):
+            maybe = progress_cb(progress, message)
+            if asyncio.iscoroutine(maybe):
+                await maybe
+
     async def _generate_openai_image(
         self,
         *,
@@ -759,6 +826,8 @@ class AiImageSkill(Skill):
         image_size: str,
         reported_protocol: str = "openai_image",
         custom_headers: dict[str, str] | None = None,
+        progress_cb: Any = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> SkillResult:
         key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
@@ -780,11 +849,13 @@ class AiImageSkill(Skill):
             "n": 1,
         }
 
+        await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
 
+        await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
         image_url, base64_data = _extract_image_from_payload(data)
         return self._build_success_result(
             image_url=image_url,
@@ -808,6 +879,8 @@ class AiImageSkill(Skill):
         prompt: str,
         image_size: str,
         custom_headers: dict[str, str] | None = None,
+        progress_cb: Any = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> SkillResult:
         key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
@@ -828,11 +901,13 @@ class AiImageSkill(Skill):
             "batch_size": 1,
         }
 
+        await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
 
+        await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
         image_url, base64_data = _extract_image_from_payload(data)
         return self._build_success_result(
             image_url=image_url,
@@ -856,6 +931,8 @@ class AiImageSkill(Skill):
         prompt: str,
         image_size: str,
         custom_headers: dict[str, str] | None = None,
+        progress_cb: Any = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> SkillResult:
         key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
@@ -872,6 +949,7 @@ class AiImageSkill(Skill):
         if "visual.volcengineapi.com" in raw_base.lower():
             legacy_url = raw_base if raw_base.endswith("/") else f"{raw_base}/"
             effective_model = model or "high_aes"
+            await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
             async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
                 resp = await client.post(
                     legacy_url,
@@ -886,6 +964,7 @@ class AiImageSkill(Skill):
                 resp.raise_for_status()
                 data = resp.json()
 
+            await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
             image_url, base64_data = _extract_image_from_payload(data)
             return self._build_success_result(
                 image_url=image_url,
@@ -907,6 +986,7 @@ class AiImageSkill(Skill):
             "response_format": "url",
         }
 
+        await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(
                 url,
@@ -916,6 +996,7 @@ class AiImageSkill(Skill):
             resp.raise_for_status()
             data = resp.json()
 
+        await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
         image_url, base64_data = _extract_image_from_payload(data)
         return self._build_success_result(
             image_url=image_url,
@@ -939,6 +1020,8 @@ class AiImageSkill(Skill):
         prompt: str,
         image_size: str,
         custom_headers: dict[str, str] | None = None,
+        progress_cb: Any = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> SkillResult:
         # 自定义中转域名直接走 OpenAI 兼容 /images/generations
         if api_base and not _is_official_dashscope_host(api_base):
@@ -952,6 +1035,8 @@ class AiImageSkill(Skill):
                 image_size=image_size,
                 reported_protocol="dashscope_image",
                 custom_headers=custom_headers,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
 
         key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
@@ -980,6 +1065,7 @@ class AiImageSkill(Skill):
             custom_headers,
         )
 
+        await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
         async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
             submit_resp = await client.post(submit_url, headers=headers, json=payload)
             submit_resp.raise_for_status()
@@ -988,6 +1074,7 @@ class AiImageSkill(Skill):
             # 兼容同步直接返回结果的情况
             direct_url, direct_b64 = _extract_image_from_payload(submit_data)
             if direct_url or direct_b64:
+                await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
                 return self._build_success_result(
                     image_url=direct_url,
                     base64_data=direct_b64,
@@ -1009,15 +1096,29 @@ class AiImageSkill(Skill):
                 )
                 return SkillResult(success=False, error=f"{provider_name} 创建文生图任务失败: {err_msg}")
 
+            await self._emit_step(progress_cb, cancel_event, 0.45, "云端任务已受理，正在排队合成高清画面...")
             task_url = f"{origin}/api/v1/tasks/{task_id}"
             poll_headers = merge_http_headers({"Authorization": f"Bearer {api_key}"}, custom_headers)
             deadline = time.monotonic() + self.DASHSCOPE_POLL_TIMEOUT
+            poll_span = max(min(self.DASHSCOPE_MAX_POLLS, 15), 1)
 
             for attempt in range(self.DASHSCOPE_MAX_POLLS):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("AI 配图任务已取消")
                 if attempt > 0:
                     if time.monotonic() >= deadline:
                         break
-                    await asyncio.sleep(self.DASHSCOPE_POLL_INTERVAL)
+                    if cancel_event is not None:
+                        try:
+                            await asyncio.wait_for(
+                                cancel_event.wait(), timeout=self.DASHSCOPE_POLL_INTERVAL
+                            )
+                            raise asyncio.CancelledError("AI 配图任务已取消")
+                        except asyncio.TimeoutError:
+                            if cancel_event.is_set():
+                                raise asyncio.CancelledError("AI 配图任务已取消")
+                    else:
+                        await asyncio.sleep(self.DASHSCOPE_POLL_INTERVAL)
 
                 poll_resp = await client.get(task_url, headers=poll_headers)
                 poll_resp.raise_for_status()
@@ -1028,6 +1129,7 @@ class AiImageSkill(Skill):
 
                 status = str(poll_output.get("task_status") or "").upper()
                 if status == "SUCCEEDED":
+                    await self._emit_step(progress_cb, cancel_event, 0.82, "云端高清画面合成完成，正在提取图像...")
                     image_url, base64_data = _extract_image_from_payload(poll_data)
                     return self._build_success_result(
                         image_url=image_url,
@@ -1050,6 +1152,13 @@ class AiImageSkill(Skill):
                         success=False,
                         error=f"{provider_name} 文生图任务失败（{status}）: {err_detail}",
                     )
+                poll_prog = min(0.82, round(0.45 + ((attempt + 1) / poll_span) * 0.37, 3))
+                await self._emit_step(
+                    progress_cb,
+                    cancel_event,
+                    poll_prog,
+                    f"云端正在合成高清画面（第 {attempt + 1} 次查询 · {status or '处理中'}）...",
+                )
 
         return SkillResult(
             success=False,

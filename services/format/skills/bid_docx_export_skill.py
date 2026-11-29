@@ -20,6 +20,21 @@ logger = logging.getLogger(__name__)
 _RE_DUP_PREFIX = re.compile(
     r"^(?:第[一二三四五六七八九十百千万\d]+[章节篇部分]\s*|[一二三四五六七八九十]+、\s*|\d+(?:\.\d+)*[\.．、\s]+)"
 )
+_RE_INLINE_FIG_PLACEHOLDER = re.compile(r"[\[【]插图(?:位置)?[：:]\s*([^\]】]+)[\]】]")
+
+
+def _normalize_export_text(text: str) -> str:
+    """规范化易引发 PDF/Word 缺字方块（\ufffd）的特殊连字符与零宽字符。"""
+    if not text:
+        return ""
+    return (
+        text.replace("\u2010", "-")
+        .replace("\u2011", "-")
+        .replace("\u2012", "-")
+        .replace("\u2212", "-")
+        .replace("\u200b", "")
+        .replace("\ufeff", "")
+    )
 
 
 def _style_run(run, name: str, size: float, bold: bool = False, color=None, en_font: str = "Times New Roman"):
@@ -40,7 +55,8 @@ def _style_run(run, name: str, size: float, bold: bool = False, color=None, en_f
 
 
 def _clean_inline(text: str) -> str:
-    """去掉 LLM 偶发残留的行内 Markdown 标记（反引号/加粗星号/链接）"""
+    """去掉 LLM 偶发残留的行内 Markdown 标记（反引号/加粗星号/链接）并规范化连字符"""
+    text = _normalize_export_text(text)
     text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"【插图】", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     return text.replace("**", "").replace("`", "")
@@ -48,11 +64,12 @@ def _clean_inline(text: str) -> str:
 
 def _add_runs_with_bold(p, text: str, font_name: str, size: float):
     """把 **加粗** 片段转成真正的粗体 run，其余为常规 run"""
+    text = _normalize_export_text(text)
     for part in re.split(r"(\*\*[^*]+\*\*)", text):
         if not part:
             continue
         if part.startswith("**") and part.endswith("**") and len(part) >= 5:
-            _style_run(p.add_run(part[2:-2]), font_name, size, bold=True)
+            _style_run(p.add_run(_clean_inline(part[2:-2])), font_name, size, bold=True)
         else:
             _style_run(p.add_run(_clean_inline(part)), font_name, size)
 
@@ -110,7 +127,7 @@ def _enable_update_fields_on_open(doc):
 
 
 def _insert_toc_block(doc, chapters: list[tuple[str, str]]):
-    """在文档标题下方插入目录标题与标准 Word TOC 自动目录域（含初始章节预览条目）"""
+    """在文档标题下方插入目录标题与标准 Word TOC 自动目录域占位，全文生成/排版完成后由 populate_docx_toc 填充多级点线与页码。"""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
@@ -131,7 +148,6 @@ def _insert_toc_block(doc, chapters: list[tuple[str, str]]):
     r_begin = toc_p.add_run()
     fld_begin = OxmlElement("w:fldChar")
     fld_begin.set(qn("w:fldCharType"), "begin")
-    fld_begin.set(qn("w:dirty"), "true")
     instr = OxmlElement("w:instrText")
     instr.set(qn("xml:space"), "preserve")
     instr.text = ' TOC \\o "1-3" \\h \\z \\u '
@@ -139,9 +155,8 @@ def _insert_toc_block(doc, chapters: list[tuple[str, str]]):
     fld_sep.set(qn("w:fldCharType"), "separate")
     r_begin._r.extend([fld_begin, instr, fld_sep])
 
-    # 预置章节条目：未自动刷新域的预览器也能看到清晰目录列表；Word/LibreOffice 刷新域时会自动替换为带点线页码的完整目录
     for idx, (ch_title, _) in enumerate(chapters):
-        label = (ch_title or f"第{idx + 1}章").strip()
+        label = _normalize_export_text((ch_title or f"第{idx + 1}章").strip())
         if idx > 0:
             toc_p.add_run("\n")
         entry_run = toc_p.add_run(label)
@@ -151,6 +166,548 @@ def _insert_toc_block(doc, chapters: list[tuple[str, str]]):
     fld_end = OxmlElement("w:fldChar")
     fld_end.set(qn("w:fldCharType"), "end")
     r_end._r.append(fld_end)
+
+
+def find_toc_sdt_element(doc):
+    """定位 Word 标准目录内容控件 <w:sdt>（含 TOC 域指令）。"""
+    from docx.oxml.ns import qn
+
+    for child in doc.element.body:
+        if child.tag == qn("w:sdt"):
+            instrs = [el.text or "" for el in child.findall(".//" + qn("w:instrText"))]
+            if any("TOC" in t.upper() for t in instrs):
+                return child
+    return None
+
+
+def has_toc_block(doc) -> bool:
+    return find_toc_sdt_element(doc) is not None or find_toc_paragraph_span(doc) is not None
+
+
+def find_toc_paragraph_span(doc) -> tuple[int, int] | None:
+    """定位文档中 Word TOC 复杂域覆盖的起止段落下标（兼容单段及多段嵌套 PAGEREF 域）。"""
+    from docx.oxml.ns import qn
+
+    paras = doc.paragraphs
+    toc_start: int | None = None
+    depth = 0
+    last_toc_styled: int | None = None
+
+    for idx, para in enumerate(paras):
+        p_el = para._p
+        if toc_start is None:
+            instrs = [el.text or "" for el in p_el.findall(".//" + qn("w:instrText"))]
+            if any("TOC" in t.upper() for t in instrs):
+                toc_start = idx
+                last_toc_styled = idx
+                begins = sum(
+                    1
+                    for fc in p_el.findall(".//" + qn("w:fldChar"))
+                    if fc.get(qn("w:fldCharType")) == "begin"
+                )
+                ends = sum(
+                    1
+                    for fc in p_el.findall(".//" + qn("w:fldChar"))
+                    if fc.get(qn("w:fldCharType")) == "end"
+                )
+                depth = begins - ends
+                if depth <= 0:
+                    return (idx, idx)
+        else:
+            sname = (para.style.name if para.style is not None else "") or ""
+            if sname.upper().startswith("TOC"):
+                last_toc_styled = idx
+            begins = sum(
+                1
+                for fc in p_el.findall(".//" + qn("w:fldChar"))
+                if fc.get(qn("w:fldCharType")) == "begin"
+            )
+            ends = sum(
+                1
+                for fc in p_el.findall(".//" + qn("w:fldChar"))
+                if fc.get(qn("w:fldCharType")) == "end"
+            )
+            depth += begins - ends
+            if depth <= 0:
+                return (toc_start, idx)
+
+    if toc_start is not None:
+        return (toc_start, last_toc_styled if last_toc_styled is not None else toc_start)
+    return None
+
+
+def _build_toc_rpr_xml(font_cn: str, font_en: str, size_pt: float, *, bold: bool):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    rPr = OxmlElement("w:rPr")
+    rFonts = OxmlElement("w:rFonts")
+    rFonts.set(qn("w:eastAsia"), font_cn)
+    rFonts.set(qn("w:ascii"), font_en or font_cn)
+    rFonts.set(qn("w:hAnsi"), font_en or font_cn)
+    rPr.append(rFonts)
+
+    b_el = OxmlElement("w:b")
+    b_el.set(qn("w:val"), "1" if bold else "0")
+    b_cs = OxmlElement("w:bCs")
+    b_cs.set(qn("w:val"), "1" if bold else "0")
+    rPr.extend([b_el, b_cs])
+
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "000000")
+    rPr.append(color)
+
+    sz_val = str(int(round(size_pt * 2)))
+    sz = OxmlElement("w:sz")
+    sz.set(qn("w:val"), sz_val)
+    sz_cs = OxmlElement("w:szCs")
+    sz_cs.set(qn("w:val"), sz_val)
+    rPr.extend([sz, sz_cs])
+
+    u = OxmlElement("w:u")
+    u.set(qn("w:val"), "none")
+    rPr.append(u)
+    return rPr
+
+
+def _ensure_toc_styles(doc, config: dict[str, Any] | None, right_tab_twips: int) -> dict[int, str]:
+    """确保 styles.xml 中存在规范的 toc 1..3 样式（含右对齐点状制表位），支持用户在 Word 中 F9 刷新后保持版式。"""
+    from docx.enum.style import WD_STYLE_TYPE
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    cfg = config or {}
+    h1_font = str(cfg.get("h1_font") or "黑体")
+    body_font = str(cfg.get("body_font") or "仿宋")
+    use_en = bool(cfg.get("use_custom_english_font", True))
+    en_font = str(cfg.get("english_font") or "Times New Roman") if use_en else ""
+    h1_bold = bool(cfg.get("h1_bold", True))
+
+    specs = {
+        1: (h1_font, en_font or h1_font, 12.0, h1_bold, 0, 80, 40, 440),
+        2: (body_font, en_font or body_font, 11.0, False, 360, 20, 20, 400),
+        3: (body_font, en_font or body_font, 10.5, False, 720, 10, 20, 400),
+    }
+
+    style_ids: dict[int, str] = {}
+    for lvl, (f_cn, f_en, sz_pt, is_bold, left_tw, bef_tw, aft_tw, line_tw) in specs.items():
+        target_name = f"toc {lvl}"
+        st = next((s for s in doc.styles if (s.name or "").lower() == target_name), None)
+        if st is None:
+            st = doc.styles.add_style(target_name, WD_STYLE_TYPE.PARAGRAPH)
+            try:
+                st.base_style = doc.styles["Normal"]
+            except Exception:
+                pass
+        style_el = st.element
+        pPr = style_el.find(qn("w:pPr"))
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            style_el.append(pPr)
+        for tag in ("w:tabs", "w:ind", "w:spacing"):
+            old = pPr.find(qn(tag))
+            if old is not None:
+                pPr.remove(old)
+        tabs = OxmlElement("w:tabs")
+        tab = OxmlElement("w:tab")
+        tab.set(qn("w:val"), "right")
+        tab.set(qn("w:leader"), "dot")
+        tab.set(qn("w:pos"), str(right_tab_twips))
+        tabs.append(tab)
+        pPr.append(tabs)
+
+        spacing = OxmlElement("w:spacing")
+        spacing.set(qn("w:before"), str(bef_tw))
+        spacing.set(qn("w:after"), str(aft_tw))
+        spacing.set(qn("w:line"), str(line_tw))
+        spacing.set(qn("w:lineRule"), "exact")
+        pPr.append(spacing)
+
+        ind = OxmlElement("w:ind")
+        ind.set(qn("w:left"), str(left_tw))
+        ind.set(qn("w:firstLine"), "0")
+        ind.set(qn("w:firstLineChars"), "0")
+        pPr.append(ind)
+
+        old_rpr = style_el.find(qn("w:rPr"))
+        if old_rpr is not None:
+            style_el.remove(old_rpr)
+        style_el.append(_build_toc_rpr_xml(f_cn, f_en, sz_pt, bold=is_bold))
+        style_ids[lvl] = st.style_id
+
+    return style_ids
+
+
+def _attach_heading_bookmark(p_el, bm_id: int, bm_name: str) -> None:
+    """在标题段落写入确定性书签锚点，清除旧的 _TocBid_* 书签确保幂等。"""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    removed_ids: set[str] = set()
+    for bms in list(p_el.findall(qn("w:bookmarkStart"))):
+        if (bms.get(qn("w:name")) or "").startswith("_TocBid_"):
+            if bms.get(qn("w:id")) is not None:
+                removed_ids.add(str(bms.get(qn("w:id"))))
+            p_el.remove(bms)
+    if removed_ids:
+        for bme in list(p_el.findall(qn("w:bookmarkEnd"))):
+            if str(bme.get(qn("w:id")) or "") in removed_ids:
+                p_el.remove(bme)
+
+    bm_start = OxmlElement("w:bookmarkStart")
+    bm_start.set(qn("w:id"), str(bm_id))
+    bm_start.set(qn("w:name"), bm_name)
+
+    bm_end = OxmlElement("w:bookmarkEnd")
+    bm_end.set(qn("w:id"), str(bm_id))
+
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is not None:
+        insert_idx = list(p_el).index(pPr) + 1
+        p_el.insert(insert_idx, bm_start)
+    else:
+        p_el.insert(0, bm_start)
+    p_el.append(bm_end)
+
+
+def populate_docx_toc(
+    doc,
+    config: dict[str, Any] | None = None,
+    *,
+    max_level: int = 3,
+    exact_page_map: dict[str, int] | None = None,
+) -> int:
+    """扫描正文中 1~max_level 级标题，生成多级缩进、内部书签超链接、点状引导符与逻辑页码的规范 Word 目录。"""
+    import math
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    body = doc.element.body
+    toc_sdt = find_toc_sdt_element(doc)
+    span = None if toc_sdt is not None else find_toc_paragraph_span(doc)
+    if toc_sdt is None and span is None:
+        return 0
+
+    paras = doc.paragraphs
+    if toc_sdt is not None:
+        start_anchor_el = toc_sdt
+        end_anchor_el = toc_sdt
+    else:
+        assert span is not None
+        start_anchor_el = paras[span[0]]._p
+        end_anchor_el = paras[span[1]]._p
+
+    cfg = config or {}
+    last_sec = doc.sections[-1]
+    page_w_cm = 21.0 if cfg.get("force_a4", True) else float(last_sec.page_width.cm or 21.0)
+    page_h_cm = 29.7 if cfg.get("force_a4", True) else float(last_sec.page_height.cm or 29.7)
+    margin_l = float(cfg.get("margin_left", last_sec.left_margin.cm if last_sec.left_margin else 2.5))
+    margin_r = float(cfg.get("margin_right", last_sec.right_margin.cm if last_sec.right_margin else 2.5))
+    margin_t = float(cfg.get("margin_top", last_sec.top_margin.cm if last_sec.top_margin else 2.6))
+    margin_b = float(cfg.get("margin_bottom", last_sec.bottom_margin.cm if last_sec.bottom_margin else 2.2))
+
+    usable_w_cm = max(10.0, page_w_cm - margin_l - margin_r)
+    usable_h_pt = max(420.0, (page_h_cm - margin_t - margin_b) * 28.3465)
+    right_tab_twips = int(round(usable_w_cm * 566.93))
+
+    body_size = float(cfg.get("body_size", 12) or 12)
+    body_line_h = float(cfg.get("line_spacing", 25) or 25)
+    table_line_h = float(cfg.get("table_line_spacing", 19) or 19)
+    chars_per_line = max(24.0, (usable_w_cm * 28.3465) / max(body_size, 9.0))
+
+    fmt_helper = None
+    has_cn_headings = False
+    if config is None:
+        try:
+            from services.format.skills.docx_format_skill import DocxFormatSkill
+
+            fmt_helper = DocxFormatSkill()
+            has_cn_headings = fmt_helper._doc_has_chinese_headings(doc)
+        except Exception:
+            fmt_helper = None
+
+    body_children = list(body)
+    try:
+        after_toc_pos = body_children.index(end_anchor_el) + 1
+    except ValueError:
+        return 0
+
+    entries: list[tuple[int, str, str, int]] = []
+    page_num = 1
+    used_h_pt = 0.0
+    body_started = False
+    bm_seq = 1000
+
+    for child in body_children[after_toc_pos:]:
+        tag = child.tag
+        if tag == qn("w:p"):
+            para = Paragraph(child, doc)
+            p_pr = child.find(qn("w:pPr"))
+            has_sect_break = p_pr is not None and p_pr.find(qn("w:sectPr")) is not None
+            txt = _normalize_export_text((para.text or "").strip())
+            has_drawing = bool(child.findall(".//" + qn("w:drawing")))
+
+            if not txt and not has_drawing:
+                if has_sect_break and body_started:
+                    page_num += 1
+                    used_h_pt = 0.0
+                continue
+
+            if bool(para.paragraph_format.page_break_before) and body_started and used_h_pt > 0.0:
+                page_num += 1
+                used_h_pt = 0.0
+
+            body_started = True
+            lvl: int | None = None
+            sname = (para.style.name if para.style is not None else "") or ""
+            m_h = re.match(r"^Heading\s+(\d+)$", sname) or re.match(r"^标题\s*(\d+)$", sname)
+            if m_h:
+                lvl = int(m_h.group(1))
+            elif fmt_helper is not None and txt:
+                lbl = fmt_helper._detect_para_label(
+                    para,
+                    txt,
+                    heading_shift=1,
+                    config={"_has_chinese_headings": has_cn_headings},
+                )
+                if lbl.startswith("h") and lbl[1:].isdigit():
+                    lvl = int(lbl[1:])
+
+            if lvl is not None and 1 <= lvl <= max_level and txt:
+                bm_seq += 1
+                bm_name = f"_TocBid_{bm_seq}"
+                _attach_heading_bookmark(child, bm_seq, bm_name)
+                est_pg = (
+                    int(exact_page_map[bm_name])
+                    if (exact_page_map and bm_name in exact_page_map)
+                    else page_num
+                )
+                entries.append((lvl, txt, bm_name, max(1, est_pg)))
+
+            if has_drawing:
+                img_h = 210.0
+                if used_h_pt + img_h > usable_h_pt and used_h_pt > 40.0:
+                    page_num += 1
+                    used_h_pt = img_h
+                else:
+                    used_h_pt += img_h
+            else:
+                cjk_units = sum(1.0 if ord(ch) > 127 else 0.55 for ch in txt)
+                if lvl is None:
+                    cjk_units += 2.0
+                n_lines = max(1, int(math.ceil(cjk_units / chars_per_line)))
+                sp_before = float(para.paragraph_format.space_before.pt) if para.paragraph_format.space_before else (8.0 if lvl else 0.0)
+                sp_after = float(para.paragraph_format.space_after.pt) if para.paragraph_format.space_after else (6.0 if lvl else 0.0)
+                para_h = n_lines * body_line_h + sp_before + sp_after
+                if used_h_pt + para_h > usable_h_pt:
+                    overflow = (used_h_pt + para_h) - usable_h_pt
+                    extra_pages = max(1, int(math.ceil(overflow / usable_h_pt)))
+                    page_num += extra_pages
+                    used_h_pt = overflow % usable_h_pt
+                else:
+                    used_h_pt += para_h
+
+            if has_sect_break:
+                page_num += 1
+                used_h_pt = 0.0
+
+        elif tag == qn("w:tbl"):
+            body_started = True
+            tbl = Table(child, doc)
+            col_cnt = max(1, len(tbl.columns))
+            col_chars = max(4.0, (chars_per_line - col_cnt * 1.2) / col_cnt)
+            for r_idx, row in enumerate(tbl.rows):
+                max_row_lines = 1
+                for cell in row.cells:
+                    ct = (cell.text or "").strip()
+                    if ct:
+                        cu = sum(1.0 if ord(ch) > 127 else 0.55 for ch in ct)
+                        max_row_lines = max(max_row_lines, int(math.ceil(cu / col_chars)))
+                row_h = max(18.5, max_row_lines * table_line_h + 6.0)
+                if used_h_pt + row_h > usable_h_pt:
+                    page_num += 1
+                    # 跨页重复表头占一行高度
+                    used_h_pt = row_h + (24.0 if r_idx > 0 else 0.0)
+                else:
+                    used_h_pt += row_h
+
+    if not entries:
+        return 0
+
+    # 单节模式下页码从首页连续计数（不重置为 1），需加上目录自身占用的页数偏移
+    if len(doc.sections) <= 1 and not exact_page_map:
+        toc_pages = max(1, int(math.ceil((len(entries) * 20.5 + 100.0) / usable_h_pt)))
+        entries = [(lvl, t_txt, bm, pg + toc_pages) for lvl, t_txt, bm, pg in entries]
+
+    style_ids = _ensure_toc_styles(doc, cfg, right_tab_twips)
+    h1_font = str(cfg.get("h1_font") or "黑体")
+    body_font = str(cfg.get("body_font") or "仿宋")
+    use_en = bool(cfg.get("use_custom_english_font", True))
+    en_font = str(cfg.get("english_font") or "Times New Roman") if use_en else ""
+    h1_bold = bool(cfg.get("h1_bold", True))
+
+    lvl_specs = {
+        1: (h1_font, en_font or h1_font, 12.0, h1_bold, 0, 80, 40, 440),
+        2: (body_font, en_font or body_font, 11.0, False, 360, 20, 20, 400),
+        3: (body_font, en_font or body_font, 10.5, False, 720, 10, 20, 400),
+    }
+
+    preserved_sect_pr = None
+    if toc_sdt is None and span is not None:
+        end_ppr = end_anchor_el.find(qn("w:pPr"))
+        if end_ppr is not None:
+            sp = end_ppr.find(qn("w:sectPr"))
+            if sp is not None:
+                end_ppr.remove(sp)
+                preserved_sect_pr = sp
+
+    insert_pos = list(body).index(start_anchor_el)
+    sdt_el = OxmlElement("w:sdt")
+    sdt_pr = OxmlElement("w:sdtPr")
+    doc_part_obj = OxmlElement("w:docPartObj")
+    doc_part_gal = OxmlElement("w:docPartGallery")
+    doc_part_gal.set(qn("w:val"), "Table of Contents")
+    doc_part_obj.append(doc_part_gal)
+    doc_part_obj.append(OxmlElement("w:docPartUnique"))
+    sdt_pr.append(doc_part_obj)
+    sdt_el.append(sdt_pr)
+    sdt_content = OxmlElement("w:sdtContent")
+    sdt_el.append(sdt_content)
+    new_p_els = []
+
+    for idx, (lvl, title_txt, bm_name, pg_no) in enumerate(entries):
+        f_cn, f_en, sz_pt, is_bold, left_tw, bef_tw, aft_tw, line_tw = lvl_specs.get(lvl, lvl_specs[3])
+        p_el = OxmlElement("w:p")
+        pPr = OxmlElement("w:pPr")
+
+        pStyle = OxmlElement("w:pStyle")
+        pStyle.set(qn("w:val"), style_ids.get(lvl, style_ids[3]))
+        pPr.append(pStyle)
+
+        tabs = OxmlElement("w:tabs")
+        tab = OxmlElement("w:tab")
+        tab.set(qn("w:val"), "right")
+        tab.set(qn("w:leader"), "dot")
+        tab.set(qn("w:pos"), str(right_tab_twips))
+        tabs.append(tab)
+        pPr.append(tabs)
+
+        spacing = OxmlElement("w:spacing")
+        spacing.set(qn("w:before"), str(bef_tw))
+        spacing.set(qn("w:after"), str(aft_tw))
+        spacing.set(qn("w:line"), str(line_tw))
+        spacing.set(qn("w:lineRule"), "exact")
+        pPr.append(spacing)
+
+        ind = OxmlElement("w:ind")
+        ind.set(qn("w:left"), str(left_tw))
+        ind.set(qn("w:firstLine"), "0")
+        ind.set(qn("w:firstLineChars"), "0")
+        pPr.append(ind)
+        p_el.append(pPr)
+
+        if idx == 0:
+            r_beg = OxmlElement("w:r")
+            fld_begin = OxmlElement("w:fldChar")
+            fld_begin.set(qn("w:fldCharType"), "begin")
+            instr = OxmlElement("w:instrText")
+            instr.set(qn("xml:space"), "preserve")
+            instr.text = ' TOC \\o "1-3" \\h \\z \\u '
+            fld_sep = OxmlElement("w:fldChar")
+            fld_sep.set(qn("w:fldCharType"), "separate")
+            r_beg.extend([fld_begin, instr, fld_sep])
+            p_el.append(r_beg)
+
+        hl = OxmlElement("w:hyperlink")
+        hl.set(qn("w:anchor"), bm_name)
+        hl.set(qn("w:history"), "1")
+
+        r_title = OxmlElement("w:r")
+        r_title.append(_build_toc_rpr_xml(f_cn, f_en, sz_pt, bold=is_bold))
+        t_title = OxmlElement("w:t")
+        t_title.set(qn("xml:space"), "preserve")
+        t_title.text = title_txt
+        r_title.append(t_title)
+        hl.append(r_title)
+
+        r_tab = OxmlElement("w:r")
+        r_tab.append(_build_toc_rpr_xml(f_cn, f_en, sz_pt, bold=False))
+        r_tab.append(OxmlElement("w:tab"))
+        hl.append(r_tab)
+
+        r_pg = OxmlElement("w:r")
+        r_pg.append(_build_toc_rpr_xml(f_cn, f_en, sz_pt, bold=False))
+        t_pg = OxmlElement("w:t")
+        t_pg.text = str(pg_no)
+        r_pg.append(t_pg)
+        hl.append(r_pg)
+
+        p_el.append(hl)
+
+        if idx == len(entries) - 1:
+            r_end = OxmlElement("w:r")
+            fld_end = OxmlElement("w:fldChar")
+            fld_end.set(qn("w:fldCharType"), "end")
+            r_end.append(fld_end)
+            p_el.append(r_end)
+
+        sdt_content.append(p_el)
+        new_p_els.append(p_el)
+
+    body.insert(insert_pos, sdt_el)
+
+    if preserved_sect_pr is not None:
+        sec_p = OxmlElement("w:p")
+        sec_ppr = OxmlElement("w:pPr")
+        sec_ppr.append(preserved_sect_pr)
+        sec_p.append(sec_ppr)
+        body.insert(insert_pos + 1, sec_p)
+
+    if toc_sdt is not None:
+        if toc_sdt.getparent() is body:
+            body.remove(toc_sdt)
+    elif span is not None:
+        for old_idx in range(span[0], span[1] + 1):
+            old_el = paras[old_idx]._p
+            if old_el.getparent() is body:
+                body.remove(old_el)
+
+    return len(entries)
+
+
+def update_docx_toc_page_numbers(doc, page_numbers_by_index: list[int]) -> bool:
+    """用真实排版测量出的精确逻辑页码回填到 Word 目录条目的页码 run，返回是否发生变更。"""
+    from docx.oxml.ns import qn
+
+    toc_sdt = find_toc_sdt_element(doc)
+    toc_p_els: list[Any] = []
+    if toc_sdt is not None:
+        sc = toc_sdt.find(qn("w:sdtContent"))
+        if sc is not None:
+            toc_p_els = list(sc.findall(qn("w:p")))
+    else:
+        span = find_toc_paragraph_span(doc)
+        if span is not None:
+            toc_p_els = [p._p for p in doc.paragraphs[span[0] : span[1] + 1]]
+
+    if not toc_p_els or len(toc_p_els) != len(page_numbers_by_index):
+        return False
+
+    changed = False
+    for p_el, exact_pg in zip(toc_p_els, page_numbers_by_index):
+        hl = p_el.find(qn("w:hyperlink"))
+        target_container = hl if hl is not None else p_el
+        t_els = target_container.findall(".//" + qn("w:t"))
+        if not t_els:
+            continue
+        pg_t = t_els[-1]
+        new_val = str(max(1, int(exact_pg)))
+        if (pg_t.text or "").strip() != new_val:
+            pg_t.text = new_val
+            changed = True
+    return changed
 
 
 def _embed_picture_centered(doc, img_path: Path) -> bool:
@@ -419,21 +976,35 @@ async def resolve_project_cover(
     ).strip()
     default_code = str(proj_info.get("project_code") or "").strip()
 
+    def _pick_saved(key: str, default_val: str) -> str:
+        # 显式保存过的键（含空字符串 ""）保留用户值，不回弹为 AI 提取默认值
+        if key in saved and saved[key] is not None:
+            return str(saved[key]).strip()
+        return default_val
+
     merged: dict[str, str] = {
         "project_name": str(getattr(project, "name", "") or proj_info.get("project_name") or "投标文件").strip(),
-        "project_code": str(saved.get("project_code") or default_code).strip(),
-        "lot_no": str(saved.get("lot_no") or default_lot_no).strip(),
-        "bidder_name": str(saved.get("bidder_name") or "").strip(),
-        "legal_rep": str(saved.get("legal_rep") or "").strip(),
-        "authorized_rep": str(saved.get("authorized_rep") or "").strip(),
-        "bid_date": str(saved.get("bid_date") or "").strip() or datetime.now().strftime("%Y年%m月%d日"),
-        "copy_type": str(copy_type or saved.get("copy_type") or "正本").strip() or "正本",
+        "project_code": _pick_saved("project_code", default_code),
+        "lot_no": _pick_saved("lot_no", default_lot_no),
+        "bidder_name": _pick_saved("bidder_name", ""),
+        "legal_rep": _pick_saved("legal_rep", ""),
+        "authorized_rep": _pick_saved("authorized_rep", ""),
+        "bid_date": _pick_saved("bid_date", datetime.now().strftime("%Y年%m月%d日")),
+        "copy_type": (
+            str(copy_type).strip()
+            if (copy_type is not None and str(copy_type).strip())
+            else (_pick_saved("copy_type", "正本") or "正本")
+        ),
     }
     if isinstance(override, dict):
         for key in ("project_name", "project_code", "lot_no", "bidder_name", "legal_rep", "authorized_rep", "bid_date", "copy_type"):
-            val = override.get(key)
-            if val is not None and str(val).strip():
-                merged[key] = str(val).strip()
+            if key in override and override[key] is not None:
+                val_str = str(override[key]).strip()
+                if key == "copy_type":
+                    if val_str:
+                        merged[key] = val_str
+                else:
+                    merged[key] = val_str
     return merged
 
 
@@ -480,6 +1051,8 @@ def build_bid_document(
         if has_toc:
             _insert_toc_block(doc, chapters)
 
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+
     for ch_idx, (ch_title, ch_content) in enumerate(chapters):
         # 章节标题：Heading 1 样式标记结构（导航窗格/目录可见），黑体三号加粗
         h = doc.add_paragraph(style="Heading 1")
@@ -494,11 +1067,12 @@ def build_bid_document(
         else:
             if include_toc or ch_idx > 0:
                 h.paragraph_format.page_break_before = True
-        display_ch_title = (ch_title or f"第{ch_idx + 1}章").strip()
+        display_ch_title = _normalize_export_text((ch_title or f"第{ch_idx + 1}章").strip())
         h_run = h.add_run(display_ch_title)
         _style_run(h_run, "黑体", 16, bold=True)
 
-        raw_lines = (ch_content or "").split("\n")
+        sanitized_content = _normalize_export_text(strip_leaked_selfcheck(ch_content or ""))
+        raw_lines = sanitized_content.split("\n")
         # 剔除 LLM 常在正文第一行重复输出的本章标题
         first_non_empty_checked = False
         chapter_img = (chapter_images or {}).get(ch_idx)
@@ -564,6 +1138,10 @@ def build_bid_document(
                 _style_run(p_cap.add_run(stripped), "楷体", 12, color=RGBColor(0x94, 0xA3, 0xB8))
                 continue
 
+            inline_fig_hit = _RE_INLINE_FIG_PLACEHOLDER.search(stripped)
+            if inline_fig_hit:
+                stripped = _RE_INLINE_FIG_PLACEHOLDER.sub(r"《\1》", stripped)
+
             p = doc.add_paragraph()
             p.paragraph_format.line_spacing = Pt(28)
 
@@ -573,11 +1151,13 @@ def build_bid_document(
                 p.paragraph_format.first_line_indent = Pt(0)
                 p.paragraph_format.left_indent = Pt(24)
                 _add_runs_with_bold(p, "• " + m_bullet.group(1), "仿宋", 12)
-                continue
+            else:
+                # 普通正文段落（仿宋小四、首行缩进2字符；编号子标题由 DocxFormatSkill 统一识别赋 Heading 样式）
+                p.paragraph_format.first_line_indent = Pt(24)
+                _add_runs_with_bold(p, stripped, "仿宋", 12)
 
-            # 普通正文段落（仿宋小四、首行缩进2字符；编号子标题由 DocxFormatSkill 统一识别赋 Heading 样式）
-            p.paragraph_format.first_line_indent = Pt(24)
-            _add_runs_with_bold(p, stripped, "仿宋", 12)
+            if inline_fig_hit and chapter_img and not img_embedded:
+                img_embedded = _embed_picture_centered(doc, chapter_img)
 
         if table_buf:
             _flush_table(doc, table_buf)
@@ -589,6 +1169,9 @@ def build_bid_document(
                 cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 cap_p.paragraph_format.first_line_indent = Pt(0)
                 _style_run(cap_p.add_run(f"图{ch_idx + 1}-1 {display_ch_title}示意图"), "宋体", 10.5)
+
+    if has_toc:
+        populate_docx_toc(doc, config=None, max_level=3)
 
     if use_formal_cover:
         _configure_three_section_headers_footers(doc, project_name or "投标文件", has_toc=has_toc)
@@ -708,7 +1291,7 @@ class BidDocxExportSkill(Skill):
             cover=cover_data,
         )
 
-        export_dir = settings.get_exports_dir()
+        export_dir = settings.get_exports_dir() / str(project.id)
         export_dir.mkdir(parents=True, exist_ok=True)
         safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
         file_path = export_dir / f"{safe_name}_{_time.strftime('%Y%m%d_%H%M%S')}.docx"

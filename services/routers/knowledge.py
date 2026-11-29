@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from services.database import get_db
+from core.task_manager import AsyncTask, TaskManager
+from services.database import async_session, get_db
 from services.middleware.rbac_middleware import get_current_user
-from services.models import KnowledgeBase as KnowledgeBaseModel
+from services.models import KnowledgeBase as KnowledgeBaseModel, User
 from services.llm_factory import get_llm_gateway
 from services.model_hub import resolve_capability
 from core.rag_engine import Embedder, VectorStore, HybridRetriever
@@ -254,11 +256,206 @@ async def delete_knowledge_base(kb_id: str, db: AsyncSession = Depends(get_db)):
     return {"success": True}
 
 
+def _find_existing_source_chunk_ids(
+    vector_store: VectorStore,
+    collection_name: str,
+    kb_id: str,
+    source_name: str,
+) -> list[str]:
+    """查询指定知识库集合中同 source（文件名）已入库的旧切片 ID，用于重传幂等替换。"""
+    if not source_name or not collection_name:
+        return []
+    get_col = getattr(vector_store, "get_or_create_collection", None)
+    if not callable(get_col):
+        return []
+    try:
+        collection = get_col(collection_name)
+    except Exception:
+        return []
+    get_fn = getattr(collection, "get", None)
+    if not callable(get_fn):
+        return []
+    try:
+        res = get_fn(
+            where={"$and": [{"kb_id": kb_id}, {"source": source_name}]},
+            include=[],
+        )
+        ids = res.get("ids") if isinstance(res, dict) else None
+        if isinstance(ids, list) and ids:
+            return [str(i) for i in ids if i]
+    except Exception:
+        # 兼容极简集合或仅按 source 过滤的历史记录
+        try:
+            res = get_fn(where={"source": source_name}, include=[])
+            ids = res.get("ids") if isinstance(res, dict) else None
+            if isinstance(ids, list) and ids:
+                return [str(i) for i in ids if i]
+        except Exception:
+            return []
+    return []
+
+
+def _delete_chunk_ids(
+    vector_store: VectorStore,
+    collection_name: str,
+    chunk_ids: list[str],
+) -> int:
+    """按 ID 批量清理 ChromaDB 旧切片，返回实际请求删除条数。"""
+    if not chunk_ids or not collection_name:
+        return 0
+    get_col = getattr(vector_store, "get_or_create_collection", None)
+    if not callable(get_col):
+        return 0
+    try:
+        collection = get_col(collection_name)
+        del_fn = getattr(collection, "delete", None)
+        if not callable(del_fn):
+            return 0
+        batch_size = 500
+        for start in range(0, len(chunk_ids), batch_size):
+            del_fn(ids=chunk_ids[start : start + batch_size])
+        return len(chunk_ids)
+    except Exception as exc:
+        logger.warning(f"清理同名旧切片失败 [collection={collection_name}]: {exc}")
+        return 0
+
+
+def _parse_temp_document_sync(tmp_path: str, file_ext: str) -> str:
+    from core.doc_engine import get_parser, strip_page_anchors
+
+    parser = get_parser(file_ext)
+    parsed = parser.parse(tmp_path)
+    return strip_page_anchors(parsed.text)
+
+
+async def _do_kb_upload_task(
+    task: AsyncTask,
+    *,
+    kb_id: str,
+    collection_name: str,
+    source_name: str,
+    file_ext: str,
+    content: bytes,
+) -> dict:
+    from pathlib import Path
+    import tempfile
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.08
+    task.progress_message = f"正在解析文档「{source_name}」..."
+    await asyncio.sleep(0)
+
+    text = content.decode("utf-8", errors="ignore")
+    parse_error = None
+    with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
+
+    try:
+        text = await asyncio.to_thread(_parse_temp_document_sync, tmp_path, file_ext)
+    except Exception as e:
+        parse_error = str(e)
+        logger.error(f"文档解析失败 [{source_name}]: {e}", exc_info=True)
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+    if not text.strip():
+        detail = "文档内容为空"
+        if parse_error:
+            detail += f"（解析错误: {parse_error}）"
+        raise RuntimeError(detail)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.20
+    task.progress_message = "正在进行语义智能分块..."
+    await asyncio.sleep(0)
+
+    chunks = _smart_chunk(text, chunk_size=1000, overlap=200)
+    if not chunks:
+        raise RuntimeError("文档分块后无有效内容")
+
+    total_chunks = len(chunks)
+    task.meta.update({"chunks_done": 0, "chunks_total": total_chunks})
+    task.progress = 0.25
+    task.progress_message = f"共切分 {total_chunks} 段，正在调用向量模型入库..."
+
+    chunk_ids = [f"{uuid.uuid4().hex}" for _ in chunks]
+    chunk_metadatas = [{"source": source_name, "kb_id": kb_id} for _ in chunks]
+
+    embedder = _get_embedder()
+    vs = _get_vector_store()
+    batch_size = max(1, int(getattr(embedder, "batch_size", 10) or 10))
+    all_embeddings: list[list[float]] = []
+
+    try:
+        for start in range(0, total_chunks, batch_size):
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError()
+            end = min(total_chunks, start + batch_size)
+            batch_vecs = await embedder.embed(chunks[start:end])
+            all_embeddings.extend(batch_vecs)
+            task.meta.update({"chunks_done": end, "chunks_total": total_chunks})
+            task.progress = round(0.25 + 0.60 * (end / total_chunks), 3)
+            task.progress_message = f"已向量化 {end}/{total_chunks} 段..."
+
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        task.progress = 0.88
+        task.progress_message = "正在写入向量索引并清理同名旧切片..."
+        await asyncio.sleep(0)
+
+        existing_ids = _find_existing_source_chunk_ids(vs, collection_name, kb_id, source_name)
+        await vs.add_documents(
+            collection_name=collection_name,
+            ids=chunk_ids,
+            texts=chunks,
+            embeddings=all_embeddings,
+            metadatas=chunk_metadatas,
+        )
+        removed_old_count = 0
+        if existing_ids:
+            removed_old_count = _delete_chunk_ids(vs, collection_name, existing_ids)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"向量入库失败 [{source_name}]: {e}", exc_info=True)
+        raise RuntimeError(f"向量入库失败: {e}")
+
+    task.progress = 0.95
+    task.progress_message = "正在更新知识库切片统计..."
+    total_docs = total_chunks
+    async with async_session()() as bg_db:
+        kb_row = (
+            await bg_db.execute(select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id))
+        ).scalar_one_or_none()
+        if kb_row is not None:
+            kb_row.doc_count = max(0, (kb_row.doc_count or 0) - removed_old_count) + total_chunks
+            total_docs = kb_row.doc_count
+            await bg_db.commit()
+
+    task.progress_message = f"入库完成（新增 {total_chunks} 个切片）"
+    response: dict = {
+        "success": True,
+        "kb_id": kb_id,
+        "filename": source_name,
+        "chunks_added": total_chunks,
+        "replaced_chunks": removed_old_count,
+        "total_docs": total_docs,
+    }
+    if parse_error:
+        response["warnings"] = [f"文档解析部分失败: {parse_error}，已使用原始文本"]
+    return response
+
+
 @router.post("/{kb_id}/upload")
 async def upload_documents(
     kb_id: str,
     file: UploadFile = File(...),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     from pathlib import Path
     import tempfile
@@ -280,6 +477,35 @@ async def upload_documents(
     _ensure_embedding_configured()
 
     content = await file.read()
+    source_name = (file.filename or "document" + file_ext).strip()
+
+    if async_mode:
+        tm = TaskManager.instance()
+        bg_task = await tm.submit(
+            "kb_upload",
+            _do_kb_upload_task,
+            kb_id=str(kb.id),
+            collection_name=kb.collection_name,
+            source_name=source_name,
+            file_ext=file_ext,
+            content=content,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=None,
+            meta={
+                "kb_id": str(kb.id),
+                "filename": source_name,
+                "chunks_done": 0,
+                "chunks_total": 0,
+            },
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     text = content.decode("utf-8", errors="ignore")
 
     parse_error = None
@@ -308,27 +534,42 @@ async def upload_documents(
     if not chunks:
         raise HTTPException(status_code=400, detail="文档分块后无有效内容")
 
+    source_name = (file.filename or "").strip()
     chunk_ids = [f"{uuid.uuid4().hex}" for _ in chunks]
-    chunk_metadatas = [{"source": file.filename, "kb_id": kb_id} for _ in chunks]
+    chunk_metadatas = [{"source": source_name or file.filename, "kb_id": kb_id} for _ in chunks]
 
+    removed_old_count = 0
     try:
         retriever = _get_retriever()
+        existing_ids = _find_existing_source_chunk_ids(
+            retriever.vector_store,
+            kb.collection_name,
+            kb_id,
+            source_name,
+        )
         await retriever.add_documents(
             collection_name=kb.collection_name,
             texts=chunks,
             metadatas=chunk_metadatas,
             ids=chunk_ids,
         )
+        if existing_ids:
+            removed_old_count = _delete_chunk_ids(
+                retriever.vector_store,
+                kb.collection_name,
+                existing_ids,
+            )
     except Exception as e:
         logger.error(f"向量入库失败 [{file.filename}]: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"向量入库失败: {e}")
 
-    kb.doc_count += len(chunks)
+    kb.doc_count = max(0, (kb.doc_count or 0) - removed_old_count) + len(chunks)
     await db.flush()
 
     response = {
         "success": True,
         "chunks_added": len(chunks),
+        "replaced_chunks": removed_old_count,
         "total_docs": kb.doc_count,
     }
     if parse_error:

@@ -251,6 +251,33 @@ class PdfExportSkill(Skill):
             "warnings": warnings,
         }
 
+    @staticmethod
+    def _run_soffice_convert(soffice_cmd: str, src_docx: str, out_dir: str) -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory(prefix="lo_profile_") as lo_profile:
+            profile_uri = Path(lo_profile).resolve().as_uri()
+            cmd = [
+                soffice_cmd,
+                f"-env:UserInstallation={profile_uri}",
+                "--headless",
+                "--convert-to",
+                "pdf:writer_pdf_Export",
+                "--outdir",
+                out_dir,
+                src_docx,
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        if proc.returncode != 0:
+            return False, f"LibreOffice返回非零退出码: {proc.returncode}, stderr: {proc.stderr[:300]}"
+        out_pdf = os.path.join(out_dir, Path(src_docx).stem + ".pdf")
+        if not Path(out_pdf).exists():
+            return False, "LibreOffice转换后未找到PDF文件"
+        return True, out_pdf
+
     def _try_libreoffice(self, input_path: str, output_dir: str) -> dict[str, Any]:
         soffice_paths = [
             "soffice",
@@ -278,34 +305,57 @@ class PdfExportSkill(Skill):
         Path(work_dir).mkdir(parents=True, exist_ok=True)
 
         try:
-            with tempfile.TemporaryDirectory(prefix="lo_profile_") as lo_profile:
-                profile_uri = Path(lo_profile).resolve().as_uri()
-                cmd = [
-                    soffice_cmd,
-                    f"-env:UserInstallation={profile_uri}",
-                    "--headless",
-                    "--convert-to",
-                    "pdf:writer_pdf_Export",
-                    "--outdir",
-                    work_dir,
-                    input_path,
-                ]
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
+            ok, res_or_err = self._run_soffice_convert(soffice_cmd, input_path, work_dir)
+            if not ok:
+                return {"success": False, "error": res_or_err}
+            pdf_path = res_or_err
+
+            # LibreOffice --headless 不会重算 Word TOC 页码域：从第一遍渲染出的真实 PDF 书签提取精确页码回填二遍渲染
+            try:
+                import pymupdf
+                from docx import Document
+                from services.format.skills.bid_docx_export_skill import (
+                    find_toc_paragraph_span,
+                    has_toc_block,
+                    populate_docx_toc,
+                    update_docx_toc_page_numbers,
                 )
 
-            if proc.returncode != 0:
-                return {
-                    "success": False,
-                    "error": f"LibreOffice返回非零退出码: {proc.returncode}, stderr: {proc.stderr[:300]}",
-                }
+                wdoc = Document(input_path)
+                if has_toc_block(wdoc):
+                    span = find_toc_paragraph_span(wdoc)
+                    # 若上传的是历史旧版单段无点线目录，先升级为规范多级点线目录
+                    if span is not None and span[0] == span[1]:
+                        populate_docx_toc(wdoc, max_level=3)
 
-            pdf_path = os.path.join(work_dir, Path(input_path).stem + ".pdf")
-            if not Path(pdf_path).exists():
-                return {"success": False, "error": "LibreOffice转换后未找到PDF文件"}
+                    pdoc = pymupdf.open(pdf_path)
+                    try:
+                        toc_items = [it for it in pdoc.get_toc() if 1 <= int(it[0]) <= 3]
+                    finally:
+                        pdoc.close()
+
+                    if toc_items:
+                        sec_meta = _extract_section_meta(wdoc)
+                        is_multi_sec = len(sec_meta) > 1
+                        if is_multi_sec:
+                            first_body_phys = int(toc_items[0][2])
+                            body_start_num = int(sec_meta[-1].get("start") or 1)
+                            exact_pages = [
+                                max(1, int(it[2]) - first_body_phys + body_start_num)
+                                for it in toc_items
+                            ]
+                        else:
+                            exact_pages = [max(1, int(it[2])) for it in toc_items]
+
+                        if update_docx_toc_page_numbers(wdoc, exact_pages):
+                            with tempfile.TemporaryDirectory(prefix="lo_toc_sync_") as sync_dir:
+                                synced_docx = os.path.join(sync_dir, Path(input_path).name)
+                                wdoc.save(synced_docx)
+                                ok2, pdf2 = self._run_soffice_convert(soffice_cmd, synced_docx, sync_dir)
+                                if ok2 and Path(pdf2).exists():
+                                    shutil.move(pdf2, pdf_path)
+            except Exception as sync_err:
+                logger.debug("LibreOffice 目录精确页码同步跳过: %s", sync_err)
 
             return {
                 "success": True,
@@ -500,7 +550,7 @@ class PdfExportSkill(Skill):
                 body_start_num=body_start_num,
             )
             raw_pdf_path = os.path.join(asset_dir, "raw_story.pdf")
-            final_heading_pages, final_section_starts, page_sections = self._write_story_pdf(
+            final_heading_pages, final_section_starts, page_sections, toc_line_anchors = self._write_story_pdf(
                 pymupdf=pymupdf,
                 raw_pdf_path=raw_pdf_path,
                 chunks=chunks,
@@ -512,9 +562,16 @@ class PdfExportSkill(Skill):
                 content_rect=content_rect,
             )
 
-            # 后处理：加盖页脚页码（单节保持“— 1 —”，多节按封面跳过/目录罗马/正文阿拉伯盖印）并写入书签
+            # 后处理：绘制目录点状引导线与点击跳转链接、加盖页脚页码并写入 PDF 大纲书签
             try:
                 pdf_doc = pymupdf.open(raw_pdf_path)
+                self._draw_toc_leaders_and_links(
+                    pymupdf=pymupdf,
+                    pdf_doc=pdf_doc,
+                    headings_meta=headings_meta,
+                    toc_line_anchors=toc_line_anchors,
+                    heading_pages=final_heading_pages or heading_pages,
+                )
                 self._stamp_page_numbers(
                     pymupdf=pymupdf,
                     pdf_doc=pdf_doc,
@@ -685,21 +742,11 @@ class PdfExportSkill(Skill):
         cfg: dict[str, Any],
         font_files: dict[str, tuple[str, str]],
     ) -> str:
-        face_rules: list[str] = []
         bold_alias_map = {
             "TimesNewRomanBold": "TimesNewRoman",
             "YaheiBold": "Yahei",
             "ArialBold": "Arial",
         }
-        for family, (fname, _full) in font_files.items():
-            if family in bold_alias_map:
-                face_rules.append(
-                    f"@font-face {{ font-family: {bold_alias_map[family]}; src: url({fname}); font-weight: bold; }}"
-                )
-            else:
-                face_rules.append(
-                    f"@font-face {{ font-family: {family}; src: url({fname}); }}"
-                )
 
         use_en = bool(cfg.get("use_custom_english_font", True))
         cfg_en = str(cfg.get("english_font", "Times New Roman") or "").strip()
@@ -759,8 +806,7 @@ class PdfExportSkill(Skill):
                 f"color: #000000; page-break-after: avoid; {extra_left} }}"
             )
 
-        return "\n".join([
-            *face_rules,
+        style_rules = [
             f"body {{ font-family: {body_ff}; font-size: {body_size}pt; color: #000000; margin: 0; padding: 0; }}",
             f".doc-title {{ font-family: {title_ff}; font-size: {float(cfg.get('title_size', 22))}pt; "
             f"font-weight: bold; text-align: center; line-height: {float(cfg.get('title_line_spacing', 33))}pt; "
@@ -768,9 +814,10 @@ class PdfExportSkill(Skill):
             f".doc-subtitle {{ font-family: {sub_ff}; font-size: {float(cfg.get('subtitle_size', 16))}pt; "
             f"text-align: center; line-height: {float(cfg.get('subtitle_line_spacing', 26))}pt; "
             f"margin-top: 4pt; margin-bottom: 14pt; color: #000000; }}",
-            ".cover-badge-wrap { text-align: right; margin-top: 0; margin-bottom: 36pt; }",
-            f".cover-badge {{ display: inline-block; font-family: {self._map_css_font('黑体', use_en, has_en_font, en_family)}; "
-            "font-size: 16pt; font-weight: bold; border: 1.2pt solid #000000; padding: 3pt 10pt; }",
+            ".cover-badge-table { width: 100%; border-collapse: collapse; margin-top: 0; margin-bottom: 36pt; }",
+            ".cover-badge-spacer { width: 84%; border: none; padding: 0; }",
+            f".cover-badge {{ width: 16%; text-align: center; font-family: {self._map_css_font('黑体', use_en, has_en_font, en_family)}; "
+            "font-size: 15pt; font-weight: bold; border: 1.2pt solid #000000; padding: 3pt 6pt; }",
             f".cover-main-title {{ font-family: {self._map_css_font('黑体', use_en, has_en_font, en_family)}; font-size: 34pt; "
             "font-weight: bold; text-align: center; letter-spacing: 6pt; margin-top: 20pt; margin-bottom: 48pt; color: #000000; }",
             f".cover-meta {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 14pt; "
@@ -780,10 +827,14 @@ class PdfExportSkill(Skill):
             f".toc-heading {{ font-family: {self._map_css_font(str(cfg.get('h1_font', '黑体')), use_en, has_en_font, en_family)}; "
             f"font-size: 16pt; font-weight: bold; text-align: center; margin-top: 12pt; margin-bottom: 12pt; }}",
             ".toc-table { width: 100%; border-collapse: collapse; margin-top: 4pt; margin-bottom: 12pt; }",
-            f".toc-cell-title {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 12pt; "
-            "line-height: 22pt; padding: 2pt 0; border: none; text-align: left; }",
-            f".toc-cell-page {{ font-family: {self._map_css_font('宋体', use_en, has_en_font, en_family)}; font-size: 12pt; "
-            "line-height: 22pt; padding: 2pt 0; border: none; text-align: right; width: 42pt; }",
+            f".toc-cell-title {{ font-family: {body_ff}; font-size: 11pt; "
+            "line-height: 20pt; padding: 1.5pt 4pt 1.5pt 0; border: none; text-align: left; vertical-align: bottom; }",
+            f".toc-lvl-1 {{ font-family: {self._map_css_font(str(cfg.get('h1_font', '黑体')), use_en, has_en_font, en_family)}; "
+            f"font-size: 12pt; font-weight: {'bold' if cfg.get('h1_bold', True) else 'normal'}; line-height: 22pt; padding-top: 3pt; }}",
+            ".toc-lvl-2 { font-size: 11pt; padding-left: 18pt; }",
+            ".toc-lvl-3 { font-size: 10.5pt; padding-left: 36pt; }",
+            f".toc-cell-page {{ font-family: {body_ff}; font-size: 10.5pt; "
+            "line-height: 20pt; padding: 1.5pt 0 1.5pt 4pt; border: none; text-align: right; width: 42pt; vertical-align: bottom; }",
             *heading_css,
             f"p.body {{ font-family: {body_ff}; font-size: {body_size}pt; line-height: {body_lh}; "
             f"text-indent: 2em; text-align: justify; margin-top: 0; margin-bottom: 2pt; "
@@ -802,14 +853,31 @@ class PdfExportSkill(Skill):
             f"table.bid-table {{ width: {tbl_width:.0f}%; border-collapse: collapse; margin-top: 6pt; margin-bottom: 8pt; }}",
             f"table.bid-table th {{ font-family: {tbl_hdr_ff}; font-size: {tbl_size}pt; font-weight: {tbl_hdr_bold}; "
             f"line-height: {max(tbl_lh, tbl_size * 1.35):.1f}pt; border: {tbl_bdr}pt solid #000000; "
-            "padding: 4pt 6pt; text-align: center; vertical-align: middle; }",
+            "padding: 4pt 5pt; text-align: center; vertical-align: middle; }",
             f"table.bid-table td {{ font-family: {tbl_ff}; font-size: {tbl_size}pt; "
             f"line-height: {max(tbl_lh, tbl_size * 1.35):.1f}pt; border: {tbl_bdr}pt solid #000000; "
-            "padding: 4pt 6pt; vertical-align: middle; }",
+            "padding: 4pt 5pt; vertical-align: middle; }",
+            "table.bid-table-mid th, table.bid-table-mid td { padding: 3pt 4pt; }",
+            "table.bid-table-wide th, table.bid-table-wide td { padding: 2.5pt 2.5pt; }",
             "td.align-center { text-align: center; }",
             "td.align-right { text-align: right; }",
             "td.align-left { text-align: left; }",
-        ])
+        ]
+        joined_rules = "\n".join(style_rules)
+        face_rules: list[str] = []
+        for family, (fname, _full) in font_files.items():
+            css_family = bold_alias_map.get(family, family)
+            if css_family not in joined_rules:
+                continue
+            if family in bold_alias_map:
+                face_rules.append(
+                    f"@font-face {{ font-family: {css_family}; src: url({fname}); font-weight: bold; }}"
+                )
+            else:
+                face_rules.append(
+                    f"@font-face {{ font-family: {css_family}; src: url({fname}); }}"
+                )
+        return "\n".join([*face_rules, joined_rules])
 
     def _build_story_chunks(
         self,
@@ -824,6 +892,7 @@ class PdfExportSkill(Skill):
         from docx.oxml.ns import qn
         from docx.table import Table
         from docx.text.paragraph import Paragraph
+        from services.format.skills.bid_docx_export_skill import find_toc_paragraph_span
 
         chunks: list[str] = []
         chunk_sections: list[int] = []
@@ -832,6 +901,15 @@ class PdfExportSkill(Skill):
         img_counter = 0
         bm_counter = 0
         current_section_idx = 0
+
+        toc_span = find_toc_paragraph_span(doc)
+        toc_start_el = None
+        toc_skip_els: set[Any] = set()
+        if toc_span is not None:
+            all_paras = doc.paragraphs
+            toc_start_el = all_paras[toc_span[0]]._p
+            for tidx in range(toc_span[0] + 1, toc_span[1] + 1):
+                toc_skip_els.add(all_paras[tidx]._p)
 
         def _flush_chunk(sec_idx: int | None = None):
             nonlocal cur_items
@@ -863,10 +941,18 @@ class PdfExportSkill(Skill):
                 if has_pb_before and cur_items:
                     _flush_chunk()
 
-                # 检测 Word TOC 目录域
+                if p_el in toc_skip_els:
+                    if has_sect_break:
+                        _flush_chunk()
+                        current_section_idx += 1
+                    elif has_inline_pb:
+                        _flush_chunk()
+                    continue
+
+                # 检测 Word TOC 目录域首段
                 instr_texts = [el.text or "" for el in p_el.findall(".//" + qn("w:instrText"))]
                 fld_simples = [el.get(qn("w:instr"), "") for el in p_el.findall(".//" + qn("w:fldSimple"))]
-                if any("TOC" in t.upper() for t in instr_texts + fld_simples):
+                if p_el is toc_start_el or any("TOC" in t.upper() for t in instr_texts + fld_simples):
                     cur_items.append("<!--TOC_PLACEHOLDER-->")
                     if has_sect_break:
                         _flush_chunk()
@@ -908,7 +994,12 @@ class PdfExportSkill(Skill):
                 if style_name == "BidCover":
                     compact = re.sub(r"\s+", "", raw_text)
                     if compact in ("正本", "副本") or (para.alignment == WD_ALIGN_PARAGRAPH.RIGHT and len(compact) <= 8):
-                        cur_items.append(f'<div class="cover-badge-wrap"><span class="cover-badge">{html.escape(raw_text)}</span></div>')
+                        cur_items.append(
+                            '<table class="cover-badge-table"><tr>'
+                            '<td class="cover-badge-spacer">&nbsp;</td>'
+                            f'<td class="cover-badge">{html.escape(raw_text.strip())}</td>'
+                            "</tr></table>"
+                        )
                     elif compact == "投标文件":
                         cur_items.append(f'<div class="cover-main-title">{html.escape(raw_text)}</div>')
                     elif para.alignment == WD_ALIGN_PARAGRAPH.CENTER and ("年" in raw_text and "月" in raw_text):
@@ -961,6 +1052,12 @@ class PdfExportSkill(Skill):
                 elif has_inline_pb and cur_items:
                     _flush_chunk()
 
+            elif tag.endswith("}sdt"):
+                instr_texts = [el.text or "" for el in child.findall(".//" + qn("w:instrText"))]
+                fld_simples = [el.get(qn("w:instr"), "") for el in child.findall(".//" + qn("w:fldSimple"))]
+                if any("TOC" in t.upper() for t in instr_texts + fld_simples):
+                    cur_items.append("<!--TOC_PLACEHOLDER-->")
+
             elif tag.endswith("}tbl"):
                 tbl = Table(child, doc)
                 tbl_html = self._table_to_html(tbl, cfg)
@@ -971,12 +1068,25 @@ class PdfExportSkill(Skill):
         return chunks, chunk_sections, headings_meta
 
     @staticmethod
-    def _runs_to_html(para: Any) -> str:
+    def _norm_pdf_text(val: str) -> str:
+        if not val:
+            return ""
+        return (
+            val.replace("\u2010", "-")
+            .replace("\u2011", "-")
+            .replace("\u2012", "-")
+            .replace("\u2212", "-")
+            .replace("\u200b", "")
+            .replace("\ufeff", "")
+        )
+
+    @classmethod
+    def _runs_to_html(cls, para: Any) -> str:
         parts: list[str] = []
         if not para.runs:
-            return html.escape(para.text.strip())
+            return html.escape(cls._norm_pdf_text(para.text.strip()))
         for run in para.runs:
-            t = run.text
+            t = cls._norm_pdf_text(run.text or "")
             if not t:
                 continue
             esc = html.escape(t)
@@ -986,7 +1096,7 @@ class PdfExportSkill(Skill):
                 parts.append(f"<em>{esc}</em>")
             else:
                 parts.append(esc)
-        return "".join(parts).strip() or html.escape(para.text.strip())
+        return "".join(parts).strip() or html.escape(cls._norm_pdf_text(para.text.strip()))
 
     @staticmethod
     def _save_embedded_image(
@@ -1041,14 +1151,14 @@ class PdfExportSkill(Skill):
                 logger.warning("保存PDF内嵌图片失败: %s", e)
         return ""
 
-    @staticmethod
-    def _table_to_html(tbl: Any, cfg: dict[str, Any]) -> str:
+    @classmethod
+    def _table_to_html(cls, tbl: Any, cfg: dict[str, Any]) -> str:
         if not tbl.rows:
             return ""
         smart_align = bool(cfg.get("table_smart_align", True))
         raw_rows: list[list[str]] = []
         for row in tbl.rows:
-            raw_rows.append([cell.text.strip() for cell in row.cells])
+            raw_rows.append([cls._norm_pdf_text(cell.text.strip()) for cell in row.cells])
         if not raw_rows:
             return ""
 
@@ -1056,17 +1166,76 @@ class PdfExportSkill(Skill):
         if col_count == 0:
             return ""
 
-        # 按每列字符长度估算合理列宽百分比
-        col_weights = [2.0] * col_count
-        for r in raw_rows[:25]:
-            for ci in range(min(len(r), col_count)):
-                col_weights[ci] = max(col_weights[ci], min(float(len(r[ci]) + 2), 28.0))
-        total_w = sum(col_weights) or 1.0
-        col_pcts = [max(8.0, (w / total_w) * 100.0) for w in col_weights]
-        pct_sum = sum(col_pcts) or 100.0
-        col_pcts = [(p / pct_sum) * 100.0 for p in col_pcts]
+        # 与 Word 保底水位分配法一致：识别中英文字符宽度与不可断行 token（如 2023、SP-001），杜绝窄列单字竖排
+        page_w_cm = 21.0
+        content_w_cm = max(
+            10.0,
+            page_w_cm - float(cfg.get("margin_left", 2.5)) - float(cfg.get("margin_right", 2.5)),
+        )
+        font_pt = float(cfg.get("table_size", 10.5) or 10.5)
+        char_cm = font_pt * 0.0353
+        pad_cm = 0.22 if col_count >= 7 else (0.30 if col_count >= 5 else 0.38)
+        token_re = re.compile(r"[A-Za-z0-9._/%+-]{2,}")
 
-        lines = ['<table class="bid-table">']
+        col_max_u = [1.5] * col_count
+        col_hdr_u = [0.0] * col_count
+        col_tok_u = [0.0] * col_count
+        for ri, r in enumerate(raw_rows[:40]):
+            for ci in range(min(len(r), col_count)):
+                val = r[ci]
+                if not val:
+                    continue
+                lu = max(
+                    sum(1.0 if ord(ch) > 127 else 0.56 for ch in ln.strip())
+                    for ln in val.splitlines()
+                    if ln.strip()
+                )
+                col_max_u[ci] = max(col_max_u[ci], lu)
+                if ri == 0:
+                    col_hdr_u[ci] = max(col_hdr_u[ci], lu)
+                for m_tok in token_re.finditer(val):
+                    tok = m_tok.group(0)
+                    if len(tok) <= 10:
+                        col_tok_u[ci] = max(col_tok_u[ci], len(tok) * 0.60)
+
+        floors: list[float] = []
+        weights: list[float] = []
+        for ci in range(col_count):
+            hdr_u, max_u, tok_u = col_hdr_u[ci], col_max_u[ci], col_tok_u[ci]
+            if max_u <= 2.4 and hdr_u <= 2.4:
+                min_c = 2.15
+            elif hdr_u <= 3.2 and max_u <= 4.5:
+                min_c = max(hdr_u + 0.2, 2.8)
+            elif col_count >= 7:
+                min_c = min(max(hdr_u * 0.65, 3.1), 4.2)
+            else:
+                min_c = min(max(hdr_u, 3.2), 5.2)
+            min_c = max(min_c, tok_u + 0.25)
+            floors.append(max(1.05, min_c * char_cm + pad_cm))
+
+            eff_u = max(max_u, hdr_u * 1.15, min_c)
+            if eff_u > 8.0:
+                eff_u = 8.0 + (min(eff_u, 65.0) - 8.0) ** 0.62
+            weights.append(eff_u)
+
+        floor_sum = sum(floors)
+        if floor_sum >= content_w_cm * 0.92:
+            widths = [content_w_cm * f / max(floor_sum, 0.01) for f in floors]
+        else:
+            w_sum = max(sum(weights), 0.01)
+            ideal = [content_w_cm * w / w_sum for w in weights]
+            widths = list(floors)
+            rem = content_w_cm - floor_sum
+            surplus = [max(0.0, ideal[i] - floors[i]) for i in range(col_count)]
+            s_sum = sum(surplus)
+            for i in range(col_count):
+                widths[i] += rem * ((surplus[i] / s_sum) if s_sum > 1e-6 else (weights[i] / w_sum))
+
+        tot = sum(widths) or 1.0
+        col_pcts = [(w / tot) * 100.0 for w in widths]
+
+        tbl_cls = "bid-table bid-table-wide" if col_count >= 7 else ("bid-table bid-table-mid" if col_count >= 5 else "bid-table")
+        lines = [f'<table class="{tbl_cls}">']
         for ri, row in enumerate(raw_rows):
             lines.append("<tr>")
             for ci in range(col_count):
@@ -1076,13 +1245,13 @@ class PdfExportSkill(Skill):
                 if ri == 0:
                     lines.append(f"<th{w_attr}>{esc}</th>")
                 else:
-                    cls = "align-left"
+                    cls_td = "align-left"
                     if smart_align and val:
                         if _RE_NUMERIC_CELL.match(val):
-                            cls = "align-right"
+                            cls_td = "align-right"
                         elif len(val) <= 4 and val.isdigit():
-                            cls = "align-center"
-                    lines.append(f'<td class="{cls}">{esc}</td>')
+                            cls_td = "align-center"
+                    lines.append(f'<td class="{cls_td}">{esc}</td>')
             lines.append("</tr>")
         lines.append("</table>")
         return "\n".join(lines)
@@ -1099,19 +1268,23 @@ class PdfExportSkill(Skill):
         if not toc_entries:
             return ""
         rows = ['<table class="toc-table">']
-        for bm_id, lvl, title in toc_entries:
-            indent_pt = (lvl - 1) * 18
+        for idx, (bm_id, lvl, title) in enumerate(toc_entries):
+            lvl_cls = f"toc-lvl-{min(max(lvl, 1), 3)}"
             weight = "font-weight: bold;" if lvl == 1 else ""
             raw_pno = heading_pages.get(bm_id)
             if raw_pno:
                 disp_pno = max(1, int(raw_pno) - body_start_page + body_start_num)
                 pno_str = str(disp_pno)
             else:
-                pno_str = ""
+                pno_str = "1"
             rows.append(
                 f"<tr>"
-                f'<td class="toc-cell-title" style="padding-left: {indent_pt}pt; {weight}">{html.escape(title)}</td>'
-                f'<td class="toc-cell-page" style="{weight}">{pno_str}</td>'
+                f'<td class="toc-cell-title {lvl_cls}">'
+                f'<span id="tocl_{idx}">{html.escape(title)}</span>'
+                f"</td>"
+                f'<td class="toc-cell-page" style="{weight}">'
+                f'<span id="tocp_{idx}">{pno_str}</span>'
+                f"</td>"
                 f"</tr>"
             )
         rows.append("</table>")
@@ -1138,21 +1311,25 @@ class PdfExportSkill(Skill):
             more = 1
             chunk_start_page = page_no + 1
             section_start_pages.setdefault(sec_idx, chunk_start_page)
-            while more:
+            guard = 0
+            while more and guard < 1000:
+                guard += 1
                 page_no += 1
                 page_sections.append(sec_idx)
                 more, _ = story.place(content_rect)
                 current_p = page_no
                 try:
                     story.element_positions(
-                        lambda el, p=current_p: (
-                            heading_pages.setdefault(el.id, p)
+                        lambda el: (
+                            heading_pages.setdefault(el.id, current_p)
                             if getattr(el, "id", None)
                             else None
                         )
                     )
                 except Exception:
                     pass
+                # 必须调用 story.draw(None) 推进 MuPDF Story 分页游标，否则多页章节会死循环停留在第 1 页
+                story.draw(None)
             # 兜底：若 element_positions 未捕获块内锚点，用块起始页填充
             for m in re.finditer(r'id="(bm_\d+)"', chunk):
                 heading_pages.setdefault(m.group(1), chunk_start_page)
@@ -1169,12 +1346,38 @@ class PdfExportSkill(Skill):
         mediabox: Any,
         content_rect: Any,
         chunk_sections: list[int] | None = None,
-    ) -> tuple[dict[str, int], dict[int, int], list[int]]:
+    ) -> tuple[dict[str, int], dict[int, int], list[int], dict[int, dict[str, Any]]]:
         writer = pymupdf.DocumentWriter(raw_pdf_path)
         heading_pages: dict[str, int] = {}
         section_start_pages: dict[int, int] = {}
         page_sections: list[int] = []
+        toc_anchors: dict[int, dict[str, Any]] = {}
         page_no = 0
+
+        def _capture_el(el: Any, p: int) -> None:
+            eid = getattr(el, "id", None)
+            if not eid:
+                return
+            if eid.startswith("bm_"):
+                heading_pages.setdefault(eid, p)
+                return
+            rect = getattr(el, "rect", None)
+            if not rect or len(rect) < 4 or float(rect[2]) <= float(rect[0]):
+                return
+            if eid.startswith("tocl_"):
+                t_idx = int(eid[5:])
+                slot = toc_anchors.setdefault(t_idx, {})
+                slot["page"] = p
+                # 取标题最后一个非空字符片段，即使长标题折行也能精准对齐末行末尾
+                slot["title_rect"] = rect
+                slot.setdefault("first_title_rect", rect)
+            elif eid.startswith("tocp_"):
+                t_idx = int(eid[5:])
+                slot = toc_anchors.setdefault(t_idx, {})
+                slot["page"] = p
+                slot.setdefault("pno_rect", rect)
+                slot["last_pno_rect"] = rect
+
         try:
             for idx, chunk in enumerate(chunks):
                 sec_idx = chunk_sections[idx] if chunk_sections and idx < len(chunk_sections) else 0
@@ -1183,20 +1386,16 @@ class PdfExportSkill(Skill):
                 more = 1
                 chunk_start_page = page_no + 1
                 section_start_pages.setdefault(sec_idx, chunk_start_page)
-                while more:
+                guard = 0
+                while more and guard < 1000:
+                    guard += 1
                     page_no += 1
                     page_sections.append(sec_idx)
                     dev = writer.begin_page(mediabox)
                     more, _ = story.place(content_rect)
                     current_p = page_no
                     try:
-                        story.element_positions(
-                            lambda el, p=current_p: (
-                                heading_pages.setdefault(el.id, p)
-                                if getattr(el, "id", None)
-                                else None
-                            )
-                        )
+                        story.element_positions(lambda el: _capture_el(el, current_p))
                     except Exception:
                         pass
                     story.draw(dev)
@@ -1205,7 +1404,68 @@ class PdfExportSkill(Skill):
                     heading_pages.setdefault(m.group(1), chunk_start_page)
         finally:
             writer.close()
-        return heading_pages, section_start_pages, page_sections
+        return heading_pages, section_start_pages, page_sections, toc_anchors
+
+    @staticmethod
+    def _draw_toc_leaders_and_links(
+        pymupdf: Any,
+        pdf_doc: Any,
+        headings_meta: list[tuple[str, int, str]],
+        toc_line_anchors: dict[int, dict[str, Any]],
+        heading_pages: dict[str, int],
+    ) -> None:
+        """在目录页标题末尾与右对齐页码之间绘制精准矢量点状引导线，并注入点击跳转链接。"""
+        toc_entries = [(bm_id, lvl, title) for bm_id, lvl, title in headings_meta if lvl <= 3]
+        if not toc_entries or not toc_line_anchors:
+            return
+
+        by_page: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, slot in toc_line_anchors.items():
+            pg = slot.get("page")
+            if pg and 1 <= int(pg) <= pdf_doc.page_count:
+                by_page.setdefault(int(pg), []).append((idx, slot))
+
+        for pg_1based, items in by_page.items():
+            page = pdf_doc[pg_1based - 1]
+            page.wrap_contents()
+            shape = page.new_shape()
+            drew_any = False
+            for idx, slot in items:
+                t_rect = slot.get("title_rect")
+                p_rect = slot.get("pno_rect")
+                if not t_rect or not p_rect:
+                    continue
+                x_start = float(t_rect[2]) + 5.0
+                x_end = float(p_rect[0]) - 5.0
+                y_line = float(p_rect[3]) - 2.6
+                if x_end - x_start >= 8.0 and abs(float(t_rect[3]) - float(p_rect[3])) <= 9.0:
+                    shape.draw_line(pymupdf.Point(x_start, y_line), pymupdf.Point(x_end, y_line))
+                    drew_any = True
+
+                if idx < len(toc_entries):
+                    bm_id = toc_entries[idx][0]
+                    target_pg = heading_pages.get(bm_id)
+                    if target_pg and 1 <= int(target_pg) <= pdf_doc.page_count:
+                        first_t = slot.get("first_title_rect") or t_rect
+                        last_p = slot.get("last_pno_rect") or p_rect
+                        hit_rect = pymupdf.Rect(
+                            float(first_t[0]),
+                            min(float(first_t[1]), float(p_rect[1])),
+                            float(last_p[2]),
+                            max(float(t_rect[3]), float(last_p[3])),
+                        )
+                        try:
+                            page.insert_link({
+                                "kind": pymupdf.LINK_GOTO,
+                                "from": hit_rect,
+                                "page": int(target_pg) - 1,
+                            })
+                        except Exception:
+                            pass
+
+            if drew_any:
+                shape.finish(color=(0.25, 0.25, 0.25), width=0.8, dashes="[1.1 2.9] 0")
+                shape.commit()
 
     @staticmethod
     def _stamp_page_numbers(

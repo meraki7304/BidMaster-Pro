@@ -111,8 +111,26 @@ class DuplicateCheckSkill(Skill):
             sections.extend(re.findall(pattern, text))
         return sections
 
+    @staticmethod
+    def _is_table_or_toc_block(block: str) -> bool:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            return True
+        pipe_lines = sum(1 for ln in lines if ln.startswith("|") or ln.count("|") >= 2)
+        if pipe_lines >= max(1, (len(lines) + 1) // 2):
+            return True
+        # 跳过从 PDF 提取出的带点线目录块（如“第一章 …… 1”）
+        toc_dot_lines = sum(1 for ln in lines if re.search(r"[.…·]{4,}\s*\d+$", ln))
+        if toc_dot_lines >= 2:
+            return True
+        return False
+
     def _check_internal_duplicate(self, text: str) -> dict:
-        paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
+        paragraphs = [
+            p.strip()
+            for p in text.split("\n\n")
+            if len(p.strip()) > 50 and not self._is_table_or_toc_block(p.strip())
+        ]
         duplicates = []
         seen = []
         for i, para in enumerate(paragraphs):

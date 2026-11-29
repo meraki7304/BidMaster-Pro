@@ -407,8 +407,12 @@ class TenderInterpretSkill(Skill):
         semaphore = asyncio.Semaphore(max_concurrent)
         results = {}
         progress_cb = ctx.parameters.get("progress_callback") or ctx.progress_callback
+        cancel_event = ctx.parameters.get("cancel_event")
         done_count = 0
         total = len(DIMENSIONS)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
 
         # 预先切块并确定性扫描一次全书，供 15 个维度共享，避免重复扫描长标书
         doc_blocks = parse_document_blocks(document_text)
@@ -418,16 +422,24 @@ class TenderInterpretSkill(Skill):
         async def _report_progress():
             nonlocal done_count
             done_count += 1
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
             if progress_cb:
                 try:
                     await progress_cb(self.name, "progress", {
                         "done": done_count, "total": total,
                     })
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     pass
 
         async def interpret_dimension(dim: dict):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
             async with semaphore:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
                 prompt = self._build_prompt(
                     dim,
                     document_text,
@@ -463,6 +475,8 @@ class TenderInterpretSkill(Skill):
                 # 避免偶发超时/限流导致该维度整轮为error
                 last_error: Exception | None = None
                 for attempt in range(3):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
                     try:
                         result = await ctx.llm.collect_json(
                             messages=messages, temperature=0.0,
@@ -474,20 +488,48 @@ class TenderInterpretSkill(Skill):
                     except Exception as e:
                         last_error = e
                         if attempt < 2:
-                            await asyncio.sleep(1.5 * (attempt + 1))
+                            delay = 1.5 * (attempt + 1)
+                            if cancel_event is not None:
+                                if cancel_event.is_set():
+                                    raise asyncio.CancelledError("任务已取消")
+                                try:
+                                    await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+                                    raise asyncio.CancelledError("任务已取消")
+                                except asyncio.TimeoutError:
+                                    pass
+                            else:
+                                await asyncio.sleep(delay)
                 await _report_progress()
                 return dim["id"], {"error": str(last_error)}
 
         tasks = [interpret_dimension(dim) for dim in DIMENSIONS]
         completed = await asyncio.gather(*tasks, return_exceptions=True)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
+
+        first_error: str | None = None
         for item in completed:
             if isinstance(item, asyncio.CancelledError):
                 raise item
             if isinstance(item, Exception):
+                if first_error is None:
+                    first_error = str(item)
                 continue
             dim_id, result = item
             results[dim_id] = result
+            if isinstance(result, dict) and "error" in result and first_error is None:
+                first_error = str(result.get("error") or "未知错误")
+
+        from services.interpret.persistence import has_valid_clean_dimensions
+
+        if not has_valid_clean_dimensions(results):
+            err_detail = first_error or "未提取到任何有效维度字段"
+            return SkillResult(
+                success=False,
+                error=f"招标解读全部维度调用失败：{err_detail}",
+                data={"dimensions": results},
+            )
 
         return SkillResult(
             success=True,

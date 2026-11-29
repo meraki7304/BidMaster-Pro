@@ -51,7 +51,7 @@ class BidPackageSkill(Skill):
         template = normalize_template_name(raw_template)
 
         safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
-        export_dir = get_settings().get_exports_dir()
+        export_dir = get_settings().get_exports_dir() / str(project.id)
         export_dir.mkdir(parents=True, exist_ok=True)
 
         docx_path: Path | None = None

@@ -8,14 +8,60 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from services.models import Analysis
 
 
+_KEY_POINT_CATEGORIES: tuple[str, ...] = (
+    "mandatory_technical",
+    "qualification_redlines",
+    "scoring_points",
+    "commercial_contract",
+    "submission_format",
+    "risk_clarification",
+)
+
+
 def _is_empty_value(value: Any) -> bool:
     return value is None or value == "" or value == [] or value == {}
 
 
+def has_valid_clean_dimensions(raw_dims: Any) -> bool:
+    """判断 15 维度字典是否包含至少 1 个有效非 error 维度（非 '_' 键、dict、不含 'error' 键且有非空字段）。"""
+    if not isinstance(raw_dims, dict):
+        return False
+    for k, v in raw_dims.items():
+        if str(k).startswith("_"):
+            continue
+        if not isinstance(v, dict) or "error" in v:
+            continue
+        if any(not _is_empty_value(fv) for fv in v.values()):
+            return True
+    return False
+
+
+def has_valid_key_points(key_points: Any) -> bool:
+    """判断 6 大类重点提炼字典是否包含至少 1 条有效条目（六空数组一律视为无效）。"""
+    if not isinstance(key_points, dict):
+        return False
+    total = 0
+    for cat in _KEY_POINT_CATEGORIES:
+        items = key_points.get(cat)
+        if isinstance(items, list):
+            total += len(items)
+    return total > 0
+
+
+def has_valid_interpret_analysis(raw_dims: Any) -> bool:
+    """统一判定 Analysis.dimensions 是否构成有效招标解读（_mandatory_extract 单独存在不计入）。"""
+    if not isinstance(raw_dims, dict):
+        return False
+    return has_valid_clean_dimensions(raw_dims) or has_valid_key_points(raw_dims.get("_key_points"))
+
+
 def _merge_clean_dimensions(old_dims: dict | None, new_dims: dict | None) -> dict:
-    """字段级非破坏合并 15 维度：本轮为空或出错的字段不覆盖旧值。"""
+    """字段级非破坏合并 15 维度：本轮为空或出错的字段不覆盖旧值，纯 error 维度不落库。"""
     merged: dict[str, Any] = (
-        {k: v for k, v in old_dims.items() if not str(k).startswith("_")}
+        {
+            k: v for k, v in old_dims.items()
+            if not str(k).startswith("_") and isinstance(v, dict) and "error" not in v
+        }
         if isinstance(old_dims, dict)
         else {}
     )
@@ -30,8 +76,6 @@ def _merge_clean_dimensions(old_dims: dict | None, new_dims: dict | None) -> dic
         old_ok = isinstance(old_val, dict) and "error" not in old_val
 
         if not new_ok:
-            if old_val is None:
-                merged[dim_id] = new_val
             continue
 
         if not old_ok:
@@ -63,13 +107,15 @@ def _merge_all_dimensions(old_dims: dict | None, new_dims: dict | None) -> dict:
         old_v = old_d.get(ik)
         new_v = new_d.get(ik)
         if ik == "_key_points":
-            if isinstance(old_v, dict) and isinstance(new_v, dict):
+            old_valid = isinstance(old_v, dict) and has_valid_key_points(old_v)
+            new_valid = isinstance(new_v, dict) and has_valid_key_points(new_v)
+            if old_valid and new_valid:
                 from services.interpret.skills.key_points_skill import merge_key_points
 
                 merged[ik] = merge_key_points(old_v, new_v)
-            elif isinstance(new_v, dict) and new_v:
+            elif new_valid:
                 merged[ik] = dict(new_v)
-            elif isinstance(old_v, dict) and old_v:
+            elif old_valid:
                 merged[ik] = dict(old_v)
         else:
             if new_v is not None and not _is_empty_value(new_v):
@@ -103,9 +149,14 @@ async def upsert_analysis(
     analysis = result.scalar_one_or_none()
 
     if analysis is None:
+        initial_dims = (
+            _merge_all_dimensions({}, dimensions)
+            if (merge and isinstance(dimensions, dict))
+            else (dict(dimensions) if isinstance(dimensions, dict) else {})
+        )
         analysis = Analysis(
             project_id=pid,
-            dimensions=dict(dimensions) if isinstance(dimensions, dict) else {},
+            dimensions=initial_dims,
             scoring_matrix=dict(scoring_matrix) if isinstance(scoring_matrix, dict) else {},
             risk_flags=dict(risk_flags) if isinstance(risk_flags, dict) else {},
             sections=list(sections) if isinstance(sections, list) else [],

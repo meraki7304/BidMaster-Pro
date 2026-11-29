@@ -2126,6 +2126,15 @@ class KeyPointsExtractSkill(Skill):
             normalized, declared_total_score=declared_score
         )
 
+        total_points = int((normalized.get("summary") or {}).get("total_points", 0) or 0)
+        if len(warnings) >= len(TOPIC_SPECS) and total_points == 0:
+            return SkillResult(
+                success=False,
+                error=warnings[0],
+                data=normalized,
+                warnings=warnings,
+            )
+
         return SkillResult(
             success=True,
             data=normalized,

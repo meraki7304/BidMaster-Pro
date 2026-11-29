@@ -19,8 +19,29 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     curl \
+    fontconfig \
     libreoffice-writer-nogui \
     fonts-noto-cjk \
+    fonts-liberation \
+    && mkdir -p /etc/fonts/conf.d \
+    && printf '%s\n' \
+      '<?xml version="1.0"?>' \
+      '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">' \
+      '<fontconfig>' \
+      '  <alias><family>宋体</family><prefer><family>Noto Serif CJK SC</family></prefer></alias>' \
+      '  <alias><family>SimSun</family><prefer><family>Noto Serif CJK SC</family></prefer></alias>' \
+      '  <alias><family>仿宋</family><prefer><family>Noto Serif CJK SC</family></prefer></alias>' \
+      '  <alias><family>FangSong</family><prefer><family>Noto Serif CJK SC</family></prefer></alias>' \
+      '  <alias><family>楷体</family><prefer><family>Noto Serif CJK SC</family></prefer></alias>' \
+      '  <alias><family>KaiTi</family><prefer><family>Noto Serif CJK SC</family></prefer></alias>' \
+      '  <alias><family>黑体</family><prefer><family>Noto Sans CJK SC</family></prefer></alias>' \
+      '  <alias><family>SimHei</family><prefer><family>Noto Sans CJK SC</family></prefer></alias>' \
+      '  <alias><family>微软雅黑</family><prefer><family>Noto Sans CJK SC</family></prefer></alias>' \
+      '  <alias><family>Microsoft YaHei</family><prefer><family>Noto Sans CJK SC</family></prefer></alias>' \
+      '  <alias><family>Times New Roman</family><prefer><family>Liberation Serif</family></prefer></alias>' \
+      '  <alias><family>Arial</family><prefer><family>Liberation Sans</family></prefer></alias>' \
+      '</fontconfig>' > /etc/fonts/local.conf \
+    && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
 # editable 安装需要 README.md（pyproject 声明）与包源码，先复制最小集再安装

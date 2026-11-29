@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from datetime import datetime
+
+_STAGE_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
 # 流水线全部审核闸门（与 multi_agent_pipeline_skill.PIPELINE_STAGES 的 gate 字段对应）
 GATE_DEFINITIONS: list[dict] = [
@@ -24,12 +27,44 @@ class GateKeeper:
         else:
             self.projects_root = Path(projects_root)
 
+    def _project_stages_dir(self, project_id: str) -> Path:
+        pid = str(project_id or "").strip()
+        if (
+            not pid
+            or pid in (".", "..")
+            or "/" in pid
+            or "\\" in pid
+            or ".." in pid
+            or "\x00" in pid
+        ):
+            raise ValueError(f"非法项目ID: {project_id!r}")
+        root_resolved = self.projects_root.resolve()
+        project_dir = (self.projects_root / pid).resolve()
+        try:
+            project_dir.relative_to(root_resolved)
+        except ValueError as e:
+            raise ValueError(f"项目路径越界: {project_id!r}") from e
+        if project_dir == root_resolved:
+            raise ValueError(f"非法项目ID: {project_id!r}")
+        return (project_dir / ".stages").resolve()
+
+    def _stage_file(self, project_id: str, stage: str) -> Path:
+        stages_root = self._project_stages_dir(project_id)
+        if not isinstance(stage, str) or not _STAGE_NAME_RE.fullmatch(stage):
+            raise ValueError(f"非法闸门阶段名: {stage!r}")
+        gate_file = (stages_root / stage / ".reviewed").resolve()
+        try:
+            gate_file.relative_to(stages_root)
+        except ValueError as e:
+            raise ValueError(f"闸门路径越界: {stage!r}") from e
+        return gate_file
+
     def is_passed(self, project_id: str, stage: str) -> bool:
-        gate_file = self.projects_root / project_id / ".stages" / stage / ".reviewed"
+        gate_file = self._stage_file(project_id, stage)
         return gate_file.exists()
 
     def mark_passed(self, project_id: str, stage: str, reviewer: str, notes: str = ""):
-        gate_file = self.projects_root / project_id / ".stages" / stage / ".reviewed"
+        gate_file = self._stage_file(project_id, stage)
         try:
             gate_file.parent.mkdir(parents=True, exist_ok=True)
             gate_data = {
@@ -43,12 +78,12 @@ class GateKeeper:
             raise RuntimeError(f"写入闸门文件失败: {e}") from e
 
     def reset(self, project_id: str, stage: str):
-        gate_file = self.projects_root / project_id / ".stages" / stage / ".reviewed"
+        gate_file = self._stage_file(project_id, stage)
         if gate_file.exists():
             gate_file.unlink()
 
     def get_gate_info(self, project_id: str, stage: str) -> dict | None:
-        gate_file = self.projects_root / project_id / ".stages" / stage / ".reviewed"
+        gate_file = self._stage_file(project_id, stage)
         if not gate_file.exists():
             return None
         try:
@@ -57,7 +92,7 @@ class GateKeeper:
             return None
 
     def list_passed_stages(self, project_id: str) -> list[str]:
-        stages_dir = self.projects_root / project_id / ".stages"
+        stages_dir = self._project_stages_dir(project_id)
         if not stages_dir.exists():
             return []
         return sorted([d.name for d in stages_dir.iterdir() if d.is_dir() and (d / ".reviewed").exists()])

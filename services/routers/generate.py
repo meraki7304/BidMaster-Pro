@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, field
 import json
 import logging
 import re
@@ -22,6 +23,7 @@ from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.generate.persistence import (
     get_chapter_versions as _get_chapter_versions,
     push_chapter_version as _push_chapter_version,
+    reconcile_project_status_after_chapter_change as _reconcile_project_status,
     save_chapter_content as _persist_chapter_content,
     set_chapter_versions as _set_chapter_versions,
     sync_chapters_from_outline as _sync_chapters_from_outline,
@@ -29,7 +31,7 @@ from services.generate.persistence import (
 )
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
-from core.task_manager import TaskManager
+from core.task_manager import TaskManager, ensure_task_access
 
 logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -171,6 +173,21 @@ async def _save_illustration_data(project_id: str, chapter_id: str, data: dict) 
     return out_path
 
 
+def _read_chapter_illustration_data_url(project_id: str, chapter_id: str) -> str | None:
+    """读取章节已绑定的磁盘配图并编码为 data URL，供前端直接预览且天然兼容鉴权。"""
+    p = _chapter_illustration_path(project_id, chapter_id)
+    if not p.is_file():
+        return None
+    try:
+        raw = p.read_bytes()
+        if not raw:
+            return None
+        return f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
+    except Exception as e:
+        logger.warning(f"[章节配图] 读取章节配图失败({project_id}/{chapter_id}): {e}")
+        return None
+
+
 def _extract_chapter_outline(outline, chapter_title: str) -> str:
     """从大纲树提取当前章节的子树 JSON，流式与非流式生成共用。"""
     if not outline or not outline.tree:
@@ -184,6 +201,70 @@ def _extract_chapter_outline(outline, chapter_title: str) -> str:
 
 # project_id -> task_id，防止同项目大纲任务并发双跑（与 interpret._PROJECT_TASKS 同思路）
 _OUTLINE_TASKS: dict[str, str] = {}
+# project_id -> task_id，防止同项目批量章节生成任务并发双跑
+_BATCH_CHAPTER_TASKS: dict[str, str] = {}
+# project_id -> task_id，防止同项目必响应项提取异步任务并发双跑
+_MANDATORY_EXTRACT_TASKS: dict[str, str] = {}
+
+
+@dataclass
+class _ChapterStreamJob:
+    """单章流式生成的后台执行句柄：独立于 HTTP SSE 连接，支持多端/断线重连挂载。"""
+
+    task_id: str
+    project_id: str
+    chapter_id: str
+    chapter_title: str
+    mode: str
+    emitted_text: str = ""
+    subscribers: list[asyncio.Queue] = field(default_factory=list)
+    finished: bool = False
+    done_event: dict | None = None
+    error_event: dict | None = None
+
+    def broadcast(self, event: dict) -> None:
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(event)
+            except Exception:
+                pass
+
+    def finish(self, *, done_event: dict | None = None, error_event: dict | None = None) -> None:
+        if done_event is not None:
+            self.done_event = done_event
+        if error_event is not None:
+            self.error_event = error_event
+        self.finished = True
+        key = (str(self.project_id), str(self.chapter_id))
+        if _CHAPTER_STREAM_JOBS.get(key) is self:
+            _CHAPTER_STREAM_JOBS.pop(key, None)
+        final_ev = error_event if error_event is not None else done_event
+        for q in list(self.subscribers):
+            try:
+                if final_ev is not None:
+                    q.put_nowait(final_ev)
+                else:
+                    q.put_nowait(None)
+            except Exception:
+                pass
+        self.subscribers.clear()
+
+
+# (project_id, chapter_id) -> 正在后台执行的流式生成任务
+_CHAPTER_STREAM_JOBS: dict[tuple[str, str], _ChapterStreamJob] = {}
+
+
+def _running_chapter_stream_job(project_id: str, chapter_id: str) -> _ChapterStreamJob | None:
+    key = (str(project_id), str(chapter_id))
+    job = _CHAPTER_STREAM_JOBS.get(key)
+    if not job or job.finished:
+        return None
+    from core.task_manager import TaskStatus
+
+    task = TaskManager.instance().get_task(job.task_id)
+    if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+        return job
+    return None
 
 
 def _running_outline_task(project_id: str):
@@ -198,17 +279,57 @@ def _running_outline_task(project_id: str):
     return None
 
 
+def _running_batch_chapters_task(project_id: str):
+    from core.task_manager import TaskStatus
+
+    tm = TaskManager.instance()
+    tid = _BATCH_CHAPTER_TASKS.get(str(project_id))
+    if tid:
+        task = tm.get_task(tid)
+        if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            return task
+    return tm.get_active_task(project_id=str(project_id), task_types={"batch_chapter_gen"})
+
+
+def _running_mandatory_extract_task(project_id: str):
+    from core.task_manager import TaskStatus
+
+    tm = TaskManager.instance()
+    tid = _MANDATORY_EXTRACT_TASKS.get(str(project_id))
+    if tid:
+        task = tm.get_task(tid)
+        if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            return task
+    return tm.get_active_task(project_id=str(project_id), task_types={"mandatory_extract"})
+
+
+def clear_project_task_cache(project_id: str) -> None:
+    """删除项目时清理内存中的大纲、批量章节、单章流、必响应提取与一键流水线任务映射缓存。"""
+    pid = str(project_id)
+    _OUTLINE_TASKS.pop(pid, None)
+    _PIPELINE_TASKS.pop(pid, None)
+    _BATCH_CHAPTER_TASKS.pop(pid, None)
+    _MANDATORY_EXTRACT_TASKS.pop(pid, None)
+    for key in [k for k in list(_CHAPTER_STREAM_JOBS.keys()) if k[0] == pid]:
+        _CHAPTER_STREAM_JOBS.pop(key, None)
+
+
 # ─────────────────────────────────────────────
 # 异步任务端点
 # ─────────────────────────────────────────────
 
 @router.get("/task/{task_id}")
-async def get_task_status(task_id: str):
+async def get_task_status(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """查询异步任务状态"""
     tm = TaskManager.instance()
     task = tm.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await ensure_task_access(task, db, current_user)
     return task.to_dict()
 
 
@@ -216,15 +337,22 @@ async def get_task_status(task_id: str):
 # 大纲生成（异步任务模式）
 # ─────────────────────────────────────────────
 
-async def _do_generate_outline(project_id: str, mode: str):
-    """大纲生成的实际执行逻辑（在后台任务中运行）"""
+async def _do_generate_outline(task, project_id: str, mode: str):
+    """大纲生成的实际执行逻辑（在后台任务中运行，支持取消检查防落库争写）"""
     from services.database import async_session
+    from services.interpret.persistence import has_valid_interpret_analysis
 
     session_factory = async_session()
     async with session_factory() as db:
         try:
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+
             t0 = time.monotonic()
             logger.info(f"[大纲生成] 开始 project_id={project_id}, mode={mode}")
+            if task is not None:
+                task.progress = 0.1
+                task.progress_message = "正在读取招标文件与解读结果..."
 
             result = await db.execute(select(Project).where(Project.id == project_id))
             project = result.scalar_one_or_none()
@@ -234,16 +362,15 @@ async def _do_generate_outline(project_id: str, mode: str):
             from services.routers.interpret import get_project_tender_text
 
             tender_text = await get_project_tender_text(db, project)
-            if not tender_text:
-                return {"success": False, "error": "请先解析招标文件"}
-
-            logger.info(f"[大纲生成] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
-                        f"文档长度={len(tender_text)}字符")
-
             analysis_result = await db.execute(
                 select(Analysis).where(Analysis.project_id == project.id)
             )
             analysis = analysis_result.scalar_one_or_none()
+            if not tender_text.strip() and not (analysis and has_valid_interpret_analysis(analysis.dimensions)):
+                return {"success": False, "error": "请先解析招标文件"}
+
+            logger.info(f"[大纲生成] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
+                        f"文档长度={len(tender_text)}字符")
 
             from services.check.skills._passage_matcher import (
                 build_matrix_from_scoring_points,
@@ -260,6 +387,13 @@ async def _do_generate_outline(project_id: str, mode: str):
                 from services.interpret.skills.scoring_matrix_skill import build_matrix_from_dimensions
 
                 scoring_matrix = build_matrix_from_dimensions(actx.get("clean_dims") or analysis.dimensions)
+
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+
+            if task is not None:
+                task.progress = 0.35
+                task.progress_message = "评分矩阵构建完成，正在调用 AI 编排标书大纲..."
 
             from services.generate.skills.outline_gen_skill import OutlineGenSkill
 
@@ -283,6 +417,10 @@ async def _do_generate_outline(project_id: str, mode: str):
             logger.info(f"[大纲生成] Skill完成, 耗时={time.monotonic()-t0:.1f}s, "
                         f"success={skill_result.success}")
 
+            if task is not None and task.cancel_event.is_set():
+                await db.rollback()
+                return {"success": False, "error": "任务已取消"}
+
             if skill_result.success:
                 outline_data = skill_result.data.get("outline", {})
                 score_mapping = outline_data.get("score_mapping", {}) if isinstance(outline_data, dict) else {}
@@ -291,6 +429,14 @@ async def _do_generate_outline(project_id: str, mode: str):
                 if not chapters:
                     return {"success": False, "error": "大纲生成结果为空，请重试"}
 
+                if task is not None and task.cancel_event.is_set():
+                    await db.rollback()
+                    return {"success": False, "error": "任务已取消"}
+
+                if task is not None:
+                    task.progress = 0.85
+                    task.progress_message = f"大纲结构已生成（共 {len(chapters)} 章），正在写入章节目录..."
+
                 await upsert_outline(
                     db,
                     project.id,
@@ -298,8 +444,10 @@ async def _do_generate_outline(project_id: str, mode: str):
                     mode=mode,
                     score_mapping=score_mapping if isinstance(score_mapping, dict) else {},
                 )
-                project.status = ProjectStatus.OUTLINING.value
                 await db.commit()
+                if task is not None:
+                    task.progress = 1.0
+                    task.progress_message = f"大纲生成完成（共 {len(chapters)} 章）"
 
             return {
                 "success": skill_result.success,
@@ -307,7 +455,11 @@ async def _do_generate_outline(project_id: str, mode: str):
                 "error": skill_result.error,
                 "warnings": skill_result.warnings,
             }
+        except asyncio.CancelledError:
+            await db.rollback()
+            raise
         except Exception as e:
+            await db.rollback()
             logger.error(f"[大纲生成] 异常: {e}")
             return {"success": False, "error": str(e)}
 
@@ -365,7 +517,7 @@ def _nodes_to_outline_tree(nodes: list) -> dict:
             d["children"] = children
         return d
 
-    return {"chapters": [convert(n) for n in nodes if n]}
+    return {"chapters": [convert(n) for n in nodes if isinstance(n, dict)]}
 
 
 @router.put("/{project_id}/outline")
@@ -382,15 +534,19 @@ async def save_outline(
     """
     project = await load_project_with_access(db, project_id, current_user)
 
-    nodes = body.get("nodes")
-    if not isinstance(nodes, list) or not nodes:
+    nodes = body.get("nodes") if isinstance(body, dict) else None
+    allow_empty = bool(body.get("allow_empty", False)) if isinstance(body, dict) else False
+    if not isinstance(nodes, list):
+        raise HTTPException(status_code=400, detail="大纲内容为空")
+    valid_nodes = [n for n in nodes if isinstance(n, dict)]
+    if not valid_nodes and (not allow_empty or len(nodes) > 0):
         raise HTTPException(status_code=400, detail="大纲内容为空")
 
     outline_result = await db.execute(
         select(Outline).where(Outline.project_id == project_id)
     )
     existing_outline = outline_result.scalar_one_or_none()
-    tree_data = _nodes_to_outline_tree(nodes)
+    tree_data = _nodes_to_outline_tree(valid_nodes)
 
     # 保存手动大纲时按最新招标文本与解读结果重算 coverage（若无解读/文本则回退保留原 coverage）
     try:
@@ -422,6 +578,7 @@ async def save_outline(
         tree_data,
         mode=str(body.get("mode") or (existing_outline.mode if existing_outline else "free")),
         score_mapping=existing_outline.score_mapping if existing_outline else {},
+        match_by_node_id=True,
     )
     await db.commit()
 
@@ -440,10 +597,25 @@ async def generate_outline(
     current_user: User = Depends(get_current_user),
 ):
     """大纲生成（异步任务模式）。立即返回 task_id，轮询 GET /generate/task/{task_id}。"""
-    await load_project_with_access(db, project_id, current_user)
+    project = await load_project_with_access(db, project_id, current_user)
 
     # 前置校验 outline Agent 启用状态（若已停用立即返回 409）
     await get_agent_llm("outline", db, fallback_gateway=get_llm_gateway())
+
+    # 前置产物校验：要求项目存在非空白已解析招标文档或有效招标解读结果
+    from services.interpret.persistence import has_valid_interpret_analysis
+    from services.routers.interpret import get_project_tender_text
+
+    tender_text = await get_project_tender_text(db, project)
+    ana_row = (
+        await db.execute(select(Analysis).where(Analysis.project_id == project.id))
+    ).scalar_one_or_none()
+    has_valid_analysis = bool(ana_row and has_valid_interpret_analysis(ana_row.dimensions))
+    if not tender_text.strip() and not has_valid_analysis:
+        raise HTTPException(
+            status_code=400,
+            detail="请先解析招标文件或完成招标解读后再生成大纲",
+        )
 
     # 同项目已有大纲任务在跑则直接返回该任务，避免并发双跑竞争写 outlines/chapters
     running = _running_outline_task(project_id)
@@ -455,7 +627,15 @@ async def generate_outline(
         }
 
     tm = TaskManager.instance()
-    task = await tm.submit("outline_gen", _do_generate_outline, project_id, mode)
+    task = await tm.submit(
+        "outline_gen",
+        _do_generate_outline,
+        project_id,
+        mode,
+        pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=str(project_id),
+    )
     # 覆盖前清理终态旧记录，避免字典只增不减
     old_tid = _OUTLINE_TASKS.get(project_id)
     if old_tid:
@@ -473,14 +653,254 @@ async def generate_outline(
     }
 
 
+_STRUCTURE_TYPE_LABELS: dict[str, str] = {
+    "commercial": "商务标目录",
+    "technical": "技术标目录",
+    "qualification": "资格审查目录",
+    "pricing": "报价文件目录",
+    "response": "响应文件目录",
+    "full": "完整标书目录",
+}
+
+
+def _collect_outline_titles_lower(nodes: list) -> set[str]:
+    titles: set[str] = set()
+    for node in nodes:
+        if isinstance(node, dict):
+            t = str(node.get("title") or "").strip().lower()
+            if t:
+                titles.add(t)
+            children = node.get("children")
+            if isinstance(children, list) and children:
+                titles.update(_collect_outline_titles_lower(children))
+        elif isinstance(node, str) and node.strip():
+            titles.add(node.strip().lower())
+    return titles
+
+
+def _parse_flat_sections_to_outline_nodes(
+    flat_sections: list[dict], structure_type: str
+) -> list[dict]:
+    roots: list[dict] = []
+    last_level1: dict | None = None
+    ts = int(time.time() * 1000)
+    for idx, sec in enumerate(flat_sections):
+        if not isinstance(sec, dict):
+            continue
+        title = str(sec.get("title") or "").strip() or f"标准章节 {idx + 1}"
+        try:
+            level = int(sec.get("level") or 1)
+        except (TypeError, ValueError):
+            level = 1
+        node: dict = {
+            "id": f"tpl_{structure_type}_{ts}_{idx}_{uuid4().hex[:4]}",
+            "title": title,
+            "level": level,
+            "children": [],
+            "status": "pending",
+        }
+        if isinstance(sec.get("page_target"), (int, float)):
+            node["page_target"] = sec["page_target"]
+        if level <= 1 or last_level1 is None:
+            node["level"] = 1
+            roots.append(node)
+            last_level1 = node
+        else:
+            last_level1["children"].append(node)
+    return roots
+
+
+async def _do_generate_structure(
+    task,
+    project_id: str,
+    structure_type: str,
+    apply_mode: str = "append",
+) -> dict:
+    from services.database import async_session
+    from services.generate.skills.structure_template_skill import StructureTemplateSkill
+    from services.routers.interpret import get_project_tender_text
+
+    tpl_label = _STRUCTURE_TYPE_LABELS.get(structure_type, structure_type)
+    session_factory = async_session()
+    async with session_factory() as bg_db:
+        try:
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+            if task is not None:
+                task.progress = 0.15
+                task.progress_message = f"正在读取项目招标文件，准备生成「{tpl_label}」..."
+
+            project = (
+                await bg_db.execute(select(Project).where(Project.id == project_id))
+            ).scalar_one_or_none()
+            if not project:
+                return {"success": False, "error": "项目不存在"}
+
+            tender_text = await get_project_tender_text(bg_db, project)
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+            if task is not None:
+                task.progress = 0.45
+                task.progress_message = f"正在生成「{tpl_label}」标准目录骨架..."
+
+            gateway = await get_agent_llm("outline", bg_db, fallback_gateway=get_llm_gateway())
+            skill = StructureTemplateSkill()
+            ctx = SkillContext(
+                project_id=project_id,
+                db=bg_db,
+                llm=gateway,
+                parameters={
+                    "structure_type": structure_type,
+                    "tender_text": tender_text,
+                },
+            )
+            skill_result = await skill.safe_execute(ctx)
+            if not skill_result.success:
+                return {
+                    "success": False,
+                    "data": skill_result.data,
+                    "error": skill_result.error or f"生成「{tpl_label}」目录骨架失败",
+                }
+
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+
+            payload = skill_result.data if isinstance(skill_result.data, dict) else {}
+            structures = payload.get("structures") if isinstance(payload.get("structures"), dict) else {}
+            struct_entry = structures.get(structure_type) if isinstance(structures.get(structure_type), dict) else {}
+            flat_sections = struct_entry.get("sections") if isinstance(struct_entry.get("sections"), list) else []
+            if not flat_sections:
+                return {
+                    "success": False,
+                    "data": skill_result.data,
+                    "error": f"「{tpl_label}」目录骨架返回为空，请稍后重试",
+                }
+
+            if task is not None:
+                task.progress = 0.80
+                task.progress_message = f"正在将「{tpl_label}」自动落库并同步章节列表..."
+
+            template_roots = _parse_flat_sections_to_outline_nodes(flat_sections, structure_type)
+            existing_outline = (
+                await bg_db.execute(select(Outline).where(Outline.project_id == project.id))
+            ).scalar_one_or_none()
+            existing_chapters: list = []
+            if existing_outline and existing_outline.tree:
+                if isinstance(existing_outline.tree, dict):
+                    raw_ch = existing_outline.tree.get("chapters") or []
+                    if isinstance(raw_ch, list):
+                        existing_chapters = list(raw_ch)
+                elif isinstance(existing_outline.tree, list):
+                    existing_chapters = list(existing_outline.tree)
+
+            effective_mode = "replace" if apply_mode == "replace" or not existing_chapters else "append"
+            if effective_mode == "replace":
+                final_chapters = template_roots
+                added_count = len(template_roots)
+            else:
+                existing_titles = _collect_outline_titles_lower(existing_chapters)
+                non_dup = [
+                    node
+                    for node in template_roots
+                    if str(node.get("title") or "").strip().lower() not in existing_titles
+                ]
+                added_count = len(non_dup)
+                final_chapters = [*existing_chapters, *non_dup]
+
+            if added_count > 0 or effective_mode == "replace":
+                tree_data = _nodes_to_outline_tree(final_chapters)
+                await upsert_outline(
+                    bg_db,
+                    project.id,
+                    tree_data,
+                    mode=existing_outline.mode if existing_outline else "free",
+                    score_mapping=existing_outline.score_mapping if existing_outline else {},
+                    match_by_node_id=True,
+                )
+                await bg_db.commit()
+
+            if task is not None:
+                task.progress = 1.0
+                task.progress_message = (
+                    f"已使用「{tpl_label}」替换大纲并自动保存（共 {len(final_chapters)} 章）"
+                    if effective_mode == "replace"
+                    else (
+                        f"已从「{tpl_label}」追加 {added_count} 个章节并自动保存"
+                        if added_count > 0
+                        else f"「{tpl_label}」章节均已在大纲中，无需重复追加"
+                    )
+                )
+
+            return {
+                "success": True,
+                "data": skill_result.data,
+                "applied": True,
+                "apply_mode": effective_mode,
+                "structure_type": structure_type,
+                "structure_label": tpl_label,
+                "added_count": added_count,
+                "total_chapters": len(final_chapters),
+                "error": None,
+            }
+        except asyncio.CancelledError:
+            await bg_db.rollback()
+            raise
+        except Exception as e:
+            await bg_db.rollback()
+            logger.error(f"[标准目录骨架生成] 异常 project_id={project_id}: {e}")
+            return {"success": False, "error": str(e)}
+
+
 @router.post("/{project_id}/structure/{structure_type}")
 async def generate_structure(
     project_id: str,
     structure_type: str,
+    async_mode: bool = Query(False, description="是否以异步后台任务方式执行并自动落库大纲"),
+    body: dict | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     project = await load_project_with_access(db, project_id, current_user)
+
+    if async_mode:
+        payload = body if isinstance(body, dict) else {}
+        apply_mode = str(payload.get("apply_mode") or "append").strip().lower()
+        if apply_mode not in ("append", "replace"):
+            apply_mode = "append"
+        tm = TaskManager.instance()
+        running = tm.get_active_task(
+            project_id=str(project.id),
+            task_types={"structure_gen"},
+        )
+        if running:
+            return {
+                "task_id": running.task_id,
+                "task_type": "structure_gen",
+                "status": running.status.value,
+                "already_running": True,
+            }
+        tpl_label = _STRUCTURE_TYPE_LABELS.get(structure_type, structure_type)
+        task = await tm.submit(
+            "structure_gen",
+            _do_generate_structure,
+            str(project.id),
+            structure_type,
+            apply_mode,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project.id),
+            meta={
+                "structure_type": structure_type,
+                "structure_label": tpl_label,
+                "apply_mode": apply_mode,
+            },
+        )
+        return {
+            "task_id": task.task_id,
+            "task_type": "structure_gen",
+            "status": task.status.value,
+            "already_running": False,
+        }
 
     from services.routers.interpret import get_project_tender_text
 
@@ -562,27 +982,22 @@ async def _evaluate_score_coverage_impl(
             outline_result = await db.execute(
                 select(Outline).where(Outline.project_id == project.id)
             )
-            outline = outline_result.scalar_one_or_none()
-            if outline:
-                outline.tree = tree_data
-                outline.reviewed = False
-            else:
-                outline = Outline(
-                    project_id=project.id,
-                    mode="free",
-                    tree=tree_data,
-                    score_mapping={},
-                    reviewed=False,
-                )
-                db.add(outline)
-            if project.status in (
-                ProjectStatus.CREATED.value,
-                ProjectStatus.INTERPRETING.value,
-                ProjectStatus.ANALYZING.value,
+            existing_outline = outline_result.scalar_one_or_none()
+            if (
+                existing_outline
+                and isinstance(existing_outline.tree, dict)
+                and "coverage" in existing_outline.tree
+                and "coverage" not in tree_data
             ):
-                project.status = ProjectStatus.OUTLINING.value
-            await db.flush()
-            await _sync_chapters_from_outline(db, project.id, outline, tree_data)
+                tree_data["coverage"] = existing_outline.tree["coverage"]
+            outline = await upsert_outline(
+                db,
+                project.id,
+                tree_data,
+                mode=existing_outline.mode if existing_outline else "free",
+                score_mapping=existing_outline.score_mapping if existing_outline else {},
+                match_by_node_id=True,
+            )
             await db.commit()
             saved_outline = True
         outline_sections = [
@@ -706,6 +1121,7 @@ async def list_chapters(
                 "word_count": ch.word_count,
                 "sort_order": ch.sort_order,
                 "has_supplement": bool(_get_chapter_supplement(project, ch.id).strip()),
+                "has_illustration": _chapter_illustration_path(project_id, ch.id).exists(),
                 "revision_count": len(_get_chapter_revisions(project, ch.id)),
                 "version_count": len(_get_chapter_versions(project, ch.id)),
             }
@@ -742,18 +1158,23 @@ async def get_chapter_content(
     )
     analysis = analysis_result.scalar_one_or_none()
 
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+
+    clean_chapter_text = strip_leaked_selfcheck(chapter.content or "")
+    illustration_data_url = _read_chapter_illustration_data_url(project_id, chapter.id)
     return {
         "success": True,
         "chapter": {
             "id": chapter.id,
             "title": chapter.title,
-            "content": chapter.content or "",
+            "content": clean_chapter_text,
             "status": chapter.status,
             "mode": chapter.mode,
-            "word_count": chapter.word_count,
+            "word_count": len(clean_chapter_text.strip()) if clean_chapter_text else 0,
             "sort_order": chapter.sort_order,
             "supplement": _get_chapter_supplement(project, chapter.id),
-            "has_illustration": _chapter_illustration_path(project_id, chapter.id).exists(),
+            "has_illustration": illustration_data_url is not None,
+            "illustration_data_url": illustration_data_url,
             "chapter_hints": _build_chapter_hints(analysis, chapter.title, chapter_outline_text),
             "revision_history": _get_chapter_revisions(project, chapter.id),
             "versions": _get_chapter_versions(project, chapter.id),
@@ -782,9 +1203,12 @@ async def save_chapter_content(
     payload = body if isinstance(body, dict) else {}
 
     if "content" in payload and payload["content"] is not None:
-        new_content = str(payload["content"])
-        old_content = chapter.content or ""
-        if old_content.strip() and new_content.strip() != old_content.strip():
+        from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+
+        new_content = strip_leaked_selfcheck(str(payload["content"]))
+        normalized_content = new_content if new_content.strip() else ""
+        old_content = strip_leaked_selfcheck(chapter.content or "")
+        if old_content.strip() and normalized_content.strip() != old_content.strip():
             _push_chapter_version(
                 project,
                 chapter.id,
@@ -792,16 +1216,19 @@ async def save_chapter_content(
                 source="manual_edit",
                 note="手动修改前版本",
             )
-        chapter.content = new_content
-        chapter.word_count = len(new_content.strip())
-        chapter.status = "generated" if new_content.strip() else "pending"
-        if new_content.strip() and project.status in (
+        chapter.content = normalized_content
+        chapter.word_count = len(normalized_content.strip())
+        chapter.status = "generated" if normalized_content else "pending"
+        if normalized_content and project.status in (
             ProjectStatus.CREATED.value,
             ProjectStatus.INTERPRETING.value,
             ProjectStatus.ANALYZING.value,
             ProjectStatus.OUTLINING.value,
         ):
             project.status = ProjectStatus.GENERATING.value
+        elif not normalized_content:
+            await db.flush()
+            await _reconcile_project_status(db, project)
 
     if "supplement" in payload and payload["supplement"] is not None:
         _set_chapter_supplement(project, chapter.id, str(payload["supplement"]))
@@ -1531,6 +1958,53 @@ async def generate_chapter(
     }
 
 
+def _make_chapter_job_stream_response(job: _ChapterStreamJob) -> StreamingResponse:
+    """将 SSE 连接挂接到后台 _ChapterStreamJob（客户端断连只退订队列，绝不取消后台任务）。"""
+    queue: asyncio.Queue = asyncio.Queue()
+    # 在任何 await 之前同步抓取快照并登记订阅队列，保证不漏不重任何正文片段
+    initial_text = job.emitted_text
+    already_finished = job.finished
+    done_ev = job.done_event
+    err_ev = job.error_event
+    if not already_finished:
+        job.subscribers.append(queue)
+
+    async def event_generator():
+        try:
+            if initial_text:
+                yield f"data: {json.dumps({'content': initial_text}, ensure_ascii=False)}\n\n"
+            if already_finished:
+                if err_ev is not None:
+                    yield f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+                elif done_ev is not None:
+                    yield f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n"
+                return
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                if item.get("done") or item.get("error"):
+                    break
+        finally:
+            if queue in job.subscribers:
+                job.subscribers.remove(queue)
+
+    headers = {
+        # SSE 标准头：禁用代理/浏览器缓冲，长连接不被中间层掐断
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
+    if job.task_id:
+        headers["X-Task-Id"] = job.task_id
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=headers,
+    )
+
+
 async def _stream_generate_chapter_impl(
     project_id: str,
     chapter_id: str,
@@ -1547,10 +2021,11 @@ async def _stream_generate_chapter_impl(
     illustration_size: str = "landscape_16_9",
     remove_watermark: bool = True,
     illustration_prompt: str = "",
+    attach_only: bool = False,
     db: AsyncSession,
     current_user: User,
 ) -> StreamingResponse:
-    """流式生成/按建议重写章节正文的核心实现（GET EventSource 与 POST fetch SSE 共用）。"""
+    """流式生成/按建议重写章节正文的核心实现（后台独立完成 + 可重连流式缓冲）。"""
     project = await load_project_with_access(db, project_id, current_user)
 
     chapter_result = await db.execute(
@@ -1559,6 +2034,31 @@ async def _stream_generate_chapter_impl(
     chapter = chapter_result.scalar_one_or_none()
     if not chapter:
         raise HTTPException(status_code=404, detail="章节不存在")
+
+    # 若该章节已有运行中的后台流式任务，直接幂等挂接，不重复调 LLM 也不改写 supplement/备份
+    existing_job = _running_chapter_stream_job(project_id, chapter.id)
+    if existing_job is not None:
+        return _make_chapter_job_stream_response(existing_job)
+
+    # 仅重连模式：若后台任务在请求到达前刚好完成，直接返回完成事件而不重复触发生成
+    if attach_only:
+        already_done = {
+            "done": True,
+            "already_finished": True,
+            "word_count": chapter.word_count or len((chapter.content or "").strip()),
+            "illustration_saved": _chapter_illustration_path(project_id, chapter.id).exists(),
+            "revision_count": len(_get_chapter_revisions(project, chapter.id)),
+            "version_count": len(_get_chapter_versions(project, chapter.id)),
+        }
+
+        async def _already_done_gen():
+            yield f"data: {json.dumps(already_done, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _already_done_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # 前置获取 content Agent LLM（若停用立即抛 AgentDisabledError -> 409）
     gateway = await get_agent_llm("content", db, fallback_gateway=get_llm_gateway())
@@ -1585,9 +2085,12 @@ async def _stream_generate_chapter_impl(
                 )
                 sync_changed = True
             if current_content.strip():
+                from services.routers.projects import advance_project_status
+
                 chapter.content = current_content
                 chapter.word_count = len(current_content.strip())
                 chapter.status = "generated"
+                advance_project_status(project, ProjectStatus.GENERATING.value)
                 sync_changed = True
             if sync_changed:
                 await db.commit()
@@ -1675,20 +2178,98 @@ async def _stream_generate_chapter_impl(
     except ValueError as e:
         precheck_error = str(e)
 
+    # 模式前置校验失败（如B模式无知识库）：直接返回标准 error 事件，100% 兼容存量测试
+    if precheck_error:
+        async def _precheck_error_gen():
+            yield f"data: {json.dumps({'error': precheck_error}, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _precheck_error_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     stream_temp, stream_max_tokens = resolve_content_llm_params(gateway, mode, target_words)
 
-    async def event_generator():
-        # 模式前置校验失败（如B模式无知识库）：以标准 error 事件下发，
-        # 前端 EventSource/fetch SSE 的 data.error 分支会展示具体原因，而非笼统的连接失败
-        if precheck_error:
-            yield f"data: {json.dumps({'error': precheck_error}, ensure_ascii=False)}\n\n"
-            return
+    # 在提交后台任务前再次检查（await 期间可能有并发请求已创建）
+    existing_job = _running_chapter_stream_job(project_id, chapter.id)
+    if existing_job is not None:
+        return _make_chapter_job_stream_response(existing_job)
+
+    cid = str(chapter.id)
+    ctitle = str(chapter.title)
+    pid = str(project_id)
+
+    job = _ChapterStreamJob(
+        task_id="",
+        project_id=pid,
+        chapter_id=cid,
+        chapter_title=ctitle,
+        mode=mode,
+    )
+
+    async def _save_partial_bg(raw_partial: str) -> tuple[bool, int]:
+        from services.database import async_session
+
+        partial, _ = extract_selfcheck_block(raw_partial)
+        m_sc = SELFCHECK_MARKER_RE.search(partial)
+        if m_sc:
+            partial = partial[: m_sc.start()].rstrip()
+        wc = len(partial.strip())
+        if wc <= 200:
+            return False, wc
+        try:
+            session_factory = async_session()
+            async with session_factory() as bg_db:
+                bg_project = (
+                    await bg_db.execute(select(Project).where(Project.id == pid))
+                ).scalar_one_or_none()
+                bg_chapter = (
+                    await bg_db.execute(
+                        select(Chapter).where(Chapter.id == cid, Chapter.project_id == pid)
+                    )
+                ).scalar_one_or_none()
+                if bg_project is not None and bg_chapter is not None:
+                    old_content = bg_chapter.content or ""
+                    if old_content.strip() and old_content.strip() != partial.strip():
+                        _push_chapter_version(
+                            bg_project,
+                            bg_chapter.id,
+                            old_content,
+                            source="ai_rewrite",
+                            note="流式中断前原稿备份",
+                        )
+                    bg_chapter.content = partial
+                    bg_chapter.mode = mode
+                    bg_chapter.status = "partial"
+                    bg_chapter.word_count = wc
+                    await bg_db.flush()
+                    await _reconcile_project_status(bg_db, bg_project)
+                    await bg_db.commit()
+                    return True, wc
+        except Exception:
+            logger.exception("[章节流式] 后台保存半途内容失败")
+        return False, wc
+
+    async def _run_job(task):
+        from services.database import async_session
 
         collected_content: list[str] = []
         holdback = ""
         in_selfcheck = False
         emitted_chars = 0
         delim_len = max(len(SELFCHECK_DELIMITER) + 4, 20)
+        task.progress_message = f"正在生成《{ctitle}》..."
+
+        def _emit(part: str) -> None:
+            nonlocal emitted_chars
+            if not part:
+                return
+            emitted_chars += len(part)
+            job.emitted_text += part
+            task.progress = min(0.92, round(len(job.emitted_text) / max(target_words, 600), 2))
+            task.progress_message = f"正在生成《{ctitle}》（已产出 {len(job.emitted_text)} 字）"
+            job.broadcast({"content": part})
 
         try:
             stream_kwargs: dict[str, object] = {
@@ -1697,87 +2278,119 @@ async def _stream_generate_chapter_impl(
             }
             if stream_temp is not None:
                 stream_kwargs["temperature"] = stream_temp
+
             async for chunk in gateway.stream_chat(**stream_kwargs):
+                if task.cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
                 collected_content.append(chunk)
                 if in_selfcheck:
                     continue
                 holdback += chunk
                 m = SELFCHECK_MARKER_RE.search(holdback)
                 if m and (emitted_chars + m.start() >= 20):
-                    emit_part = holdback[: m.start()]
-                    if emit_part:
-                        emitted_chars += len(emit_part)
-                        yield f"data: {json.dumps({'content': emit_part}, ensure_ascii=False)}\n\n"
+                    _emit(holdback[: m.start()])
                     holdback = ""
                     in_selfcheck = True
                 elif len(holdback) > delim_len:
                     emit_part = holdback[:-delim_len]
                     holdback = holdback[-delim_len:]
-                    if emit_part:
-                        emitted_chars += len(emit_part)
-                        yield f"data: {json.dumps({'content': emit_part}, ensure_ascii=False)}\n\n"
+                    _emit(emit_part)
+
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
 
             if holdback and not in_selfcheck:
-                emitted_chars += len(holdback)
-                yield f"data: {json.dumps({'content': holdback}, ensure_ascii=False)}\n\n"
+                _emit(holdback)
 
             raw_full = "".join(collected_content)
             clean_content, model_sc = extract_selfcheck_block(raw_full)
-            if clean_content.strip():
-                await _persist_chapter_content(
-                    db,
-                    project_id,
-                    chapter.id,
-                    clean_content,
-                    mode=mode,
-                    status="generated",
-                    source="ai_rewrite" if rev_text else "ai_generate",
-                    note=(
-                        f"重写前备份（建议：{rev_text[:36]}）"
-                        if rev_text
-                        else "重新生成前备份"
-                    ),
-                )
-                if rev_text:
-                    _append_chapter_revision(project, chapter.id, rev_text)
-                await db.commit()
 
-            # 若开启了自动配图且当前章节尚无已绑定图片，尝试自动生成并落盘（失败不阻塞正文完成）
-            illustration_saved = _chapter_illustration_path(project_id, chapter.id).exists()
-            if enable_illustration and not illustration_saved:
-                try:
-                    from services.generate.skills.ai_image_skill import AiImageSkill
+            session_factory = async_session()
+            revision_count = 0
+            version_count = 0
+            illustration_saved = _chapter_illustration_path(pid, cid).exists()
 
-                    normalized_illustration_provider = (
-                        ""
-                        if (illustration_provider or "").strip().lower() in ("", "default")
-                        else illustration_provider.strip()
+            async with session_factory() as bg_db:
+                if clean_content.strip():
+                    await _persist_chapter_content(
+                        bg_db,
+                        pid,
+                        cid,
+                        clean_content,
+                        mode=mode,
+                        status="generated",
+                        source="ai_rewrite" if rev_text else "ai_generate",
+                        note=(
+                            f"重写前备份（建议：{rev_text[:36]}）"
+                            if rev_text
+                            else "重新生成前备份"
+                        ),
                     )
-                    img_prompt = illustration_prompt.strip() or f"Professional technical diagram for bidding section: {chapter.title}"
-                    img_params: dict[str, object] = {
-                        "prompt": img_prompt,
-                        "provider_id": normalized_illustration_provider,
-                        "provider": normalized_illustration_provider,
-                        "image_size": illustration_size,
-                        "remove_watermark": remove_watermark,
-                        "chapter_title": chapter.title,
-                    }
-                    if (illustration_model or "").strip():
-                        img_params["model"] = illustration_model.strip()
-                    img_ctx = SkillContext(
-                        project_id=project_id,
-                        db=db,
-                        llm=gateway,
-                        parameters=img_params,
-                    )
-                    img_res = await asyncio.wait_for(AiImageSkill().safe_execute(img_ctx), timeout=60.0)
-                    if img_res.success and isinstance(img_res.data, dict):
-                        saved_p = await _save_illustration_data(project_id, chapter.id, img_res.data)
-                        illustration_saved = saved_p is not None
-                    elif not img_res.success:
-                        logger.warning(f"[章节流式] 自动配图失败({chapter.title}): {img_res.error}")
-                except Exception as img_err:
-                    logger.info(f"[章节流式] 自动配图跳过({chapter.title}): {img_err}")
+                    bg_project = (
+                        await bg_db.execute(select(Project).where(Project.id == pid))
+                    ).scalar_one_or_none()
+                    if rev_text and bg_project is not None:
+                        _append_chapter_revision(bg_project, cid, rev_text)
+                    await bg_db.commit()
+                else:
+                    bg_project = (
+                        await bg_db.execute(select(Project).where(Project.id == pid))
+                    ).scalar_one_or_none()
+
+                if bg_project is not None:
+                    revision_count = len(_get_chapter_revisions(bg_project, cid))
+                    version_count = len(_get_chapter_versions(bg_project, cid))
+
+                # 若开启了自动配图且当前章节尚无已绑定图片，尝试自动生成并落盘（失败不阻塞正文完成，但明文透传失败原因）
+                illustration_error: str | None = None
+                if enable_illustration and not illustration_saved:
+                    task.progress_message = f"《{ctitle}》正文已完成，正在生成 AI 配图..."
+                    try:
+                        from services.generate.skills.ai_image_skill import AiImageSkill
+
+                        normalized_illustration_provider = (
+                            ""
+                            if (illustration_provider or "").strip().lower() in ("", "default")
+                            else illustration_provider.strip()
+                        )
+                        img_prompt = (
+                            illustration_prompt.strip()
+                            or f"Professional technical diagram for bidding section: {ctitle}"
+                        )
+                        img_params: dict[str, object] = {
+                            "prompt": img_prompt,
+                            "provider_id": normalized_illustration_provider,
+                            "provider": normalized_illustration_provider,
+                            "image_size": illustration_size,
+                            "remove_watermark": remove_watermark,
+                            "chapter_title": ctitle,
+                        }
+                        if (illustration_model or "").strip():
+                            img_params["model"] = illustration_model.strip()
+                        img_ctx = SkillContext(
+                            project_id=pid,
+                            db=bg_db,
+                            llm=gateway,
+                            parameters=img_params,
+                        )
+                        img_res = await asyncio.wait_for(
+                            AiImageSkill().safe_execute(img_ctx), timeout=115.0
+                        )
+                        if img_res.success and isinstance(img_res.data, dict):
+                            saved_p = await _save_illustration_data(pid, cid, img_res.data)
+                            illustration_saved = saved_p is not None
+                            if not illustration_saved:
+                                illustration_error = "AI 配图生成返回成功但图片下载或保存失败"
+                                logger.warning(f"[章节流式] {illustration_error}({ctitle})")
+                        elif not img_res.success:
+                            illustration_error = str(img_res.error or "AI 配图生成失败").strip()
+                            logger.warning(f"[章节流式] 自动配图失败({ctitle}): {illustration_error}")
+                    except asyncio.TimeoutError:
+                        illustration_error = "AI 配图生成超时（超过 115 秒），请检查配图模型服务状态"
+                        logger.warning(f"[章节流式] {illustration_error}({ctitle})")
+                    except Exception as img_err:
+                        illustration_error = str(img_err).strip() or "AI 配图生成异常"
+                        logger.warning(f"[章节流式] 自动配图异常({ctitle}): {illustration_error}")
 
             lint_report = lint_bid_text(clean_content)
             selfcheck_report = (
@@ -1791,56 +2404,70 @@ async def _stream_generate_chapter_impl(
                 else None
             )
 
-            done_event = {
+            word_count = len(clean_content.strip())
+            done_event: dict[str, object] = {
                 "done": True,
-                "word_count": len(clean_content.strip()),
+                "task_id": task.task_id,
+                "word_count": word_count,
                 "illustration_saved": illustration_saved,
-                "revision_count": len(_get_chapter_revisions(project, chapter.id)),
-                "version_count": len(_get_chapter_versions(project, chapter.id)),
+                "revision_count": revision_count,
+                "version_count": version_count,
                 "chapter_type": chapter_type,
                 "lint": lint_report,
                 "selfcheck": selfcheck_report,
             }
-            yield f"data: {json.dumps(done_event, ensure_ascii=False)}\n\n"
+            if illustration_error:
+                done_event["illustration_error"] = illustration_error
+                task.meta["illustration_error"] = illustration_error
+            task.progress = 1.0
+            task.progress_message = f"《{ctitle}》生成完成（{word_count} 字）"
+            job.finish(done_event=done_event)
+            ret_payload: dict[str, object] = {
+                "success": True,
+                "chapter_id": cid,
+                "chapter_title": ctitle,
+                "word_count": word_count,
+                "illustration_saved": illustration_saved,
+            }
+            if illustration_error:
+                ret_payload["illustration_error"] = illustration_error
+                ret_payload["warnings"] = [f"《{ctitle}》AI 配图失败：{illustration_error}"]
+            return ret_payload
         except asyncio.CancelledError:
-            # 客户端断开（EventSource/fetch 关闭）会以 CancelledError 取消生成器，
-            # 不属于 Exception 子类；同样保留足够的半途内容后再向上传播取消
-            partial = "".join(collected_content)
-            try:
-                if len(partial) > 200:
-                    chapter.content = partial
-                    chapter.mode = mode
-                    chapter.status = "partial"
-                    chapter.word_count = len(partial)
-                    await db.commit()
-            except Exception:
-                logger.exception("[章节流式] 断线保存半途内容失败")
+            partial_saved, partial_wc = await _save_partial_bg("".join(collected_content))
+            err_ev: dict[str, object] = {"error": "生成已取消", "cancelled": True}
+            if partial_saved:
+                err_ev["partial_saved"] = True
+                err_ev["word_count"] = partial_wc
+            job.finish(error_event=err_ev)
             raise
         except Exception as e:
-            # 断线/异常时保留半途内容（长度够才有保留价值），避免整章丢失
-            partial = "".join(collected_content)
-            try:
-                if len(partial) > 200:
-                    chapter.content = partial
-                    chapter.mode = mode
-                    chapter.status = "partial"
-                    chapter.word_count = len(partial)
-                    await db.commit()
-                    yield f"data: {json.dumps({'error': str(e), 'partial_saved': True, 'word_count': len(partial)}, ensure_ascii=False)}\n\n"
-                else:
-                    yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-            except Exception:
-                yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            partial_saved, partial_wc = await _save_partial_bg("".join(collected_content))
+            err_ev = (
+                {"error": str(e), "partial_saved": True, "word_count": partial_wc}
+                if partial_saved
+                else {"error": str(e)}
+            )
+            job.finish(error_event=err_ev)
+            raise
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            # SSE 标准头：禁用代理/浏览器缓冲，长连接不被中间层掐断
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
+    tm = TaskManager.instance()
+    task = await tm.submit(
+        "chapter_gen",
+        _run_job,
+        pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=pid,
+        meta={
+            "chapter_id": cid,
+            "chapter_title": ctitle,
+            "mode": mode,
         },
     )
+    job.task_id = task.task_id
+    _CHAPTER_STREAM_JOBS[(pid, cid)] = job
+
+    return _make_chapter_job_stream_response(job)
 
 
 @router.get("/{project_id}/content/stream/{chapter_id}")
@@ -1858,6 +2485,7 @@ async def stream_generate_chapter(
     revision_instruction: str = "",
     use_existing_content: bool = False,
     apply_revision_history: bool = True,
+    attach_only: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1877,6 +2505,7 @@ async def stream_generate_chapter(
         illustration_size=illustration_size,
         remove_watermark=remove_watermark,
         illustration_prompt=illustration_prompt,
+        attach_only=attach_only,
         db=db,
         current_user=current_user,
     )
@@ -1919,9 +2548,699 @@ async def stream_generate_chapter_post(
         illustration_size=str(payload.get("illustration_size") or "landscape_16_9"),
         remove_watermark=bool(payload.get("remove_watermark", True)),
         illustration_prompt=str(payload.get("illustration_prompt") or ""),
+        attach_only=bool(payload.get("attach_only", False)),
         db=db,
         current_user=current_user,
     )
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    """判断 LLM 流式/生成异常是否属于可退避重试的限流（429）或瞬时网络/超时错误。"""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
+        return True
+    try:
+        import httpx
+
+        if isinstance(
+            exc,
+            (
+                httpx.TimeoutException,
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+            ),
+        ):
+            return True
+    except Exception:
+        pass
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    if status_code in (429, 502, 503, 504):
+        return True
+    msg = str(exc or "").lower()
+    retry_tokens = (
+        "429",
+        "too many requests",
+        "rate limit",
+        "ratelimit",
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+        "service unavailable",
+        "502",
+        "503",
+        "504",
+    )
+    return any(tok in msg for tok in retry_tokens)
+
+
+async def _do_batch_chapters(
+    task,
+    project_id: str,
+    target_ids: list[str],
+    *,
+    mode: str = "A",
+    concurrency: int = 3,
+    enable_illustration: bool = False,
+    illustration_provider: str = "default",
+    illustration_model: str = "",
+    illustration_size: str = "landscape_16_9",
+    remove_watermark: bool = True,
+) -> dict:
+    """后台受控并发异步批量生成章节正文：
+    - Step A 毫秒级只读事务构造上下文并立即释放数据库连接；
+    - Step B 无 DB 会话并发执行知识库检索与流式 LLM 生成（支持 429/瞬时超时指数退避重试及取消即刻中断）；
+    - Step C write_lock 保护毫秒级原子写库，正文落库即对外可见，可选配图并发执行不阻塞其他章写库。
+    """
+    from services.database import async_session
+    from services.generate.skills.content_gen_skill import (
+        NO_KB_ERROR,
+        ContentGenSkill,
+        extract_selfcheck_block,
+        resolve_content_llm_params,
+    )
+
+    session_factory = async_session()
+    total = len(target_ids)
+    try:
+        eff_concurrency = max(1, min(int(concurrency or 3), 5))
+    except (TypeError, ValueError):
+        eff_concurrency = 3
+
+    norm_mode = (mode or "A").strip().upper() or "A"
+    semaphore = asyncio.Semaphore(eff_concurrency)
+    write_lock = asyncio.Lock()
+    state_lock = asyncio.Lock()
+
+    active_map: dict[str, dict[str, object]] = {}
+    completed_chapter_ids: list[str] = []
+    completed_illustration_chapter_ids: list[str] = []
+    completed_count = 0
+    failed: list[dict[str, str]] = []
+    warnings: list[str] = []
+    project_missing = False
+
+    task.meta["concurrency"] = eff_concurrency
+    task.meta["active_chapter_ids"] = []
+    task.meta["active_chapters"] = []
+    task.meta["completed_chapter_ids"] = []
+    task.meta["completed_illustration_chapter_ids"] = []
+
+    def _sync_progress_locked(last_completed_title: str = "") -> None:
+        """在持有 state_lock 时原子同步 task.progress / task.meta / task.progress_message。"""
+        active_items = [
+            {
+                "chapter_id": k,
+                "title": str(v.get("title") or ""),
+                "chars": int(v.get("chars") or 0),
+                "phase": str(v.get("phase") or "content"),
+            }
+            for k, v in active_map.items()
+        ]
+        active_ids = [item["chapter_id"] for item in active_items]
+        task.meta["active_chapter_ids"] = active_ids
+        task.meta["active_chapters"] = active_items
+        task.meta["completed_count"] = completed_count
+        task.meta["completed_chapter_ids"] = list(completed_chapter_ids)
+        task.meta["completed_illustration_chapter_ids"] = list(completed_illustration_chapter_ids)
+        if active_items:
+            task.meta["current_chapter_id"] = active_items[0]["chapter_id"]
+            task.meta["current_chapter_title"] = active_items[0]["title"]
+        else:
+            task.meta["current_chapter_id"] = None
+            task.meta["current_chapter_title"] = ""
+
+        in_flight_fraction = 0.0
+        for info in active_map.values():
+            phase = str(info.get("phase") or "content")
+            if phase == "illustration":
+                in_flight_fraction += 0.90
+            else:
+                chars_val = int(info.get("chars") or 0)
+                target_words_val = int(info.get("target_words") or 600)
+                in_flight_fraction += min(0.85, chars_val / max(target_words_val, 600))
+
+        task.progress = min(
+            0.99,
+            round((completed_count + in_flight_fraction) / max(total, 1), 4),
+        )
+
+        if active_items:
+            titles_preview = "".join(f"《{item['title']}》" for item in active_items[:3])
+            if len(active_items) > 3:
+                titles_preview += f"等{len(active_items)}章"
+            illustrating_cnt = sum(1 for item in active_items if item["phase"] == "illustration")
+            if illustrating_cnt == len(active_items):
+                task.progress_message = (
+                    f"并发配图中（已完成 {completed_count}/{total} · 正在配图 {len(active_items)} 章：{titles_preview}）"
+                )
+            else:
+                task.progress_message = (
+                    f"并发生成中（已完成 {completed_count}/{total} · 正在同时生成 {len(active_items)} 章：{titles_preview}）"
+                )
+        elif last_completed_title:
+            task.progress_message = f"已完成 {completed_count}/{total} 章（刚完成：{last_completed_title}）"
+        else:
+            task.progress_message = f"已完成 {completed_count}/{total} 章"
+
+    async def _sleep_cancellable(delay: float) -> None:
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
+        try:
+            await asyncio.wait_for(task.cancel_event.wait(), timeout=delay)
+            raise asyncio.CancelledError("任务已取消")
+        except asyncio.TimeoutError:
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+
+    async def _process_chapter(cid: str) -> None:
+        nonlocal completed_count, project_missing
+
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
+
+        async with semaphore:
+            if task.cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+
+            # 跳过当前正在单章流式生成中的章节，杜绝同章双任务并发写库冲突
+            if _running_chapter_stream_job(project_id, cid) is not None:
+                logger.info(f"[批量生成] 跳过正在单章流式生成中的章节 chapter_id={cid}")
+                return
+
+            ch_title = ""
+            entered_active = False
+            try:
+                # ── Step A：毫秒级只读事务，读取上下文与网关后立即释放 DB 连接 ──
+                async with session_factory() as read_db:
+                    project = (
+                        await read_db.execute(select(Project).where(Project.id == project_id))
+                    ).scalar_one_or_none()
+                    if not project:
+                        async with state_lock:
+                            project_missing = True
+                        return
+
+                    chapter = (
+                        await read_db.execute(
+                            select(Chapter).where(Chapter.id == cid, Chapter.project_id == project_id)
+                        )
+                    ).scalar_one_or_none()
+                    if not chapter:
+                        async with state_lock:
+                            failed.append({"chapter_id": cid, "title": cid, "error": "章节不存在"})
+                            _sync_progress_locked()
+                        return
+
+                    ch_title = str(chapter.title or "")
+                    effective_supplement = _get_chapter_supplement(project, chapter.id)
+                    prior_instructions = [
+                        r["instruction"] for r in _get_chapter_revisions(project, chapter.id)
+                    ]
+                    outline = (
+                        await read_db.execute(select(Outline).where(Outline.project_id == project.id))
+                    ).scalar_one_or_none()
+                    chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+                    ctx_bundle = await _build_chapter_tender_context_bundle(
+                        read_db,
+                        project,
+                        chapter.title,
+                        chapter_outline_text,
+                        chapter_id=chapter.id,
+                        outline=outline,
+                        budget=10000,
+                    )
+                    gateway = await get_agent_llm("content", read_db, fallback_gateway=get_llm_gateway())
+                # read_db 上下文已退出，连接已归还
+
+                if task.cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
+
+                target_words = int(ctx_bundle.get("target_words") or 2000)
+                async with state_lock:
+                    active_map[cid] = {
+                        "title": ch_title,
+                        "chars": 0,
+                        "phase": "content",
+                        "target_words": target_words,
+                    }
+                    entered_active = True
+                    _sync_progress_locked()
+
+                # ── Step B：纯异步无 DB 并发阶段（知识库检索 + LLM 流式生成 + 429/超时退避重试） ──
+                kb_context = ""
+                if norm_mode in ("A", "B"):
+                    from services.generate.skills.knowledge_assist_skill import (
+                        format_kb_context,
+                        search_all_knowledge,
+                    )
+
+                    query = f"{ch_title} {chapter_outline_text[:500]}".strip()
+                    kb_context = format_kb_context(await search_all_knowledge(query, top_k=5))
+
+                if task.cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
+
+                if norm_mode == "B" and not kb_context:
+                    async with state_lock:
+                        failed.append({"chapter_id": cid, "title": ch_title, "error": NO_KB_ERROR})
+                    return
+
+                messages = ContentGenSkill.build_messages(
+                    norm_mode,
+                    ch_title,
+                    chapter_outline_text,
+                    ctx_bundle["text"],
+                    kb_context,
+                    word_count=target_words,
+                    user_supplement=effective_supplement,
+                    revision_instruction="",
+                    existing_content="",
+                    revision_history=prior_instructions,
+                    chapter_type=ctx_bundle["chapter_type"],
+                    score_items=ctx_bundle["score_items"],
+                    star_items=ctx_bundle["star_items"],
+                    include_selfcheck=True,
+                )
+                stream_temp, stream_max_tokens = resolve_content_llm_params(
+                    gateway, norm_mode, target_words
+                )
+
+                clean_content = ""
+                retry_delays = (2.0, 4.0)
+                for attempt in range(len(retry_delays) + 1):
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
+                    try:
+                        if hasattr(gateway, "stream_chat"):
+                            stream_kwargs: dict[str, object] = {
+                                "messages": messages,
+                                "max_tokens": stream_max_tokens,
+                            }
+                            if stream_temp is not None:
+                                stream_kwargs["temperature"] = stream_temp
+                            collected: list[str] = []
+                            char_count = 0
+                            last_reported_chars = 0
+                            async for chunk in gateway.stream_chat(**stream_kwargs):
+                                if task.cancel_event.is_set():
+                                    raise asyncio.CancelledError("任务已取消")
+                                text_chunk = str(chunk or "")
+                                if not text_chunk:
+                                    continue
+                                collected.append(text_chunk)
+                                char_count += len(text_chunk)
+                                if char_count - last_reported_chars >= 80 or last_reported_chars == 0:
+                                    last_reported_chars = char_count
+                                    async with state_lock:
+                                        if cid in active_map:
+                                            active_map[cid]["chars"] = char_count
+                                            active_map[cid]["phase"] = "content"
+                                            _sync_progress_locked()
+                            async with state_lock:
+                                if cid in active_map:
+                                    active_map[cid]["chars"] = char_count
+                                    _sync_progress_locked()
+                            raw_full = "".join(collected)
+                            clean_content, _ = extract_selfcheck_block(raw_full)
+                        else:
+                            skill = ContentGenSkill()
+                            skill_res = await skill.safe_execute(
+                                SkillContext(
+                                    project_id=project_id,
+                                    db=None,
+                                    llm=gateway,
+                                    parameters={
+                                        "mode": norm_mode,
+                                        "chapter_title": ch_title,
+                                        "chapter_outline": chapter_outline_text,
+                                        "tender_context": ctx_bundle["text"],
+                                        "kb_context": kb_context,
+                                        "score_items": ctx_bundle["score_items"],
+                                        "star_items": ctx_bundle["star_items"],
+                                        "chapter_type": ctx_bundle["chapter_type"],
+                                        "word_count": target_words,
+                                        "user_supplement": effective_supplement,
+                                        "revision_history": prior_instructions,
+                                    },
+                                )
+                            )
+                            if not skill_res.success or not skill_res.data:
+                                err_text = skill_res.error or "章节生成失败"
+                                if attempt < len(retry_delays) and _is_retryable_llm_error(RuntimeError(err_text)):
+                                    raise RuntimeError(err_text)
+                                async with state_lock:
+                                    failed.append({
+                                        "chapter_id": cid,
+                                        "title": ch_title,
+                                        "error": err_text,
+                                    })
+                                return
+                            clean_content = str(skill_res.data.get("content") or "")
+                            async with state_lock:
+                                if cid in active_map:
+                                    active_map[cid]["chars"] = len(clean_content.strip())
+                                    _sync_progress_locked()
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as llm_exc:
+                        if attempt < len(retry_delays) and _is_retryable_llm_error(llm_exc):
+                            delay = retry_delays[attempt]
+                            logger.warning(
+                                f"[批量并发生成] 《{ch_title}》触发限流/瞬时超时（第 {attempt + 1} 次重试，{delay}s 后重试）: {llm_exc}"
+                            )
+                            async with state_lock:
+                                if cid in active_map:
+                                    active_map[cid]["chars"] = 0
+                                    _sync_progress_locked()
+                            await _sleep_cancellable(delay)
+                            continue
+                        raise
+
+                if task.cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
+
+                if not clean_content.strip():
+                    async with state_lock:
+                        failed.append({"chapter_id": cid, "title": ch_title, "error": "生成正文为空"})
+                    return
+
+                # ── Step C：毫秒级原子写事务（write_lock 串行化落库，绝不跨 LLM 持锁） ──
+                async with write_lock:
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
+                    async with session_factory() as write_db:
+                        await _persist_chapter_content(
+                            write_db,
+                            project_id,
+                            cid,
+                            clean_content,
+                            mode=norm_mode,
+                            status="generated",
+                            source="ai_generate",
+                            note="批量生成前备份",
+                        )
+                        await write_db.commit()
+
+                # 正文一落库立即追加 completed_chapter_ids，前端不等配图就能立刻刷绿可读
+                need_illustration = (
+                    enable_illustration and not _chapter_illustration_path(project_id, cid).exists()
+                )
+                async with state_lock:
+                    if cid not in completed_chapter_ids:
+                        completed_chapter_ids.append(cid)
+                    task.meta["completed_chapter_ids"] = list(completed_chapter_ids)
+                    task.meta["last_completed_chapter_id"] = cid
+                    if need_illustration and cid in active_map:
+                        active_map[cid]["phase"] = "illustration"
+                        active_map[cid]["chars"] = len(clean_content.strip())
+                        _sync_progress_locked()
+
+                # 可选自动配图：释放 write_lock 后并发执行，不阻塞其他章节写库
+                if need_illustration:
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
+                    try:
+                        from services.generate.skills.ai_image_skill import AiImageSkill
+
+                        normalized_provider = (
+                            ""
+                            if (illustration_provider or "").strip().lower() in ("", "default")
+                            else illustration_provider.strip()
+                        )
+                        img_params: dict[str, object] = {
+                            "prompt": f"Professional technical diagram for bidding section: {ch_title}",
+                            "provider_id": normalized_provider,
+                            "provider": normalized_provider,
+                            "image_size": illustration_size,
+                            "remove_watermark": remove_watermark,
+                            "chapter_title": ch_title,
+                            "cancel_event": task.cancel_event,
+                        }
+                        if (illustration_model or "").strip():
+                            img_params["model"] = illustration_model.strip()
+                        img_ctx = SkillContext(
+                            project_id=project_id,
+                            db=None,
+                            llm=gateway,
+                            parameters=img_params,
+                        )
+                        img_res = await asyncio.wait_for(
+                            AiImageSkill().safe_execute(img_ctx), timeout=115.0
+                        )
+                        if img_res.success and isinstance(img_res.data, dict):
+                            saved_p = await _save_illustration_data(project_id, cid, img_res.data)
+                            if saved_p is None:
+                                warn_msg = f"《{ch_title}》AI 配图失败：图片下载或落盘失败"
+                                async with state_lock:
+                                    warnings.append(warn_msg)
+                                logger.warning(f"[批量生成] {warn_msg}")
+                            else:
+                                async with state_lock:
+                                    if cid not in completed_illustration_chapter_ids:
+                                        completed_illustration_chapter_ids.append(cid)
+                                    task.meta["completed_illustration_chapter_ids"] = list(
+                                        completed_illustration_chapter_ids
+                                    )
+                        else:
+                            err_detail = str(img_res.error or "AI 配图生成失败").strip()
+                            warn_msg = f"《{ch_title}》AI 配图失败：{err_detail}"
+                            async with state_lock:
+                                warnings.append(warn_msg)
+                            logger.warning(f"[批量生成] {warn_msg}")
+                    except asyncio.CancelledError:
+                        raise
+                    except asyncio.TimeoutError:
+                        warn_msg = f"《{ch_title}》AI 配图超时（超过 115 秒）"
+                        async with state_lock:
+                            warnings.append(warn_msg)
+                        logger.warning(f"[批量生成] {warn_msg}")
+                    except Exception as img_err:
+                        warn_msg = f"《{ch_title}》AI 配图失败：{str(img_err).strip() or '未知异常'}"
+                        async with state_lock:
+                            warnings.append(warn_msg)
+                        logger.warning(f"[批量生成] {warn_msg}")
+
+                async with state_lock:
+                    active_map.pop(cid, None)
+                    entered_active = False
+                    completed_count += 1
+                    task.meta["completed_count"] = completed_count
+                    task.meta["last_completed_chapter_id"] = cid
+                    _sync_progress_locked(last_completed_title=ch_title)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ch_err:
+                logger.error(f"[批量生成] 章节生成异常({ch_title or cid}): {ch_err}")
+                async with state_lock:
+                    failed.append({"chapter_id": cid, "title": ch_title or cid, "error": str(ch_err)})
+            finally:
+                if entered_active:
+                    async with state_lock:
+                        active_map.pop(cid, None)
+                        _sync_progress_locked()
+
+    worker_tasks = [asyncio.create_task(_process_chapter(cid)) for cid in target_ids]
+
+    async def _watch_cancel() -> None:
+        await task.cancel_event.wait()
+        for wt in worker_tasks:
+            if not wt.done():
+                wt.cancel()
+
+    cancel_watcher = asyncio.create_task(_watch_cancel())
+    try:
+        await asyncio.gather(*worker_tasks)
+    except asyncio.CancelledError:
+        for wt in worker_tasks:
+            if not wt.done():
+                wt.cancel()
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
+        async with state_lock:
+            active_map.clear()
+            task.meta["active_chapter_ids"] = []
+            task.meta["active_chapters"] = []
+            task.meta["current_chapter_id"] = None
+            task.meta["current_chapter_title"] = ""
+        raise
+    finally:
+        if not cancel_watcher.done():
+            cancel_watcher.cancel()
+            await asyncio.gather(cancel_watcher, return_exceptions=True)
+        unfinished = [wt for wt in worker_tasks if not wt.done()]
+        if unfinished:
+            for wt in unfinished:
+                wt.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
+
+    if project_missing:
+        return {
+            "success": False,
+            "error": "项目不存在",
+            "total": total,
+            "completed": completed_count,
+            "failed": failed,
+        }
+
+    task.meta["active_chapter_ids"] = []
+    task.meta["active_chapters"] = []
+    task.meta["current_chapter_id"] = None
+    task.meta["current_chapter_title"] = ""
+    task.meta["completed_count"] = completed_count
+    task.meta["completed_chapter_ids"] = list(completed_chapter_ids)
+    task.meta["completed_illustration_chapter_ids"] = list(completed_illustration_chapter_ids)
+    task.progress = 1.0
+    task.progress_message = (
+        f"批量生成完成（成功 {completed_count}/{total} 章）"
+        if not failed
+        else f"批量生成结束（成功 {completed_count}/{total} 章，失败 {len(failed)} 章）"
+    )
+    return {
+        "success": len(failed) == 0,
+        "total": total,
+        "completed": completed_count,
+        "failed": failed,
+        "warnings": warnings,
+        "concurrency": eff_concurrency,
+        "error": (
+            f"以下 {len(failed)} 章生成失败：{'、'.join(f['title'] for f in failed)}"
+            if failed
+            else None
+        ),
+    }
+
+
+@router.post("/{project_id}/chapters/batch")
+async def batch_generate_chapters(
+    project_id: str,
+    body: dict | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """真正的后台受控并发异步批量章节生成端点：立即返回 task_id，逐章落库，支持切页与中途查看已完成章节。"""
+    await load_project_with_access(db, project_id, current_user)
+
+    # 防重入：同项目已有活跃批量生成任务时幂等返回
+    running = _running_batch_chapters_task(project_id)
+    if running is not None:
+        return {
+            "task_id": running.task_id,
+            "task_type": "batch_chapter_gen",
+            "status": running.status.value,
+            "already_running": True,
+            "total_chapters": running.meta.get("total_chapters", 0),
+            "concurrency": running.meta.get("concurrency", 3),
+        }
+
+    # 前置校验 content Agent 启用状态（若已停用立即返回 409）
+    await get_agent_llm("content", db, fallback_gateway=get_llm_gateway())
+
+    payload = body if isinstance(body, dict) else {}
+    raw_chapter_ids = payload.get("chapter_ids")
+    chapter_ids = (
+        [str(x).strip() for x in raw_chapter_ids if str(x).strip()]
+        if isinstance(raw_chapter_ids, list)
+        else None
+    )
+    force = bool(payload.get("force", False))
+    mode = str(payload.get("mode") or "A").strip().upper() or "A"
+    raw_concurrency = payload.get("concurrency")
+    try:
+        parsed_concurrency = int(raw_concurrency) if raw_concurrency is not None else 3
+    except (TypeError, ValueError):
+        parsed_concurrency = 3
+    concurrency = max(1, min(parsed_concurrency, 5))
+    enable_illustration = bool(payload.get("enable_illustration", False))
+    illustration_provider = str(payload.get("illustration_provider") or "default")
+    illustration_model = str(payload.get("illustration_model") or "")
+    illustration_size = str(payload.get("illustration_size") or "landscape_16_9")
+    remove_watermark = bool(payload.get("remove_watermark", True))
+
+    chapters = (
+        await db.execute(
+            select(Chapter)
+            .where(Chapter.project_id == project_id)
+            .order_by(Chapter.sort_order)
+        )
+    ).scalars().all()
+    if not chapters:
+        raise HTTPException(status_code=400, detail="当前项目暂无章节，请先生成或保存标书大纲")
+
+    if chapter_ids:
+        wanted = set(chapter_ids)
+        targets = [ch for ch in chapters if ch.id in wanted]
+    elif force:
+        targets = list(chapters)
+    else:
+        targets = [
+            ch
+            for ch in chapters
+            if (ch.status not in ("generated", "done")) or not (ch.content or "").strip()
+        ]
+
+    if not targets:
+        raise HTTPException(
+            status_code=400,
+            detail="没有待生成的章节（所有章节已生成；如需全部重生成请传 force=true）",
+        )
+
+    # 排除正在单章流式生成中的章节，防止同章并发双跑写库冲突
+    targets = [
+        ch for ch in targets if _running_chapter_stream_job(project_id, ch.id) is None
+    ]
+    if not targets:
+        raise HTTPException(
+            status_code=409,
+            detail="待生成章节当前正在单章流式生成中，请等待完成后再启动批量生成",
+        )
+
+    target_ids = [ch.id for ch in targets]
+    first_ch = targets[0]
+
+    tm = TaskManager.instance()
+    task = await tm.submit(
+        "batch_chapter_gen",
+        _do_batch_chapters,
+        str(project_id),
+        target_ids,
+        mode=mode,
+        concurrency=concurrency,
+        enable_illustration=enable_illustration,
+        illustration_provider=illustration_provider,
+        illustration_model=illustration_model,
+        illustration_size=illustration_size,
+        remove_watermark=remove_watermark,
+        pass_task=True,
+        timeout=3600,
+        owner_id=str(current_user.id),
+        project_id=str(project_id),
+        meta={
+            "total_chapters": len(target_ids),
+            "completed_count": 0,
+            "completed_chapter_ids": [],
+            "completed_illustration_chapter_ids": [],
+            "concurrency": concurrency,
+            "active_chapter_ids": [],
+            "active_chapters": [],
+            "current_chapter_id": first_ch.id,
+            "current_chapter_title": first_ch.title,
+            "mode": mode,
+            "force": force,
+        },
+    )
+    _BATCH_CHAPTER_TASKS[str(project_id)] = task.task_id
+
+    return {
+        "task_id": task.task_id,
+        "task_type": "batch_chapter_gen",
+        "status": task.status.value,
+        "already_running": False,
+        "total_chapters": len(target_ids),
+        "concurrency": concurrency,
+    }
 
 
 def _resolve_export_template(project: Project, template: str | None) -> str:
@@ -1936,10 +3255,125 @@ def _resolve_export_template(project: Project, template: str | None) -> str:
     return "通用标准标书"
 
 
+_EXPAND_MODE_LABELS: dict[str, str] = {
+    "expand": "扩写充实",
+    "polish": "专业润色",
+    "condense": "精简去水",
+    "quantify": "量化指标",
+    "rewrite": "重写精修",
+}
+
+
+async def _do_expand_chapter(
+    task,
+    project_id: str,
+    chapter_id: str,
+    mode: str,
+    original_text: str,
+    instruction: str,
+    target_words,
+) -> dict:
+    from services.database import async_session
+    from services.generate.skills.content_expand_skill import ContentExpandSkill
+
+    mode_label = _EXPAND_MODE_LABELS.get(mode, mode)
+    session_factory = async_session()
+    async with session_factory() as bg_db:
+        try:
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+            if task is not None:
+                task.progress = 0.15
+                task.progress_message = f"正在加载章节上下文与关联招标要求..."
+
+            project = (
+                await bg_db.execute(select(Project).where(Project.id == project_id))
+            ).scalar_one_or_none()
+            chapter = (
+                await bg_db.execute(
+                    select(Chapter).where(
+                        Chapter.id == chapter_id, Chapter.project_id == project_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if not project or not chapter:
+                return {"success": False, "error": "项目或章节不存在"}
+
+            outline = (
+                await bg_db.execute(select(Outline).where(Outline.project_id == project.id))
+            ).scalar_one_or_none()
+            chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+            tender_context = await _build_chapter_tender_context(
+                bg_db, project, chapter.title, chapter_outline_text, budget=4000
+            )
+
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+            if task is not None:
+                task.progress = 0.45
+                task.progress_message = f"AI 正在对《{chapter.title}》执行「{mode_label}」..."
+
+            gateway = await get_agent_llm("content", bg_db, fallback_gateway=get_llm_gateway())
+            skill = ContentExpandSkill()
+            skill_result = await skill.safe_execute(
+                SkillContext(
+                    project_id=project_id,
+                    db=bg_db,
+                    llm=gateway,
+                    parameters={
+                        "text": original_text,
+                        "mode": mode,
+                        "instruction": instruction,
+                        "target_words": target_words,
+                        "tender_context": tender_context,
+                    },
+                )
+            )
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消"}
+            if not skill_result.success:
+                return {
+                    "success": False,
+                    "data": None,
+                    "error": skill_result.error or "内容扩写/润色失败",
+                }
+
+            if task is not None:
+                task.progress = 0.92
+                task.progress_message = "正在整理精修对比预览..."
+
+            data = skill_result.data if isinstance(skill_result.data, dict) else {}
+            revised_text = str(data.get("content") or "")
+            if task is not None:
+                task.progress = 1.0
+                task.progress_message = f"《{chapter.title}》{mode_label}精修完成"
+            return {
+                "success": True,
+                "data": {
+                    "original": original_text,
+                    "revised": revised_text,
+                    "word_count": len(revised_text.strip()),
+                    "applied": False,
+                    "mode": mode,
+                    "chapter_id": chapter_id,
+                    "changes_summary": str(data.get("changes_summary") or ""),
+                },
+                "error": None,
+            }
+        except asyncio.CancelledError:
+            await bg_db.rollback()
+            raise
+        except Exception as e:
+            await bg_db.rollback()
+            logger.error(f"[章节精修] 异常 project_id={project_id}, chapter_id={chapter_id}: {e}")
+            return {"success": False, "data": None, "error": str(e)}
+
+
 @router.post("/{project_id}/content/{chapter_id}/expand")
 async def expand_chapter_content(
     project_id: str,
     chapter_id: str,
+    async_mode: bool = Query(False, description="是否以异步后台任务执行章节精修"),
     body: dict | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1969,6 +3403,51 @@ async def expand_chapter_content(
 
     instruction = str(payload.get("instruction") or "").strip()
     target_words = payload.get("target_words")
+
+    if async_mode:
+        tm = TaskManager.instance()
+        active_expand = tm.list_tasks(
+            project_id=str(project.id),
+            task_types={"chapter_expand"},
+            active_only=True,
+        )
+        running = next(
+            (t for t in active_expand if str(t.meta.get("chapter_id") or "") == str(chapter_id)),
+            None,
+        )
+        if running:
+            return {
+                "task_id": running.task_id,
+                "task_type": "chapter_expand",
+                "status": running.status.value,
+                "already_running": True,
+            }
+        task = await tm.submit(
+            "chapter_expand",
+            _do_expand_chapter,
+            str(project.id),
+            str(chapter_id),
+            mode,
+            original_text,
+            instruction,
+            target_words,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project.id),
+            meta={
+                "chapter_id": str(chapter_id),
+                "chapter_title": chapter.title,
+                "action": mode,
+                "mode": mode,
+                "has_selection": bool(selection),
+            },
+        )
+        return {
+            "task_id": task.task_id,
+            "task_type": "chapter_expand",
+            "status": task.status.value,
+            "already_running": False,
+        }
 
     outline = (
         await db.execute(select(Outline).where(Outline.project_id == project.id))
@@ -2019,7 +3498,24 @@ async def expand_chapter_content(
     }
 
 
+# project_id -> task_id，防止同项目一键 7-Agent 流水线并发双跑
+_PIPELINE_TASKS: dict[str, str] = {}
+
+
+def _running_pipeline_task(project_id: str):
+    tid = _PIPELINE_TASKS.get(project_id)
+    if not tid:
+        return None
+    from core.task_manager import TaskStatus
+
+    task = TaskManager.instance().get_task(tid)
+    if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+        return task
+    return None
+
+
 async def _do_run_pipeline(
+    task,
     project_id: str,
     start_stage: str = "interpret",
     skip_gates: bool = False,
@@ -2040,6 +3536,37 @@ async def _do_run_pipeline(
             if not proj:
                 return {"success": False, "error": "项目不存在"}
 
+            async def _on_pipeline_progress(_skill_name: str, _event: str, data: dict):
+                if task.cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
+                if isinstance(data, dict) and data.get("total"):
+                    done_raw = float(data.get("done", 0) or 0)
+                    total = max(int(data.get("total", 1) or 1), 1)
+                    stage_id = data.get("stage")
+                    stage_label = str(data.get("stage_name") or stage_id or "").strip()
+                    task.progress = min(0.98, round(done_raw / total, 4))
+                    if stage_id:
+                        task.meta["current_stage"] = str(stage_id)
+                    if "completed_chapters" in data:
+                        task.meta["completed_chapters"] = int(data.get("completed_chapters") or 0)
+                    if "total_chapters" in data:
+                        task.meta["total_chapters"] = int(data.get("total_chapters") or 0)
+                    if "active_chapter_ids" in data and isinstance(data.get("active_chapter_ids"), list):
+                        task.meta["active_chapter_ids"] = [str(x) for x in data["active_chapter_ids"]]
+                    done_display = (
+                        int(done_raw)
+                        if abs(done_raw - round(done_raw)) < 1e-6
+                        else round(done_raw, 1)
+                    )
+                    if stage_id == "content" and "completed_chapters" in data and stage_label:
+                        task.progress_message = f"一键流水线进行中：{stage_label}"
+                    else:
+                        task.progress_message = (
+                            f"一键流水线进行中（{done_display}/{total}）：{stage_label}"
+                            if stage_label
+                            else f"一键流水线进行中（{done_display}/{total}）"
+                        )
+
             effective_template = _resolve_export_template(proj, template or None)
             skill = MultiAgentPipelineSkill()
             ctx = SkillContext(
@@ -2054,17 +3581,86 @@ async def _do_run_pipeline(
                     "template": effective_template,
                     "output_format": output_format,
                     "commit_each_stage": True,
+                    "cancel_event": task.cancel_event,
                 },
+                progress_callback=_on_pipeline_progress,
             )
             result = await skill.safe_execute(ctx)
             # 兜底提交尾部未提交变更（前序已完成阶段已在各自阶段内逐段 commit）
             await db.commit()
+
+            inner_data = result.data if isinstance(result.data, dict) else {}
+            stage_results = (
+                inner_data.get("stage_results")
+                if isinstance(inner_data.get("stage_results"), dict)
+                else {}
+            )
+            errors = (
+                inner_data.get("errors")
+                if isinstance(inner_data.get("errors"), list)
+                else []
+            )
+            next_stage_map = {
+                "interpret": "outline",
+                "outline": "content",
+                "content": "check",
+                "check": "format",
+                "format": "final_check",
+                "final_check": "export",
+            }
+            gate_blocked = False
+            blocked_stage: str | None = None
+            resume_stage: str | None = None
+            blocked_reason = ""
+            for st_id, st_obj in stage_results.items():
+                if isinstance(st_obj, dict) and st_obj.get("gate_blocked"):
+                    gate_blocked = True
+                    blocked_stage = str(st_id)
+                    stage_ok = st_obj.get("success") is True
+                    resume_stage = next_stage_map.get(blocked_stage) if stage_ok else blocked_stage
+                    blocked_reason = str(
+                        st_obj.get("error") or st_obj.get("gate_reason") or ""
+                    ).strip()
+                    break
+
+            first_err_msg = ""
+            if not gate_blocked and errors:
+                first_err = errors[0]
+                if isinstance(first_err, dict):
+                    if not resume_stage and isinstance(first_err.get("stage"), str):
+                        resume_stage = first_err["stage"]
+                    first_err_msg = str(first_err.get("error") or "").strip()
+                else:
+                    first_err_msg = str(first_err).strip()
+
+            top_error = (
+                (blocked_reason or f"流水线已在「{blocked_stage}」阶段暂停，等待人工审核闸门确认")
+                if gate_blocked
+                else (result.error or first_err_msg or None)
+            )
+
+            task.progress = 1.0
+            if result.success and not gate_blocked:
+                task.progress_message = "一键流水线执行完成"
+            elif gate_blocked:
+                task.progress_message = (
+                    f"一键流水线已在人工审核闸门暂停（待继续：{resume_stage or blocked_stage}）"
+                )
+            else:
+                task.progress_message = "一键流水线执行未通过"
+
             return {
                 "success": result.success,
                 "data": result.data,
-                "error": result.error,
+                "error": top_error,
                 "warnings": result.warnings,
+                "gate_blocked": gate_blocked,
+                "resume_stage": resume_stage,
+                "errors": errors,
             }
+        except asyncio.CancelledError:
+            await db.rollback()
+            raise
         except Exception as e:
             await db.rollback()
             logger.error(f"[一键流水线] 异常: {e}")
@@ -2079,13 +3675,49 @@ async def run_generation_pipeline(
     current_user: User = Depends(get_current_user),
 ):
     """异步启动 7-Agent 标书生成流水线（支持人工审核闸门），轮询复用 GET /generate/task/{task_id}。"""
-    await load_project_with_access(db, project_id, current_user)
+    from services.generate.skills.multi_agent_pipeline_skill import PIPELINE_STAGES
+
+    project = await load_project_with_access(db, project_id, current_user)
     payload = body if isinstance(body, dict) else {}
     start_stage = str(payload.get("start_stage") or "interpret").strip()
+    valid_stages = {s["id"] for s in PIPELINE_STAGES}
+    if start_stage not in valid_stages:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无效起始阶段: {start_stage}，合法值: {', '.join(s['id'] for s in PIPELINE_STAGES)}",
+        )
+
+    # 前置校验：从 interpret/outline 启动且项目尚无章节时，要求存在已解析的非空白招标文档
+    if start_stage in ("interpret", "outline"):
+        has_chapter = (
+            await db.execute(
+                select(Chapter.id).where(Chapter.project_id == project.id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if has_chapter is None:
+            from services.routers.interpret import get_project_tender_text
+
+            tender_text = await get_project_tender_text(db, project)
+            if not tender_text.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="请先上传并解析招标文件后再启动流水线",
+                )
+
     skip_gates = bool(payload.get("skip_gates", False))
     mode = str(payload.get("mode") or "A").strip().upper() or "A"
     template = str(payload.get("template") or "").strip()
     output_format = str(payload.get("output_format") or "docx").strip().lower()
+
+    running = _running_pipeline_task(project_id)
+    if running:
+        return {
+            "task_id": running.task_id,
+            "status": running.status.value,
+            "already_running": True,
+            "start_stage": start_stage,
+            "skip_gates": skip_gates,
+        }
 
     tm = TaskManager.instance()
     task = await tm.submit(
@@ -2097,10 +3729,23 @@ async def run_generation_pipeline(
         mode,
         template,
         output_format,
+        pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=str(project_id),
     )
+    old_tid = _PIPELINE_TASKS.get(project_id)
+    if old_tid:
+        from core.task_manager import TaskStatus
+
+        old = TaskManager.instance().get_task(old_tid)
+        if not old or old.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            _PIPELINE_TASKS.pop(project_id, None)
+    _PIPELINE_TASKS[project_id] = task.task_id
+
     return {
         "task_id": task.task_id,
         "status": "pending",
+        "already_running": False,
         "start_stage": start_stage,
         "skip_gates": skip_gates,
     }
@@ -2141,10 +3786,17 @@ async def approve_pipeline_gate(
 
     payload = body if isinstance(body, dict) else {}
     notes = str(payload.get("notes") or "").strip()
-    reviewer = str(getattr(current_user, "name", "") or getattr(current_user, "email", "") or "user")
+    reviewer = str(
+        getattr(current_user, "name", "")
+        or getattr(current_user, "email", "")
+        or current_user.id
+    )
 
     keeper = GateKeeper()
-    keeper.mark_passed(project_id, stage, reviewer=reviewer, notes=notes)
+    try:
+        keeper.mark_passed(project_id, stage, reviewer=reviewer, notes=notes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     if stage == "outline_review":
         outline = (
@@ -2154,7 +3806,7 @@ async def approve_pipeline_gate(
             outline.reviewed = True
             await db.commit()
 
-    return {"success": True, "stage": stage, "gates": keeper.list_gates(project_id)}
+    return {"success": True, "stage": stage, "gate_passed": True, "gates": keeper.list_gates(project_id)}
 
 
 @router.delete("/{project_id}/pipeline/gates/{stage}")
@@ -2176,7 +3828,10 @@ async def reset_pipeline_gate(
         )
 
     keeper = GateKeeper()
-    keeper.reset(project_id, stage)
+    try:
+        keeper.reset(project_id, stage)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     if stage == "outline_review":
         outline = (
@@ -2187,6 +3842,14 @@ async def reset_pipeline_gate(
             await db.commit()
 
     return {"success": True, "stage": stage, "gates": keeper.list_gates(project_id)}
+
+
+async def _mark_project_completed_on_export(db: AsyncSession, project: Project) -> None:
+    """导出标书成功后自动推进项目至 completed 终态（已归档或已完成项目保持原状态）。"""
+    cur = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
+    if cur not in (ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value):
+        project.status = ProjectStatus.COMPLETED.value
+        await db.commit()
 
 
 @router.get("/{project_id}/export/docx")
@@ -2230,6 +3893,8 @@ async def export_bid_docx(
         if "没有已生成正文" in error:
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
+
+    await _mark_project_completed_on_export(db, project)
 
     data = result.data or {}
     headers = {"X-Generated-Chapters": data.get("generated_chapters", "")}
@@ -2301,6 +3966,8 @@ async def export_bid_pdf(
     if not pdf_res.success:
         raise HTTPException(status_code=500, detail=pdf_res.error or "导出PDF失败")
 
+    await _mark_project_completed_on_export(db, project)
+
     pdf_data = pdf_res.data or {}
     docx_filename = str(docx_data.get("filename") or "投标文件.docx")
     pdf_filename = Path(docx_filename).with_suffix(".pdf").name
@@ -2363,6 +4030,8 @@ async def export_bid_package(
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
 
+    await _mark_project_completed_on_export(db, project)
+
     pkg_data = pkg_res.data or {}
     headers = {
         "X-Generated-Chapters": str(pkg_data.get("generated_chapters", "")),
@@ -2375,6 +4044,364 @@ async def export_bid_package(
         pkg_data["output_path"],
         media_type="application/zip",
         filename=pkg_data.get("filename") or "投标文件.zip",
+        headers=headers,
+    )
+
+
+_EXPORT_TYPE_LABELS: dict[str, str] = {
+    "docx": "Word 标书",
+    "pdf": "PDF 标书",
+    "package": "完整投标包（Word + PDF）",
+}
+
+
+async def _do_export_project_task(
+    task,
+    project_id: str,
+    export_type: str,
+    template: str,
+    copy_type: str = "正本",
+    include_pdf: bool = True,
+) -> dict:
+    """后台异步导出 Word / PDF / 完整投标包，分阶段回写进度并保留落盘文件供下载。"""
+    from services.database import async_session
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+    from services.format.skills.bid_package_skill import BidPackageSkill
+    from services.format.skills.pdf_export_skill import PdfExportSkill
+
+    session_factory = async_session()
+    async with session_factory() as bg_db:
+        try:
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "导出任务已取消"}
+
+            if task is not None:
+                task.progress = 0.15
+                task.progress_message = "正在读取封面、目录与排版模板配置..."
+
+            project = (
+                await bg_db.execute(select(Project).where(Project.id == project_id))
+            ).scalar_one_or_none()
+            if not project:
+                return {"success": False, "error": "项目不存在"}
+
+            ch_rows = (
+                await bg_db.execute(
+                    select(Chapter)
+                    .where(Chapter.project_id == project_id)
+                    .order_by(Chapter.sort_order)
+                )
+            ).scalars().all()
+            if not any(c.content and c.content.strip() for c in ch_rows):
+                return {"success": False, "error": "没有已生成正文的章节，请先生成正文再导出"}
+
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "导出任务已取消"}
+
+            warnings: list[str] = []
+            out_path: Path
+            filename: str
+            media_type: str
+            generated_chapters = ""
+            extra_headers: dict[str, str] = {}
+
+            if export_type == "docx":
+                if task is not None:
+                    task.progress = 0.45
+                    task.progress_message = "正在组装全部章节正文与 AI 配图..."
+
+                res = await BidDocxExportSkill().safe_execute(
+                    SkillContext(
+                        project_id=project_id,
+                        db=bg_db,
+                        llm=get_llm_gateway(),
+                        parameters={
+                            "project_id": project_id,
+                            "template": template,
+                            "copy_type": copy_type,
+                        },
+                    )
+                )
+                if not res.success:
+                    return {"success": False, "error": res.error or "导出 Word 失败"}
+                if task is not None and task.cancel_event.is_set():
+                    return {"success": False, "error": "导出任务已取消"}
+                if task is not None:
+                    task.progress = 0.78
+                    task.progress_message = "正在核验排版文档并写入导出目录..."
+                data = res.data or {}
+                out_path = Path(str(data["output_path"]))
+                filename = str(data.get("filename") or "投标文件.docx")
+                media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                generated_chapters = str(data.get("generated_chapters", ""))
+                if data.get("format_warning"):
+                    warnings.append(str(data["format_warning"]))
+
+            elif export_type == "pdf":
+                if task is not None:
+                    task.progress = 0.45
+                    task.progress_message = "正在组装全部章节正文、AI 配图与 Word 版式..."
+
+                docx_res = await BidDocxExportSkill().safe_execute(
+                    SkillContext(
+                        project_id=project_id,
+                        db=bg_db,
+                        llm=get_llm_gateway(),
+                        parameters={
+                            "project_id": project_id,
+                            "template": template,
+                            "copy_type": copy_type,
+                        },
+                    )
+                )
+                if not docx_res.success:
+                    return {"success": False, "error": docx_res.error or "生成 Word 前置文档失败"}
+                if task is not None and task.cancel_event.is_set():
+                    return {"success": False, "error": "导出任务已取消"}
+
+                docx_data = docx_res.data or {}
+                docx_out = str(docx_data["output_path"])
+                if docx_data.get("format_warning"):
+                    warnings.append(str(docx_data["format_warning"]))
+
+                if task is not None:
+                    task.progress = 0.78
+                    task.progress_message = "正在将标书高保真转换为带目录书签的 PDF..."
+
+                pdf_res = await PdfExportSkill().safe_execute(
+                    SkillContext(
+                        project_id=project_id,
+                        db=bg_db,
+                        llm=None,
+                        parameters={
+                            "input_path": docx_out,
+                            "output_dir": str(Path(docx_out).parent),
+                            "template": template,
+                        },
+                    )
+                )
+                if not pdf_res.success:
+                    return {"success": False, "error": pdf_res.error or "导出 PDF 失败"}
+
+                pdf_data = pdf_res.data or {}
+                docx_filename = str(docx_data.get("filename") or "投标文件.docx")
+                filename = Path(docx_filename).with_suffix(".pdf").name
+                out_path = Path(str(pdf_data["output_path"]))
+                media_type = "application/pdf"
+                generated_chapters = str(docx_data.get("generated_chapters", ""))
+                extra_headers = {
+                    "X-Pdf-Pages": str(pdf_data.get("page_count", 0)),
+                    "X-Pdf-Bookmarks": str(pdf_data.get("bookmark_count", 0)),
+                    "X-Pdf-Method": str(pdf_data.get("method", "")),
+                }
+
+            else:  # package
+                if task is not None:
+                    task.progress = 0.45
+                    task.progress_message = "正在组装全部章节正文、AI 配图并生成投标文件包..."
+
+                pkg_res = await BidPackageSkill().safe_execute(
+                    SkillContext(
+                        project_id=project_id,
+                        db=bg_db,
+                        llm=get_llm_gateway(),
+                        parameters={
+                            "project_id": project_id,
+                            "template": template,
+                            "copy_type": copy_type,
+                            "include_pdf": include_pdf,
+                            "fresh_export": True,
+                        },
+                    )
+                )
+                if not pkg_res.success:
+                    return {"success": False, "error": pkg_res.error or "打包导出失败"}
+                if task is not None and task.cancel_event.is_set():
+                    return {"success": False, "error": "导出任务已取消"}
+                if task is not None:
+                    task.progress = 0.78
+                    task.progress_message = "正在封包校验 Word 与 PDF 投标文件..."
+
+                pkg_data = pkg_res.data or {}
+                out_path = Path(str(pkg_data["output_path"]))
+                filename = str(pkg_data.get("filename") or "投标文件.zip")
+                media_type = "application/zip"
+                generated_chapters = str(pkg_data.get("generated_chapters", ""))
+                extra_headers = {
+                    "X-Bundle-Files": str(len(pkg_data.get("files") or [])),
+                }
+                if pkg_res.warnings:
+                    warnings.extend([str(w) for w in pkg_res.warnings if w])
+
+            if not out_path.exists() or not out_path.is_file():
+                return {"success": False, "error": "导出文件生成异常：输出文件不存在"}
+
+            if task is not None:
+                task.progress = 0.95
+                task.progress_message = "正在更新项目完成状态..."
+
+            await _mark_project_completed_on_export(bg_db, project)
+
+            if task is not None:
+                task.meta["filename"] = filename
+                task.meta["media_type"] = media_type
+                task.progress = 1.0
+                task.progress_message = f"导出文件已就绪：{filename}"
+
+            return {
+                "success": True,
+                "export_type": export_type,
+                "filename": filename,
+                "file_path": str(out_path),
+                "media_type": media_type,
+                "generated_chapters": generated_chapters,
+                "extra_headers": extra_headers,
+                "warnings": warnings,
+            }
+        except asyncio.CancelledError:
+            await bg_db.rollback()
+            raise
+        except Exception as e:
+            await bg_db.rollback()
+            logger.error(f"[异步导出] 异常 project_id={project_id}, type={export_type}: {e}")
+            return {"success": False, "error": str(e)}
+
+
+@router.post("/{project_id}/export-task/{export_type}")
+async def start_project_export_task(
+    project_id: str,
+    export_type: str,
+    body: dict | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """提交项目 Word / PDF / 完整投标包 后台异步导出任务，返回 task_id 供前端轮询进度与下载。"""
+    exp_type = str(export_type or "").strip().lower()
+    if exp_type not in ("docx", "pdf", "package"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的导出类型: {export_type}，可选: docx | pdf | package",
+        )
+
+    project = await load_project_with_access(db, project_id, current_user)
+    payload = body if isinstance(body, dict) else {}
+    raw_template = payload.get("template")
+    effective_template = _resolve_export_template(
+        project, str(raw_template) if raw_template is not None else None
+    )
+    copy_type = str(payload.get("copy_type") or "正本").strip() or "正本"
+    include_pdf = bool(payload.get("include_pdf", True))
+
+    tm = TaskManager.instance()
+    active_exports = tm.list_tasks(
+        project_id=str(project.id),
+        task_types={"project_export"},
+        active_only=True,
+    )
+    running = next(
+        (t for t in active_exports if str(t.meta.get("export_type") or "") == exp_type),
+        None,
+    )
+    if running:
+        return {
+            "task_id": running.task_id,
+            "task_type": "project_export",
+            "status": running.status.value,
+            "already_running": True,
+        }
+
+    exp_label = _EXPORT_TYPE_LABELS.get(exp_type, exp_type)
+    task = await tm.submit(
+        "project_export",
+        _do_export_project_task,
+        str(project.id),
+        exp_type,
+        effective_template,
+        copy_type,
+        include_pdf,
+        pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=str(project.id),
+        meta={
+            "export_type": exp_type,
+            "export_label": exp_label,
+            "template": effective_template,
+            "copy_type": copy_type,
+        },
+    )
+    return {
+        "task_id": task.task_id,
+        "task_type": "project_export",
+        "status": task.status.value,
+        "already_running": False,
+    }
+
+
+@router.get("/{project_id}/export-task/{task_id}/download")
+async def download_project_export_task(
+    project_id: str,
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """下载异步导出任务生成的 Word / PDF / 完整投标包文件。"""
+    from urllib.parse import quote
+
+    from fastapi.responses import FileResponse
+
+    from core.settings import get_settings
+    from core.task_manager import TaskStatus
+
+    await load_project_with_access(db, project_id, current_user)
+    task = TaskManager.instance().get_task(task_id)
+    if (
+        not task
+        or task.task_type != "project_export"
+        or str(task.project_id or "") != str(project_id)
+    ):
+        raise HTTPException(status_code=404, detail="导出任务不存在或无权访问")
+
+    if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+        raise HTTPException(status_code=409, detail="导出任务尚在进行中，请稍后下载")
+
+    res = task.result if isinstance(task.result, dict) else {}
+    if task.status != TaskStatus.COMPLETED or not res.get("success"):
+        raise HTTPException(
+            status_code=400,
+            detail=str(res.get("error") or task.error or "导出任务未成功完成"),
+        )
+
+    raw_path = str(res.get("file_path") or "").strip()
+    if not raw_path:
+        raise HTTPException(status_code=404, detail="导出文件路径缺失")
+
+    exports_root = get_settings().get_exports_dir().resolve()
+    resolved_path = Path(raw_path).resolve()
+    try:
+        resolved_path.relative_to(exports_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="非法导出文件路径")
+
+    if not resolved_path.exists() or not resolved_path.is_file():
+        raise HTTPException(status_code=404, detail="导出文件已过期或不存在，请重新导出")
+
+    filename = str(res.get("filename") or resolved_path.name)
+    media_type = str(res.get("media_type") or "application/octet-stream")
+    headers: dict[str, str] = {}
+    if res.get("generated_chapters"):
+        headers["X-Generated-Chapters"] = str(res["generated_chapters"])
+    extra_headers = res.get("extra_headers")
+    if isinstance(extra_headers, dict):
+        for hk, hv in extra_headers.items():
+            headers[str(hk)] = str(hv)
+    warnings = res.get("warnings")
+    if isinstance(warnings, list) and warnings:
+        headers["X-Format-Warning"] = quote("；".join(str(w) for w in warnings if w))
+
+    return FileResponse(
+        str(resolved_path),
+        media_type=media_type,
+        filename=filename,
         headers=headers,
     )
 
@@ -2405,9 +4432,105 @@ async def get_mandatory_requirements(
     }
 
 
+async def _do_mandatory_extract(task, project_id: str) -> dict:
+    """后台异步提取全书实质性要求，写库前重新 SELECT Analysis 合并 dimensions 防 JSON 并发覆盖。"""
+    from services.check.skills._passage_matcher import extract_analysis_context
+    from services.database import async_session
+    from services.generate.skills.mandatory_req_extract_skill import MandatoryReqExtractSkill
+    from services.routers.interpret import get_project_tender_text
+
+    session_factory = async_session()
+    try:
+        if task is not None and task.cancel_event.is_set():
+            return {"success": False, "error": "任务已取消"}
+        if task is not None:
+            task.progress = 0.15
+            task.progress_message = "正在读取招标文件与已有解读上下文..."
+
+        async with session_factory() as read_db:
+            project = (
+                await read_db.execute(select(Project).where(Project.id == project_id))
+            ).scalar_one_or_none()
+            if not project:
+                return {"success": False, "error": "项目不存在"}
+            tender_text = await get_project_tender_text(read_db, project)
+            if not tender_text:
+                return {"success": False, "error": "请先解析招标文件"}
+            analysis = (
+                await read_db.execute(select(Analysis).where(Analysis.project_id == project.id))
+            ).scalar_one_or_none()
+            analysis_ctx = extract_analysis_context(analysis)
+            gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+        if task is not None and task.cancel_event.is_set():
+            return {"success": False, "error": "任务已取消"}
+        if task is not None:
+            task.progress = 0.35
+            task.progress_message = "正在提取招标文件 ★/▲ 实质性要求与废标红线..."
+
+        skill = MandatoryReqExtractSkill()
+        ctx = SkillContext(
+            project_id=project_id,
+            db=None,
+            llm=gateway,
+            parameters={
+                "document_text": tender_text,
+                "analysis_context": analysis_ctx,
+            },
+        )
+        skill_result = await skill.safe_execute(ctx)
+
+        if task is not None and task.cancel_event.is_set():
+            return {"success": False, "error": "任务已取消"}
+
+        if skill_result.success and isinstance(skill_result.data, dict):
+            if task is not None:
+                task.progress = 0.88
+                task.progress_message = "提取完成，正在合并写入分析记录..."
+            async with session_factory() as write_db:
+                fresh_analysis = (
+                    await write_db.execute(
+                        select(Analysis).where(Analysis.project_id == project_id)
+                    )
+                ).scalar_one_or_none()
+                if fresh_analysis is None:
+                    fresh_analysis = Analysis(
+                        project_id=project_id,
+                        dimensions={"_mandatory_extract": skill_result.data},
+                    )
+                    write_db.add(fresh_analysis)
+                else:
+                    dims = (
+                        dict(fresh_analysis.dimensions or {})
+                        if isinstance(fresh_analysis.dimensions, dict)
+                        else {}
+                    )
+                    dims["_mandatory_extract"] = skill_result.data
+                    fresh_analysis.dimensions = dims
+                await write_db.commit()
+
+        if task is not None:
+            task.progress = 1.0
+            task.progress_message = (
+                "实质性要求提取完成" if skill_result.success else (skill_result.error or "提取失败")
+            )
+        return {
+            "success": skill_result.success,
+            "data": skill_result.data,
+            "error": skill_result.error,
+            "warnings": skill_result.warnings,
+        }
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"[实质性要求提取] 后台任务异常: {e}")
+        return {"success": False, "error": str(e)}
+
+
 @router.post("/{project_id}/mandatory-extract")
 async def extract_mandatory_requirements(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -2419,6 +4542,35 @@ async def extract_mandatory_requirements(
     if not tender_text:
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
+    # 前置校验 interpret Agent 启用状态（若已停用立即返回 409）
+    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
+
+    if async_mode:
+        running = _running_mandatory_extract_task(project_id)
+        if running is not None:
+            return {
+                "task_id": running.task_id,
+                "task_type": "mandatory_extract",
+                "status": running.status.value,
+                "already_running": True,
+            }
+        tm = TaskManager.instance()
+        task = await tm.submit(
+            "mandatory_extract",
+            _do_mandatory_extract,
+            str(project_id),
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project_id),
+        )
+        _MANDATORY_EXTRACT_TASKS[str(project_id)] = task.task_id
+        return {
+            "task_id": task.task_id,
+            "task_type": "mandatory_extract",
+            "status": task.status.value,
+            "already_running": False,
+        }
+
     analysis_result = await db.execute(
         select(Analysis).where(Analysis.project_id == project.id)
     )
@@ -2429,7 +4581,6 @@ async def extract_mandatory_requirements(
 
     analysis_ctx = extract_analysis_context(analysis)
 
-    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
     skill = MandatoryReqExtractSkill()
     ctx = SkillContext(
         project_id=project_id,

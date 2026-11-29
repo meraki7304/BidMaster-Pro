@@ -208,16 +208,87 @@ class DocxFormatSkill(Skill):
             logger.warning(f"模板加载失败 template={canonical_name}: {e}")
             return {}
 
+    @classmethod
+    def detect_document_template(cls, doc_or_path: Any) -> str | None:
+        """识别系统导出文档绑定的排版模板（优先读取 core_properties 标记，兼容暗标与历史成稿版心特征反推）。"""
+        from docx import Document
+        from docx.oxml.ns import qn
+
+        try:
+            doc = Document(str(doc_or_path)) if isinstance(doc_or_path, (str, Path)) else doc_or_path
+        except Exception:
+            return None
+
+        try:
+            cat = str(getattr(doc.core_properties, "category", "") or "").strip()
+            if cat.startswith("bidmaster-template:"):
+                tpl = normalize_template_name(cat.split(":", 1)[1].strip())
+                if tpl and tpl != "none":
+                    return tpl
+        except Exception:
+            pass
+
+        if cls._detect_export_heading_shift(doc) != 1 or not doc.sections:
+            return None
+
+        try:
+            sec = doc.sections[-1]
+            top_cm = round(float(sec.top_margin.cm), 1)
+            bot_cm = round(float(sec.bottom_margin.cm), 1)
+            left_cm = round(float(sec.left_margin.cm), 1)
+            right_cm = round(float(sec.right_margin.cm), 1)
+
+            if abs(top_cm - 3.7) <= 0.12 and abs(left_cm - 2.8) <= 0.12:
+                return "政府采购标书"
+            if abs(left_cm - 2.8) <= 0.12 and abs(right_cm - 2.2) <= 0.12:
+                return "工程建设标书"
+
+            ftr_has_page = any(
+                "PAGE" in (el.text or "")
+                for s in doc.sections
+                for el in s.footer._element.findall(".//" + qn("w:instrText"))
+            )
+            if not ftr_has_page and abs(top_cm - 2.5) <= 0.12 and abs(bot_cm - 2.5) <= 0.12:
+                return "技术标暗标"
+
+            for p in doc.paragraphs[:40]:
+                sname = p.style.name if p.style is not None else ""
+                if sname in ("Normal", "正文") and p.runs and (p.text or "").strip():
+                    rpr = p.runs[0]._element.rPr
+                    if rpr is not None:
+                        rf = rpr.find(qn("w:rFonts"))
+                        if rf is not None and rf.get(qn("w:eastAsia")) == "微软雅黑":
+                            return "信息化现代标书"
+                    break
+
+            if abs(top_cm - 2.6) <= 0.12 and abs(bot_cm - 2.2) <= 0.12:
+                return "通用标准标书"
+        except Exception:
+            pass
+        return None
+
     async def execute(self, ctx: SkillContext) -> SkillResult:
         file_path = ctx.parameters.get("file_path", "")
-        template_name = normalize_template_name(ctx.parameters.get("template"))
+        raw_tpl = ctx.parameters.get("template")
+        template_name = normalize_template_name(raw_tpl)
         mode = ctx.parameters.get("mode", "format")
         custom_config = ctx.parameters.get("config", {}) or {}
+        auto_detect_tpl = bool(ctx.parameters.get("auto_detect_template", False))
 
         if not file_path or not Path(file_path).exists():
             return SkillResult(success=False, error=f"文件不存在: {file_path}")
 
-        config = {**DEFAULT_FORMAT_CONFIG, **self._load_template_config(template_name), **custom_config}
+        if auto_detect_tpl and mode in ("check", "diff"):
+            detected = self.detect_document_template(file_path)
+            if detected and (not raw_tpl or template_name == DEFAULT_TEMPLATE_NAME):
+                template_name = detected
+
+        config = {
+            **DEFAULT_FORMAT_CONFIG,
+            **self._load_template_config(template_name),
+            **custom_config,
+            "_template_name": template_name,
+        }
 
         if mode == "check":
             return await self._check_format(file_path, config)
@@ -230,27 +301,37 @@ class DocxFormatSkill(Skill):
 
     async def _check_format(self, file_path: str, config: dict) -> SkillResult:
         from docx import Document
-        from docx.shared import Pt, Cm
+        from services.format.skills.bid_docx_export_skill import find_toc_paragraph_span
 
         try:
             doc = Document(file_path)
         except Exception as e:
             return SkillResult(success=False, error=f"文件打开失败: {e}")
 
+        detected_template = self.detect_document_template(doc)
+        active_template = str(config.get("_template_name") or DEFAULT_TEMPLATE_NAME)
+
         # 系统导出的文档（Title 样式大标题）在排版时把正文编号标题整体降了一级
         # （heading_level_shift=1），检查期望必须用同一 shift，否则对导出产物
         # 必然误报（"一、xxx"排版按 h2 落格、检查却按 h1 期望）
-        heading_shift = self._detect_export_heading_shift(doc)
+        heading_shift = (
+            int(config["heading_level_shift"])
+            if "heading_level_shift" in config
+            else self._detect_export_heading_shift(doc)
+        )
 
         has_chinese_headings = self._doc_has_chinese_headings(doc)
         config = {**config, "_has_chinese_headings": has_chinese_headings}
+
+        toc_span = find_toc_paragraph_span(doc)
+        toc_indices = set(range(toc_span[0], toc_span[1] + 1)) if toc_span is not None else set()
 
         issues: list[dict[str, Any]] = []
         total_paragraphs = 0
         checked_paragraphs = 0
 
-        for para in doc.paragraphs:
-            if self._is_toc_field_para(para):
+        for idx, para in enumerate(doc.paragraphs):
+            if idx in toc_indices or self._is_toc_field_para(para):
                 continue
             text = para.text.strip()
             if not text:
@@ -264,6 +345,9 @@ class DocxFormatSkill(Skill):
             expected_rules = self._get_rules_for_label(expected_label, config)
 
             for run in para.runs:
+                run_txt = run.text or ""
+                if not run_txt.strip():
+                    continue
                 checked_paragraphs += 1
                 if "font_name" in expected_rules:
                     actual_font = run.font.name or ""
@@ -279,10 +363,16 @@ class DocxFormatSkill(Skill):
                         pass
                     expected = expected_rules["font_name"]
                     if actual_font != expected and east_asia_font != expected:
+                        prefer_cjk = bool(RE_HAS_CHINESE.search(expected) or RE_HAS_CHINESE.search(run_txt))
+                        reported_actual = (
+                            (east_asia_font or actual_font)
+                            if prefer_cjk
+                            else (actual_font or east_asia_font)
+                        )
                         issues.append({
                             "type": "font_mismatch",
                             "expected": expected,
-                            "actual": actual_font or east_asia_font,
+                            "actual": reported_actual,
                             "text_preview": text[:30],
                             "label": expected_label,
                         })
@@ -366,6 +456,8 @@ class DocxFormatSkill(Skill):
                 "margin_issues": len(margin_issues),
                 "issues": issues[:100],
                 "compliance_rate": max(0, round((1 - len(issues) / max(checked_paragraphs, 1)) * 100, 1)),
+                "active_template": active_template,
+                "detected_template": detected_template,
             },
         )
 
@@ -390,6 +482,8 @@ class DocxFormatSkill(Skill):
                 "diff_count": len(diff_items),
                 "diffs": diff_items[:200],
                 "auto_fixable": len([d for d in diff_items if d["property"] in ("font_mismatch", "size_mismatch", "bold_mismatch", "indent_missing", "margin_mismatch")]),
+                "active_template": check_result.data.get("active_template"),
+                "detected_template": check_result.data.get("detected_template"),
                 "check_summary": {
                     "total_paragraphs": check_result.data["total_paragraphs"],
                     "total_issues": check_result.data["total_issues"],
@@ -401,14 +495,13 @@ class DocxFormatSkill(Skill):
     async def _format_document(self, file_path: str, config: dict) -> SkillResult:
         from docx import Document
         from docx.shared import Pt, Cm
-        from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
         from docx.oxml.ns import qn
-        from docx.oxml import OxmlElement
-        from docx.document import Document as _Document
-        from docx.oxml.table import CT_Tbl
-        from docx.oxml.text.paragraph import CT_P
-        from docx.table import Table
-        from docx.text.paragraph import Paragraph
+        from services.format.skills.bid_docx_export_skill import (
+            find_toc_paragraph_span,
+            has_toc_block,
+            populate_docx_toc,
+        )
 
         try:
             doc = Document(file_path)
@@ -478,6 +571,13 @@ class DocxFormatSkill(Skill):
 
         if strip_metadata:
             self._strip_document_metadata(doc)
+        else:
+            tpl_tag = str(config.get("_template_name") or "").strip()
+            if tpl_tag and tpl_tag != "none":
+                try:
+                    doc.core_properties.category = f"bidmaster-template:{tpl_tag}"
+                except Exception:
+                    pass
 
         # 显式指定的 heading_level_shift 优先；未指定时自动检测
         if "heading_level_shift" in config:
@@ -489,8 +589,11 @@ class DocxFormatSkill(Skill):
         config = {**config, "_has_chinese_headings": has_chinese_headings}
         self._neutralize_heading_styles(doc)
 
-        for para in doc.paragraphs:
-            if self._is_toc_field_para(para):
+        toc_span = find_toc_paragraph_span(doc)
+        toc_indices = set(range(toc_span[0], toc_span[1] + 1)) if toc_span is not None else set()
+
+        for idx, para in enumerate(doc.paragraphs):
+            if idx in toc_indices or self._is_toc_field_para(para):
                 continue
             text = para.text.strip()
             if not text:
@@ -514,6 +617,10 @@ class DocxFormatSkill(Skill):
                 stats["tables"] += 1
                 self._format_table(table, config)
 
+        # 全文各级标题与表格列宽定型后，刷新多级目录的字体、版心制表位点线、书签与逻辑页码
+        if has_toc_block(doc):
+            stats["toc_entries"] = populate_docx_toc(doc, config=config, max_level=3)
+
         output_path = str(Path(file_path).with_suffix("")) + "_formatted.docx"
         doc.save(output_path)
 
@@ -522,6 +629,7 @@ class DocxFormatSkill(Skill):
             data={
                 "output_path": output_path,
                 "stats": stats,
+                "active_template": str(config.get("_template_name") or DEFAULT_TEMPLATE_NAME),
             },
         )
 
@@ -535,15 +643,25 @@ class DocxFormatSkill(Skill):
             num_path = os.path.join(tmp, 'word', 'numbering.xml')
             sty_path = os.path.join(tmp, 'word', 'styles.xml')
 
+            sty_xml = ""
+            if os.path.exists(sty_path):
+                with open(sty_path, 'r', encoding='utf-8') as f:
+                    sty_xml = f.read()
+
             report: dict[str, Any] = {}
 
             if os.path.exists(doc_path):
                 with open(doc_path, 'r', encoding='utf-8') as f:
                     doc_xml = f.read()
 
-                doc_xml, h4_cnt, h5_cnt = self._step_apply_heading_styles(doc_xml)
-                doc_xml, dup_stripped = self._step_strip_duplicate_prefixes(doc_xml)
-                doc_xml, body_cnt = self._step_apply_body_indent(doc_xml)
+                h4_sid, h5_sid, indent_sid = self._resolve_beautify_style_ids(sty_xml)
+                doc_xml, h4_cnt, h5_cnt = self._step_apply_heading_styles(
+                    doc_xml, h4_style_id=h4_sid, h5_style_id=h5_sid
+                )
+                doc_xml, dup_stripped = self._step_strip_duplicate_prefixes(
+                    doc_xml, h4_style_id=h4_sid, h5_style_id=h5_sid
+                )
+                doc_xml, body_cnt = self._step_apply_body_indent(doc_xml, indent_style_id=indent_sid)
 
                 with open(doc_path, 'w', encoding='utf-8') as f:
                     f.write(doc_xml)
@@ -563,9 +681,7 @@ class DocxFormatSkill(Skill):
                     f.write(num_xml)
                 report["num_optimizations"] = len(num_changes)
 
-            if os.path.exists(sty_path):
-                with open(sty_path, 'r', encoding='utf-8') as f:
-                    sty_xml = f.read()
+            if sty_xml:
                 sty_xml, sty_changes = self._optimize_styles(sty_xml)
                 with open(sty_path, 'w', encoding='utf-8') as f:
                     f.write(sty_xml)
@@ -921,6 +1037,13 @@ class DocxFormatSkill(Skill):
         en_font = config.get("english_font", "Times New Roman") if config.get("use_custom_english_font", False) else rules.get("font_name", "宋体")
 
         for run in para.runs:
+            if run.text:
+                run.text = (
+                    run.text.replace('\u2010', '-')
+                    .replace('\u2011', '-')
+                    .replace('\u2012', '-')
+                    .replace('\u2212', '-')
+                )
             if "font_name" in rules:
                 run.font.name = en_font or rules["font_name"]
                 rPr = run._element.get_or_add_rPr()
@@ -1187,8 +1310,25 @@ class DocxFormatSkill(Skill):
                 elem.set(qn('w:color'), '000000')
                 borders.append(elem)
 
+        # 多列表格紧凑化单元格左右边距，避免 6~8 列表格因默认 0.38cm/列 边距挤压出单字竖排
+        col_cnt = len(table.columns)
+        horiz_dxa = 100 if col_cnt <= 4 else (70 if col_cnt <= 6 else 50)
+        vert_dxa = 55 if col_cnt <= 4 else (45 if col_cnt <= 6 else 40)
+        cell_mar = tbl_pr.find(qn('w:tblCellMar'))
+        if cell_mar is None:
+            cell_mar = OxmlElement('w:tblCellMar')
+            tbl_pr.append(cell_mar)
+        else:
+            for child in list(cell_mar):
+                cell_mar.remove(child)
+        for edge, dxa in (('top', vert_dxa), ('bottom', vert_dxa), ('left', horiz_dxa), ('right', horiz_dxa)):
+            m_el = OxmlElement(f'w:{edge}')
+            m_el.set(qn('w:w'), str(dxa))
+            m_el.set(qn('w:type'), 'dxa')
+            cell_mar.append(m_el)
+
         if config.get('table_auto_col_width', True):
-            self._auto_fit_columns(table, config)
+            self._auto_fit_columns(table, config, horiz_pad_dxa=horiz_dxa)
 
         en_font = config.get('english_font', 'Times New Roman') if config.get('use_custom_english_font', True) else None
 
@@ -1207,6 +1347,13 @@ class DocxFormatSkill(Skill):
                     ascii_font = en_font or font_name
                     if para.text.strip():
                         for run in para.runs:
+                            if run.text:
+                                run.text = (
+                                    run.text.replace('\u2010', '-')
+                                    .replace('\u2011', '-')
+                                    .replace('\u2012', '-')
+                                    .replace('\u2212', '-')
+                                )
                             run.font.name = ascii_font
                             rPr = run._element.get_or_add_rPr()
                             rFonts = rPr.find(qn('w:rFonts'))
@@ -1235,12 +1382,13 @@ class DocxFormatSkill(Skill):
                         else:
                             para.alignment = WD_ALIGN_PARAGRAPH.LEFT
 
-    def _auto_fit_columns(self, table, config: dict):
-        """按各列内容长度加权分配列宽，表格总宽撑满版心。
+    def _auto_fit_columns(self, table, config: dict, *, horiz_pad_dxa: int = 70):
+        """按保底可读列宽 + 亚线性内容权重分配列宽，同步写入 tblGrid 与 tcW。
 
-        生成端建表时所有列等宽，内容长短不一时非常难看；这里按每列
-        最长单元格的显示宽度（中文按1、ASCII按0.5）加权分配，并给
-        每列保留最小宽度，最后等比归一到版心总宽。
+        解决痛点：
+        1. 杜绝二次等比缩放把窄列压破最小宽度，彻底消除单字竖条（如“所/在/页/码”）与年份断字（202/3）；
+        2. 识别不可拆分的年份/编号 token（如 2023、SP-001、GB/T）给予单行保底宽度；
+        3. 同步写入 <w:tblGrid> 与每个单元格 <w:tcW w:type="dxa">，保证 Word、WPS 与 LibreOffice 渲染一致。
         """
         from docx.shared import Cm
         from docx.oxml.ns import qn
@@ -1251,34 +1399,121 @@ class DocxFormatSkill(Skill):
             if col_count == 0:
                 return
             page_w = 21.0 if config.get('force_a4', True) else 21.0
-            content_w = max(10.0, page_w - float(config.get('margin_left', 2.5)) - float(config.get('margin_right', 2.5)))
+            content_w = max(
+                10.0,
+                page_w - float(config.get('margin_left', 2.5)) - float(config.get('margin_right', 2.5)),
+            )
             content_w *= float(config.get('table_width_percent', 100) or 100) / 100.0
 
-            weights = []
-            for col in table.columns:
-                max_len = 2.0
-                for cell in col.cells:
-                    txt = (cell.text or "").strip()
-                    if not txt:
-                        continue
-                    w = sum(1.0 if ord(ch) > 127 else 0.5 for ch in txt)
-                    # 单行封顶 40：超长文本靠自动换行，不独占列宽
-                    max_len = max(max_len, min(w, 40.0))
-                weights.append(max_len)
+            font_pt = float(config.get('table_size', 10.5) or 10.5)
+            char_cm = font_pt * 0.0353  # 1pt ≈ 0.03528cm，单个汉字宽度
+            pad_cm = (horiz_pad_dxa * 2.0) / 566.93 + 0.06  # 左右单元格边距 + 边框余量
 
-            total_w = sum(weights)
-            min_w = 1.2
-            widths = [max(min_w, content_w * w / total_w) for w in weights]
-            scale = content_w / sum(widths)
-            widths = [w * scale for w in widths]
+            col_max_units = [1.5] * col_count
+            col_header_units = [0.0] * col_count
+            col_token_units = [0.0] * col_count
+            token_re = re.compile(r"[A-Za-z0-9._/%+-]{2,}")
+
+            tbl = table._tbl
+            for r_idx, tr in enumerate(tbl.findall(qn('w:tr'))):
+                ci = 0
+                for tc in tr.findall(qn('w:tc')):
+                    if ci >= col_count:
+                        break
+                    tc_pr = tc.find(qn('w:tcPr'))
+                    span = 1
+                    if tc_pr is not None:
+                        gs = tc_pr.find(qn('w:gridSpan'))
+                        if gs is not None:
+                            try:
+                                span = max(1, int(gs.get(qn('w:val')) or 1))
+                            except ValueError:
+                                span = 1
+                    if span == 1:
+                        raw_txt = "".join(el.text or "" for el in tc.findall(".//" + qn('w:t'))).strip()
+                        raw_txt = (
+                            raw_txt.replace('\u2010', '-')
+                            .replace('\u2011', '-')
+                            .replace('\u2012', '-')
+                            .replace('\u2212', '-')
+                        )
+                        if raw_txt:
+                            # 多行单元格取最长行评估自然宽度
+                            line_units = max(
+                                sum(1.0 if ord(ch) > 127 else 0.56 for ch in ln.strip())
+                                for ln in raw_txt.splitlines()
+                                if ln.strip()
+                            )
+                            col_max_units[ci] = max(col_max_units[ci], line_units)
+                            if r_idx == 0:
+                                col_header_units[ci] = max(col_header_units[ci], line_units)
+                            for m_tok in token_re.finditer(raw_txt):
+                                tok = m_tok.group(0)
+                                # 保护不超过 10 个 ASCII 字符的短编码/年份/数值不断行（如 2023, SP-001, 150.00）
+                                if len(tok) <= 10:
+                                    col_token_units[ci] = max(col_token_units[ci], len(tok) * 0.58)
+                    ci += span
+
+            # 1) 计算每列不可跌破的可读保底宽度 floor_w (cm)
+            floors: list[float] = []
+            weights: list[float] = []
+            for ci in range(col_count):
+                hdr_u = col_header_units[ci]
+                max_u = col_max_units[ci]
+                tok_u = col_token_units[ci]
+
+                # 表头 <=2 字（如“序号”“数量”）至少容纳 2.1 字；3 字保底 3.1 字；4+ 字表头至少每行容纳 3.2~4.2 字绝不单字竖排
+                if max_u <= 2.4 and hdr_u <= 2.4:
+                    min_chars = 2.15
+                elif hdr_u <= 3.2 and max_u <= 4.5:
+                    min_chars = max(hdr_u + 0.2, 2.8)
+                elif col_count >= 7:
+                    min_chars = min(max(hdr_u * 0.65, 3.1), 4.2)
+                else:
+                    min_chars = min(max(hdr_u, 3.2), 5.2)
+
+                min_chars = max(min_chars, tok_u + 0.25)
+                floor_cm = max(1.05, min_chars * char_cm + pad_cm)
+                floors.append(floor_cm)
+
+                # 2) 亚线性阻尼权重：长文本列获得充足宽度但不过度挤压中等列
+                eff_u = max(max_u, hdr_u * 1.15, min_chars)
+                if eff_u > 8.0:
+                    eff_u = 8.0 + (min(eff_u, 65.0) - 8.0) ** 0.62
+                weights.append(eff_u)
+
+            floor_sum = sum(floors)
+            if floor_sum >= content_w * 0.92:
+                # 极多列宽表：按保底比例分配全部版心宽度
+                widths = [content_w * f / max(floor_sum, 0.01) for f in floors]
+            else:
+                # 保底水位分配法（Water-filling）：严格保证 widths[i] >= floors[i] 且总和 == content_w
+                w_sum = max(sum(weights), 0.01)
+                ideal = [content_w * w / w_sum for w in weights]
+                widths = list(floors)
+                remaining_w = content_w - floor_sum
+                surplus = [max(0.0, ideal[i] - floors[i]) for i in range(col_count)]
+                surplus_sum = sum(surplus)
+                if surplus_sum > 1e-6:
+                    for i in range(col_count):
+                        widths[i] += remaining_w * (surplus[i] / surplus_sum)
+                else:
+                    for i in range(col_count):
+                        widths[i] += remaining_w * (weights[i] / w_sum)
+
+            total_twips = int(round(content_w * 566.93))
+            col_twips = [max(360, int(round(w * 566.93))) for w in widths]
+            diff_twips = total_twips - sum(col_twips)
+            widest_idx = max(range(col_count), key=lambda i: col_twips[i])
+            col_twips[widest_idx] = max(360, col_twips[widest_idx] + diff_twips)
 
             table.autofit = False
-            tbl_pr = table._tbl.tblPr
+            tbl_pr = tbl.tblPr
             tbl_w = tbl_pr.find(qn('w:tblW'))
             if tbl_w is None:
                 tbl_w = OxmlElement('w:tblW')
                 tbl_pr.append(tbl_w)
-            tbl_w.set(qn('w:w'), str(int(content_w * 567)))  # 1cm = 567 twips
+            tbl_w.set(qn('w:w'), str(total_twips))
             tbl_w.set(qn('w:type'), 'dxa')
             layout = tbl_pr.find(qn('w:tblLayout'))
             if layout is None:
@@ -1286,10 +1521,45 @@ class DocxFormatSkill(Skill):
                 tbl_pr.append(layout)
             layout.set(qn('w:type'), 'fixed')
 
+            # 同步更新 <w:tblGrid>
+            tbl_grid = tbl.find(qn('w:tblGrid'))
+            if tbl_grid is None:
+                tbl_grid = OxmlElement('w:tblGrid')
+                insert_idx = list(tbl).index(tbl_pr) + 1 if tbl_pr in list(tbl) else 0
+                tbl.insert(insert_idx, tbl_grid)
+            else:
+                for child in list(tbl_grid):
+                    tbl_grid.remove(child)
+            for tw in col_twips:
+                gc = OxmlElement('w:gridCol')
+                gc.set(qn('w:w'), str(tw))
+                tbl_grid.append(gc)
+
             for ci, col in enumerate(table.columns):
-                col.width = Cm(widths[ci])
-                for cell in col.cells:
-                    cell.width = Cm(widths[ci])
+                col.width = Cm(col_twips[ci] / 566.93)
+
+            # 同步更新每个单元格 <w:tcW>（支持跨列合并单元格 gridSpan）
+            for tr in tbl.findall(qn('w:tr')):
+                ci = 0
+                for tc in tr.findall(qn('w:tc')):
+                    if ci >= col_count:
+                        break
+                    tc_pr = tc.get_or_add_tcPr()
+                    gs = tc_pr.find(qn('w:gridSpan'))
+                    span = 1
+                    if gs is not None:
+                        try:
+                            span = max(1, int(gs.get(qn('w:val')) or 1))
+                        except ValueError:
+                            span = 1
+                    cell_tw = sum(col_twips[ci : min(col_count, ci + span)])
+                    tc_w = tc_pr.find(qn('w:tcW'))
+                    if tc_w is None:
+                        tc_w = OxmlElement('w:tcW')
+                        tc_pr.insert(0, tc_w)
+                    tc_w.set(qn('w:w'), str(cell_tw))
+                    tc_w.set(qn('w:type'), 'dxa')
+                    ci += span
         except Exception as e:
             logger.debug(f"表格列宽自适应失败(忽略): {e}")
 
@@ -1300,7 +1570,38 @@ class DocxFormatSkill(Skill):
         text = RE_CURRENCY_SUFFIX.sub('', text)
         return bool(RE_NUMERIC_TABLE_TEXT.match(text))
 
-    def _step_apply_heading_styles(self, content: str) -> tuple[str, int, int]:
+    @staticmethod
+    def _resolve_beautify_style_ids(sty_xml: str) -> tuple[str | None, str | None, str | None]:
+        """从 styles.xml 解析真实存在的 Heading 4/5 与正文缩进 styleId，杜绝向普通文档注入悬空 styleId。"""
+        if not sty_xml:
+            return None, None, None
+        existing_ids = set(re.findall(r'<w:style\b[^>]*\bw:styleId="([^"]+)"', sty_xml))
+
+        def _find_by_name(names: tuple[str, ...], legacy_id: str) -> str | None:
+            for nm in names:
+                pat = (
+                    r'<w:style\b[^>]*\bw:type="paragraph"[^>]*\bw:styleId="([^"]+)"[^>]*>'
+                    r'(?:(?!</w:style>).)*?<w:name\s+w:val="' + re.escape(nm) + r'"'
+                )
+                m = re.search(pat, sty_xml, re.DOTALL | re.IGNORECASE)
+                if m:
+                    return m.group(1)
+            return legacy_id if legacy_id in existing_ids else None
+
+        h4_sid = _find_by_name(("heading 4", "Heading 4", "标题 4"), STYLE_HIK_H4)
+        h5_sid = _find_by_name(("heading 5", "Heading 5", "标题 5"), STYLE_HIK_H5)
+        indent_sid = STYLE_HIK_INDENT if STYLE_HIK_INDENT in existing_ids else None
+        return h4_sid, h5_sid, indent_sid
+
+    def _step_apply_heading_styles(
+        self,
+        content: str,
+        *,
+        h4_style_id: str | None = STYLE_HIK_H4,
+        h5_style_id: str | None = STYLE_HIK_H5,
+    ) -> tuple[str, int, int]:
+        if not h4_style_id and not h5_style_id:
+            return content, 0, 0
         para_pattern = r'(<w:p[ >])(.*?)(</w:p>)'
         paras = list(re.finditer(para_pattern, content, re.DOTALL))
         counters = {'h4': 0, 'h5': 0}
@@ -1315,16 +1616,16 @@ class DocxFormatSkill(Skill):
                 continue
 
             m5 = re.match(r'^(\d+)\.(\d+)\.(\d+)\.(\d+)\.(\d+)[ \t]*(.*)$', full_text)
-            if m5 and self._is_likely_heading(m5.group(6)):
-                new_pPr = self._insert_pStyle(p_body, STYLE_HIK_H5)
+            if h5_style_id and m5 and self._is_likely_heading(m5.group(6)):
+                new_pPr = self._insert_pStyle(p_body, h5_style_id)
                 if new_pPr != p_body:
                     counters['h5'] += 1
                     modifications.append((m.start(2), m.end(2), new_pPr))
                 continue
 
             m4 = re.match(r'^(\d+)\.(\d+)\.(\d+)\.(\d+)([ \t]*)(.*)$', full_text)
-            if m4 and self._is_likely_heading(m4.group(6)):
-                new_pPr = self._insert_pStyle(p_body, STYLE_HIK_H4)
+            if h4_style_id and m4 and self._is_likely_heading(m4.group(6)):
+                new_pPr = self._insert_pStyle(p_body, h4_style_id)
                 if new_pPr != p_body:
                     counters['h4'] += 1
                     modifications.append((m.start(2), m.end(2), new_pPr))
@@ -1334,7 +1635,18 @@ class DocxFormatSkill(Skill):
             content_list[start:end] = list(repl)
         return ''.join(content_list), counters['h4'], counters['h5']
 
-    def _step_strip_duplicate_prefixes(self, content: str) -> tuple[str, int]:
+    def _step_strip_duplicate_prefixes(
+        self,
+        content: str,
+        *,
+        h4_style_id: str | None = STYLE_HIK_H4,
+        h5_style_id: str | None = STYLE_HIK_H5,
+    ) -> tuple[str, int]:
+        # 仅在含多级自动编号（w:numPr）或专用定制样式（15/16）时剥离文本编号前缀，避免把无自动编号标题的序号删丢
+        target_ids = [sid for sid in (h4_style_id, h5_style_id) if sid]
+        if not target_ids:
+            return content, 0
+        id_alt = "|".join(re.escape(x) for x in target_ids)
         para_pattern = r'(<w:p[ >])(.*?)(</w:p>)'
         paras = list(re.finditer(para_pattern, content, re.DOTALL))
         stripped = 0
@@ -1342,7 +1654,13 @@ class DocxFormatSkill(Skill):
 
         for m in paras:
             p_body = m.group(2)
-            if not re.search(rf'w:val="({STYLE_HIK_H4}|{STYLE_HIK_H5})"', p_body):
+            if not re.search(rf'w:val="({id_alt})"', p_body):
+                continue
+            if not (
+                STYLE_HIK_H4 in target_ids
+                or STYLE_HIK_H5 in target_ids
+                or "<w:numPr" in p_body
+            ):
                 continue
             t_match = re.search(r'(<w:t[^>]*>)([^<]*)(</w:t>)', p_body)
             if not t_match:
@@ -1361,24 +1679,48 @@ class DocxFormatSkill(Skill):
             content_list[start:end] = list(repl)
         return ''.join(content_list), stripped
 
-    def _step_apply_body_indent(self, content: str) -> tuple[str, int]:
+    def _step_apply_body_indent(
+        self,
+        content: str,
+        *,
+        indent_style_id: str | None = None,
+    ) -> tuple[str, int]:
+        # 收集表格区域区间，跳过表格单元格内段落的首行缩进注入
+        tc_spans = [(m.start(), m.end()) for m in re.finditer(r'<w:tbl\b.*?</w:tbl>', content, re.DOTALL)]
+
+        def _in_table(pos: int) -> bool:
+            return any(s <= pos < e for s, e in tc_spans)
+
         para_pattern = r'(<w:p[ >])(.*?)(</w:p>)'
         paras = list(re.finditer(para_pattern, content, re.DOTALL))
         body_count = 0
         modifications = []
 
         for m in paras:
+            if _in_table(m.start()):
+                continue
             p_body = m.group(2)
-            if re.search(r'<w:pStyle', p_body):
+            if re.search(r'<w:pStyle|<w:drawing|<w:fldChar|<w:instrText', p_body):
+                continue
+            if re.search(r'<w:jc\s+w:val="(center|right)"', p_body):
                 continue
             full_text = self._get_text_from_para(p_body)
-            if not full_text:
+            if not full_text or re.sub(r'\s+', '', full_text) == '目录':
                 continue
             if re.match(r'^[\d\s.,;:\-+=\\/\\(){}\[\]\"\'<>]+$', full_text):
                 continue
-            if re.match(r'^\d+\.', full_text):
+            if re.match(r'^\d+\.', full_text) or RE_HEADING_H1.match(full_text) or RE_HEADING_H2.match(full_text):
                 continue
-            new_pPr = self._insert_pStyle(p_body, STYLE_HIK_INDENT)
+            if indent_style_id:
+                new_pPr = self._insert_pStyle(p_body, indent_style_id)
+            else:
+                if re.search(r'<w:ind\b', p_body):
+                    continue
+                ind_tag = '<w:ind w:firstLine="480" w:firstLineChars="200"/>'
+                if '<w:pPr>' in p_body:
+                    new_pPr = p_body.replace('<w:pPr>', f'<w:pPr>{ind_tag}', 1)
+                else:
+                    new_pPr = f'<w:pPr>{ind_tag}</w:pPr>{p_body}'
             if new_pPr != p_body:
                 body_count += 1
                 modifications.append((m.start(2), m.end(2), new_pPr))

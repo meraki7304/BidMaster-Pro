@@ -240,13 +240,46 @@ def lint_bid_text(content: str) -> dict[str, Any]:
     }
 
 
+_SELFCHECK_JSON_HINT_RE = re.compile(
+    r'"(?:covered_score_items|missing_score_items|star_responses|placeholders)"'
+)
+
+
+def _scan_balanced_json_end(s: str, start: int) -> int | None:
+    """扫描从 start ('{') 开始的花括号平衡闭合位置；若被 max_tokens 截断未闭合则返回 None。"""
+    depth = 0
+    in_str = False
+    escape = False
+    for idx in range(start, len(s)):
+        ch = s[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return None
+
+
 def extract_selfcheck_block(raw_content: str) -> tuple[str, dict[str, Any] | None]:
-    """从正文末尾安全剥离 `<<<SELFCHECK>>>{...}`（兼容 `<<SELFCHECK>>`）JSON 块。
+    """从正文安全剥离 `<<<SELFCHECK>>>{...}`（兼容 `<<SELFCHECK>>` 及超长截断 JSON 块）。
 
     防护规则：
-    - 仅当标记后的尾部可解析为合法 JSON 且 JSON 之后无实质正文（未把正文吞掉），
-      或尾部长度较短（<= 400 字）且前面已有实质正文（>= 20 字）时才截断；
-    - 若标记误出现在文首且后面跟的是正常正文，绝不清空正文。
+    - 合法 JSON 块（含 ```json 包裹）直接解析剥离；若 JSON 闭合后仍跟有实质正文（>= 30 字），保留后续正文；
+    - 尾部因 max_tokens 截断或引号未转义导致 JSON 解析失败时，只要以 `{` 开头、命中自检字段键名、
+      或尾部较短（<= 400 字）且前面已有实质正文（>= 20 字），均安全剥离，不再受 400 字长度硬门槛限制；
+    - 若正文中残留多处 `<<<SELFCHECK>>>` 标记，循环清理干净；
+    - 若标记误出现在文首且后面跟的是正常中文正文，绝不清空正文。
     """
     text = str(raw_content or "")
     matches = list(SELFCHECK_MARKER_RE.finditer(text))
@@ -258,13 +291,13 @@ def extract_selfcheck_block(raw_content: str) -> tuple[str, dict[str, Any] | Non
     raw_tail = text[m.end() :].strip()
     # 兼容模型把 JSON 裹在 ```json ... ``` 中的情况
     tail = re.sub(r"^```(?:json)?\s*", "", raw_tail, flags=re.IGNORECASE)
-    tail = re.sub(r"\s*```$", "", tail).strip()
+    tail_no_close_fence = re.sub(r"\s*```$", "", tail).strip()
 
     parsed: dict[str, Any] | None = None
     trailing_prose = ""
-    if tail:
+    if tail_no_close_fence:
         try:
-            obj = json.loads(tail)
+            obj = json.loads(tail_no_close_fence)
             if isinstance(obj, dict):
                 parsed = obj
         except Exception:
@@ -275,23 +308,57 @@ def extract_selfcheck_block(raw_content: str) -> tuple[str, dict[str, Any] | Non
                     obj, end_pos = decoder.raw_decode(tail, brace_pos)
                     if isinstance(obj, dict):
                         parsed = obj
-                        trailing_prose = tail[end_pos:].strip()
+                        after = re.sub(r"^\s*```", "", tail[end_pos:]).strip()
+                        trailing_prose = after
             except Exception:
                 parsed = None
 
     if parsed is not None:
-        # 若 JSON 之后仍有大量非空正文（说明标记误出现在开头/中间），保留后续正文而不是吞空
-        if len(trailing_prose) >= 30:
-            repaired = "\n\n".join(p for p in (clean_body, trailing_prose) if p).strip()
-            return repaired, parsed
-        return clean_body, parsed
+        result_body = (
+            "\n\n".join(p for p in (clean_body, trailing_prose) if p).strip()
+            if len(trailing_prose) >= 30
+            else clean_body
+        )
+        if SELFCHECK_MARKER_RE.search(result_body):
+            result_body, _ = extract_selfcheck_block(result_body)
+        return result_body, parsed
 
-    # 尾部无法解析成 JSON：仅当标记确实处于末尾短残片且前面已有正文时剥离
+    looks_like_selfcheck_json = bool(
+        tail.lstrip().startswith("{") or _SELFCHECK_JSON_HINT_RE.search(tail)
+    )
+    if looks_like_selfcheck_json and (len(clean_body) >= 20 or _SELFCHECK_JSON_HINT_RE.search(tail)):
+        brace_pos = tail.find("{")
+        if brace_pos >= 0:
+            end_pos = _scan_balanced_json_end(tail, brace_pos)
+            if end_pos is not None:
+                after = re.sub(r"^\s*```", "", tail[end_pos:]).strip()
+                if len(after) >= 30:
+                    trailing_prose = after
+        result_body = (
+            "\n\n".join(p for p in (clean_body, trailing_prose) if p).strip()
+            if len(trailing_prose) >= 30
+            else clean_body
+        )
+        if SELFCHECK_MARKER_RE.search(result_body):
+            result_body, _ = extract_selfcheck_block(result_body)
+        return result_body, None
+
+    # 尾部无法解析成 JSON 且不含 JSON 特征：仅当标记确实处于末尾短残片且前面已有正文时剥离
     if len(clean_body) >= 20 and len(raw_tail) <= 400:
+        if SELFCHECK_MARKER_RE.search(clean_body):
+            clean_body, _ = extract_selfcheck_block(clean_body)
         return clean_body, None
 
     # 误现开头且无合法 JSON：绝不吞正文，返回原文
     return text, None
+
+
+def strip_leaked_selfcheck(raw_content: str) -> str:
+    """剥离历史落库或流式残片中可能泄漏的 `<<<SELFCHECK>>>` 自检块，仅返回干净正文。"""
+    if not raw_content or "SELFCHECK" not in raw_content.upper():
+        return str(raw_content or "")
+    cleaned, _ = extract_selfcheck_block(raw_content)
+    return cleaned
 
 
 def verify_chapter_selfcheck(

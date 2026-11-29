@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
 
@@ -28,9 +29,10 @@ from core.exceptions import (
     GateNotPassedException,
     ProjectNotFoundError,
 )
-from services.database import init_db, close_db, is_db_ready
+from services.database import init_db, close_db, get_db, is_db_ready
 from services.llm_factory import AgentDisabledError
 from services.middleware.rbac_middleware import get_current_user
+from services.models import User
 from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime
 
 
@@ -109,6 +111,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
+        "X-Task-Id",
         "X-Generated-Chapters",
         "X-Pdf-Pages",
         "X-Format-Warning",
@@ -116,6 +119,7 @@ app.add_middleware(
         "Content-Disposition",
         "X-Pdf-Bookmarks",
         "X-Pdf-Engine",
+        "X-Pdf-Method",
     ],
 )
 
@@ -223,33 +227,107 @@ async def get_stats():
     }
 
 
-@app.get("/api/tasks/{task_id}", dependencies=[Depends(get_current_user)])
-async def get_task_status(task_id: str):
+@app.get("/api/tasks")
+async def list_tasks(
+    project_id: str | None = None,
+    task_types: str | None = None,
+    projectless_only: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """查询活跃及近期终态异步任务（支持按项目/任务类型/无项目过滤）。"""
+    from core.task_manager import TaskManager
+
+    tm = TaskManager.instance()
+    type_set = {s.strip() for s in (task_types or "").split(",") if s.strip()} or None
+    pid = (project_id or "").strip() or None
+
+    if pid:
+        from services.middleware.rbac_middleware import load_project_with_access
+
+        await load_project_with_access(db, pid, current_user)
+        active_list = tm.list_tasks(
+            project_id=pid,
+            task_types=type_set,
+            active_only=True,
+        )
+        terminal_list = tm.list_tasks(
+            project_id=pid,
+            task_types=type_set,
+            terminal_only=True,
+            max_age_seconds=1800,
+        )
+    else:
+        role = getattr(current_user, "role", "")
+        role_val = role.value if hasattr(role, "value") else str(role or "")
+        is_admin = role_val.strip().lower() == "admin"
+        current_uid = str(getattr(current_user, "id", "") or "")
+        owner_filter = None if is_admin else current_uid
+
+        active_list = tm.list_tasks(
+            owner_id=owner_filter,
+            task_types=type_set,
+            active_only=True,
+            projectless_only=projectless_only,
+        )
+        terminal_list = tm.list_tasks(
+            owner_id=owner_filter,
+            task_types=type_set,
+            terminal_only=True,
+            projectless_only=projectless_only,
+            max_age_seconds=1800,
+        )
+        if projectless_only and is_admin:
+            active_list = [t for t in active_list if t.owner_id in (None, current_uid)]
+            terminal_list = [t for t in terminal_list if t.owner_id in (None, current_uid)]
+
+    latest_terminal = terminal_list[0] if terminal_list else None
+    latest_by_type_dict: dict[str, dict] = {}
+    for t in terminal_list:
+        if t.task_type not in latest_by_type_dict:
+            latest_by_type_dict[t.task_type] = t.to_summary_dict()
+
+    return {
+        "active_tasks": [t.to_dict() for t in active_list],
+        "active_task": active_list[0].to_dict() if active_list else None,
+        "latest_task": latest_terminal.to_summary_dict() if latest_terminal else None,
+        "latest_by_type": latest_by_type_dict,
+    }
+
+
+@app.get("/api/tasks/{task_id}")
+async def get_task_status(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """统一任务查询端点（TaskManager 全局，覆盖 parse/interpret/outline 等全部任务）。
 
     /api/interpret/task/{id} 与 /api/generate/task/{id} 为兼容保留。
     """
-    from fastapi import HTTPException
-
-    from core.task_manager import TaskManager
+    from core.task_manager import TaskManager, ensure_task_access
 
     task = TaskManager.instance().get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await ensure_task_access(task, db, current_user)
     return task.to_dict()
 
 
-@app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(get_current_user)])
-async def cancel_task(task_id: str):
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """取消任务（协作者通过 cancel_event 感知并提前退出）。"""
-    from fastapi import HTTPException
-
-    from core.task_manager import TaskManager
+    from core.task_manager import TaskManager, ensure_task_access
 
     tm = TaskManager.instance()
     task = tm.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    await ensure_task_access(task, db, current_user)
     ok = tm.cancel_task(task_id)
     return {"task_id": task_id, "cancelled": ok, "status": task.status.value}
 

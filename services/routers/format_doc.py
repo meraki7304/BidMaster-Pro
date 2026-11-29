@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import sys
 import uuid
@@ -12,13 +13,32 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import REPO_ROOT, get_bundle_root, get_settings
-from services.database import get_db
-from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from core.task_manager import AsyncTask, TaskManager
+from services.database import async_session, get_db
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    load_project_with_access,
+    require_permission,
+)
 from services.models import User
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
+
+MAX_FILE_SIZE = 100 * 1024 * 1024
+
+
+async def _read_upload_limited(file: UploadFile, max_size: int | None = None) -> bytes:
+    """读取上传文件并执行上限校验，防止超大文件耗尽内存或磁盘。"""
+    limit = MAX_FILE_SIZE if max_size is None else max_size
+    content = await file.read()
+    if len(content) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件大小超过限制({limit // 1024 // 1024}MB)",
+        )
+    return content
 
 
 async def _get_format_llm(db: AsyncSession):
@@ -83,11 +103,43 @@ def _get_custom_template_dir(*, ensure: bool = False) -> Path:
     return target
 
 
-def _safe_upload_path(filename: str, prefix: str = "") -> Path:
+def _is_admin_user(user: User) -> bool:
+    role = getattr(user, "role", "")
+    role_val = role.value if hasattr(role, "value") else str(role or "")
+    return role_val.strip().lower() == "admin"
+
+
+def _clean_user_dir_segment(user_id: str) -> str:
+    uid = str(user_id or "").strip()
+    if not uid or "/" in uid or "\\" in uid or ".." in uid or uid in (".", "..") or "\x00" in uid:
+        raise HTTPException(status_code=400, detail="非法用户标识")
+    return uid
+
+
+def _get_user_upload_dir(user_id: str, *, ensure: bool = False) -> Path:
+    """用户隔离的独立排版上传/输出目录：uploads/formatted/{user_id}/。"""
+    uid = _clean_user_dir_segment(user_id)
+    target = (_get_upload_dir() / uid).resolve()
+    if ensure:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _get_standalone_export_dir(user_id: str, *, ensure: bool = False) -> Path:
+    """用户隔离的独立 PDF 导出目录：exports/_standalone/{user_id}/。"""
+    uid = _clean_user_dir_segment(user_id)
+    target = (_get_export_dir() / "_standalone" / uid).resolve()
+    if ensure:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _safe_upload_path(filename: str, prefix: str = "", user_id: str | None = None) -> Path:
     """清洗上传文件名并加唯一前缀，防路径穿越与同名覆盖。"""
     name = Path(filename).name  # 去掉任何目录部分
     name = re.sub(r'[\\/:*?"<>|\s]+', "_", name) or "upload.docx"
-    return _get_upload_dir(ensure=True) / f"{prefix}{uuid.uuid4().hex[:8]}_{name}"
+    base_dir = _get_user_upload_dir(user_id, ensure=True) if user_id else _get_upload_dir(ensure=True)
+    return base_dir / f"{prefix}{uuid.uuid4().hex[:8]}_{name}"
 
 
 def _clean_template_name(name: str) -> str:
@@ -116,10 +168,65 @@ def _resolve_download_path(path: str) -> Path:
     raise HTTPException(status_code=403, detail="路径不在允许的下载目录内")
 
 
+async def _authorize_download_path(
+    file_path: Path,
+    db: AsyncSession,
+    current_user: User,
+) -> None:
+    """校验下载文件归属：独立工具按用户目录鉴权，项目导出按项目归属鉴权，历史平铺文件仅管理员放行。"""
+    upload_root = _get_upload_dir()
+    export_root = _get_export_dir()
+    is_admin = _is_admin_user(current_user)
+    uid = str(current_user.id)
+
+    try:
+        rel_up = file_path.relative_to(upload_root)
+    except ValueError:
+        rel_up = None
+
+    if rel_up is not None:
+        parts = rel_up.parts
+        if len(parts) >= 2:
+            if not is_admin and parts[0] != uid:
+                raise HTTPException(status_code=403, detail="无权下载他人的排版文件")
+            return
+        if not is_admin:
+            raise HTTPException(status_code=403, detail="无权下载该排版文件")
+        return
+
+    try:
+        rel_exp = file_path.relative_to(export_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="路径不在允许的下载目录内")
+
+    parts = rel_exp.parts
+    if len(parts) >= 2 and parts[0] == "_standalone":
+        if len(parts) >= 3:
+            if not is_admin and parts[1] != uid:
+                raise HTTPException(status_code=403, detail="无权下载他人的独立导出文件")
+            return
+        if not is_admin:
+            raise HTTPException(status_code=403, detail="无权下载该导出文件")
+        return
+
+    if len(parts) >= 2:
+        project_id = parts[0]
+        await load_project_with_access(db, project_id, current_user)
+        return
+
+    if not is_admin:
+        raise HTTPException(status_code=403, detail="无权下载该导出文件")
+
+
 @router.get("/download")
-async def download_formatted_file(path: str = Query(...)):
+async def download_formatted_file(
+    path: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     file_path = _resolve_download_path(path)
-    if not file_path.exists():
+    await _authorize_download_path(file_path, db, current_user)
+    if not file_path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在或已过期")
     # 按扩展名给 MIME，zip/PDF 下载不再被标成 docx
     suffix = file_path.suffix.lower()
@@ -132,21 +239,333 @@ async def download_formatted_file(path: str = Query(...)):
     return FileResponse(file_path, filename=file_path.name, media_type=media_type)
 
 
+def _run_pure_skill_sync(skill, ctx: SkillContext):
+    """在工作线程中运行纯本地 python-docx/lxml 技能，避免阻塞主事件循环。"""
+    return asyncio.run(skill.safe_execute(ctx))
+
+
+async def _do_doc_format_task(
+    task: AsyncTask,
+    *,
+    temp_path: Path,
+    template: str,
+    mode: str,
+    orig_filename: str,
+) -> dict:
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+
+    normalized_tpl = normalize_template_name(template) if template else "通用标准标书"
+    mode_labels = {
+        "format": ("正在解析文档段落与表格结构...", f"正在套用「{normalized_tpl}」版式标准重排 Word...", "正在生成排版后文档并核验..."),
+        "check": ("正在解析文档段落与样式元数据...", f"正在对照「{normalized_tpl}」逐项核验字体/字号/边距...", "正在汇总合规率与问题清单..."),
+        "diff": ("正在解析文档现有样式树...", f"正在与「{normalized_tpl}」标准逐处比对差异...", "正在整理前后差异对照表..."),
+        "beautify": ("正在解析 Word XML 段落与编号结构...", "正在清理冗余前缀并执行 XML 深度美化...", "正在生成美化后文档并汇总报告..."),
+    }
+    msg1, msg2, msg3 = mode_labels.get(mode, mode_labels["format"])
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.15
+    task.progress_message = msg1
+    await asyncio.sleep(0)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.48
+    task.progress_message = msg2
+    await asyncio.sleep(0)
+
+    params: dict = {
+        "file_path": str(temp_path),
+        "mode": mode,
+    }
+    if mode != "beautify":
+        params["template"] = normalized_tpl
+    if mode in ("check", "diff"):
+        params["auto_detect_template"] = True
+
+    skill = DocxFormatSkill()
+    ctx = SkillContext(project_id="", db=None, llm=None, parameters=params)
+    skill_result = await asyncio.to_thread(_run_pure_skill_sync, skill, ctx)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.88
+    task.progress_message = msg3
+    await asyncio.sleep(0)
+
+    if skill_result.success and skill_result.data is not None:
+        result_data = dict(skill_result.data) if isinstance(skill_result.data, dict) else skill_result.data
+        if isinstance(result_data, dict):
+            output_path = result_data.get("output_path", "")
+            if output_path and Path(output_path).exists() and not result_data.get("file_name"):
+                result_data["file_name"] = Path(output_path).name
+        task.progress_message = "处理完成"
+        return {"success": True, "data": result_data, "tool": mode, "filename": orig_filename}
+
+    err_text = skill_result.error or "文档处理失败"
+    return {"success": False, "error": err_text, "tool": mode, "filename": orig_filename}
+
+
+async def _do_export_pdf_task(
+    task: AsyncTask,
+    *,
+    temp_path: Path,
+    template: str,
+    uid: str,
+    orig_filename: str,
+) -> dict:
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+    from services.format.skills.pdf_export_skill import PdfExportSkill
+
+    normalized_template = normalize_template_name(template)
+    target_docx = str(temp_path)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.15
+    task.progress_message = "正在解析上传文档结构..."
+    await asyncio.sleep(0)
+
+    if normalized_template and normalized_template != "none":
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        task.progress = 0.38
+        task.progress_message = f"正在按「{normalized_template}」标准排版 Word..."
+        await asyncio.sleep(0)
+        fmt_ctx = SkillContext(
+            project_id="",
+            db=None,
+            llm=None,
+            parameters={
+                "file_path": str(temp_path),
+                "template": normalized_template,
+                "mode": "format",
+            },
+        )
+        fmt_res = await asyncio.to_thread(_run_pure_skill_sync, DocxFormatSkill(), fmt_ctx)
+        fmt_out = (fmt_res.data or {}).get("output_path", "") if fmt_res.success else ""
+        if fmt_out and Path(fmt_out).exists():
+            target_docx = fmt_out
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.68
+    task.progress_message = "正在渲染高保真 PDF 版面并生成目录书签..."
+    await asyncio.sleep(0)
+
+    pdf_res = await PdfExportSkill().safe_execute(
+        SkillContext(
+            project_id="",
+            db=None,
+            llm=None,
+            parameters={
+                "input_path": target_docx,
+                "output_dir": str(_get_standalone_export_dir(uid, ensure=True)),
+                "template": normalized_template,
+            },
+        )
+    )
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.92
+    task.progress_message = "正在校验输出 PDF 文件..."
+    await asyncio.sleep(0)
+
+    if pdf_res.success and pdf_res.data:
+        result_data = dict(pdf_res.data)
+        out_path = str(result_data.get("output_path", ""))
+        if out_path and Path(out_path).exists():
+            orig_stem = Path(orig_filename or "formatted").stem
+            result_data["file_name"] = f"{orig_stem}.pdf"
+        task.progress_message = "PDF 导出完成"
+        return {"success": True, "data": result_data, "tool": "pdf", "filename": orig_filename}
+
+    return {"success": False, "error": pdf_res.error or "PDF转换失败", "tool": "pdf", "filename": orig_filename}
+
+
+async def _do_revision_task(
+    task: AsyncTask,
+    *,
+    orig_path: Path,
+    rev_path: Path,
+    uid: str,
+    author: str,
+    orig_filename: str,
+) -> dict:
+    from services.format.skills.revision_skill import RevisionSkill
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.18
+    task.progress_message = "正在加载原版与修改版 Word 文档..."
+    await asyncio.sleep(0)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.52
+    task.progress_message = "正在逐段对齐并生成 Word 修订标记（w:ins / w:del）..."
+    await asyncio.sleep(0)
+
+    ctx = SkillContext(
+        project_id="",
+        db=None,
+        llm=None,
+        parameters={
+            "original_path": str(orig_path),
+            "revised_path": str(rev_path),
+            "output_dir": str(_get_user_upload_dir(uid, ensure=True)),
+            "author": author,
+        },
+    )
+    res = await asyncio.to_thread(_run_pure_skill_sync, RevisionSkill(), ctx)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.90
+    task.progress_message = "正在封装修订对比文档与变更统计..."
+    await asyncio.sleep(0)
+
+    if res.success and res.data:
+        data = dict(res.data)
+        out_p = str(data.get("output_path", ""))
+        if out_p and Path(out_p).exists():
+            orig_stem = Path(orig_filename or "document").stem
+            data["file_name"] = f"{orig_stem}_修订对比.docx"
+        task.progress_message = "修订对比文档已生成"
+        return {"success": True, "data": data, "tool": "revision"}
+
+    return {"success": False, "error": res.error or "修订对比文档生成失败", "tool": "revision"}
+
+
+async def _do_project_format_check_task(
+    task: AsyncTask,
+    *,
+    target_project_id: str,
+    target_tpl: str,
+    copy_type: str | None,
+) -> dict:
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+    from services.format.skills.docx_format_skill import DocxFormatSkill
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task.progress = 0.20
+    task.progress_message = "正在汇总项目章节与封面配置..."
+    await asyncio.sleep(0)
+
+    export_params: dict = {
+        "project_id": target_project_id,
+        "template": target_tpl,
+    }
+    if copy_type:
+        export_params["copy_type"] = copy_type
+
+    async with async_session()() as bg_db:
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        task.progress = 0.50
+        task.progress_message = f"正在按「{target_tpl}」组装标书成稿..."
+        await asyncio.sleep(0)
+
+        exp_res = await BidDocxExportSkill().safe_execute(
+            SkillContext(
+                project_id=target_project_id,
+                db=bg_db,
+                llm=None,
+                parameters=export_params,
+            )
+        )
+        if not exp_res.success or not exp_res.data:
+            return {
+                "success": False,
+                "error": exp_res.error or "项目标书导出失败，无法检查版式",
+            }
+
+        output_path = str(exp_res.data.get("output_path") or "")
+
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        task.progress = 0.82
+        task.progress_message = "正在逐项核验页边距、字体字号与目录合规性..."
+        await asyncio.sleep(0)
+
+        chk_ctx = SkillContext(
+            project_id=target_project_id,
+            db=None,
+            llm=None,
+            parameters={
+                "file_path": output_path,
+                "template": target_tpl,
+                "mode": "check",
+                "config": {"heading_level_shift": 1},
+            },
+        )
+        chk_res = await asyncio.to_thread(_run_pure_skill_sync, DocxFormatSkill(), chk_ctx)
+        if not chk_res.success:
+            return {"success": False, "error": chk_res.error or "版式合规检查失败"}
+
+        task.progress_message = "版式合规预检完成"
+        return {
+            "success": True,
+            "project_id": target_project_id,
+            "template": target_tpl,
+            "output_path": output_path,
+            "generated_chapters": exp_res.data.get("generated_chapters", ""),
+            "format_warning": exp_res.data.get("format_warning"),
+            "data": chk_res.data,
+        }
+
+
 @router.post("/format")
 async def format_document(
     file: UploadFile = File(...),
     template: str = "通用标准标书",
     mode: str = Query("format", description="format|check|diff|beautify"),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    content = await file.read()
-    temp_path = _safe_upload_path(file.filename)
+    content = await _read_upload_limited(file)
+    uid = str(current_user.id)
+    orig_name = file.filename or "upload.docx"
+    temp_path = _safe_upload_path(orig_name, user_id=uid)
     with open(temp_path, "wb") as f:
         f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     gateway = await _get_format_llm(db)
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "doc_format",
+            _do_doc_format_task,
+            temp_path=temp_path,
+            template=template,
+            mode=mode,
+            orig_filename=orig_name,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"tool": mode or "format", "filename": orig_name, "template": normalize_template_name(template)},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -156,6 +575,7 @@ async def format_document(
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
             "mode": mode,
+            "auto_detect_template": mode in ("check", "diff"),
         },
     )
     skill_result = await skill.safe_execute(ctx)
@@ -181,16 +601,49 @@ async def format_document(
 async def check_format(
     file: UploadFile = File(...),
     template: str = "通用标准标书",
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    content = await file.read()
-    temp_path = _safe_upload_path(file.filename, prefix="check_")
+    content = await _read_upload_limited(file)
+    uid = str(current_user.id)
+    orig_name = file.filename or "upload.docx"
+    temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
     with open(temp_path, "wb") as f:
         f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     gateway = await _get_format_llm(db)
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "doc_format",
+            _do_doc_format_task,
+            temp_path=temp_path,
+            template=template,
+            mode="check",
+            orig_filename=orig_name,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"tool": "check", "filename": orig_name, "template": normalize_template_name(template)},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -200,6 +653,7 @@ async def check_format(
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
             "mode": "check",
+            "auto_detect_template": True,
         },
     )
     skill_result = await skill.safe_execute(ctx)
@@ -214,16 +668,49 @@ async def check_format(
 async def diff_format(
     file: UploadFile = File(...),
     template: str = "通用标准标书",
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    content = await file.read()
-    temp_path = _safe_upload_path(file.filename, prefix="diff_")
+    content = await _read_upload_limited(file)
+    uid = str(current_user.id)
+    orig_name = file.filename or "upload.docx"
+    temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
     with open(temp_path, "wb") as f:
         f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     gateway = await _get_format_llm(db)
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "doc_format",
+            _do_doc_format_task,
+            temp_path=temp_path,
+            template=template,
+            mode="diff",
+            orig_filename=orig_name,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"tool": "diff", "filename": orig_name, "template": normalize_template_name(template)},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -233,6 +720,7 @@ async def diff_format(
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
             "mode": "diff",
+            "auto_detect_template": True,
         },
     )
     skill_result = await skill.safe_execute(ctx)
@@ -246,16 +734,49 @@ async def diff_format(
 @router.post("/beautify")
 async def beautify_document(
     file: UploadFile = File(...),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    content = await file.read()
-    temp_path = _safe_upload_path(file.filename)
+    content = await _read_upload_limited(file)
+    uid = str(current_user.id)
+    orig_name = file.filename or "upload.docx"
+    temp_path = _safe_upload_path(orig_name, user_id=uid)
     with open(temp_path, "wb") as f:
         f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill
 
     gateway = await _get_format_llm(db)
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "doc_format",
+            _do_doc_format_task,
+            temp_path=temp_path,
+            template="",
+            mode="beautify",
+            orig_filename=orig_name,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"tool": "beautify", "filename": orig_name},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
@@ -278,20 +799,57 @@ async def beautify_document(
 async def export_uploaded_docx_to_pdf(
     file: UploadFile = File(...),
     template: str = Query("通用标准标书", description="排版模板；传 none 则保持原样直接转 PDF"),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """上传 .docx 文件，按模板排版后输出高保真 PDF（可通过 /format/download 下载）。"""
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    content = await file.read()
-    temp_path = _safe_upload_path(file.filename or "upload.docx", prefix="pdf_")
+    content = await _read_upload_limited(file)
+    uid = str(current_user.id)
+    orig_name = file.filename or "upload.docx"
+    temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
     with open(temp_path, "wb") as f:
         f.write(content)
 
     normalized_template = normalize_template_name(template)
-    target_docx = str(temp_path)
     if normalized_template and normalized_template != "none":
         gateway = await _get_format_llm(db)
+    else:
+        gateway = None
+
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "doc_format",
+            _do_export_pdf_task,
+            temp_path=temp_path,
+            template=template,
+            uid=uid,
+            orig_filename=orig_name,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={"tool": "pdf", "filename": orig_name, "template": normalized_template},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
+    target_docx = str(temp_path)
+    if normalized_template and normalized_template != "none":
         fmt_res = await DocxFormatSkill().safe_execute(
             SkillContext(
                 project_id="",
@@ -317,7 +875,7 @@ async def export_uploaded_docx_to_pdf(
             llm=None,
             parameters={
                 "input_path": target_docx,
-                "output_dir": str(_get_export_dir(ensure=True)),
+                "output_dir": str(_get_standalone_export_dir(uid, ensure=True)),
                 "template": normalized_template,
             },
         )
@@ -326,7 +884,7 @@ async def export_uploaded_docx_to_pdf(
         result_data = dict(pdf_res.data)
         out_path = str(result_data.get("output_path", ""))
         if out_path and Path(out_path).exists():
-            orig_stem = Path(file.filename or "formatted").stem
+            orig_stem = Path(orig_name or "formatted").stem
             result_data["file_name"] = f"{orig_stem}.pdf"
         return {"success": True, "data": result_data}
 
@@ -400,11 +958,23 @@ async def get_template_detail(template_name: str):
 
 
 @router.put("/templates/{template_name}")
-async def save_template(template_name: str, config: dict):
+async def save_template(
+    template_name: str,
+    config: dict,
+    current_user: User = Depends(require_permission("format.template")),
+):
     import yaml
-    from services.format.skills.docx_format_skill import normalize_template_name
+    from services.format.skills.docx_format_skill import (
+        BUILTIN_TEMPLATE_NAMES,
+        normalize_template_name,
+    )
 
     template_name = _clean_template_name(normalize_template_name(template_name))
+    if template_name in BUILTIN_TEMPLATE_NAMES:
+        raise HTTPException(
+            status_code=400,
+            detail="内置标准模板不可直接覆盖，请复制为自定义名称保存",
+        )
     template_path = _get_custom_template_dir(ensure=True) / f"{template_name}.yaml"
     with open(template_path, "w", encoding="utf-8") as f:
         yaml.dump(config, f, allow_unicode=True, default_flow_style=False)
@@ -413,7 +983,10 @@ async def save_template(template_name: str, config: dict):
 
 
 @router.delete("/templates/{template_name}")
-async def delete_template(template_name: str):
+async def delete_template(
+    template_name: str,
+    current_user: User = Depends(require_permission("format.template")),
+):
     from services.format.skills.docx_format_skill import (
         BUILTIN_TEMPLATE_NAMES,
         normalize_template_name,
@@ -500,10 +1073,11 @@ async def check_project_format(
     project_id: str,
     payload: ProjectFormatCheckPayload | None = None,
     template: str | None = Query(None, description="排版模板，缺省读取项目配置"),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """导出项目当前标书并执行真实版式合规检查，返回问题明细与合规率。"""
+    """导出项目当前标书并执行真实版式合规检查，返回问题明细与合规率（支持 async_mode 异步进度）。"""
     from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
@@ -515,10 +1089,38 @@ async def check_project_format(
     target_tpl = normalize_template_name(req_tpl) if req_tpl != "none" else "通用标准标书"
     copy_type = payload.copy_type if payload and payload.copy_type else None
 
+    if async_mode:
+        tm = TaskManager.instance()
+        pid = str(project.id)
+        existing = tm.get_active_task(project_id=pid, task_types={"project_format_check"})
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "project_format_check",
+            _do_project_format_check_task,
+            target_project_id=pid,
+            target_tpl=target_tpl,
+            copy_type=copy_type,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=pid,
+            meta={"template": target_tpl, "copy_type": copy_type or ""},
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
     export_params: dict = {
         "project_id": project_id,
         "template": target_tpl,
-        "include_cover": True,
     }
     if copy_type:
         export_params["copy_type"] = copy_type
@@ -567,21 +1169,60 @@ async def compare_docx_revisions(
     original: UploadFile = File(...),
     revised: UploadFile = File(...),
     author: str = Query("BidMaster-Pro", description="修订作者名"),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """上传原版与修改版 .docx，生成带标准 Word 修订痕迹（w:ins / w:del）的对比文档。"""
     from services.format.skills.revision_skill import RevisionSkill
 
-    orig_bytes = await original.read()
-    rev_bytes = await revised.read()
+    orig_bytes = await _read_upload_limited(original)
+    rev_bytes = await _read_upload_limited(revised)
     if not orig_bytes or not rev_bytes:
         raise HTTPException(status_code=400, detail="请同时上传原版与修改版 .docx 文档")
 
-    orig_path = _safe_upload_path(original.filename or "original.docx", prefix="rev_orig_")
-    rev_path = _safe_upload_path(revised.filename or "revised.docx", prefix="rev_new_")
+    uid = str(current_user.id)
+    orig_name = original.filename or "original.docx"
+    rev_name = revised.filename or "revised.docx"
+    orig_path = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
+    rev_path = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
     orig_path.write_bytes(orig_bytes)
     rev_path.write_bytes(rev_bytes)
+
+    if async_mode:
+        tm = TaskManager.instance()
+        existing = tm.get_active_task(owner_id=uid, task_types={"doc_revision"}, projectless_only=True)
+        if existing is not None:
+            return {
+                "task_id": existing.task_id,
+                "task_type": existing.task_type,
+                "status": existing.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "doc_revision",
+            _do_revision_task,
+            orig_path=orig_path,
+            rev_path=rev_path,
+            uid=uid,
+            author=author,
+            orig_filename=orig_name,
+            pass_task=True,
+            owner_id=uid,
+            project_id=None,
+            meta={
+                "tool": "revision",
+                "filename": f"{orig_name} vs {rev_name}",
+                "orig_filename": orig_name,
+                "rev_filename": rev_name,
+            },
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
 
     skill = RevisionSkill()
     res = await skill.safe_execute(
@@ -592,7 +1233,7 @@ async def compare_docx_revisions(
             parameters={
                 "original_path": str(orig_path),
                 "revised_path": str(rev_path),
-                "output_dir": str(_get_upload_dir(ensure=True)),
+                "output_dir": str(_get_user_upload_dir(uid, ensure=True)),
                 "author": author,
             },
         )
@@ -601,7 +1242,7 @@ async def compare_docx_revisions(
         data = dict(res.data)
         out_p = str(data.get("output_path", ""))
         if out_p and Path(out_p).exists():
-            orig_stem = Path(original.filename or "document").stem
+            orig_stem = Path(orig_name or "document").stem
             data["file_name"] = f"{orig_stem}_修订对比.docx"
         return {"success": True, "data": data}
 

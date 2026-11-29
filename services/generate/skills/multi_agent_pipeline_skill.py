@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
@@ -124,28 +125,77 @@ class MultiAgentPipelineSkill(Skill):
             rounds[round_num].append(stage)
 
         sorted_rounds = sorted(rounds.keys())
+        progress_cb = ctx.parameters.get("progress_callback") or ctx.progress_callback
+        cancel_event = ctx.parameters.get("cancel_event")
+        total_stages = len(stages_to_run)
+
+        async def _emit_progress(
+            done: int | float,
+            stg: dict | None = None,
+            extra: dict[str, Any] | None = None,
+        ) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+            if progress_cb:
+                payload: dict[str, Any] = {
+                    "done": done,
+                    "total": total_stages,
+                    "stage": stg["id"] if stg else None,
+                    "stage_name": stg.get("name") if stg else None,
+                }
+                if extra:
+                    payload.update(extra)
+                try:
+                    await progress_cb(
+                        self.name,
+                        "progress",
+                        payload,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
 
         for round_num in sorted_rounds:
             round_stages = rounds[round_num]
 
             if len(round_stages) == 1:
+                done_before = len(stage_results)
+                await _emit_progress(done_before, round_stages[0])
                 result = await self._execute_stage_with_gate(
-                    round_stages[0], ctx, stage_results, skip_gates, project_id
+                    round_stages[0],
+                    ctx,
+                    stage_results,
+                    skip_gates,
+                    project_id,
+                    done_stages_before=done_before,
+                    total_stages=total_stages,
+                    emit_progress=_emit_progress,
                 )
                 stage_results[round_stages[0]["id"]] = result
-                if not result.get("success", False) and not skip_gates:
+                await _emit_progress(len(stage_results), round_stages[0])
+                if not result.get("success", False):
                     errors.append({
                         "stage": round_stages[0]["id"],
                         "error": result.get("error", "Unknown error"),
                     })
                     break
             else:
+                done_before = len(stage_results)
+                await _emit_progress(done_before, round_stages[0])
                 semaphore = asyncio.Semaphore(max_concurrent)
 
                 async def _run_concurrent(stg):
                     async with semaphore:
                         return stg["id"], await self._execute_stage_with_gate(
-                            stg, ctx, stage_results, skip_gates, project_id
+                            stg,
+                            ctx,
+                            stage_results,
+                            skip_gates,
+                            project_id,
+                            done_stages_before=done_before,
+                            total_stages=total_stages,
+                            emit_progress=_emit_progress,
                         )
 
                 tasks = [_run_concurrent(stg) for stg in round_stages]
@@ -153,24 +203,26 @@ class MultiAgentPipelineSkill(Skill):
 
                 should_break = False
                 for res in round_results:
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
                     if isinstance(res, Exception):
                         errors.append({"stage": "unknown", "error": str(res)})
                         should_break = True
                         continue
                     stage_id, result = res
                     stage_results[stage_id] = result
-                    if not result.get("success", False) and not skip_gates:
+                    if not result.get("success", False):
                         errors.append({
                             "stage": stage_id,
                             "error": result.get("error", "Unknown error"),
                         })
                         should_break = True
 
-                if should_break and not skip_gates:
+                await _emit_progress(len(stage_results), round_stages[-1])
+                if should_break:
                     break
 
         completed_stages = len(stage_results)
-        total_stages = len(stages_to_run)
         progress = round(completed_stages / max(total_stages, 1) * 100, 1)
 
         return SkillResult(
@@ -193,6 +245,10 @@ class MultiAgentPipelineSkill(Skill):
         prev_results: dict,
         skip_gates: bool,
         project_id: str,
+        *,
+        done_stages_before: int = 0,
+        total_stages: int = len(PIPELINE_STAGES),
+        emit_progress: Any = None,
     ) -> dict:
         # 闸门语义：第 N 阶段的审核闸门（如 interpret_review）确认的是第 N 阶段的
         # 产出。因此运行第 N 阶段前，应检查的是"上一阶段"的闸门是否已人工确认；
@@ -210,7 +266,14 @@ class MultiAgentPipelineSkill(Skill):
                     "gate_name": prev_gate,
                 }
 
-        stage_result = await self._execute_stage(stage, ctx, prev_results)
+        stage_result = await self._execute_stage(
+            stage,
+            ctx,
+            prev_results,
+            done_stages_before=done_stages_before,
+            total_stages=total_stages,
+            emit_progress=emit_progress,
+        )
 
         if stage_result.get("success", False):
             data = stage_result.get("data", {})
@@ -278,11 +341,87 @@ class MultiAgentPipelineSkill(Skill):
             fallback_gateway=fallback_gw,
         )
 
+    @staticmethod
+    async def _advance_project_status(
+        db: Any,
+        project_id: str,
+        target_status: str,
+        *,
+        commit: bool = True,
+    ) -> None:
+        if db is None or not project_id:
+            return
+        from sqlalchemy import select
+        from services.models import Project, ProjectStatus
+
+        proj = (await db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
+        if proj is None:
+            return
+        cur = proj.status.value if isinstance(proj.status, ProjectStatus) else str(proj.status or "")
+        if target_status == ProjectStatus.FORMATTING.value:
+            if cur in (ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value):
+                return
+        elif target_status == ProjectStatus.COMPLETED.value:
+            if cur == ProjectStatus.ARCHIVED.value:
+                return
+        proj.status = target_status
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+
+    @staticmethod
+    async def _load_analysis_data_from_db(db: Any, project_id: str) -> dict[str, Any]:
+        if db is None or not project_id:
+            return {}
+        from sqlalchemy import select
+        from services.check.skills._passage_matcher import (
+            build_matrix_from_scoring_points,
+            extract_analysis_context,
+        )
+        from services.interpret.skills.scoring_matrix_skill import (
+            build_matrix_from_dimensions,
+            build_matrix_from_key_points,
+        )
+        from services.models import Analysis
+
+        analysis = (
+            await db.execute(select(Analysis).where(Analysis.project_id == project_id))
+        ).scalar_one_or_none()
+        if analysis is None:
+            return {}
+
+        actx = extract_analysis_context(analysis)
+        clean_dims = actx.get("clean_dims") or {}
+        key_points = actx.get("key_points")
+        scoring_matrix = analysis.scoring_matrix if isinstance(analysis.scoring_matrix, dict) and analysis.scoring_matrix.get("rows") else {}
+        if not scoring_matrix and isinstance(key_points, dict):
+            scoring_matrix = build_matrix_from_key_points(key_points)
+        if not scoring_matrix and actx.get("scoring_points"):
+            scoring_matrix = build_matrix_from_scoring_points(actx["scoring_points"])
+        if not scoring_matrix and isinstance(clean_dims, dict) and clean_dims:
+            scoring_matrix = build_matrix_from_dimensions(clean_dims)
+        return {
+            "dimensions": clean_dims,
+            "key_points": key_points,
+            "scoring_matrix": scoring_matrix or {},
+            "mandatory_requirements": actx.get("mandatory_technical") or [],
+            "analysis_context": actx,
+        }
+
     async def _execute_stage(
-        self, stage: dict, ctx: SkillContext, prev_results: dict
+        self,
+        stage: dict,
+        ctx: SkillContext,
+        prev_results: dict,
+        *,
+        done_stages_before: int = 0,
+        total_stages: int = len(PIPELINE_STAGES),
+        emit_progress: Any = None,
     ) -> dict:
         from core.skill_engine.registry import SkillRegistry
         from services.llm_factory import AgentDisabledError
+        from services.models import ProjectStatus
 
         registry = SkillRegistry.instance()
         project_id = ctx.parameters.get("project_id") or ctx.project_id or ""
@@ -313,7 +452,7 @@ class MultiAgentPipelineSkill(Skill):
             }
 
         try:
-            # 第 3 阶段 content：若已有大纲章节，逐章生成并落库（每章单独 commit，绝不跨 LLM 持 SQLite 写锁）
+            # 第 3 阶段 content：若已有大纲章节，优先受控并发生成并原子落库，实时发射章节细粒度子进度
             if stage["id"] == "content" and ctx.db is not None and not ctx.parameters.get("chapter_title"):
                 from sqlalchemy import select
                 from services.generate.persistence import save_chapter_content, upsert_outline
@@ -322,6 +461,14 @@ class MultiAgentPipelineSkill(Skill):
                     _build_chapter_tender_context_bundle,
                     _extract_chapter_outline,
                 )
+
+                cancel_event = ctx.parameters.get("cancel_event")
+                progress_cb = ctx.parameters.get("progress_callback") or ctx.progress_callback
+                try:
+                    raw_max_conc = int(ctx.parameters.get("max_concurrent", 3) or 3)
+                except (TypeError, ValueError):
+                    raw_max_conc = 3
+                ch_concurrency = max(1, min(raw_max_conc, 3))
 
                 proj_obj = (
                     await ctx.db.execute(select(Project).where(Project.id == project_id))
@@ -334,19 +481,6 @@ class MultiAgentPipelineSkill(Skill):
                     or (outline_obj.tree if outline_obj else None)
                     or {}
                 )
-                if outline_tree and isinstance(outline_tree, dict) and outline_tree.get("chapters"):
-                    outline_obj = await upsert_outline(
-                        ctx.db,
-                        project_id,
-                        outline_tree,
-                        mode=ctx.parameters.get("outline_mode", "aligned"),
-                        score_mapping=outline_tree.get("score_mapping")
-                        if isinstance(outline_tree.get("score_mapping"), dict)
-                        else None,
-                    )
-                    if commit_each_stage:
-                        await ctx.db.commit()
-
                 chapters = list(
                     (
                         await ctx.db.execute(
@@ -354,70 +488,326 @@ class MultiAgentPipelineSkill(Skill):
                         )
                     ).scalars().all()
                 )
+                has_fresh_outline = bool(prev_results.get("outline", {}).get("success"))
+                if (not chapters or has_fresh_outline) and outline_tree and isinstance(outline_tree, dict) and outline_tree.get("chapters"):
+                    outline_obj = await upsert_outline(
+                        ctx.db,
+                        project_id,
+                        outline_tree,
+                        mode=ctx.parameters.get("outline_mode") or (outline_obj.mode if outline_obj else "aligned"),
+                        score_mapping=outline_tree.get("score_mapping")
+                        if isinstance(outline_tree.get("score_mapping"), dict)
+                        else (outline_obj.score_mapping if outline_obj else None),
+                    )
+                    if commit_each_stage:
+                        await ctx.db.commit()
+                    chapters = list(
+                        (
+                            await ctx.db.execute(
+                                select(Chapter).where(Chapter.project_id == project_id).order_by(Chapter.sort_order)
+                            )
+                        ).scalars().all()
+                    )
+
                 if chapters:
                     content_cls = registry.get("content_gen")
                     gen_mode = ctx.parameters.get("mode", "A")
-                    generated_parts: list[str] = []
+                    total_chs = len(chapters)
+
+                    # 探测全局 async_session 是否指向与 ctx.db 相同的库（单测隔离内存库时安全回退 ctx.db 逐章模式）
+                    use_isolated_sessions = False
+                    session_factory = None
+                    if commit_each_stage:
+                        try:
+                            from services.database import async_session as _get_async_session
+
+                            cand_factory = _get_async_session()
+                            async with cand_factory() as probe_db:
+                                probe_proj = (
+                                    await probe_db.execute(
+                                        select(Project.id).where(Project.id == project_id)
+                                    )
+                                ).scalar_one_or_none()
+                                if probe_proj is not None:
+                                    probe_chs = (
+                                        await probe_db.execute(
+                                            select(Chapter.id).where(Chapter.project_id == project_id)
+                                        )
+                                    ).scalars().all()
+                                    if len(probe_chs) >= total_chs:
+                                        use_isolated_sessions = True
+                                        session_factory = cand_factory
+                        except Exception:
+                            use_isolated_sessions = False
+
+                    results_by_id: dict[str, str] = {}
+                    chapter_order: list[tuple[str, str]] = []
+                    pending_chapters: list[tuple[str, str]] = []
                     for ch in chapters:
-                        if ch.content and ch.content.strip():
-                            generated_parts.append(f"## {ch.title}\n{ch.content}")
-                            continue
-                        ch_outline_text = _extract_chapter_outline(outline_obj, ch.title)
-                        if proj_obj is not None:
-                            ctx_bundle = await _build_chapter_tender_context_bundle(
-                                ctx.db,
-                                proj_obj,
-                                ch.title,
-                                ch_outline_text,
-                                chapter_id=ch.id,
-                                outline=outline_obj,
-                                budget=10000,
-                            )
+                        ch_id_str = str(ch.id)
+                        ch_title_str = str(ch.title or "")
+                        chapter_order.append((ch_id_str, ch_title_str))
+                        if ch.content and ch.content.strip() and (ch.status or "") != "partial":
+                            results_by_id[ch_id_str] = str(ch.content)
                         else:
-                            ctx_bundle = {
-                                "text": ctx.parameters.get("tender_text", "")[:10000],
-                                "score_items": [],
-                                "star_items": [],
-                                "chapter_type": None,
-                                "target_words": 3000,
-                            }
-                        ch_ctx = SkillContext(
-                            project_id=project_id,
-                            db=ctx.db,
-                            llm=stage_llm,
-                            parameters={
-                                "mode": gen_mode,
-                                "chapter_title": ch.title,
-                                "chapter_outline": ch_outline_text,
-                                "tender_context": ctx_bundle["text"],
-                                "score_items": ctx_bundle.get("score_items") or [],
-                                "star_items": ctx_bundle.get("star_items") or [],
-                                "chapter_type": ctx_bundle.get("chapter_type"),
-                                "word_count": ctx_bundle.get("target_words", 3000),
-                            },
+                            pending_chapters.append((ch_id_str, ch_title_str))
+
+                    completed_chs = len(results_by_id)
+                    active_chapters: dict[str, str] = {}
+                    write_lock = asyncio.Lock()
+                    state_lock = asyncio.Lock()
+
+                    async def _emit_content_subprogress() -> None:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise asyncio.CancelledError("任务已取消")
+                        active_ids = list(active_chapters.keys())
+                        active_titles = "、".join(
+                            f"《{t}》" for t in list(active_chapters.values())[:3]
                         )
-                        # 先完成本章 LLM 生成，再写入并立即 commit 释放写锁
-                        ch_res = await content_cls().safe_execute(ch_ctx)
-                        if ch_res.success and isinstance(ch_res.data, dict) and ch_res.data.get("content"):
-                            body = str(ch_res.data["content"])
-                            await save_chapter_content(
-                                ctx.db,
-                                project_id,
-                                ch.id,
-                                body,
-                                mode=gen_mode,
-                                status="generated",
-                                source="ai_generate",
-                            )
-                            if commit_each_stage:
-                                await ctx.db.commit()
-                            generated_parts.append(f"## {ch.title}\n{body}")
-                    if not commit_each_stage:
-                        await ctx.db.flush()
+                        if len(active_chapters) > 3:
+                            active_titles += f"等{len(active_chapters)}章"
+                        stage_name = (
+                            f"标书内容生成（已完成 {completed_chs}/{total_chs} 章 · 正在并发生成：{active_titles}）"
+                            if active_titles
+                            else f"标书内容生成（已完成 {completed_chs}/{total_chs} 章）"
+                        )
+                        sub_done = done_stages_before + round(
+                            completed_chs / max(total_chs, 1), 3
+                        )
+                        extra_payload = {
+                            "stage_name": stage_name,
+                            "completed_chapters": completed_chs,
+                            "total_chapters": total_chs,
+                            "active_chapter_ids": active_ids,
+                        }
+                        if emit_progress is not None:
+                            await emit_progress(sub_done, stage, extra_payload)
+                        elif progress_cb is not None:
+                            try:
+                                await progress_cb(
+                                    self.name,
+                                    "progress",
+                                    {
+                                        "done": sub_done,
+                                        "total": total_stages,
+                                        "stage": "content",
+                                        **extra_payload,
+                                    },
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
+
+                    await _emit_content_subprogress()
+
+                    if use_isolated_sessions and session_factory is not None and pending_chapters:
+                        ch_sem = asyncio.Semaphore(ch_concurrency)
+
+                        async def _run_chapter_isolated(cid: str, ctitle: str) -> None:
+                            nonlocal completed_chs
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise asyncio.CancelledError("任务已取消")
+
+                            async with ch_sem:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise asyncio.CancelledError("任务已取消")
+
+                                # Step A: 独立短只读事务构造上下文，立即释放连接
+                                async with session_factory() as read_db:
+                                    r_proj = (
+                                        await read_db.execute(
+                                            select(Project).where(Project.id == project_id)
+                                        )
+                                    ).scalar_one_or_none()
+                                    r_outline = (
+                                        await read_db.execute(
+                                            select(Outline).where(Outline.project_id == project_id)
+                                        )
+                                    ).scalar_one_or_none()
+                                    ch_outline_text = _extract_chapter_outline(r_outline, ctitle)
+                                    if r_proj is not None:
+                                        ctx_bundle = await _build_chapter_tender_context_bundle(
+                                            read_db,
+                                            r_proj,
+                                            ctitle,
+                                            ch_outline_text,
+                                            chapter_id=cid,
+                                            outline=r_outline,
+                                            budget=10000,
+                                        )
+                                    else:
+                                        ctx_bundle = {
+                                            "text": ctx.parameters.get("tender_text", "")[:10000],
+                                            "score_items": [],
+                                            "star_items": [],
+                                            "chapter_type": None,
+                                            "target_words": 3000,
+                                        }
+
+                                async with state_lock:
+                                    active_chapters[cid] = ctitle
+                                await _emit_content_subprogress()
+
+                                try:
+                                    # Step B: 无 DB 会话状态下执行内容生成
+                                    ch_ctx = SkillContext(
+                                        project_id=project_id,
+                                        db=None,
+                                        llm=stage_llm,
+                                        parameters={
+                                            "mode": gen_mode,
+                                            "chapter_title": ctitle,
+                                            "chapter_outline": ch_outline_text,
+                                            "tender_context": ctx_bundle["text"],
+                                            "score_items": ctx_bundle.get("score_items") or [],
+                                            "star_items": ctx_bundle.get("star_items") or [],
+                                            "chapter_type": ctx_bundle.get("chapter_type"),
+                                            "word_count": ctx_bundle.get("target_words", 3000),
+                                        },
+                                    )
+                                    ch_res = await content_cls().safe_execute(ch_ctx)
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        raise asyncio.CancelledError("任务已取消")
+
+                                    if ch_res.success and isinstance(ch_res.data, dict) and ch_res.data.get("content"):
+                                        body = str(ch_res.data["content"])
+                                        # Step C: write_lock 保护短原子写事务
+                                        async with write_lock:
+                                            if cancel_event is not None and cancel_event.is_set():
+                                                raise asyncio.CancelledError("任务已取消")
+                                            async with session_factory() as write_db:
+                                                await save_chapter_content(
+                                                    write_db,
+                                                    project_id,
+                                                    cid,
+                                                    body,
+                                                    mode=gen_mode,
+                                                    status="generated",
+                                                    source="ai_generate",
+                                                )
+                                                await write_db.commit()
+                                        async with state_lock:
+                                            results_by_id[cid] = body
+                                            completed_chs += 1
+                                finally:
+                                    async with state_lock:
+                                        active_chapters.pop(cid, None)
+                                    if cancel_event is None or not cancel_event.is_set():
+                                        await _emit_content_subprogress()
+
+                        ch_tasks = [
+                            asyncio.create_task(_run_chapter_isolated(cid, ctitle))
+                            for cid, ctitle in pending_chapters
+                        ]
+                        cancel_watcher = None
+                        if cancel_event is not None:
+                            async def _watch_content_cancel() -> None:
+                                await cancel_event.wait()
+                                for t in ch_tasks:
+                                    if not t.done():
+                                        t.cancel()
+
+                            cancel_watcher = asyncio.create_task(_watch_content_cancel())
+                        try:
+                            await asyncio.gather(*ch_tasks)
+                        except asyncio.CancelledError:
+                            for t in ch_tasks:
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(*ch_tasks, return_exceptions=True)
+                            raise
+                        finally:
+                            if cancel_watcher is not None and not cancel_watcher.done():
+                                cancel_watcher.cancel()
+                                await asyncio.gather(cancel_watcher, return_exceptions=True)
+                            unfinished = [t for t in ch_tasks if not t.done()]
+                            if unfinished:
+                                for t in unfinished:
+                                    t.cancel()
+                                await asyncio.gather(*unfinished, return_exceptions=True)
+
+                        # 刷新主会话缓存，确保后续阶段（check/format/export）读取到最新落库正文
+                        ctx.db.expire_all()
+                    else:
+                        # 安全回退路径（单元测试隔离内存库或 commit_each_stage=False）：基于 ctx.db + write_lock 逐章执行
+                        for cid, ctitle in pending_chapters:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise asyncio.CancelledError("任务已取消")
+
+                            ch_outline_text = _extract_chapter_outline(outline_obj, ctitle)
+                            if proj_obj is not None:
+                                ctx_bundle = await _build_chapter_tender_context_bundle(
+                                    ctx.db,
+                                    proj_obj,
+                                    ctitle,
+                                    ch_outline_text,
+                                    chapter_id=cid,
+                                    outline=outline_obj,
+                                    budget=10000,
+                                )
+                            else:
+                                ctx_bundle = {
+                                    "text": ctx.parameters.get("tender_text", "")[:10000],
+                                    "score_items": [],
+                                    "star_items": [],
+                                    "chapter_type": None,
+                                    "target_words": 3000,
+                                }
+                            active_chapters[cid] = ctitle
+                            await _emit_content_subprogress()
+                            try:
+                                ch_ctx = SkillContext(
+                                    project_id=project_id,
+                                    db=ctx.db,
+                                    llm=stage_llm,
+                                    parameters={
+                                        "mode": gen_mode,
+                                        "chapter_title": ctitle,
+                                        "chapter_outline": ch_outline_text,
+                                        "tender_context": ctx_bundle["text"],
+                                        "score_items": ctx_bundle.get("score_items") or [],
+                                        "star_items": ctx_bundle.get("star_items") or [],
+                                        "chapter_type": ctx_bundle.get("chapter_type"),
+                                        "word_count": ctx_bundle.get("target_words", 3000),
+                                    },
+                                )
+                                ch_res = await content_cls().safe_execute(ch_ctx)
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise asyncio.CancelledError("任务已取消")
+                                if ch_res.success and isinstance(ch_res.data, dict) and ch_res.data.get("content"):
+                                    body = str(ch_res.data["content"])
+                                    async with write_lock:
+                                        await save_chapter_content(
+                                            ctx.db,
+                                            project_id,
+                                            cid,
+                                            body,
+                                            mode=gen_mode,
+                                            status="generated",
+                                            source="ai_generate",
+                                        )
+                                        if commit_each_stage:
+                                            await ctx.db.commit()
+                                    results_by_id[cid] = body
+                                    completed_chs += 1
+                            finally:
+                                active_chapters.pop(cid, None)
+                                if cancel_event is None or not cancel_event.is_set():
+                                    await _emit_content_subprogress()
+                        if not commit_each_stage:
+                            await ctx.db.flush()
+
+                    # 按章节原始 sort_order 组装 bid_text，保持输出顺序稳定（不触碰已 expire 的 ORM 实例）
+                    generated_parts = [
+                        f"## {ctitle}\n{results_by_id[cid]}"
+                        for cid, ctitle in chapter_order
+                        if cid in results_by_id
+                    ]
                     ctx.parameters["bid_text"] = "\n\n".join(generated_parts)
                     return {
                         "success": len(generated_parts) > 0,
-                        "data": {"generated_count": len(generated_parts), "total_chapters": len(chapters)},
+                        "data": {"generated_count": len(generated_parts), "total_chapters": total_chs},
                         "error": None if generated_parts else "章节正文生成失败",
                         "warnings": [],
                     }
@@ -438,6 +828,12 @@ class MultiAgentPipelineSkill(Skill):
                 )
                 if exp_res.success and (exp_res.data or {}).get("output_path"):
                     ctx.parameters["file_path"] = exp_res.data["output_path"]
+                    await self._advance_project_status(
+                        ctx.db,
+                        project_id,
+                        ProjectStatus.FORMATTING.value,
+                        commit=commit_each_stage,
+                    )
                     return {
                         "success": True,
                         "data": exp_res.data,
@@ -445,6 +841,29 @@ class MultiAgentPipelineSkill(Skill):
                         "warnings": exp_res.warnings,
                     }
                 return {"success": False, "error": exp_res.error or "组装Word文档失败"}
+
+            # 第 7 阶段 export：若导出 PDF 但缺少前置 docx 路径，自动先调 bid_docx_export 生成 Word 再转 PDF
+            if stage["id"] == "export" and str(ctx.parameters.get("output_format", "pdf")).lower() == "pdf":
+                format_data = prev_results.get("format", {}).get("data") or {}
+                existing_input = str(format_data.get("output_path") or ctx.parameters.get("file_path") or "").strip()
+                if (not existing_input or not Path(existing_input).exists()) and ctx.db is not None:
+                    export_docx_cls = registry.get("bid_docx_export")
+                    if not export_docx_cls:
+                        return {"success": False, "error": "Skill未注册: bid_docx_export"}
+                    exp_res = await export_docx_cls().safe_execute(
+                        SkillContext(
+                            project_id=project_id,
+                            db=ctx.db,
+                            llm=stage_llm,
+                            parameters={
+                                "project_id": project_id,
+                                "template": ctx.parameters.get("template", "default"),
+                            },
+                        )
+                    )
+                    if not exp_res.success or not (exp_res.data or {}).get("output_path"):
+                        return {"success": False, "error": exp_res.error or "导出PDF前组装Word文档失败"}
+                    ctx.parameters["file_path"] = exp_res.data["output_path"]
 
             skill_name = stage["skill"]
             if stage["id"] == "export" and str(ctx.parameters.get("output_format", "pdf")).lower() == "docx":
@@ -454,12 +873,20 @@ class MultiAgentPipelineSkill(Skill):
             if not skill_class:
                 return {"success": False, "error": f"Skill未注册: {skill_name}"}
 
+            # 当从 outline/content 中段启动缺少 prev_results["interpret"] 时，自动从 DB Analysis 补齐上下文
+            effective_prev = prev_results
+            if stage["id"] in ("outline", "content") and ctx.db is not None and not (prev_results.get("interpret") or {}).get("data"):
+                db_analysis_data = await self._load_analysis_data_from_db(ctx.db, project_id)
+                if db_analysis_data:
+                    effective_prev = dict(prev_results)
+                    effective_prev["interpret"] = {"success": True, "data": db_analysis_data}
+
             skill = skill_class()
             stage_ctx = SkillContext(
                 project_id=project_id,
                 db=ctx.db,
                 llm=stage_llm,
-                parameters=self._build_stage_params(stage, prev_results, ctx),
+                parameters=self._build_stage_params(stage, effective_prev, ctx),
             )
 
             result = await skill.safe_execute(stage_ctx)
@@ -500,6 +927,20 @@ class MultiAgentPipelineSkill(Skill):
                     )
                     if commit_each_stage:
                         await ctx.db.commit()
+            elif stage["id"] == "format" and result.success and ctx.db is not None:
+                await self._advance_project_status(
+                    ctx.db,
+                    project_id,
+                    ProjectStatus.FORMATTING.value,
+                    commit=commit_each_stage,
+                )
+            elif stage["id"] == "export" and result.success and ctx.db is not None:
+                await self._advance_project_status(
+                    ctx.db,
+                    project_id,
+                    ProjectStatus.COMPLETED.value,
+                    commit=commit_each_stage,
+                )
             elif result.success and ctx.db is not None and commit_each_stage:
                 await ctx.db.commit()
             return {
@@ -508,6 +949,13 @@ class MultiAgentPipelineSkill(Skill):
                 "error": result.error,
                 "warnings": result.warnings,
             }
+        except asyncio.CancelledError:
+            if ctx.db is not None and commit_each_stage:
+                try:
+                    await ctx.db.rollback()
+                except Exception:
+                    pass
+            raise
         except Exception as e:
             if ctx.db is not None and commit_each_stage:
                 try:
@@ -529,8 +977,14 @@ class MultiAgentPipelineSkill(Skill):
             interpret_data = prev_results.get("interpret", {}).get("data", {})
             base_params["mode"] = "aligned"
             base_params["document_text"] = ctx.parameters.get("tender_text", "")
-            # TenderInterpretSkill 只产出 dimensions，评分矩阵从 scoring 维度推导
+            # 优先使用已有评分矩阵，其次从 key_points / dimensions 推导
             scoring_matrix = interpret_data.get("scoring_matrix") or {}
+            if not scoring_matrix and isinstance(interpret_data.get("key_points"), dict):
+                from services.interpret.skills.scoring_matrix_skill import (
+                    build_matrix_from_key_points,
+                )
+
+                scoring_matrix = build_matrix_from_key_points(interpret_data["key_points"])
             if not scoring_matrix:
                 from services.interpret.skills.scoring_matrix_skill import (
                     build_matrix_from_dimensions,
@@ -540,6 +994,8 @@ class MultiAgentPipelineSkill(Skill):
                     interpret_data.get("dimensions", {})
                 )
             base_params["scoring_matrix"] = scoring_matrix
+            if interpret_data.get("analysis_context"):
+                base_params["analysis_context"] = interpret_data["analysis_context"]
 
         elif stage["id"] == "content":
             outline_data = prev_results.get("outline", {}).get("data", {})
@@ -569,7 +1025,12 @@ class MultiAgentPipelineSkill(Skill):
 
         elif stage["id"] == "export":
             format_data = prev_results.get("format", {}).get("data", {})
-            base_params["input_path"] = format_data.get("output_path", ctx.parameters.get("file_path", ""))
-            base_params["output_format"] = ctx.parameters.get("output_format", "pdf")
+            input_path = str(format_data.get("output_path") or ctx.parameters.get("file_path") or "")
+            output_format = str(ctx.parameters.get("output_format", "pdf")).lower()
+            base_params["input_path"] = input_path
+            base_params["output_format"] = output_format
+            base_params["template"] = ctx.parameters.get("template", "default")
+            if output_format == "pdf" and input_path:
+                base_params["output_dir"] = str(Path(input_path).parent)
 
         return base_params

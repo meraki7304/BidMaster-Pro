@@ -18,7 +18,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
-from core.task_manager import AsyncTask, TaskManager
+from core.task_manager import AsyncTask, TaskManager, ensure_task_access
 from services.check.check_registry import (
     CHECK_SKILL_MAP,
     CHECK_TYPE_TO_ROUTE_KEY,
@@ -32,6 +32,7 @@ from services.check.check_registry import (
     instantiate_check_skill,
 )
 from services.check.persistence import (
+    _derive_summary,
     load_latest_reports,
     normalize_check_type,
     save_check_report,
@@ -59,8 +60,51 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
-# 记录每个 full_check 异步任务的发起人，用于 GET /task/{task_id} 归属校验
+# 记录每个检查异步任务的发起人，用于 GET /task/{task_id} 归属校验
 _TASK_OWNERS: dict[str, str] = {}
+
+_ALLOWED_CHECK_TASK_TYPES: set[str] = {
+    "full_check",
+    "upload_full_check",
+    "single_check",
+    "upload_single_check",
+    "selfcheck_rerun",
+}
+
+_CHECK_KEY_LABELS: dict[str, str] = {
+    "fullCheck": "全面合规审查",
+    "compliance": "合规性检查",
+    "disqualification": "废标项检查",
+    "qualification": "资质核查",
+    "pricing": "报价核查",
+    "fitScore": "贴合度评分",
+    "selfcheck": "废标自查清单",
+    "deposit": "保证金核查",
+    "signature": "签章核查",
+    "validity": "有效期核查",
+    "consistency": "一致性校验",
+    "duplicate": "标书查重",
+    "mandatoryReq": "★▲参数对照",
+    "docIntegrity": "文件完整性",
+    "aiTextCheck": "AI文本检查",
+    "riskScore": "综合风险评分",
+    "crossCheck": "交叉比对",
+    "sampleReport": "样品/检测报告",
+    "jointBid": "联合投标协议",
+    "ebidSubmit": "电子投标提交",
+    "pricingLogic": "报价逻辑闭环",
+    # CheckType.value 别名（供 selfcheck 补跑缺失项进度提示使用）
+    "mandatory": "★▲参数对照",
+    "doc_integrity": "文件完整性",
+    "fit_score": "贴合度评分",
+    "ai_text": "AI文本检查",
+    "cross_check": "交叉比对",
+    "sample_report": "样品/检测报告",
+    "joint_bid": "联合投标协议",
+    "ebid_submit": "电子投标提交",
+    "pricing_logic": "报价逻辑闭环",
+    "risk_score": "综合风险评分",
+}
 
 
 def _record_task_owner(task_id: str, user_id: str) -> None:
@@ -126,19 +170,39 @@ async def _get_tender_and_bid_text(project_id: str, db: AsyncSession, current_us
         .order_by(Document.created_at.desc())
     )
     bid_doc = bid_docs.scalars().first()
-    bid_text = bid_doc.parsed_content if bid_doc and bid_doc.parsed_content else ""
+    bid_doc_text = bid_doc.parsed_content if bid_doc and bid_doc.parsed_content else ""
 
-    if not bid_text:
-        chapter_result = await db.execute(
-            select(Chapter)
-            .where(Chapter.project_id == project.id)
-            .order_by(Chapter.sort_order.asc())
-        )
-        chapters = chapter_result.scalars().all()
-        if chapters:
-            bid_text = "\n\n".join(
-                f"## {ch.title}\n{ch.content or ''}" for ch in chapters if ch.content
-            )
+    chapter_result = await db.execute(
+        select(Chapter)
+        .where(Chapter.project_id == project.id)
+        .order_by(Chapter.sort_order.asc())
+    )
+    chapters = chapter_result.scalars().all()
+    non_empty_chapters = [ch for ch in chapters if ch.content and ch.content.strip()]
+    chapters_text = "\n\n".join(
+        f"## {ch.title}\n{ch.content or ''}" for ch in non_empty_chapters
+    )
+
+    bid_text = bid_doc_text
+    if non_empty_chapters:
+        if not bid_doc_text:
+            bid_text = chapters_text
+        else:
+            ch_timestamps = [
+                (ch.updated_at or ch.created_at)
+                for ch in non_empty_chapters
+                if (ch.updated_at or ch.created_at) is not None
+            ]
+            latest_ch_ts = max(ch_timestamps) if ch_timestamps else None
+            bid_doc_ts = bid_doc.created_at if bid_doc else None
+            if latest_ch_ts is not None:
+                if bid_doc_ts is None:
+                    bid_text = chapters_text
+                else:
+                    lhs = latest_ch_ts.replace(tzinfo=None) if getattr(latest_ch_ts, "tzinfo", None) else latest_ch_ts
+                    rhs = bid_doc_ts.replace(tzinfo=None) if getattr(bid_doc_ts, "tzinfo", None) else bid_doc_ts
+                    if lhs > rhs:
+                        bid_text = chapters_text
 
     return project, tender_text, bid_text
 
@@ -159,6 +223,419 @@ def _require_texts(
         )
 
 
+async def _advance_project_to_checking_if_ready(
+    db: AsyncSession,
+    project: Project | None,
+) -> bool:
+    """仅当项目已满足 Step 2 前置条件（已解读/有大纲/有章节）时，单调推进项目状态至 CHECKING。
+
+    避免空 created 项目因体检被虚高到 checking，同时保护已 formatting/completed/archived 项目不倒退。
+    """
+    if project is None:
+        return False
+    from services.routers.projects import _build_projects_workflow, advance_project_status
+
+    pid = str(project.id)
+    wf = (await _build_projects_workflow(db, [pid])).get(pid) or {}
+    if not wf.get("can_enter_generate"):
+        return False
+    return advance_project_status(project, ProjectStatus.CHECKING.value)
+
+
+async def _run_single_check_background(
+    task: AsyncTask,
+    *,
+    project_id_arg: str,
+    check_key: str,
+    tender_text: str,
+    bid_text: str,
+    gateway: Any,
+    update_project_status: bool = False,
+    extra_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """异步执行站内单项检查，使用独立数据库会话并分阶段回写进度。"""
+    label = _CHECK_KEY_LABELS.get(check_key, check_key)
+    if task.cancel_event.is_set():
+        return {"cancelled": True, "success": False, "check_type": check_key}
+
+    task.progress = 0.15
+    task.progress_message = f"正在加载招标文件与投标正文（{label}）..."
+
+    async with async_session()() as bg_db:
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "check_type": check_key}
+
+        task.progress = 0.40
+        task.progress_message = f"正在提取对应条款与评分细则（{label}）..."
+        analysis_ctx = await _load_analysis_context(bg_db, project_id_arg)
+        skill = instantiate_check_skill(check_key)
+        if skill is None:
+            return {
+                "success": False,
+                "data": None,
+                "error": f"不支持的检查类型: {check_key}",
+                "warnings": [],
+                "check_type": check_key,
+            }
+
+        params = build_skill_params(check_key, tender_text, bid_text, analysis_ctx)
+        if extra_params:
+            params.update(extra_params)
+
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "check_type": check_key}
+
+        task.progress = 0.70
+        task.progress_message = f"AI 正在深度核查【{label}】..."
+        ctx = SkillContext(
+            project_id=project_id_arg,
+            db=bg_db,
+            llm=gateway,
+            parameters=params,
+        )
+        skill_result = await skill.safe_execute(ctx)
+
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "check_type": check_key}
+
+        report_id: str | None = None
+        if skill_result.success and isinstance(skill_result.data, dict):
+            task.progress = 0.92
+            task.progress_message = f"正在写入审查报告（{label}）..."
+            saved = await save_check_report(bg_db, project_id_arg, check_key, skill_result.data)
+            report_id = str(saved.id)
+            if update_project_status:
+                proj = (
+                    await bg_db.execute(select(Project).where(Project.id == project_id_arg))
+                ).scalar_one_or_none()
+                if proj:
+                    await _advance_project_to_checking_if_ready(bg_db, proj)
+            await bg_db.commit()
+
+    task.progress_message = f"【{label}】审查完成"
+    return {
+        "success": skill_result.success,
+        "data": skill_result.data,
+        "error": skill_result.error,
+        "warnings": skill_result.warnings,
+        "report_id": report_id,
+        "check_type": check_key,
+    }
+
+
+async def _run_risk_score_background(
+    task: AsyncTask,
+    *,
+    project_id_arg: str,
+) -> dict[str, Any]:
+    """异步执行综合风险评分，分阶段回写进度并落库。"""
+    if task.cancel_event.is_set():
+        return {"cancelled": True, "success": False, "check_type": "riskScore"}
+
+    task.progress = 0.20
+    task.progress_message = "正在加载项目历史专项审查报告..."
+
+    async with async_session()() as bg_db:
+        latest_reports = await load_latest_reports(bg_db, project_id_arg)
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "check_type": "riskScore"}
+
+        task.progress = 0.65
+        task.progress_message = "正在计算 5 维综合风险评分与一票否决项..."
+        from services.check.skills.risk_score_skill import RiskScoreSkill
+
+        skill = RiskScoreSkill()
+        ctx = SkillContext(
+            project_id=project_id_arg,
+            db=bg_db,
+            llm=None,
+            parameters={"check_results": latest_reports},
+        )
+        skill_result = await skill.safe_execute(ctx)
+
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "check_type": "riskScore"}
+
+        report_id: str | None = None
+        if skill_result.success and isinstance(skill_result.data, dict):
+            task.progress = 0.92
+            task.progress_message = "正在写入综合风险评分报告..."
+            saved = await save_check_report(bg_db, project_id_arg, CheckType.RISK_SCORE, skill_result.data)
+            report_id = str(saved.id)
+            await bg_db.commit()
+
+    task.progress_message = "综合风险评分完成"
+    return {
+        "success": skill_result.success,
+        "data": skill_result.data,
+        "error": skill_result.error,
+        "report_id": report_id,
+        "check_type": "riskScore",
+    }
+
+
+async def _run_selfcheck_rerun_background(
+    task: AsyncTask,
+    *,
+    project_id_arg: str,
+    tender_text: str,
+    bid_text: str,
+    missing_types: list[str],
+    manual_confirmed_ids: list[str],
+    update_manual_config: bool,
+    gateway: Any,
+) -> dict[str, Any]:
+    """异步补跑废标自查缺失项，每补跑一项立即短事务提交并实时更新进度与子项名称。"""
+    if task.cancel_event.is_set():
+        return {"cancelled": True, "success": False, "check_type": "selfcheck"}
+
+    task.progress = 0.10
+    task.progress_message = "正在加载项目历史审查报告与上下文..."
+
+    async with async_session()() as bg_db:
+        latest_reports = await load_latest_reports(bg_db, project_id_arg)
+        analysis_ctx = await _load_analysis_context(bg_db, project_id_arg)
+
+        run_list = [t for t in missing_types if t not in latest_reports]
+        total_missing = len(run_list)
+
+        if run_list and bid_text and bid_text.strip() and gateway is not None:
+            for idx, ct_val in enumerate(run_list, 1):
+                if task.cancel_event.is_set():
+                    return {"cancelled": True, "success": False, "check_type": "selfcheck"}
+                sub_label = _CHECK_KEY_LABELS.get(ct_val, ct_val)
+                task.progress = round(0.15 + 0.70 * ((idx - 1) / max(1, total_missing)), 3)
+                task.progress_message = f"正在补跑 ({idx}/{total_missing})：{sub_label}..."
+
+                route_key = CHECK_TYPE_TO_ROUTE_KEY.get(ct_val)
+                if not route_key:
+                    continue
+                if ct_val != CheckType.CONSISTENCY.value and not (tender_text and tender_text.strip()):
+                    continue
+                skill = instantiate_check_skill(route_key)
+                if skill is None:
+                    continue
+                try:
+                    params = build_skill_params(route_key, tender_text, bid_text, analysis_ctx)
+                    res = await skill.safe_execute(
+                        SkillContext(
+                            project_id=project_id_arg,
+                            db=bg_db,
+                            llm=gateway,
+                            parameters=params,
+                        )
+                    )
+                    if res.success and isinstance(res.data, dict):
+                        saved_sub = await save_check_report(bg_db, project_id_arg, ct_val, res.data)
+                        await bg_db.commit()
+                        latest_reports[ct_val] = {
+                            "id": str(saved_sub.id),
+                            "results": res.data,
+                            "risk_level": saved_sub.risk_level,
+                            "created_at": saved_sub.created_at.isoformat() if saved_sub.created_at else None,
+                        }
+                except Exception as exc:
+                    logger.warning("废标自查补跑子项 %s 异常: %s", ct_val, exc)
+                    await bg_db.rollback()
+
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "check_type": "selfcheck"}
+
+        task.progress = 0.90
+        task.progress_message = "正在汇总生成 20 项废标自查清单..."
+
+        if update_manual_config:
+            proj = (
+                await bg_db.execute(select(Project).where(Project.id == project_id_arg))
+            ).scalar_one_or_none()
+            if proj is not None:
+                cfg = dict(proj.config or {})
+                cfg["selfcheck_manual_confirmed"] = manual_confirmed_ids
+                proj.config = cfg
+                flag_modified(proj, "config")
+
+        from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
+
+        sc_skill = SelfcheckListSkill()
+        skill_result = await sc_skill.safe_execute(
+            SkillContext(
+                project_id=project_id_arg,
+                db=bg_db,
+                llm=None,
+                parameters={
+                    "check_results": latest_reports,
+                    "manual_confirmed_ids": manual_confirmed_ids,
+                },
+            )
+        )
+
+        report_id: str | None = None
+        if skill_result.success and isinstance(skill_result.data, dict):
+            saved = await save_check_report(bg_db, project_id_arg, CheckType.SELFCHECK, skill_result.data)
+            report_id = str(saved.id)
+        await bg_db.commit()
+
+    task.progress_message = "废标自查补跑完成"
+    return {
+        "success": skill_result.success,
+        "data": skill_result.data,
+        "error": skill_result.error,
+        "warnings": skill_result.warnings,
+        "report_id": report_id,
+        "check_type": "selfcheck",
+    }
+
+
+async def _run_upload_single_check_background(
+    task: AsyncTask,
+    *,
+    check_type: str,
+    project_id_arg: str | None,
+    tender_text: str,
+    bid_text: str,
+    analysis_ctx: dict[str, Any],
+    manual_confirmed_ids: list[str],
+    gateway: Any,
+    bid_filename: str | None,
+    tender_filename: str | None,
+    pending_bid_doc_meta: tuple[Path, bytes] | None,
+) -> dict[str, Any]:
+    """异步执行外部上传单项检查（含 riskScore / selfcheck 前置核心子集与其余 18 项）。"""
+    label = _CHECK_KEY_LABELS.get(check_type, check_type)
+    if task.cancel_event.is_set():
+        return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
+
+    pending_sub_reports: list[tuple[str, dict[str, Any]]] = []
+    if check_type in ("riskScore", "selfcheck"):
+        check_results: dict[str, Any] = {}
+        if tender_text.strip():
+            subset = (
+                _UPLOAD_RISK_CORE_SUBSET
+                if check_type == "riskScore"
+                else _UPLOAD_SELFCHECK_CORE_SUBSET
+            )
+        else:
+            subset = _UPLOAD_BID_ONLY_SUBSET
+
+        total_sub = len(subset)
+        for idx, sub_ct in enumerate(subset, 1):
+            if task.cancel_event.is_set():
+                return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
+            sub_label = _CHECK_KEY_LABELS.get(sub_ct, sub_ct)
+            task.progress = round(0.10 + 0.72 * ((idx - 1) / max(1, total_sub)), 3)
+            task.progress_message = f"正在执行核心子项 ({idx}/{total_sub})：{sub_label}..."
+            sub_skill = instantiate_check_skill(sub_ct)
+            if sub_skill is None:
+                continue
+            sub_params = build_skill_params(sub_ct, tender_text, bid_text, analysis_ctx)
+            sub_res = await sub_skill.safe_execute(
+                SkillContext(
+                    project_id=project_id_arg or "",
+                    db=None,
+                    llm=gateway,
+                    parameters=sub_params,
+                )
+            )
+            if sub_res.success and isinstance(sub_res.data, dict):
+                norm_key = normalize_check_type(sub_ct).value
+                check_results[norm_key] = sub_res.data
+                pending_sub_reports.append((sub_ct, sub_res.data))
+
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
+
+        task.progress = 0.88
+        task.progress_message = f"正在汇总生成【{label}】结果..."
+        if check_type == "riskScore":
+            from services.check.skills.risk_score_skill import RiskScoreSkill
+
+            skill = RiskScoreSkill()
+            params = {"check_results": check_results}
+        else:
+            from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
+
+            skill = SelfcheckListSkill()
+            params = {
+                "check_results": check_results,
+                "manual_confirmed_ids": manual_confirmed_ids,
+            }
+        skill_result = await skill.safe_execute(
+            SkillContext(project_id=project_id_arg or "", db=None, llm=None, parameters=params)
+        )
+    else:
+        task.progress = 0.15
+        task.progress_message = f"正在加载上传文档上下文（{label}）..."
+        skill = instantiate_check_skill(check_type)
+        if skill is None:
+            return {
+                "success": False,
+                "data": None,
+                "error": f"不支持的检查类型: {check_type}",
+                "warnings": [],
+                "source": "upload",
+                "project_id": project_id_arg or None,
+                "bid_filename": bid_filename,
+                "tender_filename": tender_filename,
+                "check_type": check_type,
+            }
+        task.progress = 0.40
+        task.progress_message = f"正在提取对应条款与核查规则（{label}）..."
+        params = build_skill_params(check_type, tender_text, bid_text, analysis_ctx)
+        if task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
+        task.progress = 0.70
+        task.progress_message = f"AI 正在深度核查【{label}】..."
+        skill_result = await skill.safe_execute(
+            SkillContext(project_id=project_id_arg or "", db=None, llm=gateway, parameters=params)
+        )
+
+    if task.cancel_event.is_set():
+        return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
+
+    if project_id_arg:
+        task.progress = 0.94
+        task.progress_message = f"正在保存审查报告（{label}）..."
+        async with async_session()() as bg_db:
+            proj = (
+                await bg_db.execute(select(Project).where(Project.id == project_id_arg))
+            ).scalar_one_or_none()
+            if proj is not None:
+                if pending_bid_doc_meta is not None:
+                    file_path, raw = pending_bid_doc_meta
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    file_path.write_bytes(raw)
+                    bg_db.add(
+                        Document(
+                            project_id=proj.id,
+                            type=DocumentType.BID.value,
+                            file_path=str(file_path),
+                            original_name=bid_filename,
+                            file_size=len(raw),
+                            parsed_content=bid_text,
+                        )
+                    )
+                for sub_ct, sub_data in pending_sub_reports:
+                    if sub_ct in UPLOAD_CHECK_TYPE_MAP:
+                        await save_check_report(bg_db, proj.id, sub_ct, sub_data)
+                if skill_result.success and isinstance(skill_result.data, dict) and check_type in UPLOAD_CHECK_TYPE_MAP:
+                    await save_check_report(bg_db, proj.id, check_type, skill_result.data)
+                    await _advance_project_to_checking_if_ready(bg_db, proj)
+                await bg_db.commit()
+
+    task.progress_message = f"【{label}】审查完成"
+    return {
+        "success": skill_result.success,
+        "data": skill_result.data,
+        "error": skill_result.error,
+        "warnings": skill_result.warnings,
+        "source": "upload",
+        "project_id": project_id_arg or None,
+        "bid_filename": bid_filename,
+        "tender_filename": tender_filename,
+        "check_type": check_type,
+    }
+
+
 async def _execute_and_persist_single_check(
     *,
     project_id: str,
@@ -169,16 +646,63 @@ async def _execute_and_persist_single_check(
     require_bid: bool = True,
     update_project_status: bool = False,
     extra_params: dict[str, Any] | None = None,
+    async_mode: bool = False,
 ) -> dict[str, Any]:
     project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     _require_texts(tender_text, bid_text, require_tender=require_tender, require_bid=require_bid)
 
     gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
-    analysis_ctx = await _load_analysis_context(db, project.id)
     skill = instantiate_check_skill(check_key)
     if skill is None:
         raise HTTPException(status_code=400, detail=f"不支持的检查类型: {check_key}")
 
+    if async_mode:
+        tm = TaskManager.instance()
+        running_list = [
+            t
+            for t in tm.list_tasks(
+                project_id=str(project.id),
+                task_types={"single_check"},
+                active_only=True,
+            )
+            if (t.meta or {}).get("check_type") == check_key
+        ]
+        if running_list:
+            running = running_list[0]
+            return {
+                "task_id": running.task_id,
+                "task_type": running.task_type,
+                "status": running.status.value,
+                "already_running": True,
+                "check_type": check_key,
+            }
+
+        label = _CHECK_KEY_LABELS.get(check_key, check_key)
+        task = await tm.submit(
+            "single_check",
+            _run_single_check_background,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project.id),
+            meta={"mode": "project", "check_type": check_key, "label": label},
+            project_id_arg=str(project.id),
+            check_key=check_key,
+            tender_text=tender_text,
+            bid_text=bid_text,
+            gateway=gateway,
+            update_project_status=update_project_status,
+            extra_params=extra_params,
+        )
+        _record_task_owner(task.task_id, str(current_user.id))
+        return {
+            "task_id": task.task_id,
+            "task_type": "single_check",
+            "status": "pending",
+            "already_running": False,
+            "check_type": check_key,
+        }
+
+    analysis_ctx = await _load_analysis_context(db, project.id)
     params = build_skill_params(check_key, tender_text, bid_text, analysis_ctx)
     if extra_params:
         params.update(extra_params)
@@ -194,8 +718,8 @@ async def _execute_and_persist_single_check(
     if skill_result.success and isinstance(skill_result.data, dict):
         await save_check_report(db, project.id, check_key, skill_result.data)
         if update_project_status:
-            project.status = ProjectStatus.CHECKING.value
-            await db.flush()
+            if await _advance_project_to_checking_if_ready(db, project):
+                await db.flush()
 
     return {
         "success": skill_result.success,
@@ -208,7 +732,7 @@ async def _execute_and_persist_single_check(
 async def _run_full_check_background(
     task: AsyncTask,
     *,
-    project_id: str | None,
+    project_id: str | None = None,
     project_name: str,
     user_id: str,
     tender_text: str,
@@ -224,6 +748,9 @@ async def _run_full_check_background(
     from services.check.skills.risk_score_skill import RiskScoreSkill
     from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
 
+    if project_id is None:
+        project_id = task.project_id
+
     all_results: dict[str, dict[str, Any]] = {}
     in_memory_reports: dict[str, dict[str, Any]] = {}
     total = len(FULL_CHECK_TYPES)
@@ -233,7 +760,7 @@ async def _run_full_check_background(
             if task.cancel_event.is_set():
                 return {"cancelled": True, "data": all_results}
             task.progress = round((idx - 1) / (total + 2), 3)
-            task.progress_message = f"正在执行 ({idx}/{total}): {ct}"
+            task.progress_message = f"正在执行 ({idx}/{total})：{_CHECK_KEY_LABELS.get(ct, ct)}"
 
             try:
                 skill = instantiate_check_skill(ct)
@@ -342,7 +869,7 @@ async def _run_full_check_background(
                 await bg_db.execute(select(Project).where(Project.id == project_id))
             ).scalar_one_or_none()
             if proj:
-                proj.status = ProjectStatus.CHECKING.value
+                await _advance_project_to_checking_if_ready(bg_db, proj)
 
             if (has_critical or risk_score_data.get("veto")) and user_id:
                 veto_reasons = risk_score_data.get("veto_reasons") or []
@@ -386,16 +913,18 @@ async def _run_full_check_background(
 @router.get("/task/{task_id}")
 async def get_check_task_status(
     task_id: str,
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """查询异步全面检查任务进度与最终结果（C3.1，限定 full_check 类型并做用户归属校验）。"""
+    """查询异步检查任务进度与最终结果（限定检查类任务类型并做用户归属校验）。"""
     task = TaskManager.instance().get_task(task_id)
-    if not task or task.task_type != "full_check":
+    if not task or task.task_type not in _ALLOWED_CHECK_TASK_TYPES:
         raise HTTPException(status_code=404, detail="检查任务不存在或已过期")
 
-    owner_id = _TASK_OWNERS.get(task_id)
+    owner_id = task.owner_id or _TASK_OWNERS.get(task_id)
     if not _is_admin_user(current_user) and owner_id != str(current_user.id):
         raise HTTPException(status_code=403, detail="无权查看他人的检查任务")
+    await ensure_task_access(task, db, current_user)
 
     return task.to_dict()
 
@@ -406,6 +935,7 @@ async def get_check_task_status(
 @router.post("/{project_id}/compliance")
 async def check_compliance(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -415,12 +945,14 @@ async def check_compliance(
         db=db,
         current_user=current_user,
         update_project_status=True,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/disqualification")
 async def check_disqualification(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -429,12 +961,14 @@ async def check_disqualification(
         check_key="disqualification",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/qualification")
 async def check_qualification(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -443,12 +977,14 @@ async def check_qualification(
         check_key="qualification",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/pricing")
 async def check_pricing(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -457,12 +993,14 @@ async def check_pricing(
         check_key="pricing",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/fit-score")
 async def check_fit_score(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -471,6 +1009,7 @@ async def check_fit_score(
         check_key="fitScore",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
@@ -478,10 +1017,11 @@ async def check_fit_score(
 async def run_selfcheck(
     project_id: str,
     body: SelfcheckRequest | None = Body(default=None),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """废标自查清单（C3.2）：默认读最新历史报告不重跑 LLM，支持人工确认项持久化与可选补跑缺失项。"""
+    """废标自查清单（C3.2）：默认读最新历史报告不重跑 LLM，支持人工确认项持久化与可选补跑缺失项（支持 async_mode）。"""
     project = await load_project_with_access(db, project_id, current_user)
     rerun_missing = bool(body.rerun_missing) if body else False
 
@@ -499,6 +1039,54 @@ async def run_selfcheck(
         ]
 
     latest_reports = await load_latest_reports(db, project.id)
+
+    if async_mode and rerun_missing:
+        tm = TaskManager.instance()
+        running = tm.get_active_task(
+            project_id=str(project.id),
+            task_types={"selfcheck_rerun"},
+        )
+        if running is not None:
+            return {
+                "task_id": running.task_id,
+                "task_type": running.task_type,
+                "status": running.status.value,
+                "already_running": True,
+                "check_type": "selfcheck",
+            }
+
+        missing_types = [t for t in REQUIRED_AUTO_CHECK_TYPES if t not in latest_reports]
+        tender_text = ""
+        bid_text = ""
+        gateway = None
+        if missing_types:
+            _, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
+            if bid_text and bid_text.strip():
+                gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+
+        task = await tm.submit(
+            "selfcheck_rerun",
+            _run_selfcheck_rerun_background,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project.id),
+            meta={"mode": "project", "check_type": "selfcheck", "label": "废标自查补跑"},
+            project_id_arg=str(project.id),
+            tender_text=tender_text,
+            bid_text=bid_text,
+            missing_types=missing_types,
+            manual_confirmed_ids=manual_confirmed_ids,
+            update_manual_config=update_manual_config,
+            gateway=gateway,
+        )
+        _record_task_owner(task.task_id, str(current_user.id))
+        return {
+            "task_id": task.task_id,
+            "task_type": "selfcheck_rerun",
+            "status": "pending",
+            "already_running": False,
+            "check_type": "selfcheck",
+        }
 
     # 先跑完全部缺失项 LLM（不提前 flush 占写锁），再集中落库
     pending_new_reports: list[tuple[str, dict[str, Any]]] = []
@@ -575,12 +1163,24 @@ async def full_check(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """全面检查（C3.1）：改为 TaskManager 异步后台任务，15 项检查按 C1 使用 check Agent 配置。"""
+    """全面检查（C3.1）：改为 TaskManager 异步后台任务，15 项检查按 C1 使用 check Agent 配置，支持同项目幂等复用。"""
     project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
     _require_texts(tender_text, bid_text, require_tender=True, require_bid=True)
 
     # 按 C1 契约：check.py 的 15 项全面检查使用 "check" Agent 配置（停用时直接抛 409）
     gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+
+    running = TaskManager.instance().get_active_task(
+        project_id=str(project.id),
+        task_types={"full_check"},
+    )
+    if running is not None:
+        return {
+            "task_id": running.task_id,
+            "status": running.status.value,
+            "already_running": True,
+        }
+
     analysis_ctx = await _load_analysis_context(db, project.id)
     manual_confirmed_ids = [
         str(x).strip()
@@ -592,7 +1192,9 @@ async def full_check(
         "full_check",
         _run_full_check_background,
         pass_task=True,
+        owner_id=str(current_user.id),
         project_id=str(project.id),
+        meta={"mode": "project", "check_type": "full_check"},
         project_name=project.name,
         user_id=str(current_user.id),
         tender_text=tender_text,
@@ -607,12 +1209,67 @@ async def full_check(
     return {
         "task_id": task.task_id,
         "status": "pending",
+        "already_running": False,
+    }
+
+
+def _serialize_report_summary(report: CheckReport) -> Any:
+    """序列化检查报告 summary，对历史 selfcheck 记录动态回填投递门禁字段。"""
+    report_type = report.type.value if isinstance(report.type, CheckType) else str(report.type)
+    summary = dict(report.summary) if isinstance(report.summary, dict) else report.summary
+    if report_type == CheckType.SELFCHECK.value and isinstance(report.results, dict):
+        if not isinstance(summary, dict):
+            summary = {}
+        if "can_submit" not in summary:
+            derived = _derive_summary(report.results)
+            if derived:
+                merged = dict(derived)
+                merged.update(summary)
+                summary = merged
+            else:
+                failed = int(report.results.get("failed_items", summary.get("failed", 0)) or 0)
+                pending = int(report.results.get("pending_items", summary.get("pending", 0)) or 0)
+                summary["can_submit"] = (
+                    report.results["can_submit"]
+                    if isinstance(report.results.get("can_submit"), bool)
+                    else (failed == 0 and pending == 0)
+                )
+                summary.setdefault("blocking_reasons", list(report.results.get("blocking_reasons") or []))
+                summary.setdefault(
+                    "manual_confirm_required",
+                    list(report.results.get("manual_confirm_required") or []),
+                )
+                if "all_passed" not in summary and isinstance(report.results.get("all_passed"), bool):
+                    summary["all_passed"] = report.results["all_passed"]
+    return summary
+
+
+def _serialize_report_detail(report: CheckReport) -> dict[str, Any]:
+    """序列化单份检查报告的完整详情（含完整 results JSON 正文与前端路由键）。"""
+    report_type = report.type.value if isinstance(report.type, CheckType) else str(report.type)
+    results_payload = report.results if isinstance(report.results, dict) else {}
+    if report_type == CheckType.SELFCHECK.value:
+        route_key = "selfcheck"
+    elif report_type == CheckType.RISK_SCORE.value:
+        route_key = "riskScore"
+    else:
+        route_key = CHECK_TYPE_TO_ROUTE_KEY.get(report_type, report_type)
+    return {
+        "id": str(report.id),
+        "project_id": str(report.project_id),
+        "type": report_type,
+        "route_key": route_key,
+        "risk_level": report.risk_level,
+        "summary": _serialize_report_summary(report),
+        "results": results_payload,
+        "created_at": report.created_at.isoformat() if report.created_at else None,
     }
 
 
 @router.get("/{project_id}/reports")
 async def list_check_reports(
     project_id: str,
+    include_latest_detail: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -625,23 +1282,52 @@ async def list_check_reports(
     )
     reports = reports_result.scalars().all()
 
-    return {
+    resp: dict[str, Any] = {
         "reports": [
             {
                 "id": str(r.id),
                 "type": r.type.value if isinstance(r.type, CheckType) else r.type,
                 "risk_level": r.risk_level,
-                "summary": r.summary,
+                "summary": _serialize_report_summary(r),
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }
             for r in reports
         ]
     }
+    if include_latest_detail:
+        latest_detail = _serialize_report_detail(reports[0]) if reports else None
+        resp["latest_report_detail"] = latest_detail
+        resp["latest_detail"] = latest_detail
+    return resp
+
+
+@router.get("/{project_id}/reports/{report_id}")
+async def get_check_report_detail(
+    project_id: str,
+    report_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """查询单份检查报告完整详情（含 results 正文），供历史报告点击回显。"""
+    project = await load_project_with_access(db, project_id, current_user)
+
+    result = await db.execute(
+        select(CheckReport).where(
+            CheckReport.id == report_id,
+            CheckReport.project_id == project.id,
+        )
+    )
+    report = result.scalar_one_or_none()
+    if not report:
+        raise HTTPException(status_code=404, detail="检查报告不存在")
+
+    return _serialize_report_detail(report)
 
 
 @router.post("/{project_id}/deposit")
 async def check_deposit(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -650,15 +1336,23 @@ async def check_deposit(
         check_key="deposit",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 async def _parse_uploaded_file(file: UploadFile) -> str:
     suffix = os.path.splitext(file.filename or "")[1].lower()
     content_bytes = await file.read()
+    if len(content_bytes) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件大小超过限制({MAX_FILE_SIZE // 1024 // 1024}MB)",
+        )
+
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
 
     if suffix == ".txt" or suffix == ".md":
-        return content_bytes.decode("utf-8", errors="replace")
+        return strip_leaked_selfcheck(content_bytes.decode("utf-8", errors="replace"))
 
     if suffix == ".docx":
         tmp_path = ""
@@ -668,30 +1362,62 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
                 tmp_path = tmp.name
 
             from docx import Document as DocxDocument
+            from docx.oxml.ns import qn
+            from docx.table import Table
+            from docx.text.paragraph import Paragraph
+            from services.format.skills.bid_docx_export_skill import find_toc_paragraph_span
 
             doc = DocxDocument(tmp_path)
-            paragraphs = []
-            for para in doc.paragraphs:
-                text = para.text.strip()
-                if text:
-                    style_name = (para.style.name or "").lower() if para.style else ""
+            toc_span = find_toc_paragraph_span(doc)
+            toc_els: set = set()
+            if toc_span is not None:
+                all_ps = doc.paragraphs
+                for tidx in range(toc_span[0], toc_span[1] + 1):
+                    toc_els.add(all_ps[tidx]._p)
+
+            blocks: list[str] = []
+            for child in doc.element.body:
+                tag = child.tag
+                if tag == qn("w:p"):
+                    if child in toc_els:
+                        continue
+                    para = Paragraph(child, doc)
+                    text = para.text.strip()
+                    if not text:
+                        continue
+                    raw_sname = (para.style.name or "") if para.style else ""
+                    style_name = raw_sname.lower()
+                    if style_name.startswith("toc") or re.sub(r"\s+", "", text) == "目录":
+                        continue
+                    if raw_sname == "BidCover" and "________" in text:
+                        continue
                     if "heading" in style_name or "标题" in style_name:
                         level = "1"
                         for ch in style_name:
                             if ch.isdigit():
                                 level = ch
                                 break
-                        paragraphs.append(f"{'#' * int(level)} {text}")
+                        blocks.append(f"{'#' * int(level)} {text}")
                     else:
-                        paragraphs.append(text)
+                        blocks.append(text)
+                elif tag == qn("w:tbl"):
+                    table = Table(child, doc)
+                    md_rows: list[str] = []
+                    for r_idx, row in enumerate(table.rows):
+                        cells = [
+                            re.sub(r"\s+", " ", (cell.text or "").strip())
+                            for cell in row.cells
+                        ]
+                        if not any(cells):
+                            continue
+                        md_rows.append("| " + " | ".join(cells) + " |")
+                        if r_idx == 0:
+                            md_rows.append("| " + " | ".join("---" for _ in cells) + " |")
+                    if md_rows:
+                        # 整表作为单个连续 Markdown 块保留在对应章节原地，避免按行拆成 \n\n 段落触发查重误报
+                        blocks.append("\n".join(md_rows))
 
-            for table in doc.tables:
-                for row in table.rows:
-                    cells = [cell.text.strip() for cell in row.cells]
-                    if any(cells):
-                        paragraphs.append(" | ".join(cells))
-
-            return "\n\n".join(paragraphs)
+            return strip_leaked_selfcheck("\n\n".join(blocks))
         except Exception as e:
             raise HTTPException(
                 status_code=400,
@@ -722,7 +1448,7 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
                         status_code=400,
                         detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
                     )
-                return "\n\n".join(texts)
+                return strip_leaked_selfcheck("\n\n".join(texts))
             except ImportError:
                 pass
 
@@ -737,7 +1463,7 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
                         status_code=400,
                         detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
                     )
-                return "\n\n".join(texts)
+                return strip_leaked_selfcheck("\n\n".join(texts))
             except ImportError:
                 pass
 
@@ -809,12 +1535,48 @@ async def upload_bid_file(
     }
 
 
+@router.delete("/{project_id}/bid-documents")
+async def clear_bid_documents(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """清理项目下外部上传的投标成稿（type='bid'）及对应磁盘文件，恢复检查站内生成章节。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    bid_docs = (
+        await db.execute(
+            select(Document).where(
+                Document.project_id == project.id,
+                Document.type == DocumentType.BID.value,
+            )
+        )
+    ).scalars().all()
+
+    projects_root = get_settings().get_projects_dir().resolve()
+    deleted = 0
+    for doc in bid_docs:
+        if doc.file_path:
+            try:
+                fp = Path(doc.file_path).resolve()
+                if projects_root in fp.parents and fp.is_file():
+                    fp.unlink(missing_ok=True)
+            except Exception as exc:
+                logger.warning("清理投标文档磁盘文件失败(%s): %s", doc.file_path, exc)
+        await db.delete(doc)
+        deleted += 1
+
+    if deleted > 0:
+        await db.commit()
+    return {"success": True, "deleted": deleted}
+
+
 @router.post("/upload-check")
 async def upload_and_check(
     bid_file: UploadFile = File(..., description="投标文件(.docx/.pdf/.txt)"),
     tender_file: UploadFile | None = File(None, description="招标文件(可选，.docx/.pdf/.txt)"),
     check_type: str = Form("fullCheck", description="检查类型: fullCheck/compliance/disqualification/..."),
     project_id: str = Form("", description="项目ID(可选)：提供时投标文件入库、检查报告落库"),
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -848,14 +1610,14 @@ async def upload_and_check(
         await bid_file.seek(0)
         raw = await bid_file.read()
         upload_dir = get_settings().get_projects_dir() / project_id / "bid"
-        upload_dir.mkdir(parents=True, exist_ok=True)
         file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{_clean_filename(bid_file.filename or 'bid_file')}"
-        file_path.write_bytes(raw)
         pending_bid_doc_meta = (file_path, raw)
 
     def _stage_bid_document() -> None:
         if linked_project and pending_bid_doc_meta is not None:
             file_path, raw = pending_bid_doc_meta
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_bytes(raw)
             db.add(Document(
                 project_id=linked_project.id,
                 type=DocumentType.BID.value,
@@ -871,19 +1633,53 @@ async def upload_and_check(
         if ct not in UPLOAD_CHECK_TYPE_MAP:
             return
         await save_check_report(db, linked_project.id, ct, check_data)
-        linked_project.status = ProjectStatus.CHECKING.value
+        await _advance_project_to_checking_if_ready(db, linked_project)
 
-    # 1) fullCheck -> 异步 TaskManager 后台任务（按 C1 使用 check Agent 配置）
+    # 1) fullCheck -> 异步 TaskManager 后台任务（按 C1 使用 check Agent 配置，支持同用户/同项目幂等复用）
     if check_type == "fullCheck":
         gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        if linked_project is None:
+            running = TaskManager.instance().get_active_task(
+                owner_id=str(current_user.id),
+                task_types={"upload_full_check", "full_check"},
+                projectless_only=True,
+            )
+        else:
+            running = TaskManager.instance().get_active_task(
+                project_id=str(linked_project.id),
+                task_types={"full_check", "upload_full_check"},
+            )
+        if running is not None:
+            running_meta = running.meta or {}
+            return {
+                "task_id": running.task_id,
+                "status": running.status.value,
+                "already_running": True,
+                "source": "upload",
+                "project_id": str(linked_project.id) if linked_project else None,
+                "bid_filename": running_meta.get("bid_filename") or bid_file.filename,
+                "tender_filename": running_meta.get("tender_filename")
+                or (tender_file.filename if tender_file else None),
+            }
+
         if linked_project and pending_bid_doc_meta is not None:
             _stage_bid_document()
             await db.commit()
+
+        task_type_name = "full_check" if linked_project else "upload_full_check"
+        task_meta = {
+            "mode": "project" if linked_project else "upload",
+            "check_type": "fullCheck",
+            "bid_filename": bid_file.filename,
+            "tender_filename": tender_file.filename if tender_file else None,
+        }
         task = await TaskManager.instance().submit(
-            "full_check",
+            task_type_name,
             _run_full_check_background,
             pass_task=True,
+            owner_id=str(current_user.id),
             project_id=str(linked_project.id) if linked_project else None,
+            meta=task_meta,
             project_name=linked_project.name if linked_project else (bid_file.filename or "上传标书"),
             user_id=str(current_user.id),
             tender_text=tender_text,
@@ -899,51 +1695,134 @@ async def upload_and_check(
         return {
             "task_id": task.task_id,
             "status": "pending",
+            "already_running": False,
             "source": "upload",
             "project_id": project_id or None,
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
         }
 
-    # 2) riskScore / selfcheck：先跑完全部 LLM 子集，再集中写库（避免长事务占写锁）
-    if check_type in ("riskScore", "selfcheck"):
-        check_results: dict[str, Any] = {}
-        if linked_project:
-            existing = await load_latest_reports(db, linked_project.id)
-            check_results = {
-                k: v for k, v in existing.items()
-                if k not in (CheckType.RISK_SCORE.value, CheckType.SELFCHECK.value)
+    # 1.5) 其余检查项开启 async_mode=True 时，走 TaskManager 异步执行并分阶段回写进度
+    if async_mode and check_type != "fullCheck":
+        if check_type not in ("riskScore", "selfcheck"):
+            if instantiate_check_skill(check_type) is None:
+                raise HTTPException(status_code=400, detail=f"不支持的检查类型: {check_type}")
+            if check_type not in ("consistency", "duplicate", "aiTextCheck") and not tender_text.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="该项检查需要提供招标文件（或关联已有招标文件的项目）",
+                )
+
+        gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        tm = TaskManager.instance()
+        if linked_project is None:
+            running_list = [
+                t
+                for t in tm.list_tasks(
+                    owner_id=str(current_user.id),
+                    task_types={"upload_single_check"},
+                    active_only=True,
+                    projectless_only=True,
+                )
+                if (t.meta or {}).get("check_type") == check_type
+            ]
+        else:
+            running_list = [
+                t
+                for t in tm.list_tasks(
+                    project_id=str(linked_project.id),
+                    task_types={"upload_single_check", "single_check"},
+                    active_only=True,
+                )
+                if (t.meta or {}).get("check_type") == check_type
+            ]
+        if running_list:
+            running = running_list[0]
+            running_meta = running.meta or {}
+            return {
+                "task_id": running.task_id,
+                "task_type": running.task_type,
+                "status": running.status.value,
+                "already_running": True,
+                "source": "upload",
+                "check_type": check_type,
+                "project_id": str(linked_project.id) if linked_project else None,
+                "bid_filename": running_meta.get("bid_filename") or bid_file.filename,
+                "tender_filename": running_meta.get("tender_filename")
+                or (tender_file.filename if tender_file else None),
             }
 
-        pending_sub_reports: list[tuple[str, dict[str, Any]]] = []
-        if not check_results:
-            gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
-            if tender_text.strip():
-                subset = (
-                    _UPLOAD_RISK_CORE_SUBSET
-                    if check_type == "riskScore"
-                    else _UPLOAD_SELFCHECK_CORE_SUBSET
-                )
-            else:
-                subset = _UPLOAD_BID_ONLY_SUBSET
+        label = _CHECK_KEY_LABELS.get(check_type, check_type)
+        task_meta = {
+            "mode": "upload",
+            "check_type": check_type,
+            "label": label,
+            "bid_filename": bid_file.filename,
+            "tender_filename": tender_file.filename if tender_file else None,
+        }
+        task = await tm.submit(
+            "upload_single_check",
+            _run_upload_single_check_background,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(linked_project.id) if linked_project else None,
+            meta=task_meta,
+            check_type=check_type,
+            project_id_arg=str(linked_project.id) if linked_project else None,
+            tender_text=tender_text,
+            bid_text=bid_text,
+            analysis_ctx=analysis_ctx,
+            manual_confirmed_ids=manual_confirmed_ids,
+            gateway=gateway,
+            bid_filename=bid_file.filename,
+            tender_filename=tender_file.filename if tender_file else None,
+            pending_bid_doc_meta=pending_bid_doc_meta,
+        )
+        _record_task_owner(task.task_id, str(current_user.id))
+        return {
+            "task_id": task.task_id,
+            "task_type": "upload_single_check",
+            "status": "pending",
+            "already_running": False,
+            "source": "upload",
+            "check_type": check_type,
+            "project_id": str(linked_project.id) if linked_project else None,
+            "bid_filename": bid_file.filename,
+            "tender_filename": tender_file.filename if tender_file else None,
+        }
 
-            for sub_ct in subset:
-                sub_skill = instantiate_check_skill(sub_ct)
-                if sub_skill is None:
-                    continue
-                sub_params = build_skill_params(sub_ct, tender_text, bid_text, analysis_ctx)
-                sub_res = await sub_skill.safe_execute(
-                    SkillContext(
-                        project_id=project_id or "",
-                        db=db,
-                        llm=gateway,
-                        parameters=sub_params,
-                    )
+    # 2) riskScore / selfcheck：先跑完全部 LLM 子集，再集中写库（避免长事务占写锁）
+    # 显式上传了新 bid_file 时始终对新上传标书执行核心检查子集，不因项目已有旧报告而跳过
+    if check_type in ("riskScore", "selfcheck"):
+        check_results: dict[str, Any] = {}
+        pending_sub_reports: list[tuple[str, dict[str, Any]]] = []
+        gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        if tender_text.strip():
+            subset = (
+                _UPLOAD_RISK_CORE_SUBSET
+                if check_type == "riskScore"
+                else _UPLOAD_SELFCHECK_CORE_SUBSET
+            )
+        else:
+            subset = _UPLOAD_BID_ONLY_SUBSET
+
+        for sub_ct in subset:
+            sub_skill = instantiate_check_skill(sub_ct)
+            if sub_skill is None:
+                continue
+            sub_params = build_skill_params(sub_ct, tender_text, bid_text, analysis_ctx)
+            sub_res = await sub_skill.safe_execute(
+                SkillContext(
+                    project_id=project_id or "",
+                    db=db,
+                    llm=gateway,
+                    parameters=sub_params,
                 )
-                if sub_res.success and isinstance(sub_res.data, dict):
-                    norm_key = normalize_check_type(sub_ct).value
-                    check_results[norm_key] = sub_res.data
-                    pending_sub_reports.append((sub_ct, sub_res.data))
+            )
+            if sub_res.success and isinstance(sub_res.data, dict):
+                norm_key = normalize_check_type(sub_ct).value
+                check_results[norm_key] = sub_res.data
+                pending_sub_reports.append((sub_ct, sub_res.data))
 
         if check_type == "riskScore":
             from services.check.skills.risk_score_skill import RiskScoreSkill
@@ -1017,6 +1896,7 @@ async def upload_and_check(
 @router.post("/{project_id}/signature")
 async def check_signature(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1025,12 +1905,14 @@ async def check_signature(
         check_key="signature",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/validity")
 async def check_validity(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1039,12 +1921,14 @@ async def check_validity(
         check_key="validity",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/consistency")
 async def check_consistency(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1055,6 +1939,7 @@ async def check_consistency(
         current_user=current_user,
         require_tender=False,
         require_bid=True,
+        async_mode=async_mode,
     )
 
 
@@ -1062,6 +1947,7 @@ async def check_consistency(
 async def check_duplicate(
     project_id: str,
     enable_whitelist: bool = Query(True, description="是否默认启用三层白名单误报过滤"),
+    async_mode: bool = Query(False),
     body: DuplicateCheckRequest | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1079,12 +1965,14 @@ async def check_duplicate(
             "enable_whitelist": effective_whitelist,
             "reference_texts": ref_texts,
         },
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/mandatory-req")
 async def check_mandatory_req(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1093,6 +1981,7 @@ async def check_mandatory_req(
         check_key="mandatoryReq",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
@@ -1166,6 +2055,7 @@ async def export_check_report(
 @router.post("/{project_id}/doc-integrity")
 async def check_doc_integrity(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1174,12 +2064,14 @@ async def check_doc_integrity(
         check_key="docIntegrity",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/ai-text-check")
 async def check_ai_text(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1190,17 +2082,58 @@ async def check_ai_text(
         current_user=current_user,
         require_tender=False,
         require_bid=True,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/risk-score")
 async def check_risk_score(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """综合风险评分（C3.3）：按 created_at 严格取每类最新报告并计算 5 维动态风险分。"""
+    """综合风险评分（C3.3）：按 created_at 严格取每类最新报告并计算 5 维动态风险分（支持 async_mode）。"""
     project = await load_project_with_access(db, project_id, current_user)
+
+    if async_mode:
+        tm = TaskManager.instance()
+        running_list = [
+            t
+            for t in tm.list_tasks(
+                project_id=str(project.id),
+                task_types={"single_check"},
+                active_only=True,
+            )
+            if (t.meta or {}).get("check_type") == "riskScore"
+        ]
+        if running_list:
+            running = running_list[0]
+            return {
+                "task_id": running.task_id,
+                "task_type": running.task_type,
+                "status": running.status.value,
+                "already_running": True,
+                "check_type": "riskScore",
+            }
+        task = await tm.submit(
+            "single_check",
+            _run_risk_score_background,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project.id),
+            meta={"mode": "project", "check_type": "riskScore", "label": "综合风险评分"},
+            project_id_arg=str(project.id),
+        )
+        _record_task_owner(task.task_id, str(current_user.id))
+        return {
+            "task_id": task.task_id,
+            "task_type": "single_check",
+            "status": "pending",
+            "already_running": False,
+            "check_type": "riskScore",
+        }
+
     latest_reports = await load_latest_reports(db, project.id)
 
     from services.check.skills.risk_score_skill import RiskScoreSkill
@@ -1227,6 +2160,7 @@ async def check_risk_score(
 @router.post("/{project_id}/cross-check")
 async def check_cross(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1235,12 +2169,14 @@ async def check_cross(
         check_key="crossCheck",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/sample-report")
 async def check_sample_report(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1249,12 +2185,14 @@ async def check_sample_report(
         check_key="sampleReport",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/joint-bid")
 async def check_joint_bid(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1263,12 +2201,14 @@ async def check_joint_bid(
         check_key="jointBid",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/ebid-submit")
 async def check_ebid_submit(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1277,12 +2217,14 @@ async def check_ebid_submit(
         check_key="ebidSubmit",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )
 
 
 @router.post("/{project_id}/pricing-logic")
 async def check_pricing_logic(
     project_id: str,
+    async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1291,4 +2233,5 @@ async def check_pricing_logic(
         check_key="pricingLogic",
         db=db,
         current_user=current_user,
+        async_mode=async_mode,
     )

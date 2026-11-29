@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.skill_engine.base import SkillContext
+from core.task_manager import TaskManager
+from services.database import get_db
 from services.generate.skills.ai_image_skill import AiImageSkill
 from services.llm_factory import get_llm_gateway
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from services.models import Chapter, User
 
 try:
     from services import model_hub
@@ -35,6 +41,8 @@ class ImageGenerateRequest(BaseModel):
     image_size: str = "landscape_16_9"
     remove_watermark: bool | None = None
     volcengine_api_key: str | None = None
+    project_id: str | None = None
+    chapter_id: str | None = None
 
 
 class ProviderConfig(BaseModel):
@@ -90,10 +98,106 @@ def _extract_description(snap: Any) -> str:
     return _PROTOCOL_DESCRIPTIONS.get(proto, "自定义 AI 配图供应商")
 
 
-@router.post("/generate")
-async def generate_image(req: ImageGenerateRequest):
+async def _do_generate_image_task(
+    task,
+    parameters: dict[str, Any],
+    *,
+    pid: str = "",
+    cid: str = "",
+    bind_chapter: bool = False,
+) -> dict[str, Any]:
+    """后台异步执行单章 AI 配图生成：分阶段回写进度、支持即时取消与自动落盘绑定章节。"""
+    if task is not None and task.cancel_event.is_set():
+        raise asyncio.CancelledError("AI 配图任务已取消")
+
+    if task is not None:
+        task.progress = 0.08
+        task.progress_message = "正在初始化 AI 配图任务..."
+
+    async def _on_image_progress(prog: float, msg: str) -> None:
+        if task is not None and task.cancel_event.is_set():
+            raise asyncio.CancelledError("AI 配图任务已取消")
+        if task is not None:
+            task.progress = min(0.96, max(0.08, round(float(prog), 4)))
+            if msg:
+                task.progress_message = str(msg)
+
+    exec_params = dict(parameters)
+    exec_params["progress_callback"] = _on_image_progress
+    if task is not None:
+        exec_params["cancel_event"] = task.cancel_event
+
     skill = AiImageSkill()
     gateway = get_llm_gateway()
+    ctx = SkillContext(
+        project_id=pid,
+        db=None,
+        llm=gateway,
+        parameters=exec_params,
+    )
+
+    result = await skill.safe_execute(ctx)
+    if task is not None and task.cancel_event.is_set():
+        raise asyncio.CancelledError("AI 配图任务已取消")
+
+    if not result.success:
+        err_msg = str(result.error or "AI 配图生成失败").strip()
+        if task is not None:
+            task.progress_message = f"AI 配图失败：{err_msg}"
+        return {"success": False, "error": err_msg}
+
+    saved_illustration = False
+    if bind_chapter and pid and cid and isinstance(result.data, dict):
+        if task is not None:
+            task.progress = 0.96
+            task.progress_message = "正在保存高清配图并绑定到当前章节..."
+        try:
+            from services.routers.generate import _save_illustration_data
+
+            saved_path = await _save_illustration_data(pid, cid, result.data)
+            saved_illustration = saved_path is not None
+        except Exception as exc:
+            logger.warning(f"[AI配图] 异步任务自动绑定章节配图失败(project={pid}, chapter={cid}): {exc}")
+
+    if task is not None and task.cancel_event.is_set():
+        raise asyncio.CancelledError("AI 配图任务已取消")
+
+    if task is not None:
+        task.progress = 1.0
+        task.progress_message = (
+            "AI 配图生成完成并已自动绑定到当前章节"
+            if saved_illustration
+            else "AI 配图生成完成"
+        )
+
+    return {
+        "success": True,
+        "data": result.data,
+        "saved_illustration": saved_illustration,
+    }
+
+
+@router.post("/generate")
+async def generate_image(
+    req: ImageGenerateRequest,
+    async_mode: bool = Query(False, description="是否以异步后台任务执行 AI 配图生成"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    pid = (req.project_id or "").strip()
+    cid = (req.chapter_id or "").strip()
+    bind_chapter = False
+    if pid:
+        await load_project_with_access(db, pid, current_user)
+        if cid:
+            ch = (
+                await db.execute(
+                    select(Chapter.id).where(Chapter.id == cid, Chapter.project_id == pid)
+                )
+            ).scalar_one_or_none()
+            if ch is None:
+                raise HTTPException(status_code=404, detail="章节不存在")
+            bind_chapter = True
 
     selected_provider = req.provider_id if req.provider_id not in (None, "") else req.provider
     normalized_provider = (
@@ -113,9 +217,72 @@ async def generate_image(req: ImageGenerateRequest):
     if req.volcengine_api_key:
         parameters["volcengine_api_key"] = req.volcengine_api_key
 
+    if async_mode:
+        tm = TaskManager.instance()
+        prompt_preview = (req.prompt or "").strip()[:80]
+        if pid:
+            active_list = tm.list_tasks(
+                project_id=pid,
+                task_types={"chapter_image_gen"},
+                active_only=True,
+            )
+            running = next(
+                (
+                    t
+                    for t in active_list
+                    if (cid and str(t.meta.get("chapter_id") or "") == cid)
+                    or (not cid and str(t.meta.get("prompt") or "") == prompt_preview)
+                ),
+                None,
+            )
+        else:
+            active_list = tm.list_tasks(
+                owner_id=str(current_user.id),
+                task_types={"chapter_image_gen"},
+                active_only=True,
+                projectless_only=True,
+            )
+            running = next(
+                (t for t in active_list if str(t.meta.get("prompt") or "") == prompt_preview),
+                None,
+            )
+        if running is not None:
+            return {
+                "task_id": running.task_id,
+                "task_type": "chapter_image_gen",
+                "status": running.status.value,
+                "already_running": True,
+            }
+
+        task = await tm.submit(
+            "chapter_image_gen",
+            _do_generate_image_task,
+            parameters,
+            pid=pid,
+            cid=cid,
+            bind_chapter=bind_chapter,
+            pass_task=True,
+            timeout=180,
+            owner_id=str(current_user.id),
+            project_id=pid or None,
+            meta={
+                "chapter_id": cid,
+                "prompt": prompt_preview,
+            },
+        )
+        return {
+            "task_id": task.task_id,
+            "task_type": "chapter_image_gen",
+            "status": task.status.value,
+            "already_running": False,
+        }
+
+    skill = AiImageSkill()
+    gateway = get_llm_gateway()
+
     ctx = SkillContext(
-        project_id="",
-        db=None,
+        project_id=pid,
+        db=db if pid else None,
         llm=gateway,
         parameters=parameters,
     )
@@ -125,7 +292,18 @@ async def generate_image(req: ImageGenerateRequest):
     if not result.success:
         raise HTTPException(status_code=500, detail=result.error)
 
-    return {"success": True, "data": result.data}
+    resp: dict[str, Any] = {"success": True, "data": result.data}
+    if bind_chapter and isinstance(result.data, dict):
+        try:
+            from services.routers.generate import _save_illustration_data
+
+            saved_path = await _save_illustration_data(pid, cid, result.data)
+            if saved_path is not None:
+                resp["saved_illustration"] = True
+        except Exception as exc:
+            logger.warning(f"[AI配图] 自动绑定章节配图失败(project={pid}, chapter={cid}): {exc}")
+
+    return resp
 
 
 @router.get("/providers")

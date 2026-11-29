@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -9,6 +10,43 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from services.models import Chapter, Outline, Project, ProjectStatus
+
+
+async def reconcile_project_status_after_chapter_change(
+    db: AsyncSession,
+    project: Project | None,
+) -> None:
+    """章节正文清零、转草稿或删章后，若非空非 partial 章节数降为 0，自动回退项目状态。"""
+    if project is None:
+        return
+    cur_status = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
+    if cur_status not in (
+        ProjectStatus.GENERATING.value,
+        ProjectStatus.CHECKING.value,
+        ProjectStatus.FORMATTING.value,
+        ProjectStatus.COMPLETED.value,
+    ):
+        return
+
+    chapters = (
+        await db.execute(select(Chapter).where(Chapter.project_id == project.id))
+    ).scalars().all()
+    has_completed_body = any(
+        bool((ch.content or "").strip()) and (ch.status or "") != "partial"
+        for ch in chapters
+    )
+    if has_completed_body:
+        return
+
+    outline = (
+        await db.execute(select(Outline).where(Outline.project_id == project.id))
+    ).scalar_one_or_none()
+    has_outline_tree = bool(outline and isinstance(outline.tree, dict) and outline.tree.get("chapters"))
+    if has_outline_tree or len(chapters) > 0:
+        project.status = ProjectStatus.OUTLINING.value
+    else:
+        project.status = ProjectStatus.INTERPRETING.value
+    await db.flush()
 
 
 def get_chapter_versions(project: Project | None, chapter_id: str) -> list[dict]:
@@ -87,28 +125,73 @@ async def sync_chapters_from_outline(
     project_id: str,
     outline: Outline,
     outline_data: dict,
+    *,
+    match_by_node_id: bool = False,
+    prev_chapter_node_ids: dict[str, str] | None = None,
 ) -> list[Chapter]:
     """把大纲的一级章节落库到 chapters 表，并写入 Outline.score_mapping['chapters'][chapter_id]。
 
-    - 按标题匹配已有章节：命中则保留（已生成的正文不丢失），只更新排序和关联；
-    - 新章节新建记录；
-    - 不在新大纲中的旧章节删除（结构已重排）。
+    两阶段安全匹配：
+    1. 第一遍按标题队列（defaultdict(list) + pop(0)）精确匹配保留，消除同名节点覆盖与幽灵章节；
+    2. 第二遍当 match_by_node_id=True 时，按旧 node_id 匹配剩余章节并原地更新标题，保留正文/版本/补充说明/配图；
+    3. 新章节新建记录，最终确认删除的旧章节同步清理 project.config 孤儿元数据与磁盘配图。
     - 只 flush 不 commit。
     """
-    result = await db.execute(select(Chapter).where(Chapter.project_id == project_id))
-    existing = {ch.title.strip(): ch for ch in result.scalars().all()}
+    result = await db.execute(
+        select(Chapter)
+        .where(Chapter.project_id == project_id)
+        .order_by(Chapter.sort_order.asc(), Chapter.created_at.asc())
+    )
+    existing_chapters = list(result.scalars().all())
 
-    seen_titles: set[str] = set()
-    synced_chapters: list[tuple[Chapter, dict]] = []
+    remaining_by_title: dict[str, list[Chapter]] = defaultdict(list)
+    remaining_by_node_id: dict[str, list[Chapter]] = defaultdict(list)
+    node_id_lookup = prev_chapter_node_ids or {}
+    for ch in existing_chapters:
+        remaining_by_title[(ch.title or "").strip()].append(ch)
+        old_nid = str(node_id_lookup.get(str(ch.id)) or "").strip()
+        if old_nid:
+            remaining_by_node_id[old_nid].append(ch)
+
     raw_chapters = outline_data.get("chapters", []) if isinstance(outline_data, dict) else []
+    valid_nodes = [node for node in (raw_chapters or []) if isinstance(node, dict)]
 
-    for i, node in enumerate(raw_chapters or []):
-        if not isinstance(node, dict):
-            continue
+    matched_ch_ids: set[str] = set()
+    assignments: list[Chapter | None] = [None] * len(valid_nodes)
+
+    # 第一遍：按标题队列精确匹配保留
+    for i, node in enumerate(valid_nodes):
         title = (node.get("title") or f"章节 {i + 1}").strip()
-        seen_titles.add(title)
-        ch = existing.get(title)
-        if ch:
+        queue = remaining_by_title.get(title)
+        while queue:
+            cand = queue.pop(0)
+            if str(cand.id) not in matched_ch_ids:
+                assignments[i] = cand
+                matched_ch_ids.add(str(cand.id))
+                break
+
+    # 第二遍：手动编辑大纲时，按旧 node_id 匹配剩余章节并原地更新标题（保留正文/版本/补充说明/配图）
+    if match_by_node_id and node_id_lookup:
+        for i, node in enumerate(valid_nodes):
+            if assignments[i] is not None:
+                continue
+            nid = str(node.get("id") or "").strip()
+            if not nid:
+                continue
+            queue = remaining_by_node_id.get(nid)
+            while queue:
+                cand = queue.pop(0)
+                if str(cand.id) not in matched_ch_ids:
+                    assignments[i] = cand
+                    matched_ch_ids.add(str(cand.id))
+                    break
+
+    synced_chapters: list[tuple[Chapter, dict]] = []
+    for i, node in enumerate(valid_nodes):
+        title = (node.get("title") or f"章节 {i + 1}").strip()
+        ch = assignments[i]
+        if ch is not None:
+            ch.title = title
             ch.sort_order = i
             ch.outline_id = outline.id
         else:
@@ -122,9 +205,44 @@ async def sync_chapters_from_outline(
             db.add(ch)
         synced_chapters.append((ch, node))
 
-    for title, ch in existing.items():
-        if title not in seen_titles:
+    removed_ids: list[str] = []
+    for ch in existing_chapters:
+        if str(ch.id) not in matched_ch_ids:
+            removed_ids.append(str(ch.id))
             await db.delete(ch)
+
+    if removed_ids:
+        project_obj = (
+            await db.execute(select(Project).where(Project.id == project_id))
+        ).scalar_one_or_none()
+        if project_obj is not None and isinstance(project_obj.config, dict):
+            cfg = dict(project_obj.config)
+            changed = False
+            for map_key in ("chapter_supplements", "chapter_revision_history", "chapter_versions"):
+                raw_map = cfg.get(map_key)
+                if isinstance(raw_map, dict):
+                    new_map = dict(raw_map)
+                    removed_any = False
+                    for cid in removed_ids:
+                        if cid in new_map:
+                            new_map.pop(cid, None)
+                            removed_any = True
+                    if removed_any:
+                        cfg[map_key] = new_map
+                        changed = True
+            if changed:
+                project_obj.config = cfg
+
+        try:
+            from core.settings import get_settings
+
+            ill_dir = get_settings().get_projects_dir() / str(project_id) / "illustrations"
+            for cid in removed_ids:
+                ill_path = ill_dir / f"{cid}.png"
+                if ill_path.is_file():
+                    ill_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     await db.flush()
 
@@ -161,8 +279,9 @@ async def upsert_outline(
     *,
     mode: str = "aligned",
     score_mapping: dict | None = None,
+    match_by_node_id: bool = False,
 ) -> Outline:
-    """创建或更新项目大纲并同步 chapters 表（只 flush 不 commit）。"""
+    """创建或更新项目大纲并同步 chapters 表与文件系统闸门（只 flush 不 commit）。"""
     tree_copy = dict(tree) if isinstance(tree, dict) else {"chapters": []}
     if score_mapping is not None:
         sm_copy = dict(score_mapping)
@@ -174,6 +293,18 @@ async def upsert_outline(
     existing = (
         await db.execute(select(Outline).where(Outline.project_id == pid))
     ).scalar_one_or_none()
+
+    # 覆写 existing.score_mapping 前先提取旧 chapter_id -> node_id 映射供安全匹配重命名章节
+    prev_chapter_node_ids: dict[str, str] = {}
+    if existing and isinstance(existing.score_mapping, dict):
+        old_ch_map = existing.score_mapping.get("chapters")
+        if isinstance(old_ch_map, dict):
+            for cid, meta in old_ch_map.items():
+                if isinstance(meta, dict):
+                    old_nid = str(meta.get("node_id") or "").strip()
+                    if old_nid:
+                        prev_chapter_node_ids[str(cid)] = old_nid
+
     if existing:
         existing.mode = mode
         existing.tree = tree_copy
@@ -191,7 +322,22 @@ async def upsert_outline(
         db.add(outline)
 
     await db.flush()
-    await sync_chapters_from_outline(db, pid, outline, tree_copy)
+    await sync_chapters_from_outline(
+        db,
+        pid,
+        outline,
+        tree_copy,
+        match_by_node_id=match_by_node_id,
+        prev_chapter_node_ids=prev_chapter_node_ids,
+    )
+
+    # 大纲变更时同步重置文件系统 outline_review 闸门，与 outline.reviewed=False 保持一致
+    try:
+        from core.agent_engine.gate_keeper import GateKeeper
+
+        GateKeeper().reset(str(pid), "outline_review")
+    except Exception:
+        pass
 
     project = (
         await db.execute(select(Project).where(Project.id == pid))
@@ -203,6 +349,8 @@ async def upsert_outline(
     ):
         project.status = ProjectStatus.OUTLINING.value
         await db.flush()
+    else:
+        await reconcile_project_status_after_chapter_change(db, project)
 
     return outline
 
@@ -231,9 +379,12 @@ async def save_chapter_content(
         await db.execute(select(Project).where(Project.id == pid))
     ).scalar_one_or_none()
 
-    new_content = str(content or "")
-    old_content = chapter.content or ""
-    if project is not None and old_content.strip() and old_content.strip() != new_content.strip():
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+
+    new_content = strip_leaked_selfcheck(str(content or ""))
+    normalized_content = new_content if new_content.strip() else ""
+    old_content = strip_leaked_selfcheck(chapter.content or "")
+    if project is not None and old_content.strip() and old_content.strip() != normalized_content.strip():
         default_note = note or (
             "手动修改前版本"
             if source == "manual_edit"
@@ -247,12 +398,12 @@ async def save_chapter_content(
             note=default_note,
         )
 
-    chapter.content = new_content
+    chapter.content = normalized_content
     chapter.mode = mode
-    chapter.word_count = len(new_content.strip())
-    chapter.status = status if new_content.strip() else "pending"
+    chapter.word_count = len(normalized_content.strip())
+    chapter.status = status if normalized_content else "pending"
 
-    if project is not None and new_content.strip() and project.status in (
+    if project is not None and normalized_content and chapter.status != "partial" and project.status in (
         ProjectStatus.CREATED.value,
         ProjectStatus.INTERPRETING.value,
         ProjectStatus.ANALYZING.value,
@@ -261,4 +412,6 @@ async def save_chapter_content(
         project.status = ProjectStatus.GENERATING.value
 
     await db.flush()
+    if not normalized_content or chapter.status in ("pending", "partial"):
+        await reconcile_project_status_after_chapter_change(db, project)
     return chapter

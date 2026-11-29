@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from collections import defaultdict
 
@@ -8,6 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings import get_settings
 from services.database import get_db
 from services.middleware.rbac_middleware import require_permission
 from services.models import (
@@ -18,6 +20,8 @@ from services.models import (
     RBACUserRole,
     RBACRolePermission,
 )
+
+logger = logging.getLogger(__name__)
 
 # 用户/角色/权限管理属管理面能力，统一要求 settings.rbac 权限
 # （admin 角色持有全部权限，普通角色默认不含）
@@ -642,10 +646,41 @@ async def init_rbac(db: AsyncSession = Depends(get_db)):
     return await seed_rbac_defaults(db)
 
 
-async def seed_rbac_defaults(db: AsyncSession) -> dict:
-    """幂等初始化 RBAC 默认角色/权限；全新库（无任何用户）时补种默认管理员。
+def _get_configured_admin_credentials() -> tuple[str, str, str]:
+    """从环境变量 / .env 读取团队服务端管理员账号配置（不提供硬编码默认弱密码）。"""
+    email = (os.environ.get("BMP_ADMIN_EMAIL") or "").strip()
+    password = (os.environ.get("BMP_ADMIN_PASSWORD") or "").strip()
+    name = (os.environ.get("BMP_ADMIN_NAME") or "").strip() or "系统管理员"
+    return email, password, name
 
-    服务启动 lifespan 与 POST /api/rbac/init 共用，保证新环境开箱可登录。
+
+async def _ensure_admin_role_binding(
+    db: AsyncSession,
+    user_id: str,
+    admin_role: RBACRole | None,
+) -> None:
+    if not admin_role:
+        return
+    existing_binding = (
+        await db.execute(
+            select(RBACUserRole).where(
+                RBACUserRole.user_id == user_id,
+                RBACUserRole.role_id == admin_role.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not existing_binding:
+        db.add(RBACUserRole(user_id=user_id, role_id=admin_role.id))
+
+
+async def seed_rbac_defaults(db: AsyncSession) -> dict:
+    """幂等初始化 RBAC 默认角色/权限，并按运行模式初始化管理员账号。
+
+    - 团队服务端模式（auth_required=True）：严格读取 .env 中的 BMP_ADMIN_EMAIL 与
+      BMP_ADMIN_PASSWORD 初始化管理员，不再创建硬编码默认账号密码；已有带密码管理员
+      的环境绝不覆盖。
+    - 本地单机免登录模式（auth_required=False）：若显式配置了 BMP_ADMIN_EMAIL 与
+      BMP_ADMIN_PASSWORD 则按配置创建，否则在空库时仅创建无密码本地用户供外键关联。
     """
     perm_map: dict[str, str] = {}
 
@@ -714,27 +749,71 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
 
     await db.flush()
 
-    admin_seeded = False
-    # 全新库（无任何用户）时补种默认管理员，避免"无法登录→无法初始化"死锁；
-    # 已有用户的环境绝不覆盖
-    users_result = await db.execute(select(User).limit(1))
-    if users_result.scalar_one_or_none() is None:
-        from core.security import hash_password
+    admin_role = (
+        await db.execute(select(RBACRole).where(RBACRole.name == "admin"))
+    ).scalar_one_or_none()
 
-        admin_password = os.environ.get("BMP_ADMIN_PASSWORD", "admin123")
-        admin_user = User(
-            email="admin@bidmaster.pro",
-            name="系统管理员",
+    auth_required = get_settings().is_auth_required()
+    admin_email, admin_password, admin_name = _get_configured_admin_credentials()
+
+    any_user = (await db.execute(select(User.id).limit(1))).scalar_one_or_none()
+    admin_users = (
+        await db.execute(select(User).where(User.role == UserRole.ADMIN.value))
+    ).scalars().all()
+    has_passworded_admin = any(bool((u.password_hash or "").strip()) for u in admin_users)
+
+    admin_seeded = False
+    admin_config_missing = False
+
+    if admin_email and admin_password:
+        # 仅在尚无可用带密码管理员时按 .env 初始化，已有管理员的环境绝不覆写密码
+        if not has_passworded_admin:
+            from core.security import hash_password
+
+            existing_by_email = (
+                await db.execute(select(User).where(User.email == admin_email))
+            ).scalar_one_or_none()
+            if existing_by_email:
+                if not (existing_by_email.password_hash or "").strip():
+                    existing_by_email.password_hash = hash_password(admin_password)
+                    existing_by_email.role = UserRole.ADMIN.value
+                    if not existing_by_email.name or existing_by_email.name == "本地用户":
+                        existing_by_email.name = admin_name
+                    await db.flush()
+                    await _ensure_admin_role_binding(db, existing_by_email.id, admin_role)
+                    admin_seeded = True
+                    logger.info("已按 .env 配置启用管理员账号: %s", admin_email)
+            else:
+                admin_user = User(
+                    email=admin_email,
+                    name=admin_name,
+                    role=UserRole.ADMIN.value,
+                    password_hash=hash_password(admin_password),
+                )
+                db.add(admin_user)
+                await db.flush()
+                await _ensure_admin_role_binding(db, admin_user.id, admin_role)
+                admin_seeded = True
+                logger.info("已按 .env 配置创建管理员账号: %s", admin_email)
+    elif auth_required:
+        if not has_passworded_admin:
+            admin_config_missing = True
+            logger.warning(
+                "服务端鉴权模式未在 .env 中同时配置 BMP_ADMIN_EMAIL 与 BMP_ADMIN_PASSWORD，"
+                "已跳过初始管理员创建；请在 .env 中配置后重启服务"
+            )
+    elif any_user is None:
+        # 单机免登录模式空库：创建无密码本地用户用于项目外键归属，不写入任何默认口令
+        local_email = admin_email or "admin@bidmaster.pro"
+        local_user = User(
+            email=local_email,
+            name="本地用户",
             role=UserRole.ADMIN.value,
-            password_hash=hash_password(admin_password),
+            password_hash="",
         )
-        db.add(admin_user)
+        db.add(local_user)
         await db.flush()
-        admin_role = (
-            await db.execute(select(RBACRole).where(RBACRole.name == "admin"))
-        ).scalar_one_or_none()
-        if admin_role:
-            db.add(RBACUserRole(user_id=admin_user.id, role_id=admin_role.id))
+        await _ensure_admin_role_binding(db, local_user.id, admin_role)
         admin_seeded = True
 
     await db.commit()
@@ -745,4 +824,5 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
         "permissions_count": len(perm_map),
         "roles_count": len(DEFAULT_ROLES),
         "admin_seeded": admin_seeded,
+        "admin_config_missing": admin_config_missing,
     }

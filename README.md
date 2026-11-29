@@ -279,7 +279,7 @@ npm run electron:build
 git clone <repository-url>
 cd BidMaster-Pro
 cp .env.example .env
-# 编辑 .env，修改生产环境 POSTGRES_PASSWORD 与 BMP_ADMIN_PASSWORD（保持 BMP_DEBUG=false）
+# 编辑 .env，配置生产环境 POSTGRES_PASSWORD、BMP_ADMIN_EMAIL 与 BMP_ADMIN_PASSWORD（保持 BMP_DEBUG=false）
 
 # 2. 构建并启动服务端 + Web 端
 docker compose up -d --build
@@ -315,8 +315,10 @@ python start.py --backend-only --db postgresql
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
 | `BMP_DEBUG` | 调试模式（生产环境务必设为 `false`） | 代码默认 `true`（`.env.example` / Docker 默认 `false`） |
-| `POSTGRES_PASSWORD` | Docker Compose PostgreSQL 数据库密码（生产环境务必修改） | `postgres` |
-| `BMP_ADMIN_PASSWORD` | 团队服务端首次空库启动自动创建的管理员初始密码（账号 `admin@bidmaster.pro`） | `admin123` |
+| `POSTGRES_PASSWORD` | Docker Compose PostgreSQL 数据库密码（生产环境务必修改） | 无内置生产默认值（请在 `.env` 配置） |
+| `BMP_ADMIN_EMAIL` | 团队服务端首次空库启动自动创建的初始管理员登录邮箱 | 无默认值（服务端模式必须在 `.env` 配置） |
+| `BMP_ADMIN_PASSWORD` | 团队服务端首次空库启动自动创建的初始管理员登录密码 | 无默认值（服务端模式必须在 `.env` 配置） |
+| `BMP_ADMIN_NAME` | 可选：团队服务端初始管理员显示名称 | `系统管理员` |
 | `BMP_DB_TYPE` | 数据库类型（`sqlite` / `postgresql`） | `sqlite`（Docker 固定 `postgresql`） |
 | `BMP_DATABASE_URL` | PostgreSQL 连接串（宿主机直接连接 PostgreSQL 时生效） | `postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster` |
 | `BMP_DATA_DIR` | 可选：统一数据存储根目录（自动解析其下 `data/bidmaster.db`、`chroma_db`、`projects`、`uploads`、`exports`、`checkpoints`；桌面打包态自动指向 `userData`） | 仓库根目录 |

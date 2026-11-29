@@ -37,7 +37,9 @@ services:
       BMP_DB_TYPE: postgresql
       BMP_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/bidmaster
       BMP_DEBUG: ${BMP_DEBUG:-false}
-      BMP_ADMIN_PASSWORD: ${BMP_ADMIN_PASSWORD:-admin123}
+      BMP_ADMIN_EMAIL: ${BMP_ADMIN_EMAIL:-}
+      BMP_ADMIN_PASSWORD: ${BMP_ADMIN_PASSWORD:-}
+      BMP_ADMIN_NAME: ${BMP_ADMIN_NAME:-系统管理员}
       BMP_CHROMA_DIR: /app/chroma_db
       BMP_PROJECTS_ROOT: /app/projects
       BMP_UPLOADS_DIR: /app/uploads

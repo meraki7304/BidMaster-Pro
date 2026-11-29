@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -16,17 +18,25 @@ from services.models import (
 
 
 async def get_or_create_local_user(db: AsyncSession) -> User:
-    """单机免登录模式下获取或按需创建本地默认管理员用户。
+    """单机免登录模式下获取或按需创建本地免密管理员用户。
 
-    查找顺序：email == "admin@bidmaster.pro" -> 任意 role == "admin" -> 库中首个 User；
-    若用户表为空（例如未跑 seed 的单测环境），自动创建默认本地管理员并 flush 返回。
+    查找顺序：BMP_ADMIN_EMAIL（如有） -> email == "admin@bidmaster.pro" -> 任意 role == "admin" -> 库中首个 User；
+    若用户表为空（例如未跑 seed 的单测环境），自动创建无密码本地管理员并 flush 返回。
     """
-    result = await db.execute(
-        select(User).where(User.email == "admin@bidmaster.pro").limit(1)
-    )
-    user = result.scalars().first()
-    if user:
-        return user
+    configured_email = (os.environ.get("BMP_ADMIN_EMAIL") or "").strip()
+    preferred_emails: list[str] = []
+    if configured_email:
+        preferred_emails.append(configured_email)
+    if "admin@bidmaster.pro" not in preferred_emails:
+        preferred_emails.append("admin@bidmaster.pro")
+
+    for target_email in preferred_emails:
+        result = await db.execute(
+            select(User).where(User.email == target_email).limit(1)
+        )
+        user = result.scalars().first()
+        if user:
+            return user
 
     result = await db.execute(
         select(User).where(User.role == "admin").order_by(User.created_at.asc()).limit(1)
@@ -42,10 +52,12 @@ async def get_or_create_local_user(db: AsyncSession) -> User:
     if user:
         return user
 
+    local_email = configured_email or "admin@bidmaster.pro"
     local_user = User(
-        email="admin@bidmaster.pro",
+        email=local_email,
         name="本地用户",
         role="admin",
+        password_hash="",
     )
     try:
         async with db.begin_nested():
@@ -54,7 +66,7 @@ async def get_or_create_local_user(db: AsyncSession) -> User:
         return local_user
     except IntegrityError:
         result = await db.execute(
-            select(User).where(User.email == "admin@bidmaster.pro").limit(1)
+            select(User).where(User.email == local_email).limit(1)
         )
         existing = result.scalars().first()
         if existing:

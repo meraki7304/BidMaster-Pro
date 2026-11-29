@@ -9,6 +9,7 @@ from core.agent_framework.types import AgentResult, ToolCallItem
 
 class ContentAgent(Agent):
     name = "content_agent"
+    config_key = "content"
     description = "内容撰写师：根据大纲逐章节生成投标内容，按需配图"
     system_prompt = """你是投标文件内容撰写师。你可以使用以下工具完成任务：
 1. chapter_generate - 逐章节生成投标内容
@@ -30,6 +31,7 @@ class ContentAgent(Agent):
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
+        self.ensure_enabled()
         project_id = kwargs.get("project_id", "")
 
         # DB恢复记忆上下文

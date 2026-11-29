@@ -22,6 +22,7 @@ class AgentContext:
     message_bus: Any = None
     agent_pool: Any = None
     circuit_breaker: Any = None
+    checkpoint: Any = None
     parameters: dict = field(default_factory=dict)
 
 

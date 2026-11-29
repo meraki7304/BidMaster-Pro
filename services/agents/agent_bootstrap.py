@@ -1,14 +1,137 @@
 """Agent 系统引导初始化。
 
-注册所有 Agent 类、工具权限、Skill→ToolDef 包装、DB查询工具、Agent通信工具。
+注册所有 Agent 类、工具权限、Skill→ToolDef 包装（含自动落库 persist 钩子）、
+DB查询工具、Agent通信工具。
 """
+
+from __future__ import annotations
+
+from typing import Any
 
 from core.agent_framework.db_query_tools import DB_QUERY_TOOLS, DbQueryToolFactory
 from core.agent_framework.registry import AgentRegistry
 from core.agent_framework.tool import ToolRegistry
-from core.agent_framework.types import CURRENT_AGENT_CTX, ToolDef
+from core.agent_framework.types import CURRENT_AGENT_CTX, AgentContext, ToolDef
 
 from services.agents.skill_tool_adapter import wrap_skill_for_agent
+
+
+# ─────────────────────────────────────────────
+# 自动落库 persist 钩子（延迟 import S2/S3 persistence.py）
+# ─────────────────────────────────────────────
+
+async def _persist_dimensions(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    from services.interpret.persistence import upsert_analysis
+
+    dims = data.get("dimensions") if isinstance(data.get("dimensions"), dict) else data
+    sections = data.get("sections") if isinstance(data.get("sections"), list) else None
+    await upsert_analysis(ctx.db, ctx.project_id, dimensions=dims, sections=sections, merge=True)
+
+
+async def _persist_scoring_matrix(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    from services.interpret.persistence import upsert_analysis
+
+    await upsert_analysis(ctx.db, ctx.project_id, scoring_matrix=data, merge=True)
+
+
+async def _persist_risk_flags(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    from services.interpret.persistence import upsert_analysis
+
+    await upsert_analysis(ctx.db, ctx.project_id, risk_flags=data, merge=True)
+
+
+async def _persist_outline(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    from services.generate.persistence import upsert_outline
+
+    tree = data.get("outline") if isinstance(data.get("outline"), dict) else data
+    mode = str(params.get("mode") or data.get("mode") or "aligned")
+    await upsert_outline(ctx.db, ctx.project_id, tree, mode=mode)
+
+
+async def _persist_chapter_content(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    content = str(data.get("content") or "")
+    if not content.strip():
+        return
+
+    from sqlalchemy import select
+    from services.generate.persistence import save_chapter_content
+    from services.models import Chapter
+
+    chapter_id = str(params.get("chapter_id") or "").strip()
+    if not chapter_id:
+        title = str(params.get("chapter_title") or "").strip()
+        if title:
+            res = await ctx.db.execute(
+                select(Chapter).where(
+                    Chapter.project_id == ctx.project_id,
+                    Chapter.title == title,
+                )
+            )
+            ch = res.scalars().first()
+            if ch is not None:
+                chapter_id = str(ch.id)
+    if not chapter_id:
+        return
+
+    mode = str(params.get("mode") or "A")
+    await save_chapter_content(
+        ctx.db,
+        ctx.project_id,
+        chapter_id,
+        content,
+        mode=mode,
+        status="generated",
+        source="ai_generate",
+    )
+
+
+def _make_check_persist(check_type_key: str):
+    async def _persist(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        from services.check.persistence import save_check_report
+
+        await save_check_report(ctx.db, ctx.project_id, check_type_key, data)
+
+    return _persist
+
+
+async def _persist_full_check(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    # FullCheckSkill.execute 默认 persist_reports=True 已在内部落库，避免重复写入翻倍 CheckReport
+    if params.get("persist_reports", True):
+        return
+    from services.check.persistence import normalize_check_type, save_check_report
+
+    sub_results = data.get("sub_results")
+    if isinstance(sub_results, dict):
+        for skill_name, entry in sub_results.items():
+            if not isinstance(entry, dict) or not entry.get("success"):
+                continue
+            sub_data = entry.get("data")
+            if not isinstance(sub_data, dict):
+                continue
+            try:
+                ct = normalize_check_type(skill_name)
+            except ValueError:
+                continue
+            await save_check_report(ctx.db, ctx.project_id, ct, sub_data)
+    else:
+        if isinstance(data.get("selfcheck"), dict) and data["selfcheck"]:
+            await save_check_report(ctx.db, ctx.project_id, "selfcheck", data["selfcheck"])
+        if isinstance(data.get("risk_score"), dict) and data["risk_score"]:
+            await save_check_report(ctx.db, ctx.project_id, "risk_score", data["risk_score"])
 
 
 # ─────────────────────────────────────────────
@@ -35,8 +158,12 @@ def register_tool_permissions(registry: ToolRegistry):
         "query_tender_doc_db", "query_analysis_db", "query_outline_db",
         "query_chapter_db", "query_check_report_db", "ask_interpret_agent",
     ])
+    registry.grant_tools("final_check_agent", [
+        "full_check", "selfcheck_list", "risk_score",
+        "query_tender_doc_db", "query_chapter_db", "query_check_report_db",
+    ])
     registry.grant_tools("format_agent", [
-        "docx_format", "pdf_export", "revision_diff",
+        "docx_export", "docx_format", "pdf_export", "revision_diff",
     ])
     registry.grant_tools("export_agent", [
         "pdf_export", "docx_export", "package_bundle",
@@ -65,7 +192,8 @@ def register_all_skill_tools(registry: ToolRegistry):
     outline_agent:         outline_generate / score_alignment / structure_template
     content_agent:         chapter_generate / content_expand / image_generate
     compliance_check:      compliance_check / mandatory_check / consistency_check
-    format_agent:          docx_format / revision_diff
+    final_check_agent:     full_check / selfcheck_list / risk_score
+    format_agent:          docx_export / docx_format / pdf_export / revision_diff
     export_agent:          pdf_export / docx_export / package_bundle
     """
 
@@ -82,7 +210,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             "properties": {
                 "document_text": {
                     "type": "string",
-                    "description": "招标文件全文文本（必需，可先经 query_analysis_db 等获取）",
+                    "description": "招标文件全文文本（必需，可先经 query_tender_doc_db 获取）",
                 },
                 "max_concurrent": {
                     "type": "integer",
@@ -91,6 +219,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["document_text"],
         },
+        persist=_persist_dimensions,
     ))
 
     registry.register_global(wrap_skill_for_agent(
@@ -106,6 +235,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["scoring_data"],
         },
+        persist=_persist_scoring_matrix,
     ))
 
     registry.register_global(wrap_skill_for_agent(
@@ -121,6 +251,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["tender_text"],
         },
+        persist=_persist_risk_flags,
     ))
 
     # ── 生成类 Skill ──
@@ -152,6 +283,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["document_text"],
         },
+        persist=_persist_outline,
     ))
 
     registry.register_global(wrap_skill_for_agent(
@@ -194,10 +326,14 @@ def register_all_skill_tools(registry: ToolRegistry):
 
     registry.register_global(wrap_skill_for_agent(
         ContentGenSkill, "chapter_generate",
-        description="根据大纲章节标题和解读结果生成投标内容，支持自动配图",
+        description="根据大纲章节标题和解读结果生成投标内容，支持四模式与自动配图",
         param_schema={
             "type": "object",
             "properties": {
+                "chapter_id": {
+                    "type": "string",
+                    "description": "章节ID（可选，提供时自动落库并保留版本快照）"
+                },
                 "chapter_title": {
                     "type": "string",
                     "description": "章节标题"
@@ -216,7 +352,7 @@ def register_all_skill_tools(registry: ToolRegistry):
                 },
                 "mode": {
                     "type": "string", "enum": ["A", "B", "C", "D"],
-                    "description": "生成模式: A=完整生成+模板化规范, B=快速生成, C=极简, D=大纲模式"
+                    "description": "生成模式: A=知识库+大纲(知识库作可选增强), B=纯知识库(基于知识库资料改写), C=纯大纲(仅依据大纲展开), D=自由生成(凭专业经验撰写)"
                 },
                 "enable_illustration": {
                     "type": "boolean",
@@ -225,18 +361,19 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["chapter_title"],
         },
+        persist=_persist_chapter_content,
     ))
 
     registry.register_global(wrap_skill_for_agent(
         ContentExpandSkill, "content_expand",
-        description="扩写/精简/改写/润色已有的投标内容",
+        description="扩写/精简/改写/润色/量化已有的投标内容",
         param_schema={
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "需要处理的正文内容（必需）"},
                 "mode": {
-                    "type": "string", "enum": ["expand", "condense", "rewrite", "polish"],
-                    "description": "处理模式：expand=扩写, condense=精简, rewrite=改写, polish=润色，默认 polish",
+                    "type": "string", "enum": ["expand", "condense", "rewrite", "polish", "quantify"],
+                    "description": "处理模式：expand=扩写, condense=精简, rewrite=改写, polish=润色, quantify=量化，默认 polish",
                 },
                 "word_count": {"type": "integer", "description": "目标字数"},
                 "tender_context": {"type": "string", "description": "参考的招标要求上下文"},
@@ -273,10 +410,13 @@ def register_all_skill_tools(registry: ToolRegistry):
         },
     ))
 
-    # ── 检查类 Skill ──
+    # ── 检查与终审类 Skill ──
     from services.check.skills.compliance_check_skill import ComplianceCheckSkill
     from services.check.skills.mandatory_req_check_skill import MandatoryReqCheckSkill
     from services.check.skills.consistency_check_skill import ConsistencyCheckSkill
+    from services.check.skills.full_check_skill import FullCheckSkill
+    from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
+    from services.check.skills.risk_score_skill import RiskScoreSkill
 
     registry.register_global(wrap_skill_for_agent(
         ComplianceCheckSkill, "compliance_check",
@@ -289,6 +429,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["tender_text", "bid_text"],
         },
+        persist=_make_check_persist("compliance"),
     ))
 
     registry.register_global(wrap_skill_for_agent(
@@ -302,6 +443,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["tender_text", "bid_text"],
         },
+        persist=_make_check_persist("mandatory"),
     ))
 
     registry.register_global(wrap_skill_for_agent(
@@ -314,6 +456,56 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
             "required": ["bid_text"],
         },
+        persist=_make_check_persist("consistency"),
+    ))
+
+    registry.register_global(wrap_skill_for_agent(
+        FullCheckSkill, "full_check",
+        description="终审聚合检查（合规+一致性+20项自查清单+五维风险评分）",
+        param_schema={
+            "type": "object",
+            "properties": {
+                "tender_text": {"type": "string", "description": "招标文件文本（必需）"},
+                "bid_text": {"type": "string", "description": "投标文件文本（必需）"},
+                "check_results": {"type": "object", "description": "已有各单项检查结果字典（可选）"},
+                "manual_confirmed_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "人工确认通过的自查项ID列表（如 SC-04/SC-11）",
+                },
+            },
+            "required": ["tender_text", "bid_text"],
+        },
+        persist=_persist_full_check,
+    ))
+
+    registry.register_global(wrap_skill_for_agent(
+        SelfcheckListSkill, "selfcheck_list",
+        description="汇总已有检查结果生成20项废标自查清单并判定 can_submit",
+        param_schema={
+            "type": "object",
+            "properties": {
+                "check_results": {"type": "object", "description": "各单项检查结果字典"},
+                "manual_confirmed_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "人工确认通过项ID列表",
+                },
+            },
+        },
+        persist=_make_check_persist("selfcheck"),
+    ))
+
+    registry.register_global(wrap_skill_for_agent(
+        RiskScoreSkill, "risk_score",
+        description="基于已有检查结果计算五维综合风险评分与一票否决结论",
+        param_schema={
+            "type": "object",
+            "properties": {
+                "check_results": {"type": "object", "description": "各单项检查结果字典"},
+            },
+        },
+        persist=_make_check_persist("risk_score"),
     ))
 
     # ── 格式化/导出 Skill ──
@@ -339,6 +531,10 @@ def register_all_skill_tools(registry: ToolRegistry):
                 "mode": {
                     "type": "string", "enum": ["format", "check"],
                     "description": "format=排版（默认），check=仅格式检查",
+                },
+                "config": {
+                    "type": "object",
+                    "description": "附加排版配置（如 heading_level_shift）",
                 },
             },
             "required": ["file_path"],
@@ -455,7 +651,7 @@ def register_agent_comm_tools(registry: ToolRegistry):
 
     # ask_interpret_agent
     handler_interpret, provider_interpret = _make_ask_handler("tender_interpret_agent")
-    handler_interpret._sender_agent = None  # 由 Agent.__init__ 或 run 时设置
+    handler_interpret._sender_agent = None
     registry.register_global(ToolDef(
         name="ask_interpret_agent",
         description="向招标解读Agent提问，获取招标文件的解读信息。仅当DB查询无法满足时使用（延迟约5-15秒）",
@@ -505,12 +701,13 @@ def register_all_tools(registry: ToolRegistry):
 # ─────────────────────────────────────────────
 
 def create_agent_registry() -> AgentRegistry:
-    """创建并注册所有6个 Agent 类"""
+    """创建并注册全部 7 个 Agent 类（含 FinalCheckAgent）"""
     registry = AgentRegistry()
 
     from services.agents.compliance_check_agent import ComplianceCheckAgent
     from services.agents.content_agent import ContentAgent
     from services.agents.export_agent import ExportAgent
+    from services.agents.final_check_agent import FinalCheckAgent
     from services.agents.format_agent import FormatAgent
     from services.agents.outline_agent import OutlineAgent
     from services.agents.tender_interpret_agent import TenderInterpretAgent
@@ -519,6 +716,7 @@ def create_agent_registry() -> AgentRegistry:
     registry.register(OutlineAgent)
     registry.register(ContentAgent)
     registry.register(ComplianceCheckAgent)
+    registry.register(FinalCheckAgent)
     registry.register(FormatAgent)
     registry.register(ExportAgent)
 

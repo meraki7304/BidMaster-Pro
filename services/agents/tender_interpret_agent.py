@@ -9,6 +9,7 @@ from core.agent_framework.types import AgentResult, ToolCallItem
 
 class TenderInterpretAgent(Agent):
     name = "tender_interpret_agent"
+    config_key = "interpret"
     description = "招投标解读专家：提取招标文件关键信息、构建评分矩阵、识别风险"
     system_prompt = """你是招投标文件解读专家。你可以使用以下工具完成解读任务：
 1. dimension_extract - 提取招标文件中的15个关键维度信息
@@ -32,8 +33,15 @@ class TenderInterpretAgent(Agent):
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
-        # 确定性前置步骤：查DB获取招标文件文本与已有解读上下文
+        self.ensure_enabled()
+        # 确定性前置步骤：先从 DB 恢复静态摘要（会清空旧 _static_context），再追加本次预加载的招标原文与解读上下文
         project_id = kwargs.get("project_id", "")
+
+        if project_id and self.ctx.db:
+            try:
+                await self._memory.restore_from_db(project_id)
+            except Exception:
+                pass
 
         if project_id and self.ctx.db and self.ctx.tool_registry:
             try:
@@ -60,16 +68,10 @@ class TenderInterpretAgent(Agent):
                     tool_call, agent_name=self.name, ctx=self.ctx,
                 )
                 if isinstance(result, dict) and "error" not in result:
-                    self._memory.add_message(
+                    self._memory.add_static_context(
                         "system",
                         f"已加载招标文件解读上下文：{json.dumps(result, ensure_ascii=False)[:1500]}",
                     )
-            except Exception:
-                pass
-
-            # 2. 从DB恢复记忆上下文（已有解读结果、大纲、章节）
-            try:
-                await self._memory.restore_from_db(project_id)
             except Exception:
                 pass
 

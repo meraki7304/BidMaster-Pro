@@ -9,6 +9,7 @@ from core.agent_framework.types import AgentResult, ToolCallItem
 
 class OutlineAgent(Agent):
     name = "outline_agent"
+    config_key = "outline"
     description = "大纲规划师：基于解读结果生成投标大纲，对齐评分项"
     system_prompt = """你是投标文件大纲规划师。你可以使用以下工具完成任务：
 1. outline_generate - 生成投标文件大纲
@@ -27,7 +28,15 @@ DB优先原则：
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
+        self.ensure_enabled()
         project_id = kwargs.get("project_id", "")
+
+        # 先从 DB 恢复记忆上下文（restore_from_db 会重置 _static_context），再追加预加载的解读结果
+        if project_id and self.ctx.db:
+            try:
+                await self._memory.restore_from_db(project_id)
+            except Exception:
+                pass
 
         # 确定性前置步骤：通过 ToolRegistry 查DB获取解读结果
         if self.ctx.tool_registry:
@@ -39,15 +48,8 @@ DB优先原则：
                     ctx=self.ctx,
                 )
                 if not isinstance(analysis_result, dict) or "error" not in analysis_result:
-                    self._memory.add_message("system",
+                    self._memory.add_static_context("system",
                         f"招标解读结果：{json.dumps(analysis_result, ensure_ascii=False)[:500]}")
-            except Exception:
-                pass
-
-        # 从DB恢复记忆上下文
-        if project_id and self.ctx.db:
-            try:
-                await self._memory.restore_from_db(project_id)
             except Exception:
                 pass
 

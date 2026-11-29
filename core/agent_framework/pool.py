@@ -28,6 +28,7 @@ class AgentPool:
                 message_bus=parent_ctx.message_bus,
                 agent_pool=self,
                 circuit_breaker=parent_ctx.circuit_breaker,
+                checkpoint=getattr(parent_ctx, "checkpoint", None),
                 parameters=parent_ctx.parameters,
             )
         else:

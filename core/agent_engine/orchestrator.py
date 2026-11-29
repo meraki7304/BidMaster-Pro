@@ -104,7 +104,10 @@ class AgentOrchestrator:
 
             updates: dict[str, Any] = {"current_stage": node_id}
             if result.success:
-                updates[f"stage_results.{node_id}"] = result.data
+                updates["stage_results"] = {
+                    **(state.get("stage_results") or {}),
+                    node_id: result.data,
+                }
             else:
                 updates["errors"] = state.get("errors", []) + [result.error or f"节点执行失败: {node_id}"]
             return updates

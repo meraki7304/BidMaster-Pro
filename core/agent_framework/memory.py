@@ -9,7 +9,8 @@ class AgentMemory:
 
     双层设计：
     - 静态上下文 (static_context)：存储 DB 恢复的摘要信息，永不随窗口滑动丢失
-    - 滑动窗口 (working_memory)：ReAct 循环的短期上下文，超过 window_size 自动丢弃
+    - 滑动窗口 (working_memory)：仅存合法的 user / 纯文本 assistant 跨轮最终消息，
+      严禁将孤立 role:"tool" 或无 tool_calls 的工具调用占位消息写入跨轮记忆。
     """
 
     window_size: int = 10
@@ -21,21 +22,38 @@ class AgentMemory:
         self._working_memory = deque(maxlen=self.window_size)
 
     def add_message(self, role: str, content: str):
-        """添加消息到滑动窗口（会随窗口满被丢弃）"""
-        self._working_memory.append({"role": role, "content": content})
+        """添加消息：system 归入静态上下文；仅合法 user/assistant 文本进滑动窗口，绝不存 role:'tool'。"""
+        role_norm = (role or "").strip().lower()
+        text = "" if content is None else str(content)
+        if role_norm == "system":
+            if text.strip():
+                self.add_static_context("system", text)
+            return
+        if role_norm not in ("user", "assistant"):
+            # 严禁将孤立 role:"tool" 写入跨轮 _working_memory
+            return
+        self._working_memory.append({"role": role_norm, "content": text})
 
     def add_static_context(self, role: str, content: str):
         """添加静态上下文（永不丢弃，用于DB恢复的摘要信息）"""
-        self._static_context.append({"role": role, "content": content})
+        role_norm = (role or "system").strip().lower()
+        if role_norm not in ("system", "user", "assistant"):
+            role_norm = "system"
+        self._static_context.append({"role": role_norm, "content": str(content or "")})
 
     def add_exchange(self, user: str, assistant: str):
-        """添加一次问答"""
-        self._working_memory.append({"role": "user", "content": user})
-        self._working_memory.append({"role": "assistant", "content": assistant})
+        """添加一次合法的 user → 纯文本 assistant 最终问答对。"""
+        self._working_memory.append({"role": "user", "content": str(user or "")})
+        self._working_memory.append({"role": "assistant", "content": str(assistant or "")})
 
     def get_context(self) -> list[dict]:
-        """获取完整上下文：静态上下文 + 滑动窗口（静态上下文始终在前）"""
-        return self._static_context + list(self._working_memory)
+        """获取完整上下文：静态上下文 + 滑动窗口（仅包含合法的 user / assistant 文本消息）。"""
+        safe_working = [
+            {"role": m["role"], "content": str(m.get("content") or "")}
+            for m in self._working_memory
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        ]
+        return list(self._static_context) + safe_working
 
     async def restore_from_db(self, project_id: str):
         """从DB恢复静态上下文——不会被滑动窗口挤出。

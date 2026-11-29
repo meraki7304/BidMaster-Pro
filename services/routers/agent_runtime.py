@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import uuid
 from typing import Any
 
@@ -9,26 +10,40 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.agent_framework.types import AgentContext
-from core.agent_framework.supervisor import SupervisorAgent
-from core.agent_framework.pool import AgentPool
-from core.agent_framework.message_bus import MessageBus
 from core.agent_framework.checkpoint import CheckpointManager
+from core.agent_framework.message_bus import MessageBus
+from core.agent_framework.pool import AgentPool
+from core.agent_framework.supervisor import SupervisorAgent
 from core.agent_framework.tool import ToolRegistry
+from core.agent_framework.types import AgentContext
 from core.llm_gateway.gateway import LLMGateway
+from core.task_manager import AsyncTask, TaskManager
 from services.agents.agent_bootstrap import (
     create_agent_registry,
     register_all_tools,
 )
-from services.database import get_db
-from services.llm_factory import get_llm_gateway, get_llm_gateway_for_provider
+from services.database import async_session, get_db
+from services.llm_factory import (
+    AgentDisabledError,
+    DEFAULT_AGENT_SPECS,
+    get_llm_gateway,
+    get_llm_gateway_for_provider,
+)
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access
 from services.models import User
 
+logger = logging.getLogger(__name__)
 
 # 前缀统一由 main.py 的 include_router(prefix="/api/agent") 提供；
 # 此处再挂 prefix 会得到 /api/agent/agent/... 双前缀
 router = APIRouter(tags=["agent"], dependencies=[Depends(get_current_user)])
+
+# 记录 task_id -> project_id 以便 GET /task/{task_id} 做项目归属校验
+_AGENT_TASK_PROJECTS: dict[str, str] = {}
+
+_DEFAULT_SPECS_MAP: dict[str, dict[str, Any]] = {
+    item["name"]: item for item in DEFAULT_AGENT_SPECS
+}
 
 
 class RunPipelineRequest(BaseModel):
@@ -69,16 +84,20 @@ _AGENT_CONFIG_NAME_MAP = {
     "outline_agent": "outline",
     "content_agent": "content",
     "compliance_check_agent": "check",
+    "final_check_agent": "final_check",
     "format_agent": "format",
     "export_agent": "export",
 }
 
+_ALL_AGENT_NAMES = list(_AGENT_CONFIG_NAME_MAP.keys())
+
 
 async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
-    """把 agent_configs 表的按 Agent 供应商/模型配置应用到实例。
+    """把 agent_configs 表的按 Agent 供应商/模型/参数/启用状态配置应用到实例。
 
-    支持按 Agent 绑定独立的 LLM 供应商（provider_id）与模型（model）；
-    未指定 provider_id 时继续沿用全局默认 LLMGateway。
+    - provider_id 非空时切换到独立供应商 LLMGateway；
+    - provider_id == "" 时保持 agent.ctx.llm 原对象引用不变（保障全局默认网关与单测注入兼容）；
+    - 始终写入 default_model、default_temperature、default_max_tokens、enabled、config_key。
     """
     from services.models import AgentConfig
 
@@ -86,24 +105,148 @@ async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
     rows = {a.name: a for a in result.scalars().all()}
     for agent in agents:
         cfg_name = _AGENT_CONFIG_NAME_MAP.get(agent.name)
-        row = rows.get(cfg_name) if cfg_name else None
-        if not row or not row.enabled:
+        if not cfg_name:
             continue
-        cfg = row.config or {}
-        provider_id = (cfg.get("provider_id") or "").strip()
-        model = (cfg.get("model") or "").strip()
+        agent.config_key = cfg_name
+        default_spec = _DEFAULT_SPECS_MAP.get(cfg_name, {})
+        row = rows.get(cfg_name)
+        if row is None:
+            agent.enabled = True
+            if default_spec.get("max_tokens") is not None and agent.default_max_tokens is None:
+                agent.default_max_tokens = int(default_spec["max_tokens"])
+            continue
+
+        agent.enabled = bool(row.enabled)
+        cfg = row.config if isinstance(row.config, dict) else {}
+        provider_id = str(cfg.get("provider_id") or "").strip()
+        if provider_id.lower() == "default":
+            provider_id = ""
+        model = str(cfg.get("model") or "").strip()
+
         if provider_id:
             agent_llm = get_llm_gateway_for_provider(
                 provider_id=provider_id,
                 model=model or None,
             )
             agent.ctx = dataclasses.replace(agent.ctx, llm=agent_llm)
+
         if model:
             agent.default_model = model
         elif provider_id:
             agent.default_model = None
+
         if cfg.get("temperature") is not None:
             agent.default_temperature = float(cfg["temperature"])
+
+        if cfg.get("max_tokens") is not None:
+            agent.default_max_tokens = int(cfg["max_tokens"])
+        elif default_spec.get("max_tokens") is not None and agent.default_max_tokens is None:
+            agent.default_max_tokens = int(default_spec["max_tokens"])
+
+
+async def _build_runtime_swarm(project_id: str, db: AsyncSession):
+    """构建完整的 AgentPool + MessageBus + CheckpointManager + SupervisorAgent 并应用配置。"""
+    llm = get_llm_gateway()
+    ctx = _create_context(project_id, db, llm)
+    agent_registry = create_agent_registry()
+    _setup_tool_registry(ctx)
+
+    pool = AgentPool(agent_registry)
+    bus = MessageBus()
+    checkpoint = CheckpointManager()
+    supervisor = SupervisorAgent(ctx)
+
+    ctx.agent_pool = pool
+    ctx.message_bus = bus
+    ctx.checkpoint = checkpoint
+
+    created_agents = []
+    for name in _ALL_AGENT_NAMES:
+        if agent_registry.has(name):
+            agent = pool.get_or_create(name, project_id, ctx)
+            bus.register_agent(name, agent)
+            created_agents.append(agent)
+    await _apply_agent_model_overrides(created_agents, db)
+    return ctx, pool, bus, checkpoint, supervisor
+
+
+async def _execute_pipeline_task(
+    task: AsyncTask,
+    project_id: str,
+    pipeline_type: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    task.progress_message = f"正在执行 {pipeline_type} 多Agent流程..."
+
+    def _on_progress(ratio: float, msg: str) -> None:
+        task.progress = min(max(float(ratio), 0.0), 0.99)
+        task.progress_message = msg
+
+    async with async_session()() as db:
+        try:
+            _, _, _, _, supervisor = await _build_runtime_swarm(project_id, db)
+            result = await supervisor.run(
+                task=f"执行{pipeline_type}流程，项目ID: {project_id}",
+                project_id=project_id,
+                pipeline_type=pipeline_type,
+                pause_on_review=bool((params or {}).get("pause_on_review", False)),
+                progress_callback=_on_progress,
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    payload = {
+        "success": result.success,
+        "message": result.error or "流程执行完成",
+        "data": result.data,
+    }
+    if not result.success:
+        task.result = payload
+        raise RuntimeError(result.error or "流程执行失败")
+    task.progress_message = "流程执行完成"
+    return payload
+
+
+async def _resume_pipeline_task(
+    task: AsyncTask,
+    project_id: str,
+    checkpoint_data: dict[str, Any],
+) -> dict[str, Any]:
+    pipeline_type = checkpoint_data.get("pipeline_type", "bid_generation")
+    completed_steps = list(checkpoint_data.get("completed_steps") or [])
+    task.progress_message = f"正在恢复 {pipeline_type} 多Agent流程..."
+
+    def _on_progress(ratio: float, msg: str) -> None:
+        task.progress = min(max(float(ratio), 0.0), 0.99)
+        task.progress_message = msg
+
+    async with async_session()() as db:
+        try:
+            _, _, _, _, supervisor = await _build_runtime_swarm(project_id, db)
+            result = await supervisor.run(
+                task=f"恢复{pipeline_type}流程，项目ID: {project_id}",
+                project_id=project_id,
+                pipeline_type=pipeline_type,
+                completed_steps=completed_steps,
+                progress_callback=_on_progress,
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    payload = {
+        "success": result.success,
+        "message": result.error or "流程恢复执行完成",
+        "data": result.data,
+    }
+    if not result.success:
+        task.result = payload
+        raise RuntimeError(result.error or "恢复执行失败")
+    task.progress_message = "流程恢复执行完成"
+    return payload
 
 
 @router.post("/run")
@@ -112,61 +255,39 @@ async def run_pipeline(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """启动完整的多Agent流程"""
-    try:
-        await load_project_with_access(db, req.project_id, current_user)
-        llm = get_llm_gateway()  # 走 llm_factory 读取 .env/平台设置中的模型配置
-        ctx = _create_context(req.project_id, db, llm)
+    """异步启动完整的多Agent流程，立即返回 task_id。"""
+    await load_project_with_access(db, req.project_id, current_user)
+    task = await TaskManager.instance().submit(
+        "agent_pipeline",
+        _execute_pipeline_task,
+        req.project_id,
+        req.pipeline_type,
+        req.params,
+        pass_task=True,
+    )
+    _AGENT_TASK_PROJECTS[task.task_id] = req.project_id
+    return {
+        "task_id": task.task_id,
+        "status": "pending",
+        "project_id": req.project_id,
+        "pipeline_type": req.pipeline_type,
+    }
 
-        # 初始化注册表和工具
-        agent_registry = create_agent_registry()
-        _setup_tool_registry(ctx)
 
-        # 初始化组件
-        pool = AgentPool(agent_registry)
-        bus = MessageBus()
-        checkpoint = CheckpointManager()
-        supervisor = SupervisorAgent(ctx)
-
-        # 设置 context
-        ctx.agent_pool = pool
-        ctx.message_bus = bus
-        ctx.checkpoint = checkpoint
-
-        # 创建并注册 Agent 实例到 bus
-        agent_names = [
-            "tender_interpret_agent", "outline_agent", "content_agent",
-            "compliance_check_agent", "format_agent", "export_agent",
-        ]
-        created_agents = []
-        for name in agent_names:
-            agent = pool.get_or_create(name, req.project_id, ctx)
-            bus.register_agent(name, agent)
-            created_agents.append(agent)
-        await _apply_agent_model_overrides(created_agents, db)
-
-        # 执行流程
-        result = await supervisor.run(
-            task=f"执行{req.pipeline_type}流程，项目ID: {req.project_id}",
-            project_id=req.project_id,
-            pipeline_type=req.pipeline_type,
-        )
-
-        if not result.success:
-            return {
-                "success": False,
-                "message": result.error or "流程执行失败",
-                "data": result.data,
-            }
-
-        return {
-            "success": True,
-            "message": "流程执行完成",
-            "data": result.data,
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+@router.get("/task/{task_id}")
+async def get_agent_task(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """轮询多Agent异步任务进度与结果。"""
+    task = TaskManager.instance().get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    pid = _AGENT_TASK_PROJECTS.get(task_id)
+    if pid:
+        await load_project_with_access(db, pid, current_user)
+    return task.to_dict()
 
 
 @router.post("/run_step")
@@ -175,27 +296,32 @@ async def run_step(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """执行单个Agent步骤"""
+    """执行单个Agent步骤（已初始化 MessageBus 并注册各 Agent，支持 ask_*_agent 通信）。"""
+    await load_project_with_access(db, req.project_id, current_user)
     try:
-        await load_project_with_access(db, req.project_id, current_user)
-        llm = get_llm_gateway()  # 走 llm_factory 读取 .env/平台设置中的模型配置
-        ctx = _create_context(req.project_id, db, llm)
-        agent_registry = create_agent_registry()
-        _setup_tool_registry(ctx)
-        pool = AgentPool(agent_registry)
-        ctx.agent_pool = pool
+        ctx, pool, bus, _, _ = await _build_runtime_swarm(req.project_id, db)
+        if not pool._registry.has(req.agent_name):
+            raise HTTPException(status_code=404, detail=f"Agent '{req.agent_name}' 未注册")
 
         agent = pool.get_or_create(req.agent_name, req.project_id, ctx)
-        await _apply_agent_model_overrides([agent], db)
+        bus.register_agent(req.agent_name, agent)
         result = await agent.run(req.task, project_id=req.project_id, **req.params)
+
+        if result.success:
+            await db.commit()
+        else:
+            await db.rollback()
 
         return {
             "success": result.success,
             "message": result.error or "ok",
             "data": result.data,
         }
-
+    except (HTTPException, AgentDisabledError):
+        await db.rollback()
+        raise
     except Exception as e:
+        await db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -206,8 +332,8 @@ async def get_agent_status(
     current_user: User = Depends(get_current_user),
 ):
     """查询Agent执行状态"""
+    await load_project_with_access(db, project_id, current_user)
     try:
-        await load_project_with_access(db, project_id, current_user)
         checkpoint = CheckpointManager()
         data = await checkpoint.load_latest(project_id)
         if data is None:
@@ -218,6 +344,8 @@ async def get_agent_status(
             "completed_steps": data.get("completed_steps", []),
             "current_step": data.get("current_step", ""),
             "errors": data.get("errors", []),
+            "step_log": data.get("step_log", []),
+            "updated_at": data.get("updated_at"),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -229,44 +357,24 @@ async def resume_pipeline(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """从检查点恢复执行"""
-    try:
-        await load_project_with_access(db, project_id, current_user)
-        llm = get_llm_gateway()  # 走 llm_factory 读取 .env/平台设置中的模型配置
-        ctx = _create_context(project_id, db, llm)
-        agent_registry = create_agent_registry()
-        _setup_tool_registry(ctx)
-        pool = AgentPool(agent_registry)
-        bus = MessageBus()
-        checkpoint = CheckpointManager()
-        supervisor = SupervisorAgent(ctx)
+    """异步从检查点恢复执行，自动跳过 completed_steps。"""
+    await load_project_with_access(db, project_id, current_user)
+    checkpoint = CheckpointManager()
+    cp = await checkpoint.load_latest(project_id)
+    if not cp:
+        raise HTTPException(status_code=404, detail="无检查点可恢复")
 
-        ctx.agent_pool = pool
-        ctx.message_bus = bus
-        ctx.checkpoint = checkpoint
-
-        # 创建并注册 Agent 实例到 MessageBus（恢复流程同样需要）
-        agent_names = [
-            "tender_interpret_agent", "outline_agent", "content_agent",
-            "compliance_check_agent", "format_agent", "export_agent",
-        ]
-        created_agents = []
-        for name in agent_names:
-            agent = pool.get_or_create(name, project_id, ctx)
-            bus.register_agent(name, agent)
-            created_agents.append(agent)
-        await _apply_agent_model_overrides(created_agents, db)
-
-        result = await checkpoint.resume_from_checkpoint(
-            project_id,
-            lambda pid, cp: supervisor.run(
-                task=f"恢复{cp.get('pipeline_type', 'bid_generation')}流程",
-                project_id=pid,
-                pipeline_type=cp.get("pipeline_type", "bid_generation"),
-            ),
-        )
-
-        return {"success": result.success, "message": result.error or "ok", "data": result.data}
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    task = await TaskManager.instance().submit(
+        "agent_pipeline_resume",
+        _resume_pipeline_task,
+        project_id,
+        cp,
+        pass_task=True,
+    )
+    _AGENT_TASK_PROJECTS[task.task_id] = project_id
+    return {
+        "task_id": task.task_id,
+        "status": "pending",
+        "project_id": project_id,
+        "pipeline_type": cp.get("pipeline_type", "bid_generation"),
+    }

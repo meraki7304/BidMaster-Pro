@@ -9,6 +9,7 @@ from core.agent_framework.types import AgentResult, ToolCallItem
 
 class ComplianceCheckAgent(Agent):
     name = "compliance_check_agent"
+    config_key = "check"
     description = "合规审查官：全面检查投标文件的合规性、一致性、强制性要求"
     system_prompt = """你是投标文件合规审查官。你可以使用以下工具完成任务：
 1. compliance_check - 全面合规检查
@@ -31,6 +32,7 @@ class ComplianceCheckAgent(Agent):
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
+        self.ensure_enabled()
         project_id = kwargs.get("project_id", "")
 
         if project_id and self.ctx.db:

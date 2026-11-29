@@ -6,10 +6,15 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# 兼容 mcp 2.3.0+（MCPServer）与旧版（fastmcp.FastMCP）
+FastMCP = None
 try:
-    from mcp.server.fastmcp import FastMCP
-except ImportError:
-    FastMCP = None
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except Exception:
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except Exception:
+        FastMCP = None
 
 if FastMCP is not None:
     mcp = FastMCP("BidMaster Pro MCP Server")
@@ -19,17 +24,20 @@ else:
             def decorator(func):
                 return func
             return decorator
+
         def resource(self, *args, **kwargs):
             def decorator(func):
                 return func
             return decorator
+
         def run(self, *args, **kwargs):
             logger.warning("MCP server not available: 'mcp' package not installed. Install with: pip install mcp")
+
     mcp = _MCPStub()
 
 
 async def _system_admin_user(db):
-    """MCP 工具以管理员身份直调路由函数（绕过 HTTP 层鉴权依赖）。"""
+    """MCP 工具以管理员身份直调只读路由或校验系统存在管理员。"""
     from sqlalchemy import select
 
     from services.models import User
@@ -38,78 +46,332 @@ async def _system_admin_user(db):
     return result.scalar_one_or_none()
 
 
+async def _load_project_tender_and_bid(db, project_id: str) -> tuple[str, str]:
+    from sqlalchemy import select
+
+    from services.models import Chapter, Document
+
+    doc_res = await db.execute(
+        select(Document).where(Document.project_id == project_id)
+    )
+    tender_docs = [
+        d.parsed_content
+        for d in doc_res.scalars().all()
+        if getattr(d, "type", "") == "tender" and d.parsed_content
+    ]
+    tender_text = "\n\n".join(tender_docs)
+
+    ch_res = await db.execute(
+        select(Chapter)
+        .where(Chapter.project_id == project_id)
+        .order_by(Chapter.sort_order.asc())
+    )
+    bid_parts = [
+        f"# {c.title}\n{c.content}"
+        for c in ch_res.scalars().all()
+        if (c.content or "").strip()
+    ]
+    bid_text = "\n\n".join(bid_parts)
+    return tender_text, bid_text
+
+
 _NO_ADMIN_ERROR = json.dumps({"error": "系统中不存在管理员用户"}, ensure_ascii=False)
 
 
 @mcp.tool()
 async def interpret_tender(project_id: str) -> str:
+    """直接调用解读 Skill（含 15 维度与 6 大类重点提炼）并通过 persistence 落库，返回真实结构化解读结果。"""
+    from core.skill_engine.base import SkillContext
     from services.database import async_session
-    from services.routers.interpret import interpret_tender as _interpret
+    from services.interpret.persistence import upsert_analysis
+    from services.interpret.skills.key_points_skill import KeyPointsExtractSkill
+    from services.interpret.skills.risk_alert_skill import RiskAlertSkill
+    from services.interpret.skills.scoring_matrix_skill import (
+        ScoringMatrixSkill,
+        build_matrix_from_key_points,
+    )
+    from services.interpret.skills.tender_interpret_skill import TenderInterpretSkill
+    from services.llm_factory import get_agent_llm, get_llm_gateway
+
     async with async_session()() as db:
-        admin = await _system_admin_user(db)
-        if admin is None:
-            return _NO_ADMIN_ERROR
-        result = await _interpret(project_id, db, current_user=admin)
-        await db.commit()  # 直调路由只有 flush，需显式提交持久化
-    return json.dumps(result, ensure_ascii=False)
+        tender_text, _ = await _load_project_tender_and_bid(db, project_id)
+        if not tender_text.strip():
+            return json.dumps({"error": "项目尚未上传或解析招标文件"}, ensure_ascii=False)
+
+        llm = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
+
+        # 先跑完全部 LLM 阶段，再统一落库并 commit，避免跨 LLM 调用持 SQLite 写锁
+        interp_res = await TenderInterpretSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=llm,
+                parameters={"document_text": tender_text},
+            )
+        )
+        if not interp_res.success:
+            return json.dumps({"error": interp_res.error or "招标解读失败"}, ensure_ascii=False)
+
+        interp_data = interp_res.data if isinstance(interp_res.data, dict) else {}
+        raw_dims = (
+            interp_data.get("dimensions")
+            if isinstance(interp_data.get("dimensions"), dict)
+            else interp_data
+        )
+        dimensions = {
+            k: v for k, v in raw_dims.items() if not str(k).startswith("_")
+        }
+        sections = interp_data.get("sections") if isinstance(interp_data.get("sections"), list) else None
+
+        kp_res = await KeyPointsExtractSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=llm,
+                parameters={"document_text": tender_text},
+            )
+        )
+        key_points = kp_res.data if (kp_res.success and isinstance(kp_res.data, dict)) else None
+        if key_points:
+            dimensions["_key_points"] = key_points
+
+        scoring_matrix: dict[str, Any] | None = None
+        scoring_res = await ScoringMatrixSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=llm,
+                parameters={"scoring_data": tender_text},
+            )
+        )
+        if scoring_res.success and isinstance(scoring_res.data, dict):
+            scoring_matrix = scoring_res.data
+        elif key_points:
+            scoring_matrix = build_matrix_from_key_points(key_points)
+
+        risk_flags: dict[str, Any] | None = None
+        risk_res = await RiskAlertSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=llm,
+                parameters={"tender_text": tender_text},
+            )
+        )
+        if risk_res.success and isinstance(risk_res.data, dict):
+            risk_flags = risk_res.data
+
+        analysis = await upsert_analysis(
+            db,
+            project_id,
+            dimensions=dimensions,
+            scoring_matrix=scoring_matrix,
+            risk_flags=risk_flags,
+            sections=sections,
+            merge=True,
+        )
+        await db.commit()
+
+        payload = {
+            "success": True,
+            "project_id": project_id,
+            "dimensions": analysis.dimensions,
+            "key_points": (analysis.dimensions or {}).get("_key_points"),
+            "scoring_matrix": analysis.scoring_matrix,
+            "risk_flags": analysis.risk_flags,
+            "sections": analysis.sections,
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()
 async def generate_outline(project_id: str, mode: str = "aligned") -> str:
+    """直接调用大纲生成 Skill 并通过 persistence 落库，返回真实大纲结构。"""
+    from sqlalchemy import select
+
+    from core.skill_engine.base import SkillContext
     from services.database import async_session
-    from services.routers.generate import generate_outline as _gen_outline
+    from services.generate.persistence import upsert_outline
+    from services.generate.skills.outline_gen_skill import OutlineGenSkill
+    from services.llm_factory import get_agent_llm, get_llm_gateway
+    from services.models import Analysis
+
     async with async_session()() as db:
-        admin = await _system_admin_user(db)
-        if admin is None:
-            return _NO_ADMIN_ERROR
-        result = await _gen_outline(project_id, mode, db, current_user=admin)
+        tender_text, _ = await _load_project_tender_and_bid(db, project_id)
+        if not tender_text.strip():
+            return json.dumps({"error": "项目尚未上传或解析招标文件"}, ensure_ascii=False)
+
+        analysis = (
+            await db.execute(select(Analysis).where(Analysis.project_id == project_id))
+        ).scalar_one_or_none()
+        scoring_matrix = analysis.scoring_matrix if analysis and analysis.scoring_matrix else {}
+
+        params: dict[str, Any] = {
+            "document_text": tender_text,
+            "mode": mode,
+            "scoring_matrix": scoring_matrix,
+        }
+        if analysis is not None:
+            try:
+                from services.check.skills._passage_matcher import extract_analysis_context
+
+                params["analysis_context"] = extract_analysis_context(analysis)
+            except Exception:
+                pass
+
+        llm = await get_agent_llm("outline", db, fallback_gateway=get_llm_gateway())
+        res = await OutlineGenSkill().safe_execute(
+            SkillContext(project_id=project_id, db=db, llm=llm, parameters=params)
+        )
+        if not res.success:
+            return json.dumps({"error": res.error or "大纲生成失败"}, ensure_ascii=False)
+
+        outline_data = res.data if isinstance(res.data, dict) else {"chapters": []}
+        tree_data = (
+            outline_data.get("outline")
+            if isinstance(outline_data.get("outline"), dict)
+            else outline_data
+        )
+        outline = await upsert_outline(db, project_id, tree_data, mode=mode)
         await db.commit()
-    return json.dumps(result, ensure_ascii=False)
+
+        payload = {
+            "success": True,
+            "project_id": project_id,
+            "outline_id": str(outline.id),
+            "mode": outline.mode,
+            "tree": outline.tree,
+            "score_mapping": outline.score_mapping,
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()
 async def run_compliance_check(project_id: str) -> str:
+    """直接调用合规检查 Skill 并落库，返回真实结构化检查结果。"""
+    from core.skill_engine.base import SkillContext
+    from services.check.persistence import save_check_report
+    from services.check.skills.compliance_check_skill import ComplianceCheckSkill
     from services.database import async_session
-    from services.routers.check import check_compliance as _check
+    from services.llm_factory import get_agent_llm, get_llm_gateway
+
     async with async_session()() as db:
-        admin = await _system_admin_user(db)
-        if admin is None:
-            return _NO_ADMIN_ERROR
-        result = await _check(project_id, db, current_user=admin)
+        tender_text, bid_text = await _load_project_tender_and_bid(db, project_id)
+        if not tender_text.strip() or not bid_text.strip():
+            return json.dumps({"error": "招标文件或投标文件正文为空，无法执行合规检查"}, ensure_ascii=False)
+
+        llm = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        res = await ComplianceCheckSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=llm,
+                parameters={"tender_text": tender_text, "bid_text": bid_text},
+            )
+        )
+        if not res.success:
+            return json.dumps({"error": res.error or "合规检查失败"}, ensure_ascii=False)
+
+        data = res.data if isinstance(res.data, dict) else {"result": res.data}
+        report = await save_check_report(db, project_id, "compliance", data)
         await db.commit()
-    return json.dumps(result, ensure_ascii=False)
+
+        payload = {
+            "success": True,
+            "project_id": project_id,
+            "report_id": str(report.id),
+            "risk_level": report.risk_level,
+            "data": data,
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()
 async def run_full_check(project_id: str) -> str:
+    """直接调用终审聚合检查 Skill 并落库，返回真实结构化结果（含 selfcheck 与 risk_score）。"""
+    from core.skill_engine.base import SkillContext
+    from services.check.persistence import load_latest_reports
+    from services.check.skills.full_check_skill import FullCheckSkill
     from services.database import async_session
-    from services.routers.check import full_check as _full
+    from services.llm_factory import get_agent_llm, get_llm_gateway
+    from services.skill_bootstrap import register_builtin_skills
+
+    register_builtin_skills()
+
     async with async_session()() as db:
-        admin = await _system_admin_user(db)
-        if admin is None:
-            return _NO_ADMIN_ERROR
-        result = await _full(project_id, db, current_user=admin)
+        tender_text, bid_text = await _load_project_tender_and_bid(db, project_id)
+        if not tender_text.strip() or not bid_text.strip():
+            return json.dumps({"error": "招标文件或投标文件正文为空，无法执行全面检查"}, ensure_ascii=False)
+
+        existing = await load_latest_reports(db, project_id)
+        llm = await get_agent_llm("final_check", db, fallback_gateway=get_llm_gateway())
+        res = await FullCheckSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=llm,
+                parameters={
+                    "tender_text": tender_text,
+                    "bid_text": bid_text,
+                    "check_results": existing,
+                },
+            )
+        )
+        if not res.success:
+            return json.dumps({"error": res.error or "全面检查失败"}, ensure_ascii=False)
+
+        data = res.data if isinstance(res.data, dict) else {}
+        # FullCheckSkill.execute 默认 persist_reports=True 已在内部落库各子项/selfcheck/risk_score，
+        # 此处直接 commit 即可，避免重复写入 CheckReport
         await db.commit()
-    return json.dumps(result, ensure_ascii=False)
+
+        payload = {
+            "success": True,
+            "project_id": project_id,
+            "data": data,
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()
 async def run_selfcheck(project_id: str) -> str:
+    """直接调用 20 项自查清单 Skill 并落库，返回真实结构化结果。"""
+    from core.skill_engine.base import SkillContext
+    from services.check.persistence import load_latest_reports, save_check_report
+    from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
     from services.database import async_session
-    from services.routers.check import run_selfcheck as _selfcheck
+
     async with async_session()() as db:
-        admin = await _system_admin_user(db)
-        if admin is None:
-            return _NO_ADMIN_ERROR
-        result = await _selfcheck(project_id, db, current_user=admin)
+        existing = await load_latest_reports(db, project_id)
+        res = await SelfcheckListSkill().safe_execute(
+            SkillContext(
+                project_id=project_id,
+                db=db,
+                llm=None,
+                parameters={"check_results": existing},
+            )
+        )
+        if not res.success:
+            return json.dumps({"error": res.error or "自查清单执行失败"}, ensure_ascii=False)
+
+        data = res.data if isinstance(res.data, dict) else {}
+        report = await save_check_report(db, project_id, "selfcheck", data)
         await db.commit()
-    return json.dumps(result, ensure_ascii=False)
+
+        payload = {
+            "success": True,
+            "project_id": project_id,
+            "report_id": str(report.id),
+            "data": data,
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()
 async def search_knowledge(kb_id: str, query: str, top_k: int = 5) -> str:
     from services.database import async_session
     from services.routers.knowledge import search_knowledge_base as _search
+
     async with async_session()() as db:
         result = await _search(kb_id, query, top_k, db)
     return json.dumps(result, ensure_ascii=False)
@@ -118,6 +380,7 @@ async def search_knowledge(kb_id: str, query: str, top_k: int = 5) -> str:
 @mcp.tool()
 async def list_skills() -> str:
     from core.skill_engine.registry import SkillRegistry
+
     registry = SkillRegistry.instance()
     return json.dumps({"skills": registry.list_all()}, ensure_ascii=False)
 
@@ -126,10 +389,11 @@ async def list_skills() -> str:
 async def get_project_status(project_id: str) -> str:
     from services.database import async_session
     from services.routers.projects import get_project as _get
+
     async with async_session()() as db:
         admin = await _system_admin_user(db)
         if admin is None:
-            return json.dumps({"error": "系统中不存在管理员用户"}, ensure_ascii=False)
+            return _NO_ADMIN_ERROR
         result = await _get(project_id, db, current_user=admin)
     return json.dumps(result, ensure_ascii=False)
 
@@ -137,6 +401,7 @@ async def get_project_status(project_id: str) -> str:
 @mcp.resource("bidmaster://skills")
 def get_skills_resource() -> str:
     from core.skill_engine.registry import SkillRegistry
+
     registry = SkillRegistry.instance()
     return json.dumps(registry.list_all(), ensure_ascii=False)
 

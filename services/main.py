@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import traceback
 from contextlib import asynccontextmanager
 
@@ -27,6 +28,7 @@ from core.exceptions import (
     ProjectNotFoundError,
 )
 from services.database import init_db, close_db, is_db_ready
+from services.llm_factory import AgentDisabledError
 from services.middleware.rbac_middleware import get_current_user
 from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime
 
@@ -68,7 +70,20 @@ async def lifespan(app: FastAPI):
             await init_model_hub()
         except Exception:
             logging.getLogger(__name__).exception("模型供应商中心初始化失败")
+    news_scheduler = None
+    if is_db_ready() and os.getenv("BMP_DISABLE_NEWS_SCHEDULER") != "1":
+        try:
+            from services.news.scheduler import get_news_scheduler
+            news_scheduler = get_news_scheduler()
+            news_scheduler.start()
+        except Exception:
+            logging.getLogger(__name__).exception("招投标定时监控调度器启动失败")
     yield
+    if news_scheduler is not None:
+        try:
+            await news_scheduler.stop()
+        except Exception:
+            pass
     try:
         from services.model_hub import reset_model_hub_cache
         reset_model_hub_cache()
@@ -92,7 +107,28 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "X-Generated-Chapters",
+        "X-Pdf-Pages",
+        "X-Format-Warning",
+        "X-Bundle-Files",
+        "Content-Disposition",
+        "X-Pdf-Bookmarks",
+        "X-Pdf-Engine",
+    ],
 )
+
+
+@app.exception_handler(AgentDisabledError)
+async def agent_disabled_handler(request: Request, exc: AgentDisabledError):
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "code": "AGENT_DISABLED",
+            "agent": exc.agent_key,
+        },
+    )
 
 
 @app.exception_handler(LLMGatewayError)

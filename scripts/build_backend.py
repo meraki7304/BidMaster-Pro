@@ -49,7 +49,14 @@ DEFAULT_EXCLUDE_MODULES: list[str] = [
 HIDDEN_IMPORTS: list[str] = [
     # 应用入口、安全模块与路由
     "core.security",
+    "core.agent_framework.pipeline_templates",
     "services.main",
+    "services.interpret.persistence",
+    "services.generate.persistence",
+    "services.check.persistence",
+    "services.check.check_registry",
+    "services.news.skills.notification_skill",
+    "services.agents.final_check_agent",
     # 数据库驱动与 SQLAlchemy 异步支持（SQLite 单机默认 + PostgreSQL 团队服务端）
     "aiosqlite",
     "sqlite3",
@@ -115,6 +122,7 @@ HIDDEN_IMPORTS: list[str] = [
     "loguru",
     "weasyprint",
     "mcp",
+    "mcp.server.mcpserver",
     "fastmcp",
     "apprise",
 ]

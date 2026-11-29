@@ -40,6 +40,11 @@ REDLINE_KEYWORDS: tuple[str, ...] = (
     "实质性",
     "最高限价",
     "投标保证金",
+    "不予受理",
+    "资格审查不合格",
+    "否则按无效标处理",
+    "否则投标无效",
+    "作无效标处理",
 )
 
 _CHAPTER_HEADING_RE = re.compile(
@@ -62,6 +67,210 @@ _SPEC_UNIT_RE = re.compile(
     r"(?:≥|≤|>=|<=|>|<|±|\d+\s*(?:Tbps|Gbps|Mbps|GB|TB|MB|ms|μs|%|℃|mm|cm|kg|Hz|kHz|MHz|GHz|W|kW|V|A|万元|元|年|天|小时|台|套|个|人|次))",
     re.IGNORECASE,
 )
+
+_DECLARED_TOTAL_SCORE_RE = re.compile(
+    r"(?:满分|总分(?:值)?|评标总分|综合评分总分)(?:为|共|共计|合计|[:：])?\s*(\d+(?:\.\d+)?)\s*分"
+)
+_TIER_PATTERN_RE = re.compile(
+    r"(?:(优|良|中|一般|差|较差|合格|不合格|第一档|第二档|第三档|第四档|完全满足|基本满足|不满足)[^，。；;]{0,36}?)?"
+    r"(?:得|给|计)\s*(\d+(?:\.\d+)?)(?:\s*[-~～至]\s*(\d+(?:\.\d+)?))?\s*分"
+)
+_VALID_SCOPES = ("technical", "qualification", "commercial", "format")
+
+
+def _infer_mandatory_scope(
+    *,
+    raw_scope: Any = None,
+    clause_no: str = "",
+    module: str = "",
+    requirement: str = "",
+    heading: str = "",
+) -> str:
+    sc = _coerce_str(raw_scope).lower()
+    if sc in _VALID_SCOPES:
+        return sc
+    probe = f"{heading} {clause_no} {module} {requirement}"
+    if any(k in probe for k in ("资格审查", "投标人资格", "资格要求", "营业执照", "社保证明", "信用中国", "资质等级", "资格条件", "CS3", "CMMI")):
+        if not _SPEC_UNIT_RE.search(requirement) or any(k in (heading + clause_no) for k in ("资格", "资质")):
+            return "qualification"
+    if any(k in probe for k in ("密封", "装订", "正本", "副本", "骑缝章", "签字", "盖章", "CA证书", "加密上传", "递交方式", "电子投标")):
+        return "format"
+    if any(k in probe for k in ("最高限价", "投标保证金", "投标有效期", "付款方式", "违约金", "合同价", "报价超过", "垫资", "质保期")):
+        if not any(k in (heading + module) for k in ("技术参数", "采购需求", "硬件", "设备")):
+            return "commercial"
+    return "technical"
+
+
+def _normalize_source(raw: dict, fallback_quote: str = "") -> dict[str, Any]:
+    raw_src = raw.get("source") if isinstance(raw.get("source"), dict) else {}
+    quote = _coerce_str(
+        raw_src.get("quote")
+        or raw.get("source_quote")
+        or raw.get("quote")
+        or raw.get("original_text")
+        or fallback_quote
+    )
+    line_start = raw_src.get("line_start")
+    line_end = raw_src.get("line_end")
+    page = raw_src.get("page")
+    if line_start is None and raw.get("line_no") is not None:
+        try:
+            line_start = int(raw["line_no"]) + 1
+            line_end = line_start
+        except (TypeError, ValueError):
+            line_start = None
+    try:
+        line_start = int(line_start) if line_start is not None else None
+    except (TypeError, ValueError):
+        line_start = None
+    try:
+        line_end = int(line_end) if line_end is not None else line_start
+    except (TypeError, ValueError):
+        line_end = line_start
+    try:
+        page = int(page) if page is not None else None
+    except (TypeError, ValueError):
+        page = None
+
+    heading = _coerce_str(raw_src.get("heading") or raw.get("heading") or raw.get("clause_no"))
+    raw_verified = raw_src.get("verified")
+    if isinstance(raw_verified, bool):
+        verified: bool | None = raw_verified
+    else:
+        verified = None
+
+    return {
+        "quote": quote,
+        "line_start": line_start,
+        "line_end": line_end,
+        "page": page,
+        "heading": heading,
+        "verified": verified,
+    }
+
+
+_INCREMENTAL_SCORE_RE = re.compile(
+    r"(?:每(?:提供|具备|满足|有|缺|少|负偏离|项|增加|减少|个)|最高(?:得|不超过|限)\s*\d|加\s*\d+(?:\.\d+)?\s*分|扣\s*\d+(?:\.\d+)?\s*分)"
+)
+_PARTIAL_SCORE_PREFIX_RE = re.compile(
+    r"(?:技术|商务|价格|报价|服务|资信|财务|业绩|分项|小项|单项|该项|本项|每项|部分)\s*$"
+)
+_TOC_DOT_LINE_RE = re.compile(r"(?:[.·…\-_]{4,}|\s{4,})\s*\d+\s*$")
+
+
+def _normalize_score_tiers(raw_tiers: Any, criteria: str, max_score: float) -> list[dict[str, Any]]:
+    tiers: list[dict[str, Any]] = []
+    if isinstance(raw_tiers, list):
+        for idx, t in enumerate(raw_tiers, start=1):
+            if not isinstance(t, dict):
+                continue
+            level = _coerce_str(t.get("level") or t.get("name") or f"第{idx}档")
+            cond = _coerce_str(t.get("condition") or t.get("criteria") or t.get("desc"))
+            rng = t.get("range")
+            if isinstance(rng, (list, tuple)) and len(rng) >= 2:
+                lo = round(_coerce_score(rng[0]), 2)
+                hi = round(_coerce_score(rng[1]), 2)
+                if lo > hi:
+                    lo, hi = hi, lo
+                score_range = [lo, hi]
+            elif t.get("score") is not None:
+                sc = round(_coerce_score(t.get("score")), 2)
+                score_range = [sc, sc]
+            else:
+                score_range = [0.0, max_score]
+            tiers.append({"level": level, "range": score_range, "condition": cond})
+    if tiers:
+        return tiers
+
+    # 若未显式提供档位，尝试从 criteria 文本确定性解析真实多档描述
+    # 排除"每提供一个得1分，最高得5分"等累进加/扣分规则，避免拆出虚假档位
+    if criteria and not _INCREMENTAL_SCORE_RE.search(criteria):
+        segments = re.split(r"[；;。\n]+", criteria)
+        idx = 0
+        for seg in segments:
+            seg = seg.strip()
+            if not seg or _INCREMENTAL_SCORE_RE.search(seg):
+                continue
+            for m in _TIER_PATTERN_RE.finditer(seg):
+                idx += 1
+                lvl = (m.group(1) or "").strip() or f"第{idx}档"
+                v1 = round(float(m.group(2)), 2)
+                v2 = round(float(m.group(3)), 2) if m.group(3) else v1
+                lo, hi = (v1, v2) if v1 <= v2 else (v2, v1)
+                tiers.append({
+                    "level": lvl,
+                    "range": [lo, hi],
+                    "condition": seg[:120],
+                })
+    return tiers
+
+
+def _infer_price_formula(category: str, criteria: str, raw_val: Any = None) -> str:
+    explicit = _coerce_str(raw_val)
+    if explicit:
+        return explicit
+    if category == "价格" or any(k in criteria for k in ("基准价", "评标基准价", "低价优先")):
+        m = re.search(r"([^，。；;]*(?:基准价|最低有效报价|投标报价)[^，。；;]*[×\*÷/][^，。；;]*)", criteria)
+        if m:
+            return m.group(1).strip()
+        if category == "价格" and criteria:
+            return criteria[:120]
+    return ""
+
+
+def _infer_is_subjective(category: str, criteria: str, raw_val: Any = None) -> bool:
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, str) and raw_val.strip():
+        return _coerce_bool(raw_val, default=False)
+    if category == "价格":
+        return False
+    obj_hits = any(
+        k in criteria
+        for k in ("每提供一个", "每缺一项", "每负偏离", "扣", "证书", "检测报告", "合同", "审计报告", "社保证明", "基准价")
+    )
+    subj_hits = any(
+        k in criteria
+        for k in ("优", "良", "一般", "较差", "酌情", "综合评价", "由评标委员会", "合理", "完善", "可行", "清晰", "针对性")
+    )
+    if subj_hits and not obj_hits:
+        return True
+    if subj_hits and category in ("技术", "服务"):
+        return True
+    return False
+
+
+def detect_declared_total_score(text: str) -> float | None:
+    """从招标文件原文识别声明的评标总分（优先匹配整体总分/满分100分，避免误取分项满分）。"""
+    if not text:
+        return None
+    primary_candidates: list[tuple[int, float]] = []
+    fallback_candidates: list[float] = []
+    for m in _DECLARED_TOTAL_SCORE_RE.finditer(text):
+        try:
+            val = float(m.group(1))
+        except ValueError:
+            continue
+        if not (0 < val <= 1000):
+            continue
+        prefix = text[max(0, m.start() - 10) : m.start()]
+        matched_text = m.group(0)
+        is_partial = bool(_PARTIAL_SCORE_PREFIX_RE.search(prefix))
+        if is_partial:
+            fallback_candidates.append(round(val, 2))
+            continue
+        # 权重优先级：显式 "评标总分/综合评分总分/总分" > 普通 "满分"；常见总分(100)加权
+        prio = 2 if "总分" in matched_text else 1
+        if abs(val - 100.0) < 1e-6:
+            prio += 2
+        primary_candidates.append((prio, round(val, 2)))
+
+    if primary_candidates:
+        primary_candidates.sort(key=lambda x: -x[0])
+        return primary_candidates[0][1]
+    if fallback_candidates:
+        return max(fallback_candidates)
+    return None
 
 
 @dataclass
@@ -432,6 +641,17 @@ def scan_starred_lines(text: str, context_lines: int = 3) -> list[dict]:
         ctx_start = max(0, i - context_lines)
         ctx_end = min(n, i + context_lines + 1)
         context_snippet = "\n".join(lines[ctx_start:ctx_end])
+        heading_str = (
+            f"{current_chapter} / {current_sub}"
+            if (current_chapter and current_sub and current_sub != current_chapter)
+            else (current_sub or current_chapter)
+        )
+        scope = _infer_mandatory_scope(
+            clause_no=clause_no,
+            module=module,
+            requirement=requirement,
+            heading=heading_str,
+        )
 
         hits.append({
             "line_no": i,
@@ -442,8 +662,18 @@ def scan_starred_lines(text: str, context_lines: int = 3) -> list[dict]:
             "requirement": requirement,
             "level": level,
             "marker": marker,
+            "scope": scope,
             "evidence_required": evidence,
             "source_quote": source_quote,
+            "heading": heading_str,
+            "source": {
+                "quote": source_quote,
+                "line_start": i + 1,
+                "line_end": i + 1,
+                "page": None,
+                "heading": heading_str,
+                "verified": True,
+            },
             "context": context_snippet,
             "table_headers": list(current_table_headers) if in_table else [],
         })
@@ -522,7 +752,9 @@ def build_topic_context(
 ) -> str:
     """按章节标题、表格块与确定性 ★/▲/红线 扫描，为指定主题召回全书高相关片段（预算 22k~26k）。"""
     if len(text) <= budget:
-        return text
+        from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
+        return strip_page_anchors(text)
 
     lines = text.splitlines()
     n = len(lines)
@@ -668,7 +900,9 @@ def build_topic_context(
         parts.append(chunk)
         total_out += len(chunk) + 6
 
-    return "\n\n……\n\n".join(parts)
+    from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
+    return strip_page_anchors("\n\n……\n\n".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +938,7 @@ TOPIC_SPECS: list[dict[str, Any]] = [
             "   - \"requirement\": 具体技术或服务参数指标要求（必须保留精确数值、单位、范围，严禁笼统概括）\n"
             "   - \"level\": \"star\"（带★/☆或实质性强制项）| \"triangle\"（带▲/△/※或重要项）| \"normal\"（一般关键参数）\n"
             "   - \"marker\": \"★\" | \"▲\" | \"\"\n"
+            "   - \"scope\": \"technical\" | \"qualification\" | \"commercial\" | \"format\"（按条款实际性质归类）\n"
             "   - \"evidence_required\": 所需证明材料（如 CMA检测报告/CNAS报告/彩页/白皮书/承诺函，无则填 \"\"）\n"
             "   - \"source_quote\": 原文关键句摘录\n"
             "3. 凡出现 ★、▲、☆、△、※ 的条目必须 100% 逐条列出，绝不合并遗漏。\n"
@@ -769,9 +1004,14 @@ TOPIC_SPECS: list[dict[str, Any]] = [
             "   - \"category\": 仅限 \"技术\" | \"商务\" | \"价格\" | \"服务\"\n"
             "   - \"item\": 评分项具体名称\n"
             "   - \"score\": 数字类型分值（如 10.0，严禁带“分”字）\n"
+            "   - \"max_score\": 数字类型满分值（默认等于 score）\n"
             "   - \"full_score_criteria\": 拿满分的具体档位与评判细则（保留精确分档和扣分/加分规则）\n"
+            "   - \"score_tiers\": 分档数组 [{\"level\": \"优\", \"range\": [20, 25], \"condition\": \"...\"}]\n"
+            "   - \"price_formula\": 价格分计算公式（仅价格分填写，其余填 \"\"）\n"
+            "   - \"is_subjective\": 布尔值 true/false（是否为主观评审项）\n"
             "   - \"evidence_or_focus\": 得分抓手或需提供的佐证材料（如合同/检测报告/证书/方案要点）\n"
             "   - \"suggested_section\": 建议在投标文件中对应的应答章节名称\n"
+            "   - \"source_quote\": 原文关键句摘录\n"
             "3. 所有子评分项分值之和应尽量对齐招标总分（通常 100 分）。无内容时返回 {\"scoring_points\": []}。"
         ),
     },
@@ -964,15 +1204,26 @@ def _normalize_mandatory_item(raw: dict) -> dict | None:
     else:
         level, marker = "normal", ""
 
+    clause_no = _coerce_str(raw.get("clause_no") or raw.get("clause_number") or raw.get("location"))
+    module = _coerce_str(raw.get("module") or raw.get("system") or raw.get("device") or raw.get("category"))
+    scope = _infer_mandatory_scope(
+        raw_scope=raw.get("scope"),
+        clause_no=clause_no,
+        module=module,
+        requirement=req,
+        heading=_coerce_str(raw.get("heading")),
+    )
     return {
         "id": _coerce_str(raw.get("id")),
-        "clause_no": _coerce_str(raw.get("clause_no") or raw.get("clause_number") or raw.get("location")),
-        "module": _coerce_str(raw.get("module") or raw.get("system") or raw.get("device") or raw.get("category")),
+        "clause_no": clause_no,
+        "module": module,
         "requirement": req,
         "level": level,
         "marker": marker,
+        "scope": scope,
         "evidence_required": _coerce_str(raw.get("evidence_required") or raw.get("evidence")),
         "source_quote": quote,
+        "source": _normalize_source(raw, fallback_quote=quote),
     }
 
 
@@ -1013,6 +1264,7 @@ def _normalize_qualification_item(raw: dict) -> dict | None:
         "is_disqualification": is_disq,
         "evidence_required": _coerce_str(raw.get("evidence_required") or raw.get("evidence")),
         "consequence": consequence,
+        "source": _normalize_source(raw, fallback_quote=req),
     }
 
 
@@ -1036,15 +1288,22 @@ def _normalize_scoring_item(raw: dict) -> dict | None:
     else:
         cat = raw_cat if raw_cat in ("技术", "商务", "价格", "服务") else "技术"
 
+    score_val = round(_coerce_score(raw.get("score", raw.get("max_score", raw.get("weight", 0)))), 2)
+    max_score_val = round(_coerce_score(raw.get("max_score", score_val)), 2) or score_val
     return {
         "id": _coerce_str(raw.get("id")),
         "clause_no": _coerce_str(raw.get("clause_no") or raw.get("clause_number") or raw.get("seq")),
         "category": cat,
         "item": item_name,
-        "score": round(_coerce_score(raw.get("score", raw.get("max_score", raw.get("weight", 0)))), 2),
+        "score": score_val,
+        "max_score": max_score_val,
         "full_score_criteria": criteria,
+        "score_tiers": _normalize_score_tiers(raw.get("score_tiers"), criteria, max_score_val),
+        "price_formula": _infer_price_formula(cat, criteria, raw.get("price_formula")),
+        "is_subjective": _infer_is_subjective(cat, criteria, raw.get("is_subjective")),
         "evidence_or_focus": _coerce_str(raw.get("evidence_or_focus") or raw.get("evidence") or raw.get("focus")),
         "suggested_section": _coerce_str(raw.get("suggested_section") or raw.get("response_section")),
+        "source": _normalize_source(raw, fallback_quote=criteria or item_name),
     }
 
 
@@ -1090,6 +1349,7 @@ def _normalize_commercial_item(raw: dict) -> dict | None:
         "value": val,
         "detail": detail,
         "is_redline": _coerce_bool(raw.get("is_redline"), default=default_redline),
+        "source": _normalize_source(raw, fallback_quote=detail or val),
     }
 
 
@@ -1127,6 +1387,7 @@ def _normalize_submission_item(raw: dict) -> dict | None:
         "topic": topic,
         "requirement": req,
         "deadline_or_location": dl,
+        "source": _normalize_source(raw, fallback_quote=req or dl),
     }
 
 
@@ -1161,6 +1422,7 @@ def _normalize_risk_item(raw: dict) -> dict | None:
         "action_suggestion": _coerce_str(
             raw.get("action_suggestion") or raw.get("suggestion") or raw.get("negotiation_points")
         ),
+        "source": _normalize_source(raw, fallback_quote=content),
     }
 
 
@@ -1235,7 +1497,7 @@ def _reindex_category(category: str, items: list[dict]) -> list[dict]:
     return out
 
 
-def compute_key_points_summary(kp: dict) -> dict:
+def compute_key_points_summary(kp: dict, declared_total_score: float | None = None) -> dict:
     """严格由代码精确统计 summary，不依赖 LLM 口算。"""
     mt = kp.get("mandatory_technical") if isinstance(kp.get("mandatory_technical"), list) else []
     qr = kp.get("qualification_redlines") if isinstance(kp.get("qualification_redlines"), list) else []
@@ -1254,6 +1516,14 @@ def compute_key_points_summary(kp: dict) -> dict:
     )
     total_points = len(mt) + len(qr) + len(sp) + len(cc) + len(sf) + len(rc)
 
+    if declared_total_score is None:
+        old_sum = kp.get("summary")
+        if isinstance(old_sum, dict) and isinstance(old_sum.get("score_sum_check"), dict):
+            declared_total_score = old_sum["score_sum_check"].get("declared")
+
+    declared_val = round(float(declared_total_score), 2) if declared_total_score is not None else None
+    gap_val = round(declared_val - total_score, 2) if declared_val is not None else None
+
     return {
         "total_points": total_points,
         "star_mandatory_count": star_cnt,
@@ -1262,7 +1532,223 @@ def compute_key_points_summary(kp: dict) -> dict:
         "scoring_items_count": scoring_cnt,
         "total_score": total_score,
         "high_risk_count": high_risk_cnt,
+        "score_sum_check": {
+            "declared": declared_val,
+            "extracted": total_score,
+            "gap": gap_val,
+        },
     }
+
+
+def verify_quotes(key_points: dict, document_text: str) -> dict:
+    """回原文核验 6 大类所有条目的 quote，并回填精确 line_start / line_end / page / heading / verified。
+
+    - 仅长文本字段（quote/source_quote/requirement/clause_content/full_score_criteria/detail，归一化长度 >= 8）
+      命中才标 verified=True；短字段（item/value 或 <8 字）仅作辅助位置提示，标 verified=False + match_quality='weak'。
+    - 探针按长度降序优先长串；跳过目录点线行；使用双字词组倒排索引预筛 Top 候选行，确保万行文档毫秒级完成。
+    """
+    if not isinstance(key_points, dict) or not document_text:
+        return key_points
+
+    from collections import Counter, defaultdict
+
+    from core.doc_engine.parsers.pdf_parser import (
+        PAGE_ANCHOR_RE,
+        build_line_page_index,
+        get_page_for_line,
+    )
+
+    lines = document_text.splitlines()
+    n = len(lines)
+    if n == 0:
+        return key_points
+
+    page_index = build_line_page_index(document_text)
+
+    # 预计算每行的最近章节标题、归一化文本、TOC 行标记与双字词组倒排索引
+    line_headings: list[str] = [""] * n
+    line_norms: list[str] = [""] * n
+    is_skip_line: list[bool] = [False] * n
+    bigram_index: dict[str, list[int]] = defaultdict(list)
+
+    cur_c = ""
+    cur_s = ""
+    in_toc_section = False
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if not st or PAGE_ANCHOR_RE.match(st):
+            is_skip_line[idx] = True
+            line_headings[idx] = f"{cur_c} / {cur_s}" if (cur_c and cur_s) else (cur_s or cur_c)
+            continue
+
+        # 识别目录区与目录点线行
+        if re.match(r"^(?:#{1,3}\s*)?目\s*录\s*$", st):
+            in_toc_section = True
+            is_skip_line[idx] = True
+            continue
+        if _TOC_DOT_LINE_RE.search(st):
+            is_skip_line[idx] = True
+            continue
+        if in_toc_section:
+            is_h_check, is_m_check = _is_heading_line(ln)
+            if is_m_check and not _TOC_DOT_LINE_RE.search(st):
+                in_toc_section = False
+            elif len(st) <= 45 and re.search(r"\s+\d{1,3}\s*$", st):
+                is_skip_line[idx] = True
+                continue
+
+        is_h, is_m = _is_heading_line(ln)
+        if is_h:
+            ch = st.lstrip("#").strip()
+            if is_m:
+                cur_c = ch
+                cur_s = ""
+            else:
+                cur_s = ch
+        line_headings[idx] = f"{cur_c} / {cur_s}" if (cur_c and cur_s) else (cur_s or cur_c)
+        norm_ln = _norm_compare_text(ln)
+        line_norms[idx] = norm_ln
+        if len(norm_ln) >= 4:
+            for bg in _char_bigrams(norm_ln):
+                bigram_index[bg].append(idx)
+
+    # 过滤极高频停用双字（出现在 >35% 行），保证倒排检索高效
+    max_df = max(50, int(n * 0.35))
+
+    def _top_candidate_lines(norm_probe: str, limit: int = 32) -> list[int]:
+        bgs = _char_bigrams(norm_probe)
+        if not bgs:
+            return []
+        rare_bgs = [bg for bg in bgs if bg in bigram_index and len(bigram_index[bg]) <= max_df]
+        use_bgs = rare_bgs if rare_bgs else [bg for bg in bgs if bg in bigram_index]
+        if not use_bgs:
+            return []
+        counts: Counter[int] = Counter()
+        for bg in use_bgs:
+            for line_idx in bigram_index[bg]:
+                counts[line_idx] += 1
+        return [idx for idx, _cnt in counts.most_common(limit)]
+
+    def _collect_probes(item: dict) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """返回 (strong_probes, weak_probes)，每项为 (raw_text, norm_text)，按归一化长度降序。"""
+        src = item.get("source") if isinstance(item.get("source"), dict) else {}
+        strong: list[tuple[str, str]] = []
+        weak: list[tuple[str, str]] = []
+        seen_norm: set[str] = set()
+
+        for val in (
+            src.get("quote"),
+            item.get("source_quote"),
+            item.get("requirement"),
+            item.get("clause_content"),
+            item.get("full_score_criteria"),
+            item.get("detail"),
+        ):
+            s = _coerce_str(val)
+            ns = _norm_compare_text(s)
+            if not ns or ns in seen_norm:
+                continue
+            seen_norm.add(ns)
+            if len(ns) >= 8:
+                strong.append((s, ns))
+            elif len(ns) >= 4:
+                weak.append((s, ns))
+
+        for val in (item.get("item"), item.get("value")):
+            s = _coerce_str(val)
+            ns = _norm_compare_text(s)
+            if not ns or ns in seen_norm or len(ns) < 3:
+                continue
+            seen_norm.add(ns)
+            weak.append((s, ns))
+
+        strong.sort(key=lambda pair: -len(pair[1]))
+        weak.sort(key=lambda pair: -len(pair[1]))
+        return strong, weak
+
+    def _locate_with_probes(
+        probes: list[tuple[str, str]],
+        hint_line_1based: int | None,
+        *,
+        allow_window: bool = True,
+    ) -> tuple[int, int, str, str] | None:
+        if not probes:
+            return None
+
+        # 1) 若已有有效行号提示且非跳过行，先验证提示行及邻近 ±1 行
+        if hint_line_1based is not None and 1 <= hint_line_1based <= n:
+            idx0 = hint_line_1based - 1
+            if not is_skip_line[idx0] and line_norms[idx0]:
+                win_s = max(0, idx0 - 1)
+                win_e = min(n, idx0 + 2)
+                win_text = "\n".join(lines[k] for k in range(win_s, win_e) if not is_skip_line[k])
+                for p_raw, p_norm in probes:
+                    if p_norm in line_norms[idx0] or _is_text_covered(p_raw, lines[idx0]):
+                        return hint_line_1based, hint_line_1based, lines[idx0].strip(), "exact"
+                    if allow_window and _is_text_covered(p_raw, win_text):
+                        return hint_line_1based, hint_line_1based, lines[idx0].strip(), "window"
+
+        # 2) 使用双字词组倒排索引预筛 Top 候选行做精确匹配与跨行窗口匹配
+        for p_raw, p_norm in probes:
+            cand_lines = _top_candidate_lines(p_norm, limit=32)
+            # 先找精确子串命中
+            for idx in cand_lines:
+                ln_norm = line_norms[idx]
+                if not ln_norm:
+                    continue
+                if p_norm in ln_norm or (len(ln_norm) >= 8 and ln_norm in p_norm):
+                    return idx + 1, idx + 1, lines[idx].strip(), "exact"
+
+            # 再在 Top 候选行上做单行/双行滑窗核验（O(1) 常数窗口）
+            if allow_window:
+                for idx in cand_lines[:20]:
+                    if _is_text_covered(p_raw, lines[idx]):
+                        return idx + 1, idx + 1, lines[idx].strip(), "window"
+                    if idx + 1 < n and not is_skip_line[idx + 1] and line_norms[idx + 1]:
+                        pair = lines[idx] + "\n" + lines[idx + 1]
+                        if _is_text_covered(p_raw, pair):
+                            return idx + 1, idx + 2, pair.strip(), "window"
+
+        return None
+
+    for cat in KEY_POINT_CATEGORIES:
+        items = key_points.get(cat)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = dict(item.get("source")) if isinstance(item.get("source"), dict) else _normalize_source(item)
+            strong_probes, weak_probes = _collect_probes(item)
+
+            loc = _locate_with_probes(strong_probes, src.get("line_start"), allow_window=True)
+            if loc is not None:
+                l_start, l_end, matched_quote, quality = loc
+                src["quote"] = src.get("quote") or matched_quote[:240]
+                src["line_start"] = l_start
+                src["line_end"] = l_end
+                src["page"] = get_page_for_line(l_start, page_index, one_based=True)
+                src["heading"] = line_headings[l_start - 1] or src.get("heading") or _coerce_str(item.get("clause_no"))
+                src["verified"] = True
+                src["match_quality"] = quality
+            else:
+                weak_loc = _locate_with_probes(weak_probes, src.get("line_start"), allow_window=False)
+                if weak_loc is not None:
+                    l_start, l_end, _mq, _q = weak_loc
+                    src["line_start"] = l_start
+                    src["line_end"] = l_end
+                    src["page"] = get_page_for_line(l_start, page_index, one_based=True)
+                    src["heading"] = line_headings[l_start - 1] or src.get("heading") or _coerce_str(item.get("clause_no"))
+                    src["verified"] = False
+                    src["match_quality"] = "weak"
+                else:
+                    src["verified"] = False
+                    src["match_quality"] = "none"
+                    if src.get("line_start") is not None and page_index:
+                        src["page"] = get_page_for_line(src["line_start"], page_index, one_based=True)
+            item["source"] = src
+
+    return key_points
 
 
 def normalize_key_points(raw: dict | None) -> dict:
@@ -1329,7 +1815,34 @@ def reconcile_starred_mandatory(
                 matched_item["evidence_required"] = det["evidence_required"]
             if not matched_item.get("source_quote") and det.get("source_quote"):
                 matched_item["source_quote"] = det["source_quote"]
+            if not matched_item.get("scope") and det.get("scope"):
+                matched_item["scope"] = det["scope"]
+            if isinstance(det.get("source"), dict):
+                cur_src = dict(matched_item.get("source") or {})
+                det_src = det["source"]
+                if cur_src.get("line_start") is None and det_src.get("line_start") is not None:
+                    cur_src["line_start"] = det_src["line_start"]
+                    cur_src["line_end"] = det_src.get("line_end", det_src["line_start"])
+                if not cur_src.get("heading") and det_src.get("heading"):
+                    cur_src["heading"] = det_src["heading"]
+                if not cur_src.get("quote") and det_src.get("quote"):
+                    cur_src["quote"] = det_src["quote"]
+                cur_src["verified"] = True
+                matched_item["source"] = cur_src
         else:
+            det_line_1b = (int(det["line_no"]) + 1) if det.get("line_no") is not None else None
+            det_source = (
+                dict(det["source"])
+                if isinstance(det.get("source"), dict)
+                else {
+                    "quote": det_quote or det_req,
+                    "line_start": det_line_1b,
+                    "line_end": det_line_1b,
+                    "page": None,
+                    "heading": det.get("heading") or det.get("clause_no", ""),
+                    "verified": True if det_line_1b is not None else None,
+                }
+            )
             items.append({
                 "id": "",
                 "clause_no": det.get("clause_no", ""),
@@ -1337,8 +1850,15 @@ def reconcile_starred_mandatory(
                 "requirement": det_req,
                 "level": det["level"],
                 "marker": det["marker"],
+                "scope": det.get("scope") or _infer_mandatory_scope(
+                    clause_no=det.get("clause_no", ""),
+                    module=det.get("module", ""),
+                    requirement=det_req,
+                    heading=det.get("heading", ""),
+                ),
                 "evidence_required": det.get("evidence_required", ""),
                 "source_quote": det_quote or det_req,
+                "source": det_source,
             })
             supplemented += 1
 
@@ -1369,14 +1889,38 @@ def merge_key_points(old_kp: dict | None, new_kp: dict | None) -> dict:
         elif not old_list:
             merged[cat] = _reindex_category(cat, new_list)
         else:
+            # 淘汰旧轮明确核验失败(verified=False)且本轮未命中的幻觉条目，保留已核验或历史未核验旧条目
+            new_fps = [_item_fingerprint(cat, x) for x in new_list]
+            filtered_old: list[dict] = []
+            for old_item in old_list:
+                src = old_item.get("source") if isinstance(old_item.get("source"), dict) else {}
+                if src.get("verified") is False:
+                    old_fp = _item_fingerprint(cat, old_item)
+                    matched_in_new = any(
+                        old_fp == nfp
+                        or (len(old_fp) >= 10 and len(nfp) >= 10 and (old_fp in nfp or nfp in old_fp))
+                        for nfp in new_fps
+                        if nfp
+                    )
+                    if not matched_in_new:
+                        continue
+                filtered_old.append(old_item)
             # 以新结果为主体，保留旧结果中新轮未提取到的独立条目并补全空字段
-            combined = _deduplicate_category(cat, list(new_list) + list(old_list))
+            combined = _deduplicate_category(cat, list(new_list) + filtered_old)
             if cat == "mandatory_technical":
                 level_order = {"star": 0, "triangle": 1, "normal": 2}
                 combined.sort(key=lambda x: level_order.get(x.get("level", "normal"), 2))
             merged[cat] = _reindex_category(cat, combined)
 
-    merged["summary"] = compute_key_points_summary(merged)
+    # 继承 declared_total_score 以保留 score_sum_check
+    declared_score = None
+    for cand_kp in (new_kp, old_kp):
+        if isinstance(cand_kp, dict) and isinstance(cand_kp.get("summary"), dict):
+            ssc = cand_kp["summary"].get("score_sum_check")
+            if isinstance(ssc, dict) and ssc.get("declared") is not None:
+                declared_score = ssc["declared"]
+                break
+    merged["summary"] = compute_key_points_summary(merged, declared_total_score=declared_score)
     return merged
 
 
@@ -1574,7 +2118,13 @@ class KeyPointsExtractSkill(Skill):
                 logger.info(
                     f"[KeyPointsExtractSkill] 确定性扫描自动兜底补充 {added_cnt} 条 ★/▲ 参数"
                 )
-            normalized["summary"] = compute_key_points_summary(normalized)
+
+        # 回原文核验 6 大类条目的 quote 并补充精确行号/页码/标题定位（放入线程避免长文档阻塞事件循环）
+        normalized = await asyncio.to_thread(verify_quotes, normalized, document_text)
+        declared_score = detect_declared_total_score(document_text)
+        normalized["summary"] = compute_key_points_summary(
+            normalized, declared_total_score=declared_score
+        )
 
         return SkillResult(
             success=True,

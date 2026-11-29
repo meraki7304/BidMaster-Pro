@@ -19,6 +19,7 @@ DIMENSIONS = [
         "schema": {
             "project_name": "项目名称",
             "project_code": "项目编号/招标编号",
+            "lot_no": "标段/包号（无分包时填null）",
             "procurement_method": "采购方式（公开招标/竞争性谈判/询价/单一来源等）",
             "budget_amount": "预算金额（含单位）",
             "procurement_unit": "采购人/招标人名称",
@@ -205,6 +206,7 @@ for _dim in DIMENSIONS:
 _CHINESE_KEY_MAP: dict[str, dict[str, str]] = {
     "project_info": {
         "项目名称": "project_name", "项目编号": "project_code", "招标编号": "project_code",
+        "标段": "lot_no", "标段号": "lot_no", "包号": "lot_no", "分包号": "lot_no", "标包": "lot_no",
         "采购方式": "procurement_method", "预算金额": "budget_amount",
         "采购人": "procurement_unit", "招标人": "procurement_unit",
         "采购人信息": "procurement_unit", "项目概况": "project_overview",
@@ -532,7 +534,7 @@ class TenderInterpretSkill(Skill):
     ) -> str:
         dim_configs: dict[str, dict] = {
             "project_info": {
-                "keywords": ["项目", "招标", "采购", "预算", "最高限价", "编号", "公告", "万元"],
+                "keywords": ["项目", "招标", "采购", "预算", "最高限价", "编号", "标段", "包号", "公告", "万元"],
                 "headings": ["招标公告", "项目概况", "前附表", "投标人须知"],
                 "include_head_chars": 3000,
             },

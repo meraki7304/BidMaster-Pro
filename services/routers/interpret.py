@@ -11,7 +11,8 @@ from sqlalchemy import select
 from services.database import get_db, async_session
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access
 from services.models import Project, Document, Analysis, ProjectStatus, User
-from services.llm_factory import get_llm_gateway
+from services.llm_factory import get_agent_llm, get_llm_gateway
+from services.interpret.persistence import upsert_analysis
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
 from core.task_manager import TaskManager, TaskStatus
@@ -162,7 +163,9 @@ async def get_document_content(
 
     content_preview = None
     if doc.parsed_content:
-        content_preview = doc.parsed_content[:50000]
+        from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
+        content_preview = strip_page_anchors(doc.parsed_content)[:50000]
 
     return {
         "id": str(doc.id),
@@ -456,6 +459,7 @@ async def _do_interpret(task, project_id: str) -> dict:
         KeyPointsExtractSkill,
         build_risk_flags_from_key_points,
         merge_key_points,
+        verify_quotes,
     )
     from services.interpret.skills.scoring_matrix_skill import (
         build_matrix_from_dimensions,
@@ -482,7 +486,7 @@ async def _do_interpret(task, project_id: str) -> dict:
                 return {"success": False, "error": "请先解析招标文件"}
 
             combined_text = "\n\n".join(parsed_texts)
-            gateway = get_llm_gateway()
+            gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
 
             # 1) 阶段一：15 维度解读（进度 0.0 -> 0.55）
             async def progress_cb_dims(skill_name: str, event: str, data: dict):
@@ -550,6 +554,8 @@ async def _do_interpret(task, project_id: str) -> dict:
 
             new_kp = kp_result.data if (kp_result.success and isinstance(kp_result.data, dict)) else None
             merged_kp = merge_key_points(old_kp, new_kp) if (old_kp or new_kp) else None
+            if merged_kp and combined_text:
+                merged_kp = await asyncio.to_thread(verify_quotes, merged_kp, combined_text)
             packed_dims = _pack_dimensions(merged_dims, merged_kp)
 
             # 4) 构建评分矩阵（优先用 key_points.scoring_points，其次 dimensions.scoring）
@@ -568,22 +574,18 @@ async def _do_interpret(task, project_id: str) -> dict:
                 if merged_kp and merged_kp.get("risk_clarification"):
                     resolved_risk_flags = build_risk_flags_from_key_points(merged_kp)
 
-            if analysis:
-                analysis.dimensions = packed_dims
-                analysis.scoring_matrix = scoring_matrix
-                if _has_risk_entries(resolved_risk_flags):
-                    analysis.risk_flags = resolved_risk_flags
-                if skill_result.data.get("sections"):
-                    analysis.sections = skill_result.data["sections"]
-            else:
-                analysis = Analysis(
-                    project_id=project.id,
-                    dimensions=packed_dims,
-                    scoring_matrix=scoring_matrix,
-                    risk_flags=resolved_risk_flags or {},
-                    sections=skill_result.data.get("sections") or [],
-                )
-                db.add(analysis)
+            analysis = await upsert_analysis(
+                db,
+                project.id,
+                dimensions=packed_dims,
+                scoring_matrix=scoring_matrix,
+                risk_flags=resolved_risk_flags if _has_risk_entries(resolved_risk_flags) else None,
+                sections=skill_result.data.get("sections") or None,
+                merge=False,
+            )
+            if not _has_risk_entries(analysis.risk_flags) and _has_risk_entries(existing_risks):
+                analysis.risk_flags = existing_risks
+                await db.flush()
             await db.commit()
 
             error_dims = [
@@ -634,6 +636,9 @@ async def interpret_tender(
     if not any(d.parsed_content for d in docs):
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
+    # 前置校验 interpret Agent 启用状态（若已停用立刻抛 AgentDisabledError -> 409）
+    await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
+
     running = _running_task(project_id, "tender_interpret") or _running_task(project_id, "tender_parse")
     if running:
         return {
@@ -664,10 +669,11 @@ async def extract_key_points(
         KeyPointsExtractSkill,
         build_risk_flags_from_key_points,
         merge_key_points,
+        verify_quotes,
     )
     from services.interpret.skills.scoring_matrix_skill import build_matrix_from_key_points
 
-    gateway = get_llm_gateway()
+    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
     skill = KeyPointsExtractSkill()
     ctx = SkillContext(
         project_id=project_id,
@@ -691,6 +697,10 @@ async def extract_key_points(
     analysis = analysis_result.scalar_one_or_none()
     old_clean_dims, old_kp = _split_dimensions(analysis.dimensions if analysis else None)
     merged_kp = merge_key_points(old_kp, skill_result.data)
+    if merged_kp and tender_text:
+        import asyncio
+
+        merged_kp = await asyncio.to_thread(verify_quotes, merged_kp, tender_text)
     packed_dims = _pack_dimensions(old_clean_dims, merged_kp)
 
     kp_matrix = build_matrix_from_key_points(merged_kp)
@@ -742,7 +752,7 @@ async def build_scoring_matrix(
 
     from services.interpret.skills.scoring_matrix_skill import ScoringMatrixSkill
 
-    gateway = get_llm_gateway()
+    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
     skill = ScoringMatrixSkill()
     ctx = SkillContext(
         project_id=project_id,
@@ -784,7 +794,7 @@ async def risk_alert(
 
     from services.interpret.skills.risk_alert_skill import RiskAlertSkill
 
-    gateway = get_llm_gateway()
+    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
     skill = RiskAlertSkill()
     ctx = SkillContext(
         project_id=project_id,

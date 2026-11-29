@@ -90,11 +90,11 @@ class OnnxClassifier:
         try:
             import onnxruntime as ort
         except ImportError:
-            logger.warning("onnxruntime 未安装，文档分类器不可用，将使用降级策略")
+            logger.debug("onnxruntime 未安装，文档分类器将使用内置规则降级策略")
             return
 
         if not os.path.isfile(model_path):
-            logger.warning("ONNX 模型文件未找到: %s，文档分类器不可用", model_path)
+            logger.debug("ONNX 模型文件不存在(%s)，文档分类器将使用内置规则降级策略", model_path)
             return
 
         try:
@@ -102,7 +102,7 @@ class OnnxClassifier:
             self._available = True
             logger.info("ONNX 文档分类器已加载: %s (provider=%s)", model_path, self._session.get_providers())
         except Exception as exc:
-            logger.warning("ONNX 模型加载失败: %s，将使用降级策略", exc)
+            logger.debug("ONNX 模型加载失败(%s)，将使用内置规则降级策略", exc)
 
     @staticmethod
     def _detect_device() -> str:
@@ -129,12 +129,36 @@ class OnnxClassifier:
     def is_available(self) -> bool:
         return self._available
 
+    @staticmethod
+    def _rule_classify(paragraph: str) -> str:
+        s = (paragraph or "").strip()
+        if not s:
+            return "other"
+        if re.match(r"^(?:\[\[P:\d+\]\]|第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?|—\s*\d+\s*—)$", s):
+            return "footer"
+        if re.match(r"^(?:附?表\s*\d|表\s*\d+[-—.]\d+)", s) and len(s) <= 80:
+            return "table_caption"
+        if re.match(r"^(?:附?图\s*\d|图\s*\d+[-—.]\d+)", s) and len(s) <= 80:
+            return "figure_caption"
+        if (
+            len(s) <= 60
+            and not s.endswith(("。", "；", ";"))
+            and re.match(
+                r"^(?:#{1,6}\s+\S|第[一二三四五六七八九十百零\d]+[章部分篇节]|[一二三四五六七八九十]+[、.．]\s*\S|\d+(?:\.\d+){1,3}[\s、.．]\S)",
+                s,
+            )
+        ):
+            return "heading"
+        if re.match(r"^(?:[-*•·]|（\d+）|\(\d+\)|[①②③④⑤⑥⑦⑧⑨⑩])\s*\S", s):
+            return "list_item"
+        return "body"
+
     def classify(self, paragraphs: list[str], batch_size: int = 32) -> list[str]:
         if not paragraphs:
             return []
 
         if not self._available:
-            return ["body"] * len(paragraphs)
+            return [self._rule_classify(p) for p in paragraphs]
 
         all_ids = np.array([_encode(p) for p in paragraphs], dtype=np.int64)
 

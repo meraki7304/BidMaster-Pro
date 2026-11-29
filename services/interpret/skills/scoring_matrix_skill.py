@@ -19,6 +19,20 @@ def coerce_score(value: Any) -> float:
     return 0.0
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "y", "是"):
+            return True
+        if low in ("false", "0", "no", "n", "否"):
+            return False
+    return default
+
+
 def build_matrix_from_key_points(key_points: Any) -> dict:
     """优先从 key_points['scoring_points'] 构建高质量评分矩阵（含佐证抓手与建议章节）。"""
     if not isinstance(key_points, dict):
@@ -38,17 +52,28 @@ def build_matrix_from_key_points(key_points: Any) -> dict:
         if not item_name:
             item_name = criteria[:40]
         score = round(coerce_score(sp.get("score", sp.get("max_score", 0))), 2)
-        rows.append({
+        max_score = round(coerce_score(sp.get("max_score", score)), 2) or score
+        row_obj: dict[str, Any] = {
             "seq": len(rows) + 1,
             "clause_no": str(sp.get("clause_no") or "").strip(),
             "category": str(sp.get("category") or "未分类").strip() or "未分类",
             "item": item_name,
             "score": score,
+            "max_score": max_score,
             "criteria": criteria,
             "response_section": str(sp.get("suggested_section") or sp.get("response_section") or "").strip(),
             "evidence_or_focus": str(sp.get("evidence_or_focus") or "").strip(),
             "status": "pending",
-        })
+        }
+        if isinstance(sp.get("score_tiers"), list):
+            row_obj["score_tiers"] = list(sp["score_tiers"])
+        if sp.get("price_formula") is not None:
+            row_obj["price_formula"] = str(sp.get("price_formula") or "")
+        if "is_subjective" in sp:
+            row_obj["is_subjective"] = _coerce_bool(sp["is_subjective"])
+        if isinstance(sp.get("source"), dict):
+            row_obj["source"] = dict(sp["source"])
+        rows.append(row_obj)
 
     if not rows:
         return {}
@@ -199,12 +224,18 @@ class ScoringMatrixSkill(Skill):
 请结合招标文件评分原文与已有摘要，将全部评分细则逐项拆解为结构化评分矩阵（每个具体子评分项一行，绝不合并遗漏，确保分值精确对齐总分）。
 返回 JSON 对象 {"rows": [...]}（或 JSON 数组），每项必须包含：
 - seq: 序号（整数，从1开始）
+- clause_no: 条款号或评分表序号（如 "第五章 2.1"）
 - category: 类别（技术/商务/价格/服务）
 - item: 评分项名称
 - score: 分值（纯数字，如 10.0）
+- max_score: 满分值（纯数字，默认等于 score）
 - criteria: 拿满分的具体档位与评判细则（保留精确分数档位与扣分规则）
+- score_tiers: 分档数组，每项 {"level": "档位名", "range": [最低分, 最高分], "condition": "档位条件"}
+- price_formula: 价格分计算公式（仅价格类填写，其余填 ""）
+- is_subjective: 是否为主观评审项（true/false）
 - evidence_or_focus: 得分抓手或需提供的佐证材料（如证书/合同/检测报告/方案重点）
 - response_section: 建议应答章节（如 "3.1 总体技术方案"）
+- source_quote: 原文关键句摘录
 - status: 状态（固定 "pending"）""",
             },
             {
@@ -231,16 +262,35 @@ class ScoringMatrixSkill(Skill):
             criteria = str(row.get("criteria") or row.get("full_score_criteria") or row.get("description") or "").strip()
             if not item_name and not criteria:
                 continue
-            matrix_rows.append({
+            score_val = round(coerce_score(row.get("score", row.get("weight", row.get("max_score", 0)))), 2)
+            max_score_val = round(coerce_score(row.get("max_score", score_val)), 2) or score_val
+            row_entry: dict[str, Any] = {
                 "seq": len(matrix_rows) + 1,
+                "clause_no": str(row.get("clause_no") or row.get("clause_number") or "").strip(),
                 "category": str(row.get("category") or "未分类").strip() or "未分类",
                 "item": item_name or criteria[:40],
-                "score": round(coerce_score(row.get("score", row.get("weight", row.get("max_score", 0)))), 2),
+                "score": score_val,
+                "max_score": max_score_val,
                 "criteria": criteria,
+                "score_tiers": row.get("score_tiers") if isinstance(row.get("score_tiers"), list) else [],
+                "price_formula": str(row.get("price_formula") or "").strip(),
+                "is_subjective": _coerce_bool(row.get("is_subjective"), default=False),
                 "evidence_or_focus": str(row.get("evidence_or_focus") or row.get("evidence") or "").strip(),
                 "response_section": str(row.get("response_section") or row.get("suggested_section") or "").strip(),
                 "status": str(row.get("status") or "pending").strip() or "pending",
-            })
+            }
+            if isinstance(row.get("source"), dict):
+                row_entry["source"] = dict(row["source"])
+            elif row.get("source_quote"):
+                row_entry["source"] = {
+                    "quote": str(row.get("source_quote") or "").strip(),
+                    "line_start": None,
+                    "line_end": None,
+                    "page": None,
+                    "heading": "",
+                    "verified": None,
+                }
+            matrix_rows.append(row_entry)
 
         total_score = round(sum(row["score"] for row in matrix_rows), 2)
         category_scores: dict[str, float] = {}

@@ -34,6 +34,9 @@ import {
   Check,
   Zap,
   SlidersHorizontal,
+  Copy,
+  ExternalLink,
+  Globe,
 } from 'lucide-react';
 import {
   llmApi,
@@ -527,9 +530,14 @@ export default function SettingsPage() {
     const initial = getApiBase();
     return isLocalApiBase(initial) ? '' : initial;
   });
-  const [connDraftLocalPort, setConnDraftLocalPort] = useState<string>(() =>
-    String(inferLocalPortFromBase(getApiBase()))
+  const [connDraftLocalPort, setConnDraftLocalPort] = useState<string>('');
+  const [connActivePort, setConnActivePort] = useState<number>(() =>
+    inferLocalPortFromBase(getApiBase())
   );
+  const [connActiveAllowLan, setConnActiveAllowLan] = useState(false);
+  const [connDraftAllowLan, setConnDraftAllowLan] = useState(false);
+  const [connLanAddresses, setConnLanAddresses] = useState<string[]>([]);
+  const [copiedBrowserUrl, setCopiedBrowserUrl] = useState<string | null>(null);
   const [connBackendStatus, setConnBackendStatus] = useState<BackendStatus | null>(null);
   const [connHealth, setConnHealth] = useState<HealthCheckResponse | null>(null);
   const [connHealthChecking, setConnHealthChecking] = useState(false);
@@ -761,12 +769,26 @@ export default function SettingsPage() {
       setConnActiveMode(cfg.mode);
       setConnDraftMode(cfg.mode);
       setConnDraftRemoteUrl(cfg.remoteApiUrl || '');
-      setConnDraftLocalPort(String(cfg.localPort || 8000));
-      const applied = setServerApiBase(cfg.effectiveApiBase);
+      setConnDraftLocalPort(cfg.localPort && cfg.localPort > 0 ? String(cfg.localPort) : '');
+      setConnActivePort(cfg.activePort || cfg.localPort || inferLocalPortFromBase(cfg.effectiveApiBase));
+      setConnActiveAllowLan(Boolean(cfg.allowLanAccess));
+      setConnDraftAllowLan(Boolean(cfg.allowLanAccess));
+      setConnLanAddresses(Array.isArray(cfg.lanAddresses) ? cfg.lanAddresses : []);
+      let applied = setServerApiBase(cfg.effectiveApiBase);
       setConnActiveApiBase(applied);
 
       const status = await window.electronAPI.getBackendStatus();
       setConnBackendStatus(status);
+      if (cfg.mode === 'local' && status.apiBase) {
+        applied = setServerApiBase(status.apiBase);
+        setConnActiveApiBase(applied);
+      }
+      if (cfg.mode === 'local' && status.port) {
+        setConnActivePort(status.port);
+      }
+      if (Array.isArray(status.lanAddresses)) {
+        setConnLanAddresses(status.lanAddresses);
+      }
 
       if (cfg.mode === 'local' && status.state === 'starting') {
         startConnBackendPolling(applied);
@@ -1020,12 +1042,15 @@ export default function SettingsPage() {
   };
 
   const computeConnDraftTarget = (): { ok: true; base: string; port: number } | { ok: false; error: string } => {
-    const port = Number(connDraftLocalPort);
+    const trimmedPort = connDraftLocalPort.trim();
+    const isAutoPort = trimmedPort === '' || trimmedPort === '0';
+    const port = isAutoPort ? 0 : Number(trimmedPort);
     if (connDraftMode === 'local') {
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        return { ok: false, error: '请输入有效的本地端口号（1 - 65535）' };
+      if (!isAutoPort && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+        return { ok: false, error: '请输入有效的本地端口号（1 - 65535），或留空自动分配随机空闲端口' };
       }
-      return { ok: true, base: `http://127.0.0.1:${port}/api`, port };
+      const probePort = port > 0 ? port : connActivePort || inferLocalPortFromBase(connActiveApiBase);
+      return { ok: true, base: `http://127.0.0.1:${probePort}/api`, port };
     }
 
     const trimmedRemote = connDraftRemoteUrl.trim();
@@ -1038,7 +1063,7 @@ export default function SettingsPage() {
     } catch {
       return { ok: false, error: '服务器地址格式无效，请检查协议、IP/域名与端口' };
     }
-    const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8000;
+    const safePort = !isAutoPort && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 0;
     return { ok: true, base: normalized, port: safePort };
   };
 
@@ -1099,6 +1124,7 @@ export default function SettingsPage() {
     }
 
     const prevBase = connActiveApiBase;
+    const prevAllowLan = connActiveAllowLan;
     setConnSaving(true);
     clearConnPollTimer();
     try {
@@ -1106,16 +1132,33 @@ export default function SettingsPage() {
         mode: connDraftMode,
         remoteApiUrl: connDraftRemoteUrl.trim(),
         localPort: target.port,
+        allowLanAccess: connDraftAllowLan,
       });
-      const applied = setServerApiBase(saved.effectiveApiBase);
+      const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
+      const effectiveBase =
+        saved.mode === 'local' && status.apiBase ? status.apiBase : saved.effectiveApiBase;
+      const applied = setServerApiBase(effectiveBase);
       const savedMode: ConnectionMode = saved.mode;
+      const savedAllowLan = Boolean(saved.allowLanAccess);
+      const activePort =
+        saved.mode === 'local'
+          ? status.port || saved.activePort || saved.localPort || inferLocalPortFromBase(applied)
+          : saved.localPort;
       setConnActiveMode(saved.mode);
       setConnActiveApiBase(applied);
       setConnDraftRemoteUrl(saved.remoteApiUrl || '');
-      setConnDraftLocalPort(String(saved.localPort));
+      setConnDraftLocalPort(saved.localPort && saved.localPort > 0 ? String(saved.localPort) : '');
+      setConnActivePort(activePort);
+      setConnActiveAllowLan(savedAllowLan);
+      setConnDraftAllowLan(savedAllowLan);
+      if (Array.isArray(saved.lanAddresses)) {
+        setConnLanAddresses(saved.lanAddresses);
+      }
 
-      const status = saved.backendStatus || (await window.electronAPI.getBackendStatus());
       setConnBackendStatus(status);
+      if (Array.isArray(status.lanAddresses)) {
+        setConnLanAddresses(status.lanAddresses);
+      }
 
       if (saved.mode === 'local' && status.state === 'starting') {
         if (applied !== prevBase) {
@@ -1127,7 +1170,14 @@ export default function SettingsPage() {
         setConnHealth(null);
         setConnHealthError(null);
         startConnBackendPolling(applied);
-        setConnFeedback({ type: 'success', text: '已切换到本地单机模式，正在启动内置服务并免登录留在工作台...' });
+        const startMessage = status.portFallbackReason
+          ? `${status.portFallbackReason}，正在启动内置服务...`
+          : savedAllowLan !== prevAllowLan
+            ? savedAllowLan
+              ? `已开启局域网访问，正在重启本地内置服务（监听 0.0.0.0:${activePort}）...`
+              : `已关闭局域网访问，正在重启本地内置服务（仅监听 127.0.0.1:${activePort}）...`
+            : '已切换到本地单机模式，正在启动内置服务并免登录留在工作台...';
+        setConnFeedback({ type: 'success', text: startMessage });
         return;
       }
 
@@ -1174,11 +1224,17 @@ export default function SettingsPage() {
               })
               .catch(() => undefined);
           }
+          const localSavedMessage =
+            savedMode === 'local'
+              ? status.state === 'external' && savedAllowLan !== prevAllowLan
+                ? '配置已保存；当前复用外部启动的后端进程，监听地址由外部启动参数决定'
+                : savedAllowLan
+                  ? `本地单机配置已生效，已开启局域网浏览器访问（0.0.0.0:${saved.localPort}）`
+                  : '本地单机配置已生效（仅本机 127.0.0.1 访问）'
+              : '已连接到免登录服务端，配置已生效';
           setConnFeedback({
             type: 'success',
-            text: savedMode === 'local'
-              ? '已切换到本地单机免登录模式，已自动保持在工作台'
-              : '已连接到免登录服务端，配置已生效',
+            text: localSavedMessage,
           });
           if (baseChanged) {
             void loadData(true);
@@ -1223,8 +1279,13 @@ export default function SettingsPage() {
     try {
       const status = await window.electronAPI.restartBackend();
       setConnBackendStatus(status);
+      const nextBase = status.mode === 'local' && status.apiBase ? setServerApiBase(status.apiBase) : connActiveApiBase;
+      setConnActiveApiBase(nextBase);
+      if (status.mode === 'local' && status.port) {
+        setConnActivePort(status.port);
+      }
       if (status.state === 'starting') {
-        startConnBackendPolling(connActiveApiBase);
+        startConnBackendPolling(nextBase);
       } else if (
         status.health &&
         typeof status.health.auth_required === 'boolean' &&
@@ -1232,9 +1293,9 @@ export default function SettingsPage() {
       ) {
         setConnHealth(status.health);
         setConnHealthError(null);
-        syncStoreFromConnHealth(status.health, connActiveApiBase);
+        syncStoreFromConnHealth(status.health, nextBase);
       } else {
-        await refreshConnectionHealth(connActiveApiBase);
+        await refreshConnectionHealth(nextBase);
       }
     } catch (err: unknown) {
       setConnHealthError(getApiErrorMessage(err, '重启本地服务失败'));
@@ -5495,6 +5556,26 @@ export default function SettingsPage() {
     );
   };
 
+  const handleCopyBrowserUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedBrowserUrl(url);
+      window.setTimeout(() => {
+        setCopiedBrowserUrl((prev) => (prev === url ? null : prev));
+      }, 1800);
+    } catch {
+      // 忽略剪贴板权限异常
+    }
+  };
+
+  const handleOpenBrowserUrl = (url: string) => {
+    if (window.electronAPI?.openExternal) {
+      void window.electronAPI.openExternal(url).catch(() => undefined);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
   const renderConnectionTab = () => {
     const isLocalStarting = connActiveMode === 'local' && connBackendStatus?.state === 'starting';
     const localBackendError =
@@ -5502,6 +5583,20 @@ export default function SettingsPage() {
     const effectiveDbLabel = formatDbType(connHealth?.db_type || dbType);
     const normalizedRemotePreview =
       connDraftMode === 'remote' && connDraftRemoteUrl.trim() ? normalizeApiBase(connDraftRemoteUrl) : '';
+    const activeListenPort =
+      connBackendStatus?.mode === 'local' && connBackendStatus.port
+        ? connBackendStatus.port
+        : connActivePort || inferLocalPortFromBase(connActiveApiBase);
+    const portFallbackReason = connActiveMode === 'local' ? connBackendStatus?.portFallbackReason || null : null;
+    const effectiveLanAddresses =
+      Array.isArray(connBackendStatus?.lanAddresses) && connBackendStatus.lanAddresses.length > 0
+        ? connBackendStatus.lanAddresses
+        : connLanAddresses;
+    const localBrowserUrl = `http://127.0.0.1:${activeListenPort}`;
+    const lanBrowserUrls = connActiveAllowLan
+      ? effectiveLanAddresses.map((ip) => `http://${ip}:${activeListenPort}`)
+      : [];
+    const isExternalLocalBackend = connActiveMode === 'local' && connBackendStatus?.source === 'external';
 
     const statusBadge = (() => {
       if (isLocalStarting) {
@@ -5632,28 +5727,95 @@ export default function SettingsPage() {
           </div>
 
           {connDraftMode === 'local' ? (
-            <div style={{ marginBottom: '16px' }}>
-              <label className="bm-label">本地服务端口</label>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={connDraftLocalPort}
-                  onChange={(e) => setConnDraftLocalPort(e.target.value)}
-                  className="bm-input"
-                  style={{ width: '128px' }}
-                />
-                <code
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
+              <div>
+                <label className="bm-label">本地服务端口（可选）</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  <input
+                    type="number"
+                    min={0}
+                    max={65535}
+                    value={connDraftLocalPort}
+                    onChange={(e) => setConnDraftLocalPort(e.target.value)}
+                    placeholder="自动随机"
+                    className="bm-input"
+                    style={{ width: '132px' }}
+                  />
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0'
+                      ? `固定端口：http://127.0.0.1:${connDraftLocalPort.trim()}/api`
+                      : `默认自动分配随机空闲端口（当前运行端口：${activeListenPort}，不占用 8000）`}
+                  </span>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  border: connDraftAllowLan
+                    ? '1px solid var(--color-primary-border)'
+                    : '1px solid var(--color-border)',
+                  background: connDraftAllowLan ? '#f8fbff' : 'var(--color-surface-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                }}
+              >
+                <div
                   style={{
-                    fontSize: '12px',
-                    color: 'var(--color-text-secondary)',
-                    fontFamily: 'var(--font-mono)',
-                    wordBreak: 'break-all',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
                   }}
                 >
-                  http://127.0.0.1:{connDraftLocalPort || '8000'}/api
-                </code>
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: 'var(--color-text)',
+                      }}
+                    >
+                      <Globe size={14} color={connDraftAllowLan ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
+                      <span>允许局域网通过 IP 和端口访问</span>
+                    </div>
+                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                      {connDraftAllowLan
+                        ? `保存后监听 0.0.0.0:${connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort}，同局域网浏览器可通过本机 IP 访问`
+                        : '默认关闭（仅监听 127.0.0.1，仅本机客户端与本机浏览器可访问）'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={connDraftAllowLan}
+                    aria-label="允许局域网通过 IP 和端口访问"
+                    onClick={() => {
+                      setConnDraftAllowLan((prev) => !prev);
+                      setConnFeedback(null);
+                    }}
+                    className={`bm-switch${connDraftAllowLan ? ' is-checked' : ''}`}
+                  >
+                    <span className="bm-switch-thumb" />
+                  </button>
+                </div>
+
+                {connDraftAllowLan && (
+                  <div
+                    className="bm-callout bm-callout-warning"
+                    style={{ fontSize: '12px', padding: '8px 10px', margin: 0 }}
+                  >
+                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                    <span>
+                      单机模式默认免登录，开启后同局域网内其他设备可直接访问本机数据；请仅在可信局域网开启，并确保系统防火墙已放行对应端口（如需固定局域网访问地址，可在上方填写固定端口号）。
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           ) : (
@@ -5740,7 +5902,7 @@ export default function SettingsPage() {
             <button
               type="button"
               onClick={() => {
-                void refreshConnectionHealth(connActiveApiBase);
+                void loadConnectionState();
               }}
               disabled={connHealthChecking}
               className="bm-btn bm-btn-secondary bm-btn-sm"
@@ -5838,6 +6000,149 @@ export default function SettingsPage() {
                 {connActiveApiBase}
               </code>
             </div>
+
+            {connActiveMode === 'local' && (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '10px',
+                    padding: '10px 12px',
+                    background: 'var(--color-surface-subtle)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  <span style={{ color: 'var(--color-text-secondary)' }}>本地服务监听范围</span>
+                  <span className={`bm-badge ${connActiveAllowLan ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
+                    <Globe size={12} />
+                    <span>
+                      {isExternalLocalBackend
+                        ? '由外部进程决定'
+                        : connActiveAllowLan
+                          ? `局域网可见 (0.0.0.0:${activeListenPort})`
+                          : `仅本机 (127.0.0.1:${activeListenPort})`}
+                    </span>
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    background: 'var(--color-surface-subtle)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-md)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                    }}
+                  >
+                    <span style={{ color: 'var(--color-text-secondary)', fontSize: '12px' }}>
+                      浏览器访问地址
+                    </span>
+                    <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                      {connActiveAllowLan ? '支持本机及局域网浏览器访问' : '仅本机浏览器可访问'}
+                    </span>
+                  </div>
+
+                  {[
+                    { label: '本机', url: localBrowserUrl },
+                    ...lanBrowserUrls.map((url) => ({ label: '局域网', url })),
+                  ].map((item) => (
+                    <div
+                      key={item.url}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '6px 8px',
+                        borderRadius: '6px',
+                        background: 'var(--color-surface)',
+                        border: '1px solid var(--color-border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
+                        <span
+                          className={`bm-badge ${item.label === '局域网' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                          style={{ fontSize: '11px', height: '20px', padding: '0 6px', flexShrink: 0 }}
+                        >
+                          {item.label}
+                        </span>
+                        <code
+                          style={{
+                            fontSize: '12px',
+                            fontFamily: 'var(--font-mono)',
+                            color: 'var(--color-text)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={item.url}
+                        >
+                          {item.url}
+                        </code>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBrowserUrl(item.url)}
+                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                          style={{ width: '26px', height: '26px' }}
+                          title={copiedBrowserUrl === item.url ? '已复制' : '复制地址'}
+                          aria-label={`复制 ${item.url}`}
+                        >
+                          {copiedBrowserUrl === item.url ? (
+                            <Check size={13} color="var(--color-success)" />
+                          ) : (
+                            <Copy size={13} />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenBrowserUrl(item.url)}
+                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                          style={{ width: '26px', height: '26px' }}
+                          title="在浏览器打开"
+                          aria-label={`在浏览器打开 ${item.url}`}
+                        >
+                          <ExternalLink size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+
+                  {connActiveAllowLan && lanBrowserUrls.length === 0 && (
+                    <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                      暂未检测到局域网 IPv4 地址，请检查网络连接后点击上方「刷新状态」。
+                    </div>
+                  )}
+
+                  {connBackendStatus?.webHosted === false && (
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)' }}>
+                      当前开发态未检测到前端构建产物（packages/desktop/dist），构建前端或使用打包版后即可在浏览器打开完整页面。
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {portFallbackReason && (
+              <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '9px 12px' }}>
+                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span>{portFallbackReason}</span>
+              </div>
+            )}
 
             {(localBackendError || (!connHealth && !isLocalStarting && !connHealthChecking && connHealthError)) && (
               <div className="bm-callout bm-callout-warning" style={{ fontSize: '12px', padding: '9px 12px' }}>

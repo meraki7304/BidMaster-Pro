@@ -11,11 +11,23 @@ export interface HealthCheckResponse {
   auth_required?: boolean;
 }
 
+export interface BrowserUrls {
+  local: string;
+  lan: string[];
+}
+
 export interface BackendStatus {
   state: 'idle' | 'starting' | 'running' | 'external' | 'stopped' | 'error';
   mode: ConnectionMode;
+  host?: '127.0.0.1' | '0.0.0.0' | string;
+  allowLanAccess?: boolean;
+  configuredPort?: number;
   port: number;
+  portFallbackReason?: string | null;
   apiBase: string;
+  webHosted?: boolean;
+  lanAddresses?: string[];
+  browserUrls?: BrowserUrls;
   pid: number | null;
   managed: boolean;
   source: 'bundled' | 'venv' | 'env-python' | 'system-python' | 'external' | 'remote' | 'none';
@@ -28,6 +40,12 @@ export interface DesktopConfig {
   mode: ConnectionMode;
   remoteApiUrl: string;
   localPort: number;
+  activePort?: number;
+  allowLanAccess?: boolean;
+  listenHost?: '127.0.0.1' | '0.0.0.0' | string;
+  portFallbackReason?: string | null;
+  lanAddresses?: string[];
+  browserUrls?: BrowserUrls;
   effectiveApiBase: string;
   backendStatus?: BackendStatus;
 }
@@ -38,13 +56,23 @@ export interface SelectFileResult {
   filePath: string | null;
 }
 
+export interface WindowControlsAPI {
+  minimize: () => Promise<{ success: boolean }>;
+  toggleMaximize: () => Promise<{ isMaximized: boolean }>;
+  close: () => Promise<{ success: boolean }>;
+  isMaximized: () => Promise<boolean>;
+  onMaximizedChange: (callback: (isMaximized: boolean) => void) => (() => void) | void;
+}
+
 export interface ElectronAPI {
   apiBase: string;
+  platform?: string;
   getConfig: () => Promise<DesktopConfig>;
   saveConfig: (data: {
     mode: ConnectionMode;
     remoteApiUrl?: string;
     localPort?: number;
+    allowLanAccess?: boolean;
   }) => Promise<DesktopConfig>;
   getBackendStatus: () => Promise<BackendStatus>;
   restartBackend: () => Promise<BackendStatus>;
@@ -55,6 +83,7 @@ export interface ElectronAPI {
     body?: string;
     silent?: boolean;
   }) => Promise<{ success: boolean; error?: string }>;
+  windowControls?: WindowControlsAPI;
   onMenuAction: (callback: (data: unknown) => void) => (() => void) | void;
 }
 
@@ -68,6 +97,17 @@ declare global {
 /** 判断当前是否运行在 Electron 桌面客户端环境中（否则为浏览器 Web 端） */
 export function isElectronApp(): boolean {
   return typeof window !== 'undefined' && Boolean(window.electronAPI);
+}
+
+/** 获取 Electron 宿主平台（win32 / darwin / linux），浏览器端返回 null */
+export function getDesktopPlatform(): string | null {
+  if (typeof window === 'undefined' || !window.electronAPI) return null;
+  return window.electronAPI.platform || null;
+}
+
+/** 是否需要渲染自定义右侧窗口控制按钮（仅 Electron 非 macOS 环境） */
+export function shouldShowCustomWindowControls(): boolean {
+  return isElectronApp() && Boolean(window.electronAPI?.windowControls) && getDesktopPlatform() !== 'darwin';
 }
 
 /** 规范化 API 基址：确保带协议前缀且以 /api 结尾（相对路径 /api 原样保留） */

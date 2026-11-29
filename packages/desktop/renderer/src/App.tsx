@@ -52,8 +52,8 @@ function useBackendAuthSync() {
 
     const applyHealthResult = (data: HealthCheckResponse, targetBase: string) => {
       if (cancelled) return;
-      const isLocalDesktop = isElectronApp() && isLocalApiBase(targetBase);
-      const resolvedDbType = data.db_type || (isLocalDesktop ? 'sqlite' : 'postgresql');
+      const isLocalTarget = isLocalApiBase(targetBase);
+      const resolvedDbType = data.db_type || (isLocalTarget ? 'sqlite' : 'postgresql');
       const required =
         typeof data.auth_required === 'boolean'
           ? data.auth_required
@@ -113,6 +113,10 @@ function useBackendAuthSync() {
           const status = await window.electronAPI.getBackendStatus();
           if (cancelled) return;
           if (status.mode === 'local') {
+            if (status.apiBase) {
+              const syncedBase = setApiBase(status.apiBase);
+              targetBase = syncedBase;
+            }
             if (
               (status.state === 'running' || status.state === 'external') &&
               status.health &&
@@ -123,6 +127,11 @@ function useBackendAuthSync() {
             }
 
             if (status.state === 'starting') {
+              const store = useAppStore.getState();
+              store.setAuthRequired(false);
+              if (!store.user) {
+                store.setUser(DEFAULT_LOCAL_USER);
+              }
               let attempts = 0;
               intervalId = window.setInterval(async () => {
                 attempts += 1;
@@ -131,6 +140,9 @@ function useBackendAuthSync() {
                   if (cancelled) {
                     clearTimers();
                     return;
+                  }
+                  if (nextStatus.mode === 'local' && nextStatus.apiBase) {
+                    targetBase = setApiBase(nextStatus.apiBase);
                   }
                   if (nextStatus.state === 'running' || nextStatus.state === 'external') {
                     clearTimers();
@@ -171,7 +183,10 @@ function useBackendAuthSync() {
         }
       }
 
-      const isLocalDesktop = isElectronApp() && isLocalApiBase(targetBase);
+      // 本地桌面端或同源浏览器（targetBase 为 /api 或 127.0.0.1）探测失败时允许重试，
+      // 绝不因为后端尚在启动或短暂网络抖动就误判为 authRequired=true 并踢出到登录页。
+      const isLocalTarget = isLocalApiBase(targetBase);
+      const isExplicitRemoteDesktop = isElectronApp() && !isLocalTarget;
       const tryCheckHealth = async (retriesLeft: number): Promise<void> => {
         if (cancelled) return;
         try {
@@ -179,17 +194,17 @@ function useBackendAuthSync() {
           applyHealthResult(data, targetBase);
         } catch {
           if (cancelled) return;
-          if (retriesLeft > 0 && isLocalDesktop) {
+          if (retriesLeft > 0 && isLocalTarget) {
             timeoutId = window.setTimeout(() => {
               void tryCheckHealth(retriesLeft - 1);
             }, 1500);
-          } else if (!isLocalDesktop) {
+          } else if (isExplicitRemoteDesktop) {
             useAppStore.getState().setAuthRequired(true);
           }
         }
       };
 
-      await tryCheckHealth(isLocalDesktop ? 4 : 0);
+      await tryCheckHealth(isLocalTarget ? 4 : 0);
     };
 
     void probe();
@@ -258,7 +273,14 @@ export default function App() {
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
         <Route path="/dashboard" element={<DashboardPage />} />
-        <Route path="/interpret" element={<InterpretPage />} />
+        <Route
+          path="/interpret"
+          element={
+            <WorkflowStepGuard requiredStep={1}>
+              <InterpretPage />
+            </WorkflowStepGuard>
+          }
+        />
         <Route
           path="/generate"
           element={

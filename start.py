@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -405,7 +406,10 @@ def resolve_database_runtime(
     sqlite_display = get_config_value("BMP_SQLITE_PATH", env_values, DEFAULT_SQLITE_PATH)
 
     if target_mode == "sqlite":
-        env_overrides: dict[str, str] = {"BMP_DB_TYPE": "sqlite"}
+        env_overrides: dict[str, str] = {
+            "BMP_DB_TYPE": "sqlite",
+            "BMP_AUTH_ENABLED": "false",
+        }
         raw_url = get_config_value("BMP_DATABASE_URL", env_values)
         if raw_url and not raw_url.lower().startswith("sqlite"):
             env_overrides["BMP_DATABASE_URL"] = ""
@@ -549,6 +553,7 @@ def build_launch_plan(
     reload_enabled: bool,
     db_resolution: DatabaseResolution | None = None,
     desktop_dir: Path = DESKTOP_DIR,
+    port_fallback_reason: str | None = None,
 ) -> list[ProcessSpec]:
     """按启动模式构建将要拉起的子进程编排清单。"""
     specs: list[ProcessSpec] = []
@@ -600,21 +605,28 @@ def build_launch_plan(
                 label="Vite 前端开发服",
                 cmd=vite_cmd,
                 cwd=desktop_dir,
-                env_overrides={},
+                env_overrides={
+                    "BMP_API_PROXY_TARGET": f"http://127.0.0.1:{port}",
+                },
             )
         )
 
     if mode.start_electron:
         electron_cmd = resolve_desktop_bin(desktop_dir, "electron") + ["."]
+        electron_env: dict[str, str] = {
+            "BMP_NO_AUTO_BACKEND": "1",
+            "BMP_EXTERNAL_BACKEND_PORT": str(port),
+            "BMP_VITE_PORT": str(vite_port),
+        }
+        if port_fallback_reason:
+            electron_env["BMP_PORT_FALLBACK_REASON"] = port_fallback_reason
         specs.append(
             ProcessSpec(
                 name="electron",
                 label="Electron 桌面客户端",
                 cmd=electron_cmd,
                 cwd=desktop_dir,
-                env_overrides={
-                    "BMP_NO_AUTO_BACKEND": "1",
-                },
+                env_overrides=electron_env,
                 env_unset=("ELECTRON_RUN_AS_NODE",),
             )
         )
@@ -693,10 +705,119 @@ def _probe_http(
         return False, None, b"", str(e)
 
 
+def _is_tcp_port_reachable(port: int, *, timeout: float = 0.25) -> bool:
+    """探测本机 127.0.0.1 / ::1 指定端口是否已有监听进程（兼容 Windows Docker IPv4/IPv6 端口转发）。"""
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            if sock.connect_ex((host, port)) == 0:
+                return True
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return False
+
+
+def _is_port_bindable(port: int, host: str = "127.0.0.1") -> bool:
+    """检查本机 host:port 是否可独占绑定。"""
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def is_port_available(port: int, host: str = "0.0.0.0") -> bool:
+    """判断本机指定端口是否完全空闲（先做环回连接探测，再做独占绑定校验）。"""
+    if port < 1 or port > 65535:
+        return False
+    if _is_tcp_port_reachable(port):
+        return False
+    if not _is_port_bindable(port, "127.0.0.1"):
+        return False
+    if host in ("0.0.0.0", ""):
+        if not _is_port_bindable(port, "0.0.0.0"):
+            return False
+    elif host not in ("127.0.0.1", "localhost", "::1"):
+        if not _is_port_bindable(port, host):
+            return False
+    return True
+
+
+def find_free_port(start_port: int, *, host: str = "0.0.0.0", max_offsets: int = 50) -> int:
+    """从 start_port 起按序查找可用空闲端口，范围内均被占用时回退系统随机端口。"""
+    base = start_port if 1024 <= start_port <= 65535 else 8001
+    for offset in range(max_offsets):
+        candidate = base + offset
+        if candidate > 65535:
+            break
+        if is_port_available(candidate, host=host):
+            return candidate
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def resolve_backend_port(
+    requested_port: int,
+    *,
+    host: str = "0.0.0.0",
+    db_mode: str = "sqlite",
+) -> tuple[int, str | None]:
+    """检测目标后端端口是否被占用（例如本机 Docker PostgreSQL 占用了 8000）；若占用则自动顺延至空闲端口。"""
+    if is_port_available(requested_port, host=host):
+        return requested_port, None
+
+    occupant = "其他程序"
+    ok, _status, body, _err = _probe_http(f"http://127.0.0.1:{requested_port}/api/health", timeout=0.8)
+    if ok:
+        try:
+            payload = json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict):
+            raw_db = str(payload.get("db_type") or "").strip().lower()
+            if raw_db in ("postgresql", "postgres"):
+                occupant = "PostgreSQL 团队服务端（如本机 Docker）"
+            elif payload.get("auth_required") is True:
+                occupant = "开启账号鉴权的服务端"
+            elif payload.get("app") == "BidMaster Pro":
+                occupant = "另一个 BidMaster Pro 后端实例"
+
+    fallback_port = find_free_port(requested_port + 1, host=host)
+    mode_label = "SQLite 本地单机" if db_mode == "sqlite" else db_mode
+    reason = (
+        f"检测到本机 {requested_port} 端口已被 {occupant} 占用，"
+        f"当前 {mode_label} 服务已自动切换至 {fallback_port} 端口运行"
+    )
+    return fallback_port, reason
+
+
 def wait_for_backend_ready(
     port: int,
     proc: subprocess.Popen,
     *,
+    expected_db_type: str | None = None,
     timeout: float = BACKEND_READY_TIMEOUT,
     poll_interval: float = POLL_INTERVAL,
 ) -> dict | None:
@@ -719,7 +840,13 @@ def wait_for_backend_ready(
                     data = parsed
             except Exception:
                 pass
-            db_type = data.get("db_type", "unknown")
+            db_type = str(data.get("db_type") or "unknown")
+            if expected_db_type and db_type.lower() != expected_db_type.lower():
+                print(
+                    f"❌ 端口 {port} 响应的数据库类型为 {db_type}（期望 {expected_db_type}），"
+                    "可能存在端口冲突，已中止复用外部服务"
+                )
+                return None
             db_ready = data.get("db_ready")
             if db_ready is False:
                 print(f"⚠️ 后端服务已响应，但数据库未就绪 (db_type={db_type}, status={data.get('status')})")
@@ -882,6 +1009,7 @@ def launch_stack(
     host: str,
     port: int,
     vite_port: int,
+    expected_db_type: str | None = None,
 ) -> int:
     """按编排顺序拉起全栈/指定子进程，并在窗口关闭或 Ctrl+C 时联动清理进程树。"""
     display_host = "localhost" if host in ("0.0.0.0", "::") else host
@@ -916,13 +1044,17 @@ def launch_stack(
         # 1. 启动后端
         if "backend" in spec_map:
             backend_spec = spec_map["backend"]
-            print(f"\n🚀 启动 {backend_spec.label}...")
+            print(f"\n🚀 启动 {backend_spec.label} (port={port})...")
             backend_proc = _spawn_process(backend_spec)
             started.append((backend_spec.label, backend_proc))
             procs["backend"] = backend_proc
 
             if mode.start_vite or mode.start_electron:
-                health = wait_for_backend_ready(port, backend_proc)
+                health = wait_for_backend_ready(
+                    port,
+                    backend_proc,
+                    expected_db_type=expected_db_type,
+                )
                 if health is None:
                     exit_code = 1
                     return exit_code
@@ -948,10 +1080,6 @@ def launch_stack(
 
         # 3. 启动 Electron 桌面客户端
         if "electron" in spec_map:
-            if vite_port != 5173:
-                print(
-                    f"ℹ️ 提示: packages/desktop/main/index.js 开发态默认加载 http://localhost:5173，当前 Vite 端口为 {vite_port}"
-                )
             electron_spec = spec_map["electron"]
             print(f"\n🚀 启动 {electron_spec.label}...")
             electron_proc = _spawn_process(electron_spec)
@@ -1088,14 +1216,26 @@ def main(argv: list[str] | None = None) -> int:
         if not desktop_ok and not args.dry_run:
             sys.exit(1)
 
+    actual_port = args.port
+    port_fallback_reason: str | None = None
+    if mode.start_backend and not args.dry_run:
+        actual_port, port_fallback_reason = resolve_backend_port(
+            args.port,
+            host=args.host,
+            db_mode=db_resolution.db_mode if db_resolution else "sqlite",
+        )
+        if port_fallback_reason:
+            print(f"\n⚠️ {port_fallback_reason}")
+
     specs = build_launch_plan(
         mode,
         host=args.host,
-        port=args.port,
+        port=actual_port,
         vite_port=args.vite_port,
         reload_enabled=not args.no_reload,
         db_resolution=db_resolution,
         desktop_dir=DESKTOP_DIR,
+        port_fallback_reason=port_fallback_reason,
     )
 
     if args.dry_run:
@@ -1111,8 +1251,9 @@ def main(argv: list[str] | None = None) -> int:
         mode,
         specs,
         host=args.host,
-        port=args.port,
+        port=actual_port,
         vite_port=args.vite_port,
+        expected_db_type=db_resolution.db_mode if db_resolution else None,
     )
     if exit_code != 0:
         sys.exit(exit_code)

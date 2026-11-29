@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Upload,
   FileSearch,
@@ -1132,6 +1133,7 @@ const DIMENSION_META: Record<string, { label: string; icon: typeof BarChart3; co
 const DIMENSION_ORDER = Object.keys(DIMENSION_META);
 
 export default function InterpretPage() {
+  const navigate = useNavigate();
   const [files, setFiles] = useState<File[]>([]);
   const { currentProjectId, projects, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
@@ -5543,6 +5545,48 @@ export default function InterpretPage() {
     );
   };
 
+  if (!selectedProjectId) {
+    return (
+      <div className="bm-page">
+        <div style={{ marginBottom: '-16px' }}>
+          <StepHeader
+            step={1}
+            title="招标解读"
+            subtitle="上传并深度解读招标文件，提炼实质性红线、评分矩阵与风险要点"
+            color="#2563eb"
+            nextPath="/generate"
+            nextLabel="下一步：投标生成"
+          />
+        </div>
+
+        <div className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
+          <AlertCircle size={32} color="var(--color-warning)" style={{ marginBottom: '12px' }} />
+          <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+            请先新建或选择一个投标项目
+          </div>
+          <p
+            style={{
+              fontSize: '13px',
+              color: 'var(--color-text-secondary)',
+              marginBottom: '18px',
+              maxWidth: '460px',
+              lineHeight: 1.6,
+            }}
+          >
+            招标文件必须归属到具体的投标项目下才能上传、解析与解读。请先前往工作台或顶部项目栏创建/选择项目。
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate('/dashboard')}
+            className="bm-btn bm-btn-primary"
+          >
+            <span>前往工作台新建/选择项目</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="bm-page">
       <div style={{ marginBottom: '-16px' }}>
@@ -5555,13 +5599,6 @@ export default function InterpretPage() {
           nextLabel="下一步：投标生成"
         />
       </div>
-
-      {!selectedProjectId && (
-        <div className="bm-callout bm-callout-warning">
-          <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>请先在最上方导航栏的「项目」下拉框中选择或新建一个投标项目，再上传招标文件开始解读。</span>
-        </div>
-      )}
 
       {/* 子步骤轻量分段切换（克制低噪，不与 StepHeader 争抢焦点） */}
       <div className="bm-toolbar">

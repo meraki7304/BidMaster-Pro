@@ -2,6 +2,7 @@ import type { Project, ProjectWorkflow } from '../services/api';
 
 export type WorkflowStepNumber = 1 | 2 | 3;
 export type WorkflowStepPath = '/interpret' | '/generate' | '/export';
+export type WorkflowTargetPath = '/dashboard' | WorkflowStepPath;
 export type ProjectBadgeTone = 'neutral' | 'primary' | 'success' | 'warning';
 
 export interface WorkflowStepAccess {
@@ -23,8 +24,8 @@ export interface ProjectWorkflowSummary {
   steps: [WorkflowStepAccess, WorkflowStepAccess, WorkflowStepAccess];
   /** 0=解读阶段, 1=生成阶段, 2=导出阶段, 3=全部完结 */
   currentStageIndex: 0 | 1 | 2 | 3;
-  recommendedPath: WorkflowStepPath;
-  highestUnlockedStep: WorkflowStepNumber;
+  recommendedPath: WorkflowTargetPath;
+  highestUnlockedStep: 0 | WorkflowStepNumber;
   canAccessPath: (path: string) => boolean;
   getStep: (step: WorkflowStepNumber) => WorkflowStepAccess;
   getStepByPath: (path: string) => WorkflowStepAccess | null;
@@ -73,10 +74,10 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
         shortLabel: '解读',
         color: '#2563eb',
         tint: '#eff6ff',
-        unlocked: true,
+        unlocked: false,
         completed: false,
-        disabledReason: '',
-        statusLabel: '待选择项目',
+        disabledReason: '请先在「工作台」新建或选择一个投标项目后再进入招标解读',
+        statusLabel: '需先建项目',
       },
       {
         step: 2,
@@ -87,7 +88,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
         tint: '#ecfdf5',
         unlocked: false,
         completed: false,
-        disabledReason: '请先选择或新建一个投标项目，并完成第 1 步「招标解读」后解锁',
+        disabledReason: '请先新建或选择一个投标项目，并完成第 1 步「招标解读」后解锁',
         statusLabel: '待解锁',
       },
       {
@@ -99,7 +100,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
         tint: '#f0fdfa',
         unlocked: false,
         completed: false,
-        disabledReason: '请先选择或新建一个投标项目，并完成前序步骤后解锁',
+        disabledReason: '请先新建或选择一个投标项目，并完成前序步骤后解锁',
         statusLabel: '待解锁',
       },
     ];
@@ -108,9 +109,9 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
       workflow: wf,
       steps,
       currentStageIndex: 0,
-      recommendedPath: '/interpret',
-      highestUnlockedStep: 1,
-      canAccessPath: (path) => path === '/interpret',
+      recommendedPath: '/dashboard',
+      highestUnlockedStep: 0,
+      canAccessPath: (path) => !steps.some((s) => s.path === path),
       getStep: (step) => steps[step - 1],
       getStepByPath: (path) => steps.find((s) => s.path === path) || null,
     };

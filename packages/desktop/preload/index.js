@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('__BMP_API_BASE__', apiBase);
 
 contextBridge.exposeInMainWorld('electronAPI', {
   apiBase,
+  platform: process.platform,
   getConfig: () => ipcRenderer.invoke('config:load'),
   saveConfig: (data) => ipcRenderer.invoke('config:save', data),
   getBackendStatus: () => ipcRenderer.invoke('backend:status'),
@@ -24,6 +25,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   selectFile: (options) => ipcRenderer.invoke('file:select', options),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   showDesktopNotification: (payload) => ipcRenderer.invoke('notification:show', payload),
+  windowControls: {
+    minimize: () => ipcRenderer.invoke('window:minimize'),
+    toggleMaximize: () => ipcRenderer.invoke('window:toggleMaximize'),
+    close: () => ipcRenderer.invoke('window:close'),
+    isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+    onMaximizedChange: (callback) => {
+      const handler = (_, isMaximized) => callback(Boolean(isMaximized));
+      ipcRenderer.on('window:maximized-change', handler);
+      return () => ipcRenderer.removeListener('window:maximized-change', handler);
+    },
+  },
   onMenuAction: (callback) => {
     const handler = (_, data) => callback(data);
     ipcRenderer.on('menu:action', handler);

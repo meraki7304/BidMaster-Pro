@@ -13,6 +13,7 @@ import {
   Lock,
 } from 'lucide-react';
 import logoImg from '../../assets/logo.png';
+import { getDesktopPlatform, isElectronApp } from '../../services/api';
 import { useAppStore } from '../../stores/appStore';
 import { getProjectWorkflowState } from '../../utils/workflow';
 
@@ -61,6 +62,8 @@ export default function Sidebar() {
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const workflowState = getProjectWorkflowState(currentProject);
+  const isElectron = isElectronApp();
+  const isMacDesktop = isElectron && getDesktopPlatform() === 'darwin';
 
   const otherNavItems = [
     { path: '/knowledge', icon: BookOpen, label: '企业知识库', desc: '历史标书/企业资料' },
@@ -88,8 +91,17 @@ export default function Sidebar() {
         userSelect: 'none',
       }}
     >
+      {/* macOS 交通灯避让拖拽区 */}
+      {isMacDesktop && (
+        <div
+          className="bm-titlebar-drag"
+          style={{ height: '28px', minHeight: '28px', flexShrink: 0 }}
+        />
+      )}
+
       {/* Brand Header */}
       <div
+        className={isElectron ? 'bm-titlebar-drag' : undefined}
         style={{
           height: 'var(--header-height)',
           padding: '0 16px',

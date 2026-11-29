@@ -25,8 +25,10 @@ import {
   getApiErrorMessage,
   isElectronApp,
   projectApi,
+  shouldShowCustomWindowControls,
   subscribeApiBase,
 } from '../../services/api';
+import WindowControls from './WindowControls';
 
 const pipelineMeta: Record<string, { label: string; step: number; color: string }> = {
   '/interpret': { label: '招标解读', step: 1, color: '#2563eb' },
@@ -78,6 +80,7 @@ export default function Header() {
   const [apiBaseKey, setApiBaseKey] = useState<string>(() => getApiBase());
 
   const isElectron = isElectronApp();
+  const showWindowControls = shouldShowCustomWindowControls();
   const headerRef = useRef<HTMLElement>(null);
   const dbLabel = formatDbType(dbType);
 
@@ -207,6 +210,7 @@ export default function Header() {
   return (
     <header
       ref={headerRef}
+      className={isElectron ? 'bm-titlebar-drag' : undefined}
       style={{
         height: 'var(--header-height)',
         minHeight: 'var(--header-height)',
@@ -215,7 +219,7 @@ export default function Header() {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        padding: '0 24px',
+        padding: showWindowControls ? '0 0 0 24px' : '0 24px',
         position: 'relative',
         gap: '16px',
         flexShrink: 0,
@@ -604,6 +608,9 @@ export default function Header() {
                         onClick={() => {
                           setCurrentProject(null);
                           setShowProjectMenu(false);
+                          if (meta) {
+                            navigate('/dashboard');
+                          }
                         }}
                         className="bm-btn bm-btn-ghost bm-btn-sm"
                         style={{ height: '26px', padding: '0 6px', fontSize: '12px' }}
@@ -638,8 +645,16 @@ export default function Header() {
         )}
       </div>
 
-      {/* Right: Connection Status (Electron only), Notifications & User Menu */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+      {/* Right: Connection Status (Electron only), Notifications, User Menu & Window Controls */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '10px',
+          flexShrink: 0,
+          height: '100%',
+        }}
+      >
         {isElectron && (
           <>
             <button
@@ -948,6 +963,21 @@ export default function Header() {
             </div>
           )}
         </div>
+
+        {showWindowControls && (
+          <>
+            <span
+              aria-hidden="true"
+              style={{
+                width: '1px',
+                height: '18px',
+                background: 'var(--color-border)',
+                marginLeft: '4px',
+              }}
+            />
+            <WindowControls />
+          </>
+        )}
       </div>
     </header>
   );

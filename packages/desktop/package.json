@@ -60,6 +60,9 @@
       "logo.png",
       "package.json"
     ],
+    "asarUnpack": [
+      "dist/**/*"
+    ],
     "extraResources": [
       {
         "from": "backend-dist",

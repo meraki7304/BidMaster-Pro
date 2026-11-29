@@ -501,32 +501,40 @@ export default function DashboardPage() {
             >
               快捷入口
             </span>
-            {quickActions.map((action) => (
-              <button
-                key={action.path}
-                type="button"
-                title={action.desc}
-                onClick={() => navigate(action.path)}
-                className="bm-quick-chip"
-              >
-                <span
-                  style={{
-                    width: '22px',
-                    height: '22px',
-                    borderRadius: '6px',
-                    background: action.bg,
-                    color: action.color,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
+            {quickActions.map((action) => {
+              const stepAccess = currentWorkflow.getStepByPath(action.path);
+              const isLocked = Boolean(stepAccess && !stepAccess.unlocked);
+              return (
+                <button
+                  key={action.path}
+                  type="button"
+                  disabled={isLocked}
+                  title={isLocked ? stepAccess?.disabledReason : action.desc}
+                  onClick={() => {
+                    if (!isLocked) navigate(action.path);
                   }}
+                  className="bm-quick-chip"
+                  style={isLocked ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
                 >
-                  <action.icon size={13} />
-                </span>
-                <span>{action.label}</span>
-              </button>
-            ))}
+                  <span
+                    style={{
+                      width: '22px',
+                      height: '22px',
+                      borderRadius: '6px',
+                      background: isLocked ? 'var(--color-surface-muted)' : action.bg,
+                      color: isLocked ? 'var(--color-text-muted)' : action.color,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {isLocked ? <Lock size={12} /> : <action.icon size={13} />}
+                  </span>
+                  <span>{action.label}</span>
+                </button>
+              );
+            })}
           </div>
 
           <button

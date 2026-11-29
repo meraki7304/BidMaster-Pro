@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import datetime
+import inspect
 import json
 import logging
 import re
+import threading
 from typing import Any
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
@@ -80,6 +83,7 @@ CNPC_MODULE_URLS: dict[str, str] = {
 _KEYWORD_SPLIT_RE = re.compile(r"[,，;；、\s]+")
 _BLOCKED_HTTP_CODES = {401, 403, 412}
 _GONE_HTTP_CODES = {404, 410}
+_BROWSER_THREAD_LOCK = threading.Lock()
 
 
 def format_crawl_error(exc: BaseException) -> str:
@@ -308,12 +312,39 @@ def parse_list_rows_by_source(source_id: str, html: str, base_url: str) -> list[
         return rows
 
     if source_id == "sinochem_ebid":
+        # 1) 中化商务数字化平台（化云数智 d.sinochemitc.com / hyszpt.com）
+        for item in soup.select("div.notice-item"):
+            title_el = item.select_one("p.title") or item.select_one(".title")
+            if not title_el:
+                continue
+            title = " ".join(title_el.get_text(" ", strip=True).split())
+            if not title:
+                continue
+            dt_el = item.select_one("div.date") or item.select_one(".date")
+            date_str = normalize_pub_date(dt_el.get_text(" ", strip=True) if dt_el else item.get_text(" ", strip=True))
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                date_str = ""
+            a = item.find("a", href=True)
+            raw_href = (a.get("href") or "").strip() if a else ""
+            if raw_href and raw_href not in ("#", "#/") and not raw_href.lower().startswith("javascript:"):
+                href = urljoin(base_url or "https://hyszpt.com/", raw_href)
+            else:
+                href = base_url or "https://d.sinochemitc.com/"
+            status_el = item.select_one("p.status")
+            row_dict: dict[str, Any] = {"title": title, "url": href, "pub_date": date_str}
+            if status_el:
+                row_dict["project_status"] = " ".join(status_el.get_text(" ", strip=True).split())
+            rows.append(row_dict)
+        if rows:
+            return rows
+
+        # 2) 兼容旧版 CMS 列表结构（ul.search-list li）
         for li in soup.select("ul.search-list > li, ul.search-list li"):
             a = li.find("a", href=True)
             if not a:
                 continue
             title = " ".join(((a.get("title") or a.get_text(" ", strip=True)) or "").split())
-            href = urljoin("https://e.sinochemitc.com", a["href"].strip())
+            href = urljoin(base_url or "https://d.sinochemitc.com/", a["href"].strip())
             p_time = li.select_one("p.time")
             date_str = normalize_pub_date(p_time.get_text(strip=True) if p_time else li.get_text(" ", strip=True))
             if title and href:
@@ -432,6 +463,39 @@ def parse_list_rows_by_source(source_id: str, html: str, base_url: str) -> list[
         return rows
 
     if source_id == "ccgp_chongqing":
+        # 1) 重庆市公共资源交易网（www.cqggzy.com/trade/014005 等 SSR 列表）
+        seen_cq: set[str] = set()
+        for li in soup.find_all("li"):
+            a = li.find("a", href=True)
+            if not a:
+                continue
+            raw_href = (a.get("href") or "").strip()
+            if "/trade/" not in raw_href or raw_href.rstrip("/").endswith(("/trade/014", "/trade/014001", "/trade/014002", "/trade/014004", "/trade/014005")):
+                continue
+            li_text = " ".join(li.get_text(" ", strip=True).split())
+            dt_match = re.search(r"20\d{2}-\d{2}-\d{2}", li_text)
+            if not dt_match:
+                continue
+            title = " ".join(((a.get("title") or a.get_text(" ", strip=True)) or "").split())
+            if len(title) < 6:
+                continue
+            full_url = urljoin("https://www.cqggzy.com", raw_href)
+            if full_url in seen_cq:
+                continue
+            seen_cq.add(full_url)
+            type_el = li.select_one(".list-item-type")
+            method_hint = type_el.get_text(strip=True) if type_el else ""
+            rows.append({
+                "title": title,
+                "url": full_url,
+                "pub_date": dt_match.group(0),
+                "area": "重庆",
+                "purchase_method": method_hint,
+            })
+        if rows:
+            return rows
+
+        # 2) 兼容旧版重庆政采列表结构（.notice-list-item）
         for item in soup.select(".notice-list-item"):
             heading = item.select_one(".list-group-item-heading")
             if not heading:
@@ -746,6 +810,27 @@ class TenderCrawlerEngine:
         self.pacer = CrawlPacer(pace=pace)
         self.timeout = timeout
 
+    def _new_site_pacer(self) -> CrawlPacer:
+        """为并发单站创建独立节奏器，同时兼容测试对实例 self.pacer.wait 的 patch。"""
+        site_pacer = CrawlPacer(pace=self.pacer.pace)
+        if "wait" in self.pacer.__dict__:
+            site_pacer.wait = self.pacer.wait  # type: ignore[method-assign]
+        return site_pacer
+
+    @staticmethod
+    async def _emit_progress(
+        progress_callback: Callable[[dict[str, Any]], Any] | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if progress_callback is None:
+            return
+        try:
+            res = progress_callback(payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as cb_exc:
+            logger.debug("采集进度回调忽略异常: %s", cb_exc)
+
     async def crawl(
         self,
         *,
@@ -761,6 +846,8 @@ class TenderCrawlerEngine:
         max_items_per_source: int = 25,
         existing_fingerprints: set[str] | None = None,
         strict_filter: bool = True,
+        concurrency: int = 4,
+        progress_callback: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         target_specs: list[TenderSourceSpec] = []
         extra_urls: list[str] = []
@@ -788,7 +875,9 @@ class TenderCrawlerEngine:
                 if spec:
                     target_specs.append(spec)
 
-        known_fps = set(existing_fingerprints or set())
+        custom_targets = extra_urls[:5]
+        total_sources = len(target_specs) + len(custom_targets)
+        base_fps = set(existing_fingerprints or set())
         all_items: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         blocked: list[dict[str, str]] = []
@@ -800,89 +889,268 @@ class TenderCrawlerEngine:
             kw_parts = [k.strip() for k in _KEYWORD_SPLIT_RE.split(keywords) if k.strip()]
             primary_kw = kw_parts[0] if kw_parts else ""
 
+        http_sem = asyncio.Semaphore(max(1, int(concurrency)))
+        browser_sem = asyncio.Semaphore(1)
+        completed_count = 0
+
         async with httpx.AsyncClient(
             timeout=self.timeout,
             follow_redirects=True,
             headers=DEFAULT_HEADERS,
         ) as client:
-            for spec in target_specs:
+
+            async def _run_spec(spec: TenderSourceSpec) -> dict[str, Any]:
+                nonlocal completed_count
                 spec_home = spec.home_url or spec.origin
                 if not GLOBAL_BREAKER.allow(spec.id):
                     st = GLOBAL_BREAKER.status_of(spec.id)
-                    errors.append({
-                        "site": spec.name,
-                        "source_id": spec.id,
-                        "home_url": spec_home,
-                        "error": f"源头处于连续失败冷却保护中（至 {st['open_until']}）",
-                    })
+                    err_msg = f"源头处于连续失败冷却保护中（至 {st['open_until']}）"
+                    await self._emit_progress(
+                        progress_callback,
+                        {
+                            "type": "source_start",
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "completed": completed_count,
+                            "total_sources": total_sources,
+                        },
+                    )
+                    completed_count += 1
+                    await self._emit_progress(
+                        progress_callback,
+                        {
+                            "type": "source_done",
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "completed": completed_count,
+                            "total_sources": total_sources,
+                            "crawled_count": 0,
+                            "duplicates": 0,
+                            "status": "error",
+                            "message": err_msg,
+                        },
+                    )
+                    return {
+                        "items": [],
+                        "duplicates": 0,
+                        "blocked": None,
+                        "manual": None,
+                        "error": {
+                            "site": spec.name,
+                            "source_id": spec.id,
+                            "home_url": spec_home,
+                            "error": err_msg,
+                        },
+                    }
+
+                async with http_sem:
+                    await self._emit_progress(
+                        progress_callback,
+                        {
+                            "type": "source_start",
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "completed": completed_count,
+                            "total_sources": total_sources,
+                        },
+                    )
+                    site_pacer = self._new_site_pacer()
+                    local_fps = set(base_fps)
+                    blocked_entry: dict[str, str] | None = None
+                    manual_entry: dict[str, str] | None = None
+                    error_entry: dict[str, str] | None = None
+                    items: list[dict[str, Any]] = []
+                    dups = 0
+                    status = "ok"
+                    message = ""
+
+                    try:
+                        src_res = await self._crawl_spec(
+                            client=client,
+                            spec=spec,
+                            channel_codes=channel_codes,
+                            keyword=primary_kw,
+                            lookback_hours=lookback_hours,
+                            max_pages=max_pages,
+                            max_items=max_items_per_source,
+                            known_fps=local_fps,
+                            pacer=site_pacer,
+                            browser_sem=browser_sem,
+                        )
+                        items = list(src_res.get("items") or [])
+                        dups = int(src_res.get("duplicates") or 0)
+                        if src_res.get("blocked_reason"):
+                            blocked_entry = {
+                                "source_id": spec.id,
+                                "site": spec.name,
+                                "home_url": spec_home,
+                                "reason": src_res["blocked_reason"],
+                            }
+                        if src_res.get("manual_portal_reason"):
+                            manual_entry = {
+                                "source_id": spec.id,
+                                "site": spec.name,
+                                "home_url": spec_home,
+                                "reason": src_res["manual_portal_reason"],
+                            }
+                        if src_res.get("error"):
+                            error_entry = {
+                                "source_id": spec.id,
+                                "site": spec.name,
+                                "home_url": spec_home,
+                                "error": src_res["error"],
+                            }
+                            if not items:
+                                GLOBAL_BREAKER.record_failure(spec.id, src_res["error"])
+                        elif not src_res.get("blocked_reason") and not src_res.get("manual_portal_reason"):
+                            GLOBAL_BREAKER.record_success(spec.id)
+
+                        if src_res.get("blocked_reason"):
+                            status = "blocked"
+                            message = src_res["blocked_reason"]
+                        elif src_res.get("manual_portal_reason"):
+                            status = "manual"
+                            message = src_res["manual_portal_reason"]
+                        elif src_res.get("error") and not items:
+                            status = "error"
+                            message = src_res["error"]
+                        else:
+                            status = "ok"
+                            if src_res.get("error"):
+                                message = src_res["error"]
+                            elif items:
+                                message = f"采集 {len(items)} 条"
+                            elif dups:
+                                message = f"命中去重 {dups} 条"
+                            else:
+                                message = "暂无新公告"
+                    except Exception as exc:
+                        err_msg = format_crawl_error(exc)
+                        GLOBAL_BREAKER.record_failure(spec.id, err_msg)
+                        error_entry = {
+                            "source_id": spec.id,
+                            "site": spec.name,
+                            "home_url": spec_home,
+                            "error": err_msg,
+                        }
+                        status = "error"
+                        message = err_msg
+                        logger.warning("采集源头 %s 异常: %s", spec.id, err_msg)
+                    finally:
+                        completed_count += 1
+                        await self._emit_progress(
+                            progress_callback,
+                            {
+                                "type": "source_done",
+                                "source_id": spec.id,
+                                "site": spec.name,
+                                "completed": completed_count,
+                                "total_sources": total_sources,
+                                "crawled_count": len(items),
+                                "duplicates": dups,
+                                "status": status,
+                                "message": message,
+                            },
+                        )
+
+                    return {
+                        "items": items,
+                        "duplicates": dups,
+                        "blocked": blocked_entry,
+                        "manual": manual_entry,
+                        "error": error_entry,
+                    }
+
+            async def _run_custom(raw_url: str) -> dict[str, Any]:
+                nonlocal completed_count
+                async with http_sem:
+                    await self._emit_progress(
+                        progress_callback,
+                        {
+                            "type": "source_start",
+                            "source_id": "custom",
+                            "site": raw_url,
+                            "completed": completed_count,
+                            "total_sources": total_sources,
+                        },
+                    )
+                    site_pacer = self._new_site_pacer()
+                    local_fps = set(base_fps)
+                    custom_items: list[dict[str, Any]] = []
+                    custom_dups = 0
+                    error_entry: dict[str, str] | None = None
+                    status = "ok"
+                    message = ""
+                    try:
+                        custom_items, custom_dups = await self._crawl_custom_url(
+                            client=client,
+                            url=raw_url,
+                            max_items=max_items_per_source,
+                            known_fps=local_fps,
+                            pacer=site_pacer,
+                        )
+                        if custom_items:
+                            message = f"采集 {len(custom_items)} 条"
+                        elif custom_dups:
+                            message = f"命中去重 {custom_dups} 条"
+                        else:
+                            message = "暂无新公告"
+                    except Exception as exc:
+                        err_msg = format_crawl_error(exc)
+                        error_entry = {
+                            "source_id": "custom",
+                            "site": raw_url,
+                            "home_url": raw_url,
+                            "error": err_msg,
+                        }
+                        status = "error"
+                        message = err_msg
+                    finally:
+                        completed_count += 1
+                        await self._emit_progress(
+                            progress_callback,
+                            {
+                                "type": "source_done",
+                                "source_id": "custom",
+                                "site": raw_url,
+                                "completed": completed_count,
+                                "total_sources": total_sources,
+                                "crawled_count": len(custom_items),
+                                "duplicates": custom_dups,
+                                "status": status,
+                                "message": message,
+                            },
+                        )
+
+                    return {
+                        "items": custom_items,
+                        "duplicates": custom_dups,
+                        "blocked": None,
+                        "manual": None,
+                        "error": error_entry,
+                    }
+
+            tasks = [_run_spec(spec) for spec in target_specs] + [_run_custom(u) for u in custom_targets]
+            outcomes = await asyncio.gather(*tasks) if tasks else []
+
+        # 按源头确定性顺序合并且执行跨站指纹最终去重，避免并发竞态
+        merged_fps = set(base_fps)
+        for outcome in outcomes:
+            duplicates_skipped += int(outcome.get("duplicates") or 0)
+            for item in outcome.get("items") or []:
+                fp = str(item.get("content_id") or "") or content_id(str(item.get("title") or ""))
+                if fp and fp in merged_fps:
+                    duplicates_skipped += 1
                     continue
-
-                try:
-                    src_res = await self._crawl_spec(
-                        client=client,
-                        spec=spec,
-                        channel_codes=channel_codes,
-                        keyword=primary_kw,
-                        lookback_hours=lookback_hours,
-                        max_pages=max_pages,
-                        max_items=max_items_per_source,
-                        known_fps=known_fps,
-                    )
-                    all_items.extend(src_res["items"])
-                    duplicates_skipped += src_res["duplicates"]
-                    if src_res.get("blocked_reason"):
-                        blocked.append({
-                            "source_id": spec.id,
-                            "site": spec.name,
-                            "home_url": spec_home,
-                            "reason": src_res["blocked_reason"],
-                        })
-                    if src_res.get("manual_portal_reason"):
-                        manual_portal_sites.append({
-                            "source_id": spec.id,
-                            "site": spec.name,
-                            "home_url": spec_home,
-                            "reason": src_res["manual_portal_reason"],
-                        })
-                    if src_res.get("error"):
-                        errors.append({
-                            "source_id": spec.id,
-                            "site": spec.name,
-                            "home_url": spec_home,
-                            "error": src_res["error"],
-                        })
-                        if not src_res["items"]:
-                            GLOBAL_BREAKER.record_failure(spec.id, src_res["error"])
-                    elif not src_res.get("blocked_reason") and not src_res.get("manual_portal_reason"):
-                        GLOBAL_BREAKER.record_success(spec.id)
-                except Exception as exc:
-                    err_msg = format_crawl_error(exc)
-                    GLOBAL_BREAKER.record_failure(spec.id, err_msg)
-                    errors.append({
-                        "source_id": spec.id,
-                        "site": spec.name,
-                        "home_url": spec_home,
-                        "error": err_msg,
-                    })
-                    logger.warning("采集源头 %s 异常: %s", spec.id, err_msg)
-
-            for raw_url in extra_urls[:5]:
-                try:
-                    custom_items, custom_dups = await self._crawl_custom_url(
-                        client=client,
-                        url=raw_url,
-                        max_items=max_items_per_source,
-                        known_fps=known_fps,
-                    )
-                    all_items.extend(custom_items)
-                    duplicates_skipped += custom_dups
-                except Exception as exc:
-                    errors.append({
-                        "source_id": "custom",
-                        "site": raw_url,
-                        "home_url": raw_url,
-                        "error": format_crawl_error(exc),
-                    })
+                if fp:
+                    merged_fps.add(fp)
+                all_items.append(item)
+            if outcome.get("blocked"):
+                blocked.append(outcome["blocked"])
+            if outcome.get("manual"):
+                manual_portal_sites.append(outcome["manual"])
+            if outcome.get("error"):
+                errors.append(outcome["error"])
 
         filtered = filter_notices(
             all_items,
@@ -907,7 +1175,7 @@ class TenderCrawlerEngine:
             "after_filter": len(filtered),
             "keyword_matched_count": keyword_matched_count,
             "duplicates_skipped": duplicates_skipped,
-            "sources_used": [s.id for s in target_specs] + extra_urls[:5],
+            "sources_used": [s.id for s in target_specs] + custom_targets,
             "results": filtered,
             "blocked_sites": blocked,
             "manual_portal_sites": manual_portal_sites,
@@ -926,7 +1194,10 @@ class TenderCrawlerEngine:
         max_pages: int,
         max_items: int,
         known_fps: set[str],
+        pacer: CrawlPacer | None = None,
+        browser_sem: asyncio.Semaphore | None = None,
     ) -> dict[str, Any]:
+        active_pacer = pacer or self.pacer
         selected_channels: list[ChannelSpec] = [
             ch for ch in spec.channels if (not channel_codes or ch.code in channel_codes)
         ]
@@ -947,6 +1218,7 @@ class TenderCrawlerEngine:
                 max_pages=max_pages,
                 max_items=max_items,
                 known_fps=known_fps,
+                pacer=active_pacer,
             )
             if ggzy_res["items"] or (ggzy_res["duplicates"] > 0 and not ggzy_res["error"]):
                 return ggzy_res
@@ -960,22 +1232,10 @@ class TenderCrawlerEngine:
                 max_pages=max_pages,
                 max_items=max_items,
                 known_fps=known_fps,
+                pacer=active_pacer,
             )
             if sgcc_res["items"] or (sgcc_res["duplicates"] > 0 and not sgcc_res["error"]):
                 return sgcc_res
-        elif spec.id == "ccgp_chongqing":
-            cq_res = await self._crawl_ccgp_chongqing_api(
-                client=client,
-                spec=spec,
-                selected_channels=selected_channels,
-                keyword=keyword,
-                lookback_hours=lookback_hours,
-                max_pages=max_pages,
-                max_items=max_items,
-                known_fps=known_fps,
-            )
-            if cq_res["items"] or (cq_res["duplicates"] > 0 and not cq_res["error"]):
-                return cq_res
 
         # ==================== 第一层（续）：静态 HTTP 页面直采 ====================
         start_dt, end_dt = window_bounds(lookback_hours)
@@ -1086,7 +1346,7 @@ class TenderCrawlerEngine:
                         duplicates += 1
                         continue
 
-                    await self.pacer.wait("detail")
+                    await active_pacer.wait("detail")
                     detail_text = ""
                     file_urls: list[str] = []
                     full_title = row["title"]
@@ -1156,7 +1416,7 @@ class TenderCrawlerEngine:
 
                 if stop_paging:
                     break
-                await self.pacer.wait("page")
+                await active_pacer.wait("page")
 
             # 混合源一旦命中 412/空壳 SPA 且无收获，不必空跑其余栏目，直接进入第二层浏览器兜底
             if is_hybrid and not collected and (blocked_reason or spa_empty):
@@ -1166,16 +1426,23 @@ class TenderCrawlerEngine:
         if is_hybrid and not collected and duplicates == 0:
             browser_info = is_browser_available()
             if browser_info["available"]:
-                browser_res = await asyncio.to_thread(
-                    self._crawl_spec_via_browser_sync,
-                    spec,
-                    selected_channels,
-                    keyword,
-                    lookback_hours,
-                    max_pages,
-                    min(max_items, 10),
-                    set(known_fps),
-                )
+                async def _run_browser() -> dict[str, Any]:
+                    return await asyncio.to_thread(
+                        self._crawl_spec_via_browser_sync,
+                        spec,
+                        selected_channels,
+                        keyword,
+                        lookback_hours,
+                        max_pages,
+                        min(max_items, 10),
+                        set(known_fps),
+                    )
+
+                if browser_sem is not None:
+                    async with browser_sem:
+                        browser_res = await _run_browser()
+                else:
+                    browser_res = await _run_browser()
                 new_fps = browser_res.pop("new_fps", set())
                 known_fps.update(new_fps)
 
@@ -1248,8 +1515,10 @@ class TenderCrawlerEngine:
         max_pages: int,
         max_items: int,
         known_fps: set[str],
+        pacer: CrawlPacer | None = None,
     ) -> dict[str, Any]:
         """全国公共资源交易平台公开检索 JSON 接口（无需浏览器即可高速翻页与关键词搜索）。"""
+        active_pacer = pacer or self.pacer
         api_url = "https://www.ggzy.gov.cn/ds/deal/dealList_find.jsp"
         start_dt, end_dt = window_bounds(max(lookback_hours, 24))
         deals = channel_codes or ["02", "01"]
@@ -1322,7 +1591,7 @@ class TenderCrawlerEngine:
 
                     detail_text = ""
                     file_urls: list[str] = []
-                    await self.pacer.wait("detail")
+                    await active_pacer.wait("detail")
                     try:
                         d_resp = await client.get(inner_req_url, headers={**DEFAULT_HEADERS, "Referer": detail_url})
                         if d_resp.status_code == 200:
@@ -1347,7 +1616,7 @@ class TenderCrawlerEngine:
                             area_hint=area,
                         )
                     )
-                await self.pacer.wait("page")
+                await active_pacer.wait("page")
 
         return {
             "items": collected,
@@ -1368,8 +1637,10 @@ class TenderCrawlerEngine:
         max_pages: int,
         max_items: int,
         known_fps: set[str],
+        pacer: CrawlPacer | None = None,
     ) -> dict[str, Any]:
         """第一层直连：国家电网新一代电子商务平台公开 JSON 列表/详情接口 + 官方附件推导。"""
+        active_pacer = pacer or self.pacer
         api_url = f"{SGCC_CORE}/index/noteList"
         sgcc_headers = {
             **DEFAULT_HEADERS,
@@ -1474,7 +1745,7 @@ class TenderCrawlerEngine:
                         detail_lines.append(f"采购人：{purchaser}")
 
                     # 读取官方结构化详情接口，补齐代理机构、联系人、开标时间与正文
-                    await self.pacer.wait("detail")
+                    await active_pacer.wait("detail")
                     detail_ep_map = {
                         "doci-bid": ("getNoticeBid", notice_id),
                         "doci-change": ("getChangeBid", notice_id),
@@ -1581,7 +1852,7 @@ class TenderCrawlerEngine:
                     )
                 if stop_paging:
                     break
-                await self.pacer.wait("page")
+                await active_pacer.wait("page")
 
         return {
             "items": collected,
@@ -1912,7 +2183,7 @@ class TenderCrawlerEngine:
             return True
 
         try:
-            with guarded_browser_session(headless=True) as driver:
+            with _BROWSER_THREAD_LOCK, guarded_browser_session(headless=True) as driver:
                 main_handle = driver.current_window_handle
 
                 # ---------- 1. 国家电网 sgcc_ecp ----------
@@ -2538,7 +2809,124 @@ class TenderCrawlerEngine:
                                 area_hint=row.get("area", ""),
                             )
 
-                # ---------- 8. 中化商务 sinochem_ebid 及其他混合源通用兜底 ----------
+                # ---------- 8. 中化商务数字化平台（化云数智 sinochem_ebid） ----------
+                elif spec.id == "sinochem_ebid":
+                    home_entry = spec.home_url or "https://d.sinochemitc.com/"
+                    driver.get(home_entry)
+                    _wait_css(driver, "div.notice-item", 15)
+                    time.sleep(1.5)
+                    gate = self._detect_browser_compliance_gate(driver)
+                    if gate:
+                        return {"items": [], "duplicates": 0, "new_fps": set(), "blocked_reason": gate, "manual_portal_reason": "", "error": ""}
+                    unavail = self._detect_browser_unavailable(driver)
+                    if unavail:
+                        last_err = unavail
+                    else:
+                        def _select_sinochem_tab(drv: Any, label: str) -> None:
+                            try:
+                                for tab in drv.find_elements(By.CSS_SELECTOR, "div.content-left-title"):
+                                    if label in (tab.text or ""):
+                                        if "active" not in (tab.get_attribute("class") or ""):
+                                            drv.execute_script("arguments[0].click();", tab)
+                                            time.sleep(1.5)
+                                        break
+                            except Exception:
+                                pass
+
+                        for ch in selected_channels:
+                            if len(collected) >= max_items or blocked_reason:
+                                break
+                            _select_sinochem_tab(driver, ch.name)
+                            if not _wait_css(driver, "div.notice-item", 10):
+                                continue
+                            item_count = len(driver.find_elements(By.CSS_SELECTOR, "div.notice-item"))
+                            for idx in range(item_count):
+                                if len(collected) >= max_items or blocked_reason:
+                                    break
+                                els = driver.find_elements(By.CSS_SELECTOR, "div.notice-item")
+                                if idx >= len(els):
+                                    break
+                                parsed = parse_list_rows_by_source(
+                                    "sinochem_ebid",
+                                    els[idx].get_attribute("outerHTML") or "",
+                                    driver.current_url or home_entry,
+                                )
+                                if not parsed:
+                                    continue
+                                row = parsed[0]
+                                date_str = row.get("pub_date", "")
+                                if date_str:
+                                    dec = judge_date(date_str, start_dt, end_dt)
+                                    if dec == "stop":
+                                        break
+                                    if dec != "take":
+                                        continue
+                                fp = content_id(row["title"])
+                                if not fp or fp in known_fps or fp in new_fps:
+                                    if fp:
+                                        duplicates += 1
+                                    continue
+
+                                before_handles = set(driver.window_handles)
+                                before_url = driver.current_url or home_entry
+                                detail_url = before_url
+                                detail_text = ""
+                                file_urls = []
+                                opened_new = False
+                                navigated_same = False
+                                try:
+                                    driver.execute_script("arguments[0].click();", els[idx])
+                                    try:
+                                        WebDriverWait(driver, 8).until(
+                                            lambda d: len(d.window_handles) > len(before_handles)
+                                            or (d.current_url and d.current_url != before_url)
+                                        )
+                                    except Exception:
+                                        pass
+                                    for h in driver.window_handles:
+                                        if h not in before_handles:
+                                            driver.switch_to.window(h)
+                                            opened_new = True
+                                            break
+                                    if not opened_new and (driver.current_url or "") != before_url:
+                                        navigated_same = True
+                                    time.sleep(1.8)
+                                    d_gate = self._detect_browser_compliance_gate(driver)
+                                    if d_gate:
+                                        blocked_reason = d_gate
+                                        break
+                                    detail_url = driver.current_url or detail_url
+                                    # 化云数智详情页包含顶部采购方式/编号区 + content-container 标段与截止时间区，提取整页去噪文本最完整
+                                    page_html = driver.page_source or ""
+                                    detail_text, file_urls, _ = extract_detail_and_files(page_html, detail_url, None)
+                                    if len(detail_text) < 80:
+                                        detail_text, file_urls, _ = extract_detail_and_files(page_html, detail_url, spec)
+                                except Exception as exc:
+                                    logger.debug("中化化云数智浏览器详情跳过: %s", exc)
+                                finally:
+                                    if opened_new:
+                                        _close_extra_tabs(driver, main_handle)
+                                    elif navigated_same:
+                                        try:
+                                            driver.back()
+                                            _wait_css(driver, "div.notice-item", 10)
+                                            time.sleep(0.8)
+                                            _select_sinochem_tab(driver, ch.name)
+                                        except Exception:
+                                            driver.get(home_entry)
+                                            _wait_css(driver, "div.notice-item", 10)
+                                            _select_sinochem_tab(driver, ch.name)
+                                _record_notice(
+                                    title=row["title"],
+                                    url=detail_url,
+                                    ch=ch,
+                                    pub_date=date_str,
+                                    detail_text=detail_text,
+                                    file_urls=file_urls,
+                                    extra_meta={"project_status": row["project_status"]} if row.get("project_status") else None,
+                                )
+
+                # ---------- 9. 其他混合源通用兜底 ----------
                 else:
                     candidate_urls = [build_channel_list_url(spec, ch.code) for ch in selected_channels]
                     if spec.home_url not in candidate_urls:
@@ -2624,7 +3012,7 @@ class TenderCrawlerEngine:
         import time
 
         try:
-            with guarded_browser_session(headless=True) as driver:
+            with _BROWSER_THREAD_LOCK, guarded_browser_session(headless=True) as driver:
                 driver.get(url)
                 time.sleep(2.5)
                 html = driver.page_source or ""
@@ -2644,7 +3032,9 @@ class TenderCrawlerEngine:
         url: str,
         max_items: int,
         known_fps: set[str],
+        pacer: CrawlPacer | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
+        active_pacer = pacer or self.pacer
         req_url = url.split("#", 1)[0] or url
         resp = await client.get(req_url)
         resp.raise_for_status()
@@ -2662,7 +3052,7 @@ class TenderCrawlerEngine:
                 continue
             detail_text = ""
             file_urls: list[str] = []
-            await self.pacer.wait("detail")
+            await active_pacer.wait("detail")
             try:
                 d_req_url = row["url"].split("#", 1)[0] or row["url"]
                 d_resp = await client.get(d_req_url, headers={**DEFAULT_HEADERS, "Referer": req_url})

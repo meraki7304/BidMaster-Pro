@@ -60,7 +60,7 @@ NETS: tuple[NetSpec, ...] = (
     NetSpec(
         id="water",
         name="水网 / 政务采购",
-        summary="中国政府采购网、全国公共资源交易平台、重庆市政府采购网（涵盖水利水务、生态环保及各级政务采购）",
+        summary="中国政府采购网、全国公共资源交易平台、重庆市公共资源交易网（涵盖水利水务、生态环保及各级政务采购）",
         source_ids=("ccgp_gov", "ggzy_gov", "ccgp_chongqing"),
     ),
     NetSpec(
@@ -152,22 +152,22 @@ SOURCES: tuple[TenderSourceSpec, ...] = (
     ),
     TenderSourceSpec(
         id="ccgp_chongqing",
-        name="重庆市政府采购网",
+        name="重庆市公共资源交易网（政府采购/工程）",
         net_id="water",
         net_name="水网 / 政务采购",
         industry="综合政务",
-        origin="https://www.ccgp-chongqing.gov.cn",
-        home_url="https://www.ccgp-chongqing.gov.cn/info-notice/procument-notice",
-        engine_mode="hybrid",
-        supports_keyword_search=True,
-        list_row_selector=".notice-list-item",
-        detail_selectors=("div.wrap-post", "div.notice-detail", "div.notice-content"),
-        domain_aliases=("ccgp-chongqing.gov.cn",),
+        origin="https://www.cqggzy.com",
+        home_url="https://www.cqggzy.com/trade/014005",
+        engine_mode="http",
+        supports_keyword_search=False,
+        list_row_selector="li",
+        detail_selectors=("div.detail-wrapper", "div.app-detail", "div.wrap-post", "div.notice-detail"),
+        domain_aliases=("cqggzy.com", "www.cqggzy.com", "ccgp-chongqing.gov.cn"),
         interval_minutes=45,
         channels=(
-            ChannelSpec("procument-notice", "采购公告"),
-            ChannelSpec("result-notice", "结果公告"),
-            ChannelSpec("correction-notice", "更正公告"),
+            ChannelSpec("014005", "政府采购"),
+            ChannelSpec("014001", "工程招投标"),
+            ChannelSpec("014", "交易信息汇总"),
         ),
     ),
     # ==================== 2. 新型电网 ====================
@@ -312,21 +312,22 @@ SOURCES: tuple[TenderSourceSpec, ...] = (
     # ==================== 5. 城市地下管网 / 石化 ====================
     TenderSourceSpec(
         id="sinochem_ebid",
-        name="中化商务电子招投标平台",
+        name="中化商务数字化平台（化云数智）",
         net_id="urban_pipe",
         net_name="城市地下管网 / 石化",
         industry="石油化工",
-        origin="https://e.sinochemitc.com",
-        home_url="https://e.sinochemitc.com/",
+        origin="https://d.sinochemitc.com",
+        home_url="https://d.sinochemitc.com/",
         engine_mode="hybrid",
         supports_keyword_search=False,
-        list_row_selector="ul.search-list > li",
-        detail_selectors=("div.a-content", "div.articleMain"),
-        domain_aliases=("e.sinochemitc.com",),
+        list_row_selector="div.notice-item",
+        detail_selectors=("div.content-container", "div.detail-container", "div.a-content", "div.articleMain"),
+        domain_aliases=("d.sinochemitc.com", "hyszpt.com", "e.sinochemitc.com"),
         channels=(
-            ChannelSpec("ywgg1qb", "招标/预审/变更"),
-            ChannelSpec("ywgg2qb", "评标结果/中标结果"),
-            ChannelSpec("ywgg3qb", "非招标采购公告"),
+            ChannelSpec("purchase", "采购公告"),
+            ChannelSpec("change", "变更公告"),
+            ChannelSpec("candidate", "候选人公告"),
+            ChannelSpec("result", "中标结果公告"),
         ),
     ),
     TenderSourceSpec(
@@ -554,9 +555,7 @@ def build_channel_list_url(
             return f"{spec.origin}/bidweb/001/{channel_code}/moreinfo.html"
         return f"{spec.origin}/bidweb/001/{channel_code}/{p}.html"
     if spec.id == "sinochem_ebid":
-        if p <= 1:
-            return f"{spec.origin}/cms/channel/{channel_code}/index.htm"
-        return f"{spec.origin}/cms/channel/{channel_code}/index_{p}.htm"
+        return spec.home_url
     if spec.id == "tobacco_cgjy":
         if p <= 1:
             return f"{spec.origin}/{channel_code}/index.jhtml"
@@ -578,7 +577,15 @@ def build_channel_list_url(
             f"&wzType=&title={kw_encoded}&bidding=&navigation=&pageNum={p}"
         )
     if spec.id == "ccgp_chongqing":
-        return f"{spec.origin}/info-notice/{channel_code}"
+        ch_map = {
+            "procument-notice": "014005",
+            "result-notice": "014005",
+            "correction-notice": "014005",
+        }
+        code = ch_map.get(channel_code, channel_code or "014005")
+        if p <= 1:
+            return f"{spec.origin}/trade/{code}"
+        return f"{spec.origin}/trade/{code}?pageNum={p}"
     if spec.id == "cfcpn_fin":
         return f"{spec.origin}/jcw/sys/index/goUrl?url=modules/sys/login/list&column={channel_code}"
     return spec.home_url

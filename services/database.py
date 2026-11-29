@@ -93,6 +93,7 @@ _SCHEMA_COLUMN_SPECS: dict[str, tuple[tuple[str, str, str, str, bool], ...]] = {
         ("biz_nets", "JSON DEFAULT '[]'", "JSON DEFAULT '[]'", "JSON NULL", False),
         ("lookback_hours", "INTEGER DEFAULT 72", "INTEGER DEFAULT 72", "INT DEFAULT 72", False),
         ("max_pages", "INTEGER DEFAULT 2", "INTEGER DEFAULT 2", "INT DEFAULT 2", False),
+        ("webhook_url", "VARCHAR(500) DEFAULT ''", "VARCHAR(500) DEFAULT ''", "VARCHAR(500) DEFAULT ''", False),
     ),
     "crawl_results": (
         ("content_id", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", "VARCHAR(64) DEFAULT ''", True),

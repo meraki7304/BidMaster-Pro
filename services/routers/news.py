@@ -1,24 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
 import re
 import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Text, and_, cast, delete as sa_delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
-from services.database import get_db
-from services.llm_factory import get_llm_gateway
+from services.database import async_session, get_db
+from services.llm_factory import get_llm_gateway, get_llm_gateway_for_provider
 from services.middleware.rbac_middleware import get_current_user, require_permission
 from services.models import (
     CrawlResult,
@@ -36,12 +39,14 @@ from services.news.catalog import (
     get_source,
     list_nets,
     list_sources,
+    resolve_source_by_url_or_id,
 )
 from services.news.extractor import SPAN_CHOICES, build_structured_notice
 from services.news.guard import GLOBAL_BREAKER, is_browser_available
 from services.news.identity import content_id
 
 logger = logging.getLogger(__name__)
+_ORIG_GET_LLM_GATEWAY = get_llm_gateway
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -67,6 +72,7 @@ class MonitorTaskCreate(BaseModel):
     lookback_hours: int = 72
     max_pages: int = 2
     interval_minutes: int = 60
+    webhook_url: str = ""
 
 
 class MonitorTaskUpdate(BaseModel):
@@ -80,6 +86,19 @@ class MonitorTaskUpdate(BaseModel):
     lookback_hours: int | None = None
     max_pages: int | None = None
     interval_minutes: int | None = None
+    webhook_url: str | None = None
+
+
+class NoticeAIPickRequest(BaseModel):
+    company_profile: str = ""
+    threshold: float = 0.6
+    limit: int = 30
+    q: str = ""
+    biz_net: str = ""
+    source_id: str = ""
+    notice_type: str = ""
+    area: str = ""
+    only_unexpired: bool = True
 
 
 class SemanticFilterRequest(BaseModel):
@@ -130,6 +149,105 @@ class NoticeUpdate(BaseModel):
 class NoticeToProjectRequest(BaseModel):
     project_name: str | None = None
     download_attachments: bool = True
+
+
+_END_DT_RE = re.compile(
+    r"(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?"
+    r"(?:[\sT]*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?|时(?:\s*(\d{1,2})\s*分?)?))?"
+)
+_BUDGET_WAN_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*(亿元|万元|亿|万|元)")
+_EXCEL_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _get_news_llm_gateway():
+    """实时解析 ModelHub 最新 LLM 绑定并获取网关，避免命中启动初期的空 Key 单例；
+    若测试已 monkeypatch get_llm_gateway 或 ModelHub 无配置则平滑回退 get_llm_gateway()。
+    """
+    if get_llm_gateway is not _ORIG_GET_LLM_GATEWAY:
+        return get_llm_gateway()
+    try:
+        from services.model_hub import resolve_capability
+
+        cfg = resolve_capability("llm")
+        if cfg and (cfg.provider_id or cfg.model):
+            return get_llm_gateway_for_provider(cfg.provider_id or None, cfg.model or None)
+    except Exception:
+        pass
+    return get_llm_gateway_for_provider()
+
+
+def _parse_end_datetime(raw: str | None) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = _END_DT_RE.search(text)
+    if not m:
+        return None
+    try:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m.group(4) is not None:
+            hour = int(m.group(4))
+            minute = int(m.group(5) or m.group(7) or 0)
+            second = int(m.group(6) or 0)
+            if hour == 24 and minute == 0 and second == 0:
+                return datetime(year, month, day, 23, 59, 59)
+            return datetime(year, month, day, hour, minute, second)
+        return datetime(year, month, day, 23, 59, 59)
+    except ValueError:
+        return None
+
+
+def _parse_budget_str_to_wan(raw: str | None) -> float | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = _BUDGET_WAN_RE.search(text)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    unit = m.group(2)
+    if unit in ("亿元", "亿"):
+        return round(val * 10000.0, 4)
+    if unit in ("万元", "万"):
+        return round(val, 4)
+    if unit == "元":
+        return round(val / 10000.0, 4)
+    return None
+
+
+def _extract_row_budget_wan(row: CrawlResult) -> float | None:
+    meta = row.extra_meta if isinstance(row.extra_meta, dict) else {}
+    raw_wan = meta.get("budget_wan")
+    if raw_wan is not None:
+        try:
+            val = float(raw_wan)
+            if val > 0:
+                return round(val, 4)
+        except (TypeError, ValueError):
+            pass
+    return _parse_budget_str_to_wan(row.budget)
+
+
+def _estimate_crawl_total_sources(source_ids: list[str], biz_nets: list[str]) -> int:
+    seen_spec_ids: set[str] = set()
+    extra_urls: list[str] = []
+    for net_id in biz_nets or []:
+        for s in list_sources(net_id):
+            seen_spec_ids.add(s.id)
+    for token in source_ids or []:
+        resolved = resolve_source_by_url_or_id(token)
+        if resolved:
+            seen_spec_ids.add(resolved.id)
+        elif token and token.strip().startswith(("http://", "https://")):
+            extra_urls.append(token.strip())
+    if not seen_spec_ids and not extra_urls:
+        return 6
+    return len(seen_spec_ids) + min(len(extra_urls), 5)
 
 
 def _clean_filename(filename: str | None, fallback_prefix: str = "file") -> str:
@@ -509,6 +627,7 @@ async def list_monitor_tasks(
                 "lookback_hours": t.lookback_hours if t.lookback_hours is not None else 72,
                 "max_pages": t.max_pages if t.max_pages is not None else 2,
                 "interval_minutes": t.interval_minutes,
+                "webhook_url": getattr(t, "webhook_url", None) or "",
                 "enabled": t.enabled,
                 "last_run_at": t.last_run_at.isoformat() if t.last_run_at else None,
             }
@@ -534,6 +653,7 @@ async def create_monitor_task(
         lookback_hours=max(1, int(task.lookback_hours or 72)),
         max_pages=max(1, min(int(task.max_pages or 2), 10)),
         interval_minutes=max(5, int(task.interval_minutes or 60)),
+        webhook_url=(task.webhook_url or "").strip()[:500],
     )
     db.add(new_task)
     await db.flush()
@@ -548,6 +668,7 @@ async def create_monitor_task(
         "lookback_hours": new_task.lookback_hours,
         "max_pages": new_task.max_pages,
         "interval_minutes": new_task.interval_minutes,
+        "webhook_url": new_task.webhook_url or "",
         "enabled": new_task.enabled,
     }
 
@@ -590,6 +711,8 @@ async def update_monitor_task(
         task.max_pages = max(1, min(int(update.max_pages), 10))
     if update.interval_minutes is not None:
         task.interval_minutes = max(5, int(update.interval_minutes))
+    if update.webhook_url is not None:
+        task.webhook_url = update.webhook_url.strip()[:500]
     await db.flush()
 
     return {
@@ -603,6 +726,7 @@ async def update_monitor_task(
         "lookback_hours": task.lookback_hours,
         "max_pages": task.max_pages,
         "interval_minutes": task.interval_minutes,
+        "webhook_url": getattr(task, "webhook_url", None) or "",
         "enabled": task.enabled,
     }
 
@@ -685,6 +809,100 @@ async def run_monitor_task(
     }
 
 
+def _apply_ai_scores_to_rows(
+    candidates: list[CrawlResult],
+    skill_items: list[dict[str, Any]],
+    filtered_items: list[dict[str, Any]],
+    threshold: float,
+) -> tuple[int, list[CrawlResult]]:
+    """将 AISemanticFilterSkill 评分结果（含命中与未命中项）回写至数据库 ORM 行。"""
+    row_by_id: dict[str, CrawlResult] = {str(r.id): r for r in candidates}
+    row_by_url: dict[str, CrawlResult] = {r.url: r for r in candidates if r.url}
+    row_by_title: dict[str, CrawlResult] = {r.title: r for r in candidates if r.title}
+
+    scored_map: dict[str, tuple[float, str]] = {}
+    filtered_row_ids: set[str] = set()
+
+    def _resolve_row(item: dict[str, Any]) -> CrawlResult | None:
+        rid = str(item.get("id") or "")
+        if rid and rid in row_by_id:
+            return row_by_id[rid]
+        u = str(item.get("url") or "")
+        if u and u in row_by_url:
+            return row_by_url[u]
+        t = str(item.get("title") or "")
+        if t and t in row_by_title:
+            return row_by_title[t]
+        return None
+
+    for item in skill_items:
+        if "relevance_score" not in item and "relevance_reason" not in item:
+            continue
+        row = _resolve_row(item)
+        if row is None:
+            continue
+        score = float(item.get("relevance_score") or 0.0)
+        reason = str(
+            item.get("relevance_reason")
+            or ((item.get("extra_meta") or {}).get("relevance_reason") if isinstance(item.get("extra_meta"), dict) else "")
+            or ""
+        ).strip()
+        scored_map[str(row.id)] = (score, reason)
+
+    for item in filtered_items or []:
+        row = _resolve_row(item)
+        if row is None:
+            continue
+        rid = str(row.id)
+        filtered_row_ids.add(rid)
+        if "relevance_score" in item or "relevance_reason" in item or rid not in scored_map:
+            score = float(item.get("relevance_score") if item.get("relevance_score") is not None else threshold)
+            reason = str(
+                item.get("relevance_reason")
+                or ((item.get("extra_meta") or {}).get("relevance_reason") if isinstance(item.get("extra_meta"), dict) else "")
+                or ""
+            ).strip()
+            scored_map[rid] = (score, reason)
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    updated_count = 0
+    matched_rows: list[CrawlResult] = []
+    matched_ids: set[str] = set()
+
+    for row in candidates:
+        rid = str(row.id)
+        if rid not in scored_map:
+            continue
+        score, reason = scored_map[rid]
+        row.relevance_score = round(max(0.0, min(score, 1.0)), 4)
+        row.hot_score = round(float(row.keyword_score or 0.0) * 0.4 + row.relevance_score * 0.6, 4)
+        row.is_hot = row.hot_score >= 0.5
+
+        new_meta = dict(row.extra_meta) if isinstance(row.extra_meta, dict) else {}
+        if reason:
+            new_meta["relevance_reason"] = reason
+        new_meta["ai_picked_at"] = now_iso
+        row.extra_meta = new_meta
+        updated_count += 1
+
+        if row.relevance_score >= threshold or rid in filtered_row_ids:
+            if (row.category or "general") == "general":
+                row.category = "business"
+            if rid not in matched_ids:
+                matched_ids.add(rid)
+                matched_rows.append(row)
+
+    matched_rows.sort(
+        key=lambda r: (
+            float(r.relevance_score or 0.0),
+            r.pub_date or "",
+            r.created_at or datetime.min,
+        ),
+        reverse=True,
+    )
+    return updated_count, matched_rows
+
+
 @router.post("/tasks/{task_id}/semantic-filter")
 async def semantic_filter_results(
     task_id: str,
@@ -720,8 +938,63 @@ async def semantic_filter_results(
         NewsCrawlerSkill,
     )
 
+    gateway = _get_news_llm_gateway()
+
+    # 优先对数据库该任务已有标讯（最近 50 条）直接做 AI 语义评分，避免重复爬取外网
+    existing_rows = (
+        await db.execute(
+            select(CrawlResult)
+            .where(CrawlResult.task_id == task_id)
+            .order_by(CrawlResult.created_at.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+
+    if existing_rows:
+        skill_items = [
+            {
+                "id": str(r.id),
+                "title": r.title or "",
+                "url": r.url or "",
+                "purchaser": r.purchaser or "",
+                "budget": r.budget or "",
+                "area": r.area or "全国",
+                "content": r.content or "",
+                "extra_meta": dict(r.extra_meta) if isinstance(r.extra_meta, dict) else {},
+            }
+            for r in existing_rows
+        ]
+        filter_skill = AISemanticFilterSkill()
+        filter_ctx = SkillContext(
+            project_id="",
+            db=db,
+            llm=gateway,
+            parameters={
+                "items": skill_items,
+                "company_profile": eff_profile,
+                "threshold": eff_threshold,
+            },
+        )
+        filter_result = await filter_skill.safe_execute(filter_ctx)
+        if not filter_result.success:
+            return {"success": False, "data": None, "error": filter_result.error}
+
+        raw_data = dict(filter_result.data or {})
+        filtered_items = raw_data.get("filtered", [])
+        updated_count, matched_rows = _apply_ai_scores_to_rows(
+            existing_rows, skill_items, filtered_items, float(eff_threshold)
+        )
+        await db.flush()
+        raw_data["filtered"] = [_serialize_notice(r, include_full_content=False) for r in matched_rows]
+        raw_data["relevant"] = len(matched_rows)
+        raw_data["total"] = len(existing_rows)
+        raw_data["saved_count"] = 0
+        raw_data["updated_count"] = updated_count
+        raw_data["from_cache"] = True
+        return {"success": True, "data": raw_data, "error": None}
+
+    # 仅当该任务库内尚无任何记录时才执行一次爬取
     crawler_skill = NewsCrawlerSkill()
-    gateway = get_llm_gateway()
     ctx = SkillContext(
         project_id="",
         db=db,
@@ -762,6 +1035,7 @@ async def semantic_filter_results(
         filtered_items = response_data.get("filtered", [])
         saved_count = await _save_crawl_results(db, task_id, filtered_items)
         response_data["saved_count"] = saved_count
+        response_data["from_cache"] = False
 
     return {
         "success": filter_result.success,
@@ -1046,6 +1320,156 @@ async def _resolve_persisted_results(
     return serialized
 
 
+@router.get("/scheduler/status")
+async def get_scheduler_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from services.news.scheduler import get_news_scheduler
+
+    st = get_news_scheduler().status()
+    count_stmt = select(func.count(MonitoringTask.id)).where(MonitoringTask.enabled == True)
+    if current_user.role != "admin":
+        count_stmt = count_stmt.where(MonitoringTask.user_id == current_user.id)
+    active_count = (await db.execute(count_stmt)).scalar() or 0
+    return {
+        "running": bool(st["running"]),
+        "last_tick_at": st["last_tick_at"],
+        "active_tasks_count": int(active_count),
+    }
+
+
+@router.post("/crawl/stream")
+async def stream_direct_crawl_notices(
+    req: DirectCrawlRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SSE 流式定向直采：实时推送每个源头的开始/完成进度，结束时落库并返回带真实 DB id 的标讯列表。"""
+    task: MonitoringTask | None = None
+    if req.task_id:
+        task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
+        if current_user.role != "admin":
+            task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
+        task = (await db.execute(task_stmt)).scalar_one_or_none()
+
+    if task is None:
+        task = await _get_or_create_default_task(db, current_user)
+
+    used_task_id = str(task.id)
+    owner_user_id = str(task.user_id)
+    existing_fps = await _get_user_fingerprints(db, owner_user_id)
+    await db.commit()
+
+    total_sources = _estimate_crawl_total_sources(req.source_ids, req.biz_nets)
+    lookback_hours = max(1, min(int(req.lookback_hours or 72), 24 * 90))
+    max_pages = max(1, min(int(req.max_pages or 2), 10))
+    pace = req.pace or "fast"
+    strict_filter = bool(req.strict_filter)
+
+    async def event_generator():
+        yield f"data: {json.dumps({'type': 'init', 'total_sources': total_sources}, ensure_ascii=False)}\n\n"
+
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _on_progress(event: dict[str, Any]) -> None:
+            if isinstance(event, dict):
+                queue.put_nowait(dict(event))
+
+        async def _worker() -> None:
+            try:
+                from services.news.skills.news_crawler_skill import NewsCrawlerSkill
+
+                gateway = _get_news_llm_gateway()
+                skill = NewsCrawlerSkill()
+                ctx = SkillContext(
+                    project_id="",
+                    db=None,
+                    llm=gateway,
+                    parameters={
+                        "task_id": used_task_id,
+                        "sites": req.source_ids,
+                        "biz_nets": req.biz_nets,
+                        "channels": req.channels,
+                        "keywords": req.keywords,
+                        "exclude_keywords": req.exclude_keywords,
+                        "must_contain_keywords": req.must_contain_keywords,
+                        "lookback_hours": lookback_hours,
+                        "max_pages": max_pages,
+                        "pace": pace,
+                        "strict_filter": strict_filter,
+                        "concurrency": 4,
+                        "progress_callback": _on_progress,
+                        "existing_fingerprints": existing_fps,
+                    },
+                )
+                skill_result = await skill.safe_execute(ctx)
+                if not skill_result.success:
+                    await queue.put({"type": "error", "error": skill_result.error or "采集失败"})
+                    return
+
+                data = dict(skill_result.data or {})
+                items = data.get("results", [])
+
+                session_factory = async_session()
+                async with session_factory() as save_db:
+                    saved_count = await _save_crawl_results(save_db, used_task_id, items)
+                    task_row = (
+                        await save_db.execute(
+                            select(MonitoringTask).where(MonitoringTask.id == used_task_id)
+                        )
+                    ).scalar_one_or_none()
+                    if task_row is not None:
+                        task_row.last_run_at = datetime.now()
+                    await save_db.commit()
+
+                    data["results"] = await _resolve_persisted_results(save_db, owner_user_id, items)
+
+                for key in ("blocked_sites", "errors", "manual_portal_sites"):
+                    data[key] = _ensure_site_home_urls(data.get(key))
+
+                await queue.put({
+                    "type": "complete",
+                    "data": {
+                        "success": True,
+                        "task_id": used_task_id,
+                        "saved_count": saved_count,
+                        **data,
+                    },
+                })
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("流式采集异常: %s", exc)
+                await queue.put({"type": "error", "error": str(exc)})
+            finally:
+                await queue.put(None)
+
+        worker_task = asyncio.create_task(_worker())
+        try:
+            while True:
+                ev = await queue.get()
+                if ev is None:
+                    break
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/crawl")
 async def direct_crawl_notices(
     req: DirectCrawlRequest,
@@ -1067,7 +1491,7 @@ async def direct_crawl_notices(
 
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
-    gateway = get_llm_gateway()
+    gateway = _get_news_llm_gateway()
     skill = NewsCrawlerSkill()
     ctx = SkillContext(
         project_id="",
@@ -1085,6 +1509,7 @@ async def direct_crawl_notices(
             "max_pages": max(1, min(int(req.max_pages or 2), 10)),
             "pace": req.pace or "fast",
             "strict_filter": bool(req.strict_filter),
+            "concurrency": 4,
             "existing_fingerprints": existing_fps,
         },
     )
@@ -1118,8 +1543,10 @@ async def direct_crawl_notices(
 # ==================== 结构化标讯检索、人工补录、整理与一键立项 ====================
 
 
-@router.get("/notices")
-async def search_notices(
+async def _query_notices_filtered(
+    db: AsyncSession,
+    current_user: User,
+    *,
     q: str = "",
     biz_net: str = "",
     source_id: str = "",
@@ -1128,11 +1555,15 @@ async def search_notices(
     has_annex: bool | None = None,
     category: str = "",
     task_id: str = "",
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
+    only_unexpired: bool = False,
+    budget_min: float | None = None,
+    budget_max: float | None = None,
+    sort_by: str = "pub_date",
+    page: int = 1,
+    page_size: int = 20,
+    max_rows: int | None = None,
+) -> tuple[int, list[CrawlResult]]:
+    """统一标讯多维筛选、排序与分页查询（供搜索库、AI 智能挑标与 Excel 导出复用）。"""
     is_admin = current_user.role == "admin"
     conditions: list[Any] = []
     if not is_admin:
@@ -1219,15 +1650,257 @@ async def search_notices(
         count_stmt = count_stmt.where(where_clause)
         query_stmt = query_stmt.where(where_clause)
 
-    total = (await db.execute(count_stmt)).scalar() or 0
-    offset = (page - 1) * page_size
-    rows = (
-        await db.execute(
-            query_stmt.order_by(CrawlResult.pub_date.desc(), CrawlResult.created_at.desc())
-            .offset(offset)
-            .limit(page_size)
+    sort_key = (sort_by or "pub_date").strip().lower()
+    need_python_post = (
+        bool(only_unexpired)
+        or budget_min is not None
+        or budget_max is not None
+        or sort_key == "budget_desc"
+    )
+
+    if not need_python_post:
+        if sort_key == "relevance":
+            ordered_stmt = query_stmt.order_by(
+                CrawlResult.relevance_score.desc(),
+                CrawlResult.pub_date.desc(),
+                CrawlResult.created_at.desc(),
+            )
+        else:
+            ordered_stmt = query_stmt.order_by(
+                CrawlResult.pub_date.desc(),
+                CrawlResult.created_at.desc(),
+            )
+
+        if max_rows is not None:
+            rows = (await db.execute(ordered_stmt.limit(max_rows))).scalars().all()
+            return len(rows), list(rows)
+
+        total = (await db.execute(count_stmt)).scalar() or 0
+        offset = (page - 1) * page_size
+        rows = (await db.execute(ordered_stmt.offset(offset).limit(page_size))).scalars().all()
+        return int(total), list(rows)
+
+    all_rows = list(
+        (
+            await db.execute(
+                query_stmt.order_by(CrawlResult.pub_date.desc(), CrawlResult.created_at.desc())
+            )
+        ).scalars().all()
+    )
+
+    now = datetime.now()
+    filtered: list[tuple[CrawlResult, float | None]] = []
+    for row in all_rows:
+        if only_unexpired:
+            end_dt = _parse_end_datetime(row.tender_end_time)
+            if end_dt is not None and end_dt < now:
+                continue
+
+        b_wan = _extract_row_budget_wan(row)
+        if budget_min is not None or budget_max is not None:
+            if b_wan is None:
+                continue
+            if budget_min is not None and b_wan < float(budget_min):
+                continue
+            if budget_max is not None and b_wan > float(budget_max):
+                continue
+
+        filtered.append((row, b_wan))
+
+    if sort_key == "budget_desc":
+        filtered.sort(
+            key=lambda pair: (
+                pair[1] is not None,
+                pair[1] if pair[1] is not None else -1.0,
+                pair[0].pub_date or "",
+                pair[0].created_at or datetime.min,
+            ),
+            reverse=True,
         )
-    ).scalars().all()
+    elif sort_key == "relevance":
+        filtered.sort(
+            key=lambda pair: (
+                float(pair[0].relevance_score or 0.0),
+                pair[0].pub_date or "",
+                pair[0].created_at or datetime.min,
+            ),
+            reverse=True,
+        )
+    else:
+        filtered.sort(
+            key=lambda pair: (
+                pair[0].pub_date or "",
+                pair[0].created_at or datetime.min,
+            ),
+            reverse=True,
+        )
+
+    ordered_rows = [pair[0] for pair in filtered]
+    total = len(ordered_rows)
+    if max_rows is not None:
+        sliced = ordered_rows[:max_rows]
+        return len(sliced), sliced
+
+    offset = (page - 1) * page_size
+    return total, ordered_rows[offset : offset + page_size]
+
+
+def _excel_safe(val: Any) -> Any:
+    if isinstance(val, str):
+        return _EXCEL_ILLEGAL_CHARS_RE.sub("", val)
+    return val
+
+
+def _display_width(text: str) -> int:
+    width = 0
+    for ch in text:
+        width += 2 if ord(ch) > 127 else 1
+    return width
+
+
+def _build_notices_excel_bytes(rows: list[CrawlResult]) -> io.BytesIO:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "招投标标讯清单"
+
+    headers = [
+        "序号",
+        "公告标题",
+        "公告类型",
+        "所属业务网",
+        "来源平台",
+        "地区",
+        "发布日期",
+        "投标截止时间",
+        "预算/控制价",
+        "折算万元",
+        "采购人",
+        "代理机构",
+        "项目编号",
+        "采购方式",
+        "联系人及电话",
+        "AI匹配分",
+        "AI推荐理由",
+        "原文链接",
+    ]
+    ws.append(headers)
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(fill_type="solid", start_color="1E40AF", end_color="1E40AF")
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_align
+    ws.row_dimensions[1].height = 26
+    ws.freeze_panes = "A2"
+
+    col_widths = [_display_width(h) + 4 for h in headers]
+
+    for idx, r in enumerate(rows, start=1):
+        contacts_list = r.contacts if isinstance(r.contacts, list) else []
+        contact_parts: list[str] = []
+        for c in contacts_list:
+            if not isinstance(c, dict):
+                continue
+            role = str(c.get("role") or "").strip()
+            name = str(c.get("name") or "").strip()
+            phone = str(c.get("phone") or "").strip()
+            seg = name or role
+            if role and name and role != name:
+                seg = f"{role}:{name}"
+            if phone:
+                seg = f"{seg}({phone})" if seg else phone
+            if seg:
+                contact_parts.append(seg)
+        contacts_str = "；".join(contact_parts)
+
+        meta = r.extra_meta if isinstance(r.extra_meta, dict) else {}
+        budget_wan = _extract_row_budget_wan(r)
+        rel_score = float(r.relevance_score or 0.0)
+        rel_display = f"{round(rel_score * 100)}%" if rel_score > 0 else ""
+        rel_reason = str(meta.get("relevance_reason") or "").strip()
+
+        row_values = [
+            idx,
+            _excel_safe(r.title or ""),
+            _excel_safe(r.notice_type or "招标公告"),
+            _excel_safe(r.biz_net or ""),
+            _excel_safe(r.source or ""),
+            _excel_safe(r.area or "全国"),
+            _excel_safe(r.pub_date or ""),
+            _excel_safe(r.tender_end_time or ""),
+            _excel_safe(r.budget or ""),
+            budget_wan if budget_wan is not None else "",
+            _excel_safe(r.purchaser or ""),
+            _excel_safe(r.agency or ""),
+            _excel_safe(r.project_code or ""),
+            _excel_safe(r.purchase_method or ""),
+            _excel_safe(contacts_str),
+            rel_display,
+            _excel_safe(rel_reason),
+            _excel_safe(r.url or ""),
+        ]
+        ws.append(row_values)
+
+        for col_i, val in enumerate(row_values):
+            val_str = str(val or "")
+            sample = val_str[:46]
+            w = _display_width(sample) + 3
+            if w > col_widths[col_i]:
+                col_widths[col_i] = w
+
+    for col_idx, w in enumerate(col_widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = max(8, min(w, 52))
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+@router.get("/notices")
+async def search_notices(
+    q: str = "",
+    biz_net: str = "",
+    source_id: str = "",
+    notice_type: str = "",
+    area: str = "",
+    has_annex: bool | None = None,
+    category: str = "",
+    task_id: str = "",
+    only_unexpired: bool = False,
+    budget_min: float | None = None,
+    budget_max: float | None = None,
+    sort_by: str = "pub_date",
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    total, rows = await _query_notices_filtered(
+        db,
+        current_user,
+        q=q,
+        biz_net=biz_net,
+        source_id=source_id,
+        notice_type=notice_type,
+        area=area,
+        has_annex=has_annex,
+        category=category,
+        task_id=task_id,
+        only_unexpired=only_unexpired,
+        budget_min=budget_min,
+        budget_max=budget_max,
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
+    )
 
     return {
         "total": total,
@@ -1235,6 +1908,144 @@ async def search_notices(
         "page_size": page_size,
         "items": [_serialize_notice(r, include_full_content=False) for r in rows],
     }
+
+
+@router.post("/notices/ai-pick")
+async def ai_pick_notices(
+    body: NoticeAIPickRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """对本地已入库标讯执行 AI 智能挑标（不重爬外网），回写匹配分与理由并返回高匹配商机。"""
+    company_profile = (body.company_profile or "").strip()
+    if not company_profile:
+        raise HTTPException(status_code=400, detail="请先填写企业业务画像后再执行 AI 智能挑标")
+
+    threshold = max(0.0, min(float(body.threshold if body.threshold is not None else 0.6), 1.0))
+    limit = max(1, min(int(body.limit or 30), 60))
+
+    _, candidates = await _query_notices_filtered(
+        db,
+        current_user,
+        q=body.q,
+        biz_net=body.biz_net,
+        source_id=body.source_id,
+        notice_type=body.notice_type,
+        area=body.area,
+        only_unexpired=bool(body.only_unexpired),
+        sort_by="pub_date",
+        max_rows=limit,
+    )
+
+    if not candidates:
+        return {
+            "success": True,
+            "scanned_count": 0,
+            "matched_count": 0,
+            "threshold": threshold,
+            "items": [],
+        }
+
+    skill_items = [
+        {
+            "id": str(r.id),
+            "title": r.title or "",
+            "url": r.url or "",
+            "purchaser": r.purchaser or "",
+            "budget": r.budget or "",
+            "area": r.area or "全国",
+            "content": r.content or "",
+            "extra_meta": dict(r.extra_meta) if isinstance(r.extra_meta, dict) else {},
+        }
+        for r in candidates
+    ]
+
+    from services.news.skills.news_crawler_skill import AISemanticFilterSkill
+
+    gateway = _get_news_llm_gateway()
+    filter_skill = AISemanticFilterSkill()
+    filter_ctx = SkillContext(
+        project_id="",
+        db=db,
+        llm=gateway,
+        parameters={
+            "items": skill_items,
+            "company_profile": company_profile,
+            "threshold": threshold,
+        },
+    )
+    filter_result = await filter_skill.safe_execute(filter_ctx)
+    if not filter_result.success:
+        return {
+            "success": False,
+            "scanned_count": len(candidates),
+            "matched_count": 0,
+            "threshold": threshold,
+            "items": [],
+            "error": filter_result.error or "AI 模型调用失败，请检查模型配置",
+        }
+
+    filtered_items = (filter_result.data or {}).get("filtered", [])
+    _, matched_rows = _apply_ai_scores_to_rows(candidates, skill_items, filtered_items, threshold)
+    await db.flush()
+
+    return {
+        "success": True,
+        "scanned_count": len(candidates),
+        "matched_count": len(matched_rows),
+        "threshold": threshold,
+        "items": [_serialize_notice(r, include_full_content=False) for r in matched_rows],
+    }
+
+
+@router.get("/notices/export")
+async def export_notices_excel(
+    q: str = "",
+    biz_net: str = "",
+    source_id: str = "",
+    notice_type: str = "",
+    area: str = "",
+    has_annex: bool | None = None,
+    category: str = "",
+    task_id: str = "",
+    only_unexpired: bool = False,
+    budget_min: float | None = None,
+    budget_max: float | None = None,
+    sort_by: str = "pub_date",
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按当前筛选条件将标讯库导出为 .xlsx 表格（最多 1000 条）。"""
+    _, rows = await _query_notices_filtered(
+        db,
+        current_user,
+        q=q,
+        biz_net=biz_net,
+        source_id=source_id,
+        notice_type=notice_type,
+        area=area,
+        has_annex=has_annex,
+        category=category,
+        task_id=task_id,
+        only_unexpired=only_unexpired,
+        budget_min=budget_min,
+        budget_max=budget_max,
+        sort_by=sort_by,
+        max_rows=1000,
+    )
+
+    excel_buf = _build_notices_excel_bytes(rows)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ascii_name = f"tender_notices_{stamp}.xlsx"
+    utf8_name = quote(f"招投标标讯清单_{stamp}.xlsx")
+
+    return StreamingResponse(
+        excel_buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+        },
+    )
 
 
 @router.get("/notices/{notice_id}")
@@ -1361,6 +2172,15 @@ async def update_notice_fields(
                 setattr(row, field, cleaned)
         else:
             setattr(row, field, cleaned or None)
+
+    if body.budget is not None:
+        new_meta = dict(row.extra_meta) if isinstance(row.extra_meta, dict) else {}
+        parsed_wan = _parse_budget_str_to_wan(row.budget)
+        if parsed_wan is not None:
+            new_meta["budget_wan"] = parsed_wan
+        else:
+            new_meta.pop("budget_wan", None)
+        row.extra_meta = new_meta
 
     await db.flush()
     return {"success": True, "notice": _serialize_notice(row, include_full_content=True)}

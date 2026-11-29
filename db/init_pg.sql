@@ -392,6 +392,7 @@ CREATE TABLE IF NOT EXISTS monitoring_tasks (
     lookback_hours INTEGER DEFAULT 72,                 -- 采集回溯时间窗口（小时）
     max_pages INTEGER DEFAULT 2,                       -- 单栏目最大翻页数
     interval_minutes INTEGER DEFAULT 60,               -- 监控间隔（分钟）
+    webhook_url VARCHAR(500) DEFAULT '',               -- 群机器人 Webhook 推送地址（飞书/钉钉/企微/通用）
     enabled BOOLEAN DEFAULT TRUE,                      -- 任务是否启用
     last_run_at TIMESTAMP,                             -- 上次执行时间
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -408,6 +409,7 @@ COMMENT ON COLUMN monitoring_tasks.biz_nets IS '监控业务网列表（六张�
 COMMENT ON COLUMN monitoring_tasks.lookback_hours IS '采集回溯时间窗口（小时）';
 COMMENT ON COLUMN monitoring_tasks.max_pages IS '单栏目最大翻页数';
 COMMENT ON COLUMN monitoring_tasks.interval_minutes IS '监控间隔（分钟）';
+COMMENT ON COLUMN monitoring_tasks.webhook_url IS '群机器人 Webhook 推送地址（飞书/钉钉/企微/通用）';
 COMMENT ON COLUMN monitoring_tasks.enabled IS '任务是否启用';
 COMMENT ON COLUMN monitoring_tasks.last_run_at IS '上次执行时间';
 COMMENT ON COLUMN monitoring_tasks.created_at IS '任务创建时间';

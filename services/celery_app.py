@@ -39,6 +39,7 @@ def run_news_monitor(self):
     from services.llm_factory import get_llm_gateway
     from services.models import MonitoringTask
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
+    from services.news.skills.notification_skill import send_in_app_notification
     from services.routers.news import _get_user_fingerprints, _save_crawl_results
 
     async def _run():
@@ -77,6 +78,16 @@ def run_news_monitor(self):
                         items = data.get("results", [])
                         saved_count = await _save_crawl_results(db, str(task.id), items)
                         task.last_run_at = datetime.now()
+                        if saved_count > 0 and task.user_id:
+                            sample_titles = "、".join(
+                                str(it.get("title", ""))[:30] for it in items[:3] if isinstance(it, dict)
+                            )
+                            await send_in_app_notification(
+                                db,
+                                str(task.user_id),
+                                title=f"招标监控新标讯：{task.name}",
+                                content=f"本次新增匹配标讯 {saved_count} 条（{sample_titles}）",
+                            )
                         await db.commit()
                         results.append({
                             "task_id": str(task.id),
@@ -139,13 +150,36 @@ def run_full_check(self, project_id: str):
             if not tender_text or not bid_text:
                 return {"error": "招标文件或投标文件内容为空"}
 
-            gateway = get_llm_gateway()
+            from services.llm_factory import get_agent_llm, get_llm_gateway
+            from services.news.skills.notification_skill import send_in_app_notification
+
+            gateway = await get_agent_llm(
+                "final_check", db, fallback_gateway=get_llm_gateway()
+            )
             skill = FullCheckSkill()
             ctx = SkillContext(
-                project_id=project_id, db=db, llm=gateway,
-                parameters={"tender_text": tender_text, "bid_text": bid_text},
+                project_id=project_id,
+                db=db,
+                llm=gateway,
+                parameters={
+                    "tender_text": tender_text,
+                    "bid_text": bid_text,
+                    "persist_reports": True,
+                },
             )
             result = await skill.safe_execute(ctx)
+            if result.success and isinstance(result.data, dict):
+                risk_data = result.data.get("risk_score") or {}
+                if result.data.get("has_critical_issues") or risk_data.get("veto"):
+                    veto_reasons = "；".join(risk_data.get("veto_reasons") or [])
+                    await send_in_app_notification(
+                        db,
+                        str(proj.user_id),
+                        title=f"标书终审高风险预警：{proj.name}",
+                        content=veto_reasons or result.data.get("conclusion", "发现高风险或废标否决项，请及时整改"),
+                        project_id=project_id,
+                    )
+                await db.commit()
             return {"success": result.success, "data": result.data, "error": result.error}
 
     loop = asyncio.new_event_loop()

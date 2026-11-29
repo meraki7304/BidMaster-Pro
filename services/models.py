@@ -242,6 +242,7 @@ class MonitoringTask(Base):
     lookback_hours = Column(Integer, default=72)
     max_pages = Column(Integer, default=2)
     interval_minutes = Column(Integer, default=60)
+    webhook_url = Column(String(500), default="")
     enabled = Column(Boolean, default=True)
     last_run_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.now)

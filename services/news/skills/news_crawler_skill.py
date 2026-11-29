@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -14,7 +15,7 @@ class NewsCrawlerSkill(Skill):
     name = "news_crawler"
     description = "六张网多源招投标公告深网采集与结构化提取"
     category = "news"
-    version = "2.0.0"
+    version = "2.1.0"
     triggers = ["爬虫", "采集", "抓取", "监控", "招投标", "标讯"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -31,6 +32,8 @@ class NewsCrawlerSkill(Skill):
         existing_fps = set(ctx.parameters.get("existing_fingerprints") or [])
         raw_strict = ctx.parameters.get("strict_filter")
         strict_filter = True if raw_strict is None else bool(raw_strict)
+        concurrency = max(1, int(ctx.parameters.get("concurrency") or 4))
+        progress_callback = ctx.parameters.get("progress_callback")
 
         engine = TenderCrawlerEngine(pace=pace)
         data = await engine.crawl(
@@ -45,6 +48,8 @@ class NewsCrawlerSkill(Skill):
             max_items_per_source=max_items_per_source,
             existing_fingerprints=existing_fps,
             strict_filter=strict_filter,
+            concurrency=concurrency,
+            progress_callback=progress_callback,
         )
         return SkillResult(success=True, data=data)
 
@@ -56,7 +61,7 @@ class AISemanticFilterSkill(Skill):
     name = "ai_semantic_filter"
     description = "AI语义过滤(判断标讯与企业画像相关性)"
     category = "news"
-    version = "1.1.0"
+    version = "1.2.0"
     triggers = ["语义过滤", "相关性", "AI过滤"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -65,16 +70,22 @@ class AISemanticFilterSkill(Skill):
         threshold = float(ctx.parameters.get("threshold", 0.6))
 
         if not items:
-            return SkillResult(success=True, data={"filtered": [], "total": 0, "relevant": 0})
+            return SkillResult(success=True, data={"filtered": [], "total": 0, "relevant": 0, "threshold": threshold})
 
         if not company_profile:
-            return SkillResult(success=True, data={"filtered": items, "total": len(items), "relevant": len(items)})
+            return SkillResult(
+                success=True,
+                data={"filtered": items, "total": len(items), "relevant": len(items), "threshold": threshold},
+            )
 
-        relevant_items: list[dict[str, Any]] = []
-        batch_size = 5
+        if ctx.llm is None:
+            return SkillResult(success=False, error="AI 模型调用失败，请检查模型配置：未配置可用 LLM 客户端")
 
-        for i in range(0, len(items), batch_size):
-            batch = items[i : i + batch_size]
+        batch_size = 10
+        batches = [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
+        sem = asyncio.Semaphore(2)
+
+        async def _score_batch(batch: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None]:
             batch_text = ""
             for idx, item in enumerate(batch):
                 title = item.get("title", "")
@@ -104,23 +115,48 @@ class AISemanticFilterSkill(Skill):
                 {"role": "user", "content": batch_text},
             ]
 
-            try:
-                result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-                if result and "results" in result:
+            async with sem:
+                try:
+                    result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+                    if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+                        raise ValueError("模型未返回有效的 results JSON 结构")
+                    batch_relevant: list[dict[str, Any]] = []
                     for r in result["results"]:
+                        if not isinstance(r, dict):
+                            continue
                         idx = int(r.get("index", 0)) - 1
                         if 0 <= idx < len(batch):
-                            score = float(r.get("score", 0))
+                            score = float(r.get("score", 0) or 0)
+                            reason = str(r.get("reason", "") or "")
                             batch[idx]["relevance_score"] = score
                             meta = dict(batch[idx].get("extra_meta") or {})
-                            meta["relevance_reason"] = r.get("reason", "")
+                            meta["relevance_reason"] = reason
                             batch[idx]["extra_meta"] = meta
-                            batch[idx]["relevance_reason"] = r.get("reason", "")
+                            batch[idx]["relevance_reason"] = reason
                             if score >= threshold:
-                                relevant_items.append(batch[idx])
-            except Exception as e:
-                logger.warning("AI语义过滤失败: %s", e)
-                relevant_items.extend(batch)
+                                batch_relevant.append(batch[idx])
+                    return batch_relevant, None
+                except Exception as exc:
+                    logger.warning("AI语义过滤批次失败: %s", exc)
+                    return [], str(exc) or exc.__class__.__name__
+
+        batch_outcomes = await asyncio.gather(*(_score_batch(b) for b in batches))
+
+        relevant_items: list[dict[str, Any]] = []
+        failed_batches = 0
+        last_err = ""
+        for batch_relevant, err in batch_outcomes:
+            if err is not None:
+                failed_batches += 1
+                last_err = err
+            else:
+                relevant_items.extend(batch_relevant)
+
+        if failed_batches == len(batches):
+            return SkillResult(
+                success=False,
+                error=f"AI 模型调用失败，请检查模型配置：{last_err}",
+            )
 
         return SkillResult(
             success=True,
@@ -129,56 +165,10 @@ class AISemanticFilterSkill(Skill):
                 "total": len(items),
                 "relevant": len(relevant_items),
                 "threshold": threshold,
+                "failed_batches": failed_batches,
             },
         )
 
 
-class NotificationSkill(Skill):
-    name = "notification"
-    description = "多通道通知推送"
-    category = "news"
-    version = "1.0.0"
-    triggers = ["通知", "推送", "提醒"]
-
-    async def execute(self, ctx: SkillContext) -> SkillResult:
-        title = ctx.parameters.get("title", "招标资讯通知")
-        content = ctx.parameters.get("content", "")
-        channels = ctx.parameters.get("channels", ["desktop"])
-        webhook_url = ctx.parameters.get("webhook_url", "")
-        email_to = ctx.parameters.get("email_to", "")
-
-        results: dict[str, Any] = {}
-
-        if "desktop" in channels:
-            results["desktop"] = {"status": "sent", "title": title}
-
-        if "webhook" in channels and webhook_url:
-            try:
-                import httpx
-
-                async with httpx.AsyncClient(timeout=10) as client:
-                    resp = await client.post(
-                        webhook_url,
-                        json={
-                            "title": title,
-                            "content": content,
-                            "type": "bid_news",
-                        },
-                    )
-                    results["webhook"] = {
-                        "status": "sent" if resp.status_code == 200 else "failed",
-                        "code": resp.status_code,
-                    }
-            except Exception as e:
-                results["webhook"] = {"status": "failed", "error": str(e)}
-
-        if "email" in channels and email_to:
-            results["email"] = {"status": "configured", "to": email_to}
-
-        return SkillResult(
-            success=True,
-            data={
-                "notification_results": results,
-                "channels_used": list(results.keys()),
-            },
-        )
+# NotificationSkill 已独立迁移至 notification_skill.py，此处保留重导出以兼容既有导入路径
+from services.news.skills.notification_skill import NotificationSkill  # noqa: E402, F401

@@ -7,8 +7,10 @@
 --   1. 创建数据库: CREATE DATABASE bidmaster;
 --   2. 执行初始化: psql -U postgres -d bidmaster -f init_pg.sql
 --
--- 注意：以下表结构由 SQLAlchemy 自动创建（Base.metadata.create_all）
--- 此脚本仅用于手动初始化或参考
+-- 注意：
+--   1. 单机版（SQLite）与团队版（PostgreSQL）运行期均由后端启动自动建表（Base.metadata.create_all）、
+--      增量补列及写入种子数据，无需手动执行 SQL 脚本。
+--   2. 此脚本用于需要提前在 PostgreSQL 16+ 手动初始化表结构、注释与基础数据的场景，支持幂等重复执行。
 -- ============================================================
 
 -- 启用 UUID 扩展
@@ -25,7 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     name VARCHAR(100) NOT NULL,                        -- 用户姓名，显示名称
     role VARCHAR(20) DEFAULT 'writer',                 -- 内置角色标识：admin(管理员)/project_manager(项目经理)/writer(撰写员)/reviewer(审核员)
     avatar VARCHAR(500),                               -- 用户头像 URL 地址
-    password_hash VARCHAR(255),                        -- 密码哈希值，使用 bcrypt 算法加密
+    password_hash VARCHAR(255),                        -- 密码哈希值，使用加盐 PBKDF2-HMAC-SHA256 加密（兼容历史 SHA-256）
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,    -- 用户创建时间
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP     -- 用户信息最后更新时间
 );
@@ -35,7 +37,7 @@ COMMENT ON COLUMN users.email IS '登录邮箱，唯一标识用户';
 COMMENT ON COLUMN users.name IS '用户姓名，显示名称';
 COMMENT ON COLUMN users.role IS '内置角色标识：admin/project_manager/writer/reviewer';
 COMMENT ON COLUMN users.avatar IS '用户头像 URL 地址';
-COMMENT ON COLUMN users.password_hash IS '密码哈希值，使用 bcrypt 算法加密';
+COMMENT ON COLUMN users.password_hash IS '密码哈希值，使用加盐 PBKDF2-HMAC-SHA256 加密（兼容历史 SHA-256）';
 COMMENT ON COLUMN users.created_at IS '用户创建时间';
 COMMENT ON COLUMN users.updated_at IS '用户信息最后更新时间';
 
@@ -111,7 +113,7 @@ CREATE TABLE IF NOT EXISTS projects (
     user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,  -- 项目创建者用户ID
     name VARCHAR(200) NOT NULL,                        -- 项目名称
     status VARCHAR(50) DEFAULT 'created',              -- 项目状态：created(创建)/interpreting(解读中)/analyzing(分析中)/outlining(大纲)/generating(生成中)/checking(检查中)/formatting(格式化)/completed(完成)/archived(归档)
-    tender_doc_id VARCHAR(36) REFERENCES documents(id),-- 关联的招标文件文档ID
+    tender_doc_id VARCHAR(36),                         -- 关联的招标文件文档ID（在 documents 表创建后补充外键约束）
     config JSON,                                       -- 项目配置信息（模板选择、参数设置等）
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -148,6 +150,23 @@ COMMENT ON COLUMN documents.file_size IS '文件大小（字节）';
 COMMENT ON COLUMN documents.parsed_content IS '解析后的文本内容';
 COMMENT ON COLUMN documents.doc_metadata IS '文档元数据（页数、表格数、章节结构等）';
 COMMENT ON COLUMN documents.created_at IS '文档上传时间';
+
+-- 补充 projects.tender_doc_id -> documents(id) 双向外键约束（避免建表顺序循环依赖且保持幂等）
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+        WHERE c.conrelid = 'projects'::regclass
+          AND c.contype = 'f'
+          AND a.attname = 'tender_doc_id'
+    ) THEN
+        ALTER TABLE projects
+            ADD CONSTRAINT fk_projects_tender_doc_id
+            FOREIGN KEY (tender_doc_id) REFERENCES documents(id) ON DELETE SET NULL;
+    END IF;
+END $$;
 
 -- ============================================================
 -- 三、招标解读模块
@@ -581,79 +600,139 @@ ON CONFLICT (code) DO NOTHING;
 
 -- 管理员: 拥有所有权限
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
-SELECT '00000000-0000-0000-rp-admin-' || p.code, r.id, p.id
-FROM rbac_roles r, rbac_permissions p WHERE r.name = 'admin'
-ON CONFLICT (role_id, permission_id) DO NOTHING;
+SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
+FROM rbac_roles r, rbac_permissions p
+WHERE r.name = 'admin'
+  AND NOT EXISTS (
+      SELECT 1 FROM rbac_role_permissions rp
+      WHERE rp.role_id = r.id AND rp.permission_id = p.id
+  )
+ON CONFLICT (id) DO NOTHING;
 
 -- 项目经理: 除 settings.rbac 和 settings.agent 外所有权限
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
-SELECT '00000000-0000-0000-rp-mgr-' || p.code, r.id, p.id
+SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
-WHERE r.name = 'project_manager' AND p.code NOT IN ('settings.rbac', 'settings.agent')
-ON CONFLICT (role_id, permission_id) DO NOTHING;
+WHERE r.name = 'project_manager'
+  AND p.code NOT IN ('settings.rbac', 'settings.agent')
+  AND NOT EXISTS (
+      SELECT 1 FROM rbac_role_permissions rp
+      WHERE rp.role_id = r.id AND rp.permission_id = p.id
+  )
+ON CONFLICT (id) DO NOTHING;
 
 -- 撰写员: 项目读写 + 解读 + 生成 + 检查执行/导出 + 格式化执行 + 知识搜索
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
-SELECT '00000000-0000-0000-rp-writer-' || p.code, r.id, p.id
+SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
-WHERE r.name = 'writer' AND p.code IN (
-    'project.create', 'project.read', 'project.update',
-    'interpret.upload', 'interpret.parse', 'interpret.view',
-    'generate.outline', 'generate.content', 'generate.review',
-    'check.run', 'check.export',
-    'format.run',
-    'knowledge.search'
-)
-ON CONFLICT (role_id, permission_id) DO NOTHING;
+WHERE r.name = 'writer'
+  AND p.code IN (
+      'project.create', 'project.read', 'project.update',
+      'interpret.upload', 'interpret.parse', 'interpret.view',
+      'generate.outline', 'generate.content', 'generate.review',
+      'check.run', 'check.export',
+      'format.run',
+      'knowledge.search'
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM rbac_role_permissions rp
+      WHERE rp.role_id = r.id AND rp.permission_id = p.id
+  )
+ON CONFLICT (id) DO NOTHING;
 
 -- 审核员: 项目查看 + 解读查看 + 内容审核 + 检查 + 格式化
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
-SELECT '00000000-0000-0000-rp-reviewer-' || p.code, r.id, p.id
+SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
-WHERE r.name = 'reviewer' AND p.code IN (
-    'project.read',
-    'interpret.view',
-    'generate.review',
-    'check.run', 'check.export', 'check.report',
-    'format.run'
-)
-ON CONFLICT (role_id, permission_id) DO NOTHING;
+WHERE r.name = 'reviewer'
+  AND p.code IN (
+      'project.read',
+      'interpret.view',
+      'generate.review',
+      'check.run', 'check.export', 'check.report',
+      'format.run'
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM rbac_role_permissions rp
+      WHERE rp.role_id = r.id AND rp.permission_id = p.id
+  )
+ON CONFLICT (id) DO NOTHING;
 
 -- ============================================================
 -- 十二、初始数据 - 默认管理员
+-- 默认密码: admin123（PBKDF2-HMAC-SHA256，与 core/security.py 一致，生产环境请立即修改）
 -- ============================================================
 
 INSERT INTO users (id, email, name, role, password_hash)
-VALUES ('00000000-0000-0000-0000-user00001', 'admin@bidmaster.pro', '系统管理员', 'admin', '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9')
+VALUES (
+    '00000000-0000-0000-0000-user00001',
+    'admin@bidmaster.pro',
+    '系统管理员',
+    'admin',
+    'pbkdf2$120000$42445ee2301a80a91af83e4ce91d72cd$2441ec5c8fc410d98bb6ce647fcbe11ddd2bb90361465c5110a6569e5a08dda0'
+)
 ON CONFLICT (email) DO NOTHING;
 
 -- 绑定管理员角色
 INSERT INTO rbac_user_roles (id, user_id, role_id)
-SELECT '00000000-0000-0000-ur-admin-role', u.id, r.id
+SELECT md5('ur:' || u.email || ':' || r.name)::uuid::varchar(36), u.id, r.id
 FROM users u, rbac_roles r
-WHERE u.email = 'admin@bidmaster.pro' AND r.name = 'admin'
-ON CONFLICT (user_id, role_id) DO NOTHING;
+WHERE u.email = 'admin@bidmaster.pro'
+  AND r.name = 'admin'
+  AND NOT EXISTS (
+      SELECT 1 FROM rbac_user_roles ur
+      WHERE ur.user_id = u.id AND ur.role_id = r.id
+  )
+ON CONFLICT (id) DO NOTHING;
 
 -- ============================================================
--- 十三、初始数据 - 默认 Agent 配置 (与 llm_config.py DEFAULT_AGENTS 对齐)
+-- 十三、初始数据 - 默认 Agent 配置 (与 services/llm_factory.py DEFAULT_AGENT_SPECS 对齐)
 -- ============================================================
 
 INSERT INTO agent_configs (id, name, workflow_dsl, skills, config, enabled) VALUES
     ('00000000-0000-0000-agent-0001', 'interpret', '{}', '[]',
-     '{"display_name": "招标解读Agent", "description": "解读招标文件，提取关键信息、评分标准、资质要求", "temperature": 0.3, "max_tokens": 8192}', TRUE),
+     '{"display_name": "招标解读Agent", "description": "解读招标文件，提取关键信息、评分标准、资质要求", "provider_id": "", "model": "", "temperature": 0.3, "max_tokens": 8192}', TRUE),
     ('00000000-0000-0000-agent-0002', 'outline', '{}', '[]',
-     '{"display_name": "大纲生成Agent", "description": "根据解读结果生成投标大纲，对齐评分项", "temperature": 0.5, "max_tokens": 4096}', TRUE),
+     '{"display_name": "大纲生成Agent", "description": "根据解读结果生成投标大纲，对齐评分项", "provider_id": "", "model": "", "temperature": 0.2, "max_tokens": 8192}', TRUE),
     ('00000000-0000-0000-agent-0003', 'content', '{}', '[]',
-     '{"display_name": "内容生成Agent", "description": "根据大纲逐章节生成标书内容", "temperature": 0.7, "max_tokens": 8192}', TRUE),
+     '{"display_name": "内容生成Agent", "description": "根据大纲逐章节生成标书内容", "provider_id": "", "model": "", "temperature": 0.7, "max_tokens": 8192}', TRUE),
     ('00000000-0000-0000-agent-0004', 'check', '{}', '[]',
-     '{"display_name": "质量检查Agent", "description": "对生成内容进行合规性、一致性、完整性检查", "temperature": 0.2, "max_tokens": 4096}', TRUE),
+     '{"display_name": "质量检查Agent", "description": "对生成内容进行合规性、一致性、完整性检查", "provider_id": "", "model": "", "temperature": 0.2, "max_tokens": 8192}', TRUE),
     ('00000000-0000-0000-agent-0005', 'format', '{}', '[]',
-     '{"display_name": "格式排版Agent", "description": "对文档进行格式排版和美化", "temperature": 0.1, "max_tokens": 2048}', TRUE),
+     '{"display_name": "格式排版Agent", "description": "对文档进行格式排版和美化", "provider_id": "", "model": "", "temperature": 0.1, "max_tokens": 4096}', TRUE),
     ('00000000-0000-0000-agent-0006', 'final_check', '{}', '[]',
-     '{"display_name": "终审Agent", "description": "最终全面检查，确保无遗漏", "temperature": 0.1, "max_tokens": 4096}', TRUE),
+     '{"display_name": "终审Agent", "description": "最终全面检查，确保无遗漏", "provider_id": "", "model": "", "temperature": 0.1, "max_tokens": 8192}', TRUE),
     ('00000000-0000-0000-agent-0007', 'export', '{}', '[]',
-     '{"display_name": "导出Agent", "description": "导出最终投标文件", "temperature": 0.0, "max_tokens": 2048}', TRUE)
+     '{"display_name": "导出Agent", "description": "导出最终投标文件", "provider_id": "", "model": "", "temperature": 0.0, "max_tokens": 4096}', TRUE)
 ON CONFLICT (name) DO NOTHING;
+
+-- ============================================================
+-- 十四、初始数据 - 内置模型供应商与默认能力绑定 (与 services/model_hub.py 对齐)
+-- ============================================================
+
+INSERT INTO model_providers (id, name, api_base, api_key, llm_protocol, image_protocol, capabilities, models, is_builtin, enabled, sort_order, extra) VALUES
+    ('siliconflow', '硅基流动', 'https://api.siliconflow.cn/v1', '', 'openai', 'siliconflow_image',
+     '["llm", "embedding", "image"]', '{"llm": [], "embedding": [], "image": []}', TRUE, TRUE, 10,
+     '{"description": "硅基流动一站式模型平台，配置一次 Key 即可同时用于对话、向量化与 AI 配图"}'),
+    ('deepseek', 'DeepSeek', 'https://api.deepseek.com', '', 'openai', '',
+     '["llm"]', '{"llm": [], "embedding": [], "image": []}', TRUE, TRUE, 20,
+     '{"description": "DeepSeek 官方推理与对话大模型"}'),
+    ('dashscope', '阿里百炼', 'https://dashscope.aliyuncs.com/compatible-mode/v1', '', 'openai', 'dashscope_image',
+     '["llm", "embedding", "image"]', '{"llm": [], "embedding": [], "image": []}', TRUE, TRUE, 30,
+     '{"description": "阿里云百炼平台（通义千问、文本向量与通义万相生图）"}'),
+    ('volcengine', '火山方舟', 'https://ark.cn-beijing.volces.com/api/v3', '', 'openai', 'volcengine_ark',
+     '["llm", "embedding", "image"]', '{"llm": [], "embedding": [], "image": []}', TRUE, TRUE, 40,
+     '{"description": "字节火山方舟平台（豆包大模型、向量与视觉生成）"}'),
+    ('openai', 'OpenAI', 'https://api.openai.com/v1', '', 'openai_responses', 'openai_image',
+     '["llm", "embedding", "image"]', '{"llm": [], "embedding": [], "image": []}', TRUE, TRUE, 50,
+     '{"description": "OpenAI 官方接口（Responses / Embedding / GPT Image）"}')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO model_bindings (capability, provider_id, model, config) VALUES
+    ('llm', '', '', '{}'),
+    ('embedding', '', '', '{"protocol": "openai"}'),
+    ('image', '', '', '{"default_size": "landscape_16_9", "remove_watermark": true}')
+ON CONFLICT (capability) DO NOTHING;
 
 -- 完成
 SELECT 'BidMaster Pro database initialized successfully!' AS message;

@@ -20,9 +20,11 @@ import {
   ShieldAlert,
   Search,
   X,
+  Lock,
 } from 'lucide-react';
 import { getApiErrorMessage, projectApi } from '../services/api';
 import { useAppStore } from '../stores/appStore';
+import { getProjectDisplayStatus, getProjectWorkflowState } from '../utils/workflow';
 
 type StatusFilter = 'all' | 'in_progress' | 'pending' | 'completed';
 
@@ -83,32 +85,6 @@ const quickActions = [
   { path: '/format?tab=format', icon: Wand2, label: '外部Word排版', desc: '一键套用规范标书版式', color: '#475569', bg: '#f1f5f9' },
   { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '查看最新招投标热点资讯', color: '#059669', bg: '#ecfdf5' },
 ];
-
-const statusToStep: Record<string, number> = {
-  created: 0,
-  interpreting: 0,
-  analyzing: 0,
-  outlining: 1,
-  generating: 1,
-  checking: 2,
-  formatting: 2,
-  completed: 3,
-  archived: 3,
-};
-
-type BadgeTone = 'neutral' | 'primary' | 'success' | 'warning';
-
-const statusMap: Record<string, { label: string; tone: BadgeTone; dotColor: string }> = {
-  created: { label: '待启动', tone: 'neutral', dotColor: '#64748b' },
-  interpreting: { label: '解读中', tone: 'primary', dotColor: '#2563eb' },
-  analyzing: { label: '分析中', tone: 'primary', dotColor: '#2563eb' },
-  outlining: { label: '大纲中', tone: 'success', dotColor: '#059669' },
-  generating: { label: '生成中', tone: 'success', dotColor: '#059669' },
-  checking: { label: '检查中', tone: 'warning', dotColor: '#d97706' },
-  formatting: { label: '导出排版中', tone: 'success', dotColor: '#0f766e' },
-  completed: { label: '已完成', tone: 'success', dotColor: '#059669' },
-  archived: { label: '已归档', tone: 'neutral', dotColor: '#64748b' },
-};
 
 function matchesStatusFilter(status: string, filter: StatusFilter): boolean {
   if (filter === 'all') return true;
@@ -171,9 +147,12 @@ export default function DashboardPage() {
     }
   };
 
-  const currentProject = projects.find((p) => p.id === currentProjectId);
-  const currentStep = currentProject ? (statusToStep[currentProject.status] ?? 0) : 0;
-  const activeStepMeta = pipelineSteps[Math.min(currentStep, 2)];
+  const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const currentWorkflow = getProjectWorkflowState(currentProject);
+  const currentStep = currentWorkflow.currentStageIndex;
+  const activeStepMeta =
+    pipelineSteps.find((s) => s.path === currentWorkflow.recommendedPath) || pipelineSteps[0];
+  const guideStepAccess = currentWorkflow.steps[activeGuideStep];
 
   const totalProjects = projects.length;
   const completedProjects = projects.filter((p) => p.status === 'completed' || p.status === 'archived').length;
@@ -337,7 +316,7 @@ export default function DashboardPage() {
                   {currentProject.name}
                 </h3>
                 {(() => {
-                  const st = statusMap[currentProject.status] || statusMap.created;
+                  const st = getProjectDisplayStatus(currentProject);
                   return (
                     <span className={`bm-badge bm-badge-${st.tone}`}>
                       <span
@@ -357,7 +336,7 @@ export default function DashboardPage() {
 
             <button
               type="button"
-              onClick={() => navigate(activeStepMeta.path)}
+              onClick={() => navigate(currentWorkflow.recommendedPath)}
               className="bm-btn bm-btn-primary"
             >
               <span>继续推进（{activeStepMeta.label}）</span>
@@ -374,14 +353,20 @@ export default function DashboardPage() {
             }}
           >
             {pipelineSteps.map((step, idx) => {
-              const isCompleted = currentStep > idx;
-              const isActive = currentStep === idx;
+              const stepAccess = currentWorkflow.steps[idx];
+              const isCompleted = stepAccess.completed;
+              const isLocked = !stepAccess.unlocked;
+              const isActive = !isLocked && currentWorkflow.recommendedPath === step.path && currentStep < 3;
 
               return (
                 <button
                   key={step.path}
                   type="button"
-                  onClick={() => navigate(step.path)}
+                  disabled={isLocked}
+                  onClick={() => {
+                    if (!isLocked) navigate(step.path);
+                  }}
+                  title={isLocked ? stepAccess.disabledReason : `进入第 ${idx + 1} 步：${step.label}`}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -392,7 +377,8 @@ export default function DashboardPage() {
                       ? `1px solid ${step.color}55`
                       : '1px solid var(--color-border)',
                     background: isActive ? step.bg : 'var(--color-surface-subtle)',
-                    cursor: 'pointer',
+                    cursor: isLocked ? 'not-allowed' : 'pointer',
+                    opacity: isLocked ? 0.56 : 1,
                     textAlign: 'left',
                     transition: 'all var(--transition-fast)',
                   }}
@@ -426,7 +412,11 @@ export default function DashboardPage() {
                       style={{
                         fontSize: '13px',
                         fontWeight: isActive || isCompleted ? 600 : 500,
-                        color: isActive ? 'var(--color-text)' : 'var(--color-text-body)',
+                        color: isLocked
+                          ? 'var(--color-text-muted)'
+                          : isActive
+                            ? 'var(--color-text)'
+                            : 'var(--color-text-body)',
                         lineHeight: 1.3,
                       }}
                     >
@@ -435,22 +425,28 @@ export default function DashboardPage() {
                     <div
                       style={{
                         fontSize: '12px',
-                        color: isActive
-                          ? step.color
-                          : isCompleted
-                            ? 'var(--color-success)'
-                            : 'var(--color-text-muted)',
+                        color: isLocked
+                          ? 'var(--color-text-muted)'
+                          : isActive
+                            ? step.color
+                            : isCompleted
+                              ? 'var(--color-success)'
+                              : 'var(--color-text-secondary)',
                         marginTop: '1px',
                       }}
                     >
-                      {isCompleted ? '已完成' : isActive ? '当前阶段' : '待推进'}
+                      {isActive && stepAccess.statusLabel === '待开始' ? '当前阶段' : stepAccess.statusLabel}
                     </div>
                   </div>
-                  <ArrowRight
-                    size={13}
-                    color={isActive ? step.color : 'var(--color-border-strong)'}
-                    style={{ flexShrink: 0 }}
-                  />
+                  {isLocked ? (
+                    <Lock size={13} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ArrowRight
+                      size={13}
+                      color={isActive ? step.color : 'var(--color-border-strong)'}
+                      style={{ flexShrink: 0 }}
+                    />
+                  )}
                 </button>
               );
             })}
@@ -576,11 +572,18 @@ export default function DashboardPage() {
 
               <button
                 type="button"
-                onClick={() => navigate(activeGuide.path)}
+                disabled={!guideStepAccess.unlocked}
+                onClick={() => {
+                  if (guideStepAccess.unlocked) {
+                    navigate(activeGuide.path);
+                  }
+                }}
+                title={guideStepAccess.unlocked ? `进入${activeGuide.label}` : guideStepAccess.disabledReason}
                 className="bm-btn bm-btn-soft bm-btn-sm"
+                style={{ cursor: guideStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
               >
                 <span>进入{activeGuide.label}</span>
-                <ArrowRight size={13} />
+                {guideStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
               </button>
             </div>
 
@@ -871,12 +874,9 @@ export default function DashboardPage() {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             {filteredProjects.map((project) => {
-              const st = statusMap[project.status] || {
-                label: project.status,
-                tone: 'neutral' as BadgeTone,
-                dotColor: '#64748b',
-              };
-              const pStep = statusToStep[project.status] ?? 0;
+              const st = getProjectDisplayStatus(project);
+              const pWorkflow = getProjectWorkflowState(project);
+              const pStep = pWorkflow.currentStageIndex;
               const isActive = project.id === currentProjectId;
               const stepIdx = Math.min(pStep, 2);
               const StepIcon = pipelineSteps[stepIdx].icon;
@@ -960,12 +960,13 @@ export default function DashboardPage() {
                     }}
                   >
                     {pipelineSteps.map((s, i) => {
-                      const done = pStep > i;
-                      const current = pStep === i;
+                      const sAccess = pWorkflow.steps[i];
+                      const done = sAccess.completed;
+                      const current = !done && sAccess.unlocked && pWorkflow.recommendedPath === s.path;
                       return (
                         <div
                           key={s.path}
-                          title={`${s.label}：${done ? '已完成' : current ? '进行中' : '待开始'}`}
+                          title={`${s.label}：${sAccess.statusLabel}`}
                           style={{
                             display: 'inline-flex',
                             alignItems: 'center',
@@ -1009,7 +1010,7 @@ export default function DashboardPage() {
                       onClick={(e) => {
                         e.stopPropagation();
                         setCurrentProject(project.id);
-                        navigate(pipelineSteps[stepIdx].path);
+                        navigate(pWorkflow.recommendedPath);
                       }}
                       className={`bm-btn bm-btn-sm ${isActive ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
                     >

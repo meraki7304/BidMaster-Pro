@@ -17,6 +17,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
+import { getProjectDisplayStatus, getProjectWorkflowState } from '../../utils/workflow';
 import {
   authApi,
   formatDbType,
@@ -39,18 +40,6 @@ const otherPageMeta: Record<string, { label: string; color: string }> = {
   '/knowledge': { label: '企业知识库', color: '#059669' },
   '/news': { label: '资讯中心', color: '#2563eb' },
   '/settings': { label: '平台设置', color: '#475569' },
-};
-
-const projectStatusMap: Record<string, { label: string; color: string }> = {
-  created: { label: '待启动', color: '#64748b' },
-  interpreting: { label: '解读中', color: '#2563eb' },
-  analyzing: { label: '分析中', color: '#2563eb' },
-  outlining: { label: '大纲中', color: '#059669' },
-  generating: { label: '生成中', color: '#059669' },
-  checking: { label: '检查中', color: '#d97706' },
-  formatting: { label: '导出排版中', color: '#0f766e' },
-  completed: { label: '已完成', color: '#059669' },
-  archived: { label: '已归档', color: '#64748b' },
 };
 
 export default function Header() {
@@ -93,9 +82,7 @@ export default function Header() {
   const dbLabel = formatDbType(dbType);
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
-  const currentStatus = currentProject
-    ? projectStatusMap[currentProject.status] || { label: currentProject.status, color: '#64748b' }
-    : null;
+  const currentStatus = currentProject ? getProjectDisplayStatus(currentProject) : null;
 
   useEffect(() => {
     return subscribeApiBase((nextBase) => {
@@ -192,6 +179,10 @@ export default function Header() {
       await refreshProjects();
       if (newId) {
         setCurrentProject(newId);
+        // 新项目尚未完成招标解读，若当前停留在后续步骤则直接回到第 1 步
+        if (currentPath === '/generate' || currentPath === '/export') {
+          navigate('/interpret');
+        }
       }
       setNewProjectName('');
       setShowQuickCreate(false);
@@ -384,7 +375,7 @@ export default function Header() {
                             width: '6px',
                             height: '6px',
                             borderRadius: '50%',
-                            background: currentStatus.color,
+                            background: currentStatus.dotColor,
                             flexShrink: 0,
                           }}
                         />
@@ -536,7 +527,7 @@ export default function Header() {
                     ) : (
                       projects.map((p) => {
                         const isSelected = p.id === currentProjectId;
-                        const st = projectStatusMap[p.status] || { label: p.status, color: '#64748b' };
+                        const st = getProjectDisplayStatus(p);
                         return (
                           <button
                             key={p.id}
@@ -544,6 +535,10 @@ export default function Header() {
                             onClick={() => {
                               setCurrentProject(p.id);
                               setShowProjectMenu(false);
+                              const targetWf = getProjectWorkflowState(p);
+                              if ((currentPath === '/generate' || currentPath === '/export') && !targetWf.canAccessPath(currentPath)) {
+                                navigate(targetWf.recommendedPath);
+                              }
                             }}
                             className={`bm-menu-item${isSelected ? ' is-selected' : ''}`}
                             style={{ justifyContent: 'space-between', padding: '8px 10px' }}
@@ -581,7 +576,7 @@ export default function Header() {
                                   width: '6px',
                                   height: '6px',
                                   borderRadius: '50%',
-                                  background: st.color,
+                                  background: st.dotColor,
                                 }}
                               />
                               {st.label}

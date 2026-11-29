@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import inspect
+import re
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings import get_bundle_root
 from core.skill_engine.registry import SkillRegistry
 from core.skill_engine.base import SkillContext
 from services.database import get_db
@@ -57,6 +62,87 @@ def _resolve_skill_agent_key(skill_name: str, category: str) -> str | None:
     return _SKILL_CATEGORY_AGENT_MAP.get(cat)
 
 
+_PARAM_GET_RE = re.compile(
+    r"""(?:ctx\.parameters|parameters)\s*(?:\.get\(\s*|\[\s*)(['"])([A-Za-z_][A-Za-z0-9_]*)\1"""
+)
+_INTERNAL_PARAM_KEYS: frozenset[str] = frozenset({"progress_callback"})
+
+
+def _extract_skill_parameters(cls: type) -> list[str]:
+    """从 Skill.execute 源码静态提取读取的参数键（失败时安全返回空列表）。"""
+    try:
+        src = inspect.getsource(cls.execute)
+    except (OSError, TypeError):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _PARAM_GET_RE.finditer(src):
+        key = match.group(2)
+        if key not in seen and key not in _INTERNAL_PARAM_KEYS:
+            seen.add(key)
+            found.append(key)
+    return found
+
+
+def _resolve_skill_source_file(cls: type) -> str:
+    """返回相对于项目根目录的源码路径，避免暴露宿主机绝对路径。"""
+    try:
+        raw_file = inspect.getsourcefile(cls) or inspect.getfile(cls)
+    except (OSError, TypeError):
+        return ""
+    if not raw_file:
+        return ""
+    file_path = Path(raw_file).resolve()
+    bundle_root = get_bundle_root().resolve()
+    try:
+        return file_path.relative_to(bundle_root).as_posix()
+    except ValueError:
+        return file_path.name
+
+
+def _load_skill_markdown_doc(skill_name: str, cls: type) -> tuple[str, dict]:
+    """优先读取类上已加载的 SKILL.md 文档，其次按技能名扫描 skills 目录。"""
+    doc = str(getattr(cls, "skill_doc", "") or "").strip()
+    meta = getattr(cls, "skill_md_meta", None)
+    if doc:
+        return doc, meta if isinstance(meta, dict) else {}
+
+    skills_root = get_bundle_root() / "skills"
+    if not skills_root.exists():
+        return "", {}
+
+    try:
+        from core.skill_engine.loader import SkillLoader
+
+        loader = SkillLoader(skills_root)
+        loaded = loader.load_all()
+        info = loaded.get(skill_name)
+        if info:
+            return str(info.get("body") or "").strip(), (
+                info.get("meta") if isinstance(info.get("meta"), dict) else {}
+            )
+    except Exception:
+        pass
+    return "", {}
+
+
+def _extract_skill_docstring(cls: type) -> str:
+    """提取 Skill 类、execute 方法或所属模块的中文文档说明。"""
+    parts: list[str] = []
+    cls_doc = (inspect.getdoc(cls) or "").strip()
+    if cls_doc:
+        parts.append(cls_doc)
+    exec_doc = (inspect.getdoc(getattr(cls, "execute", None)) or "").strip()
+    if exec_doc and exec_doc not in parts:
+        parts.append(exec_doc)
+    if not parts:
+        mod = inspect.getmodule(cls)
+        mod_doc = (inspect.getdoc(mod) or "").strip() if mod else ""
+        if mod_doc:
+            parts.append(mod_doc)
+    return "\n\n".join(parts)
+
+
 @router.get("/")
 async def list_skills():
     registry = SkillRegistry.instance()
@@ -69,12 +155,23 @@ async def get_skill_detail(skill_name: str):
     if not registry.has(skill_name):
         raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' 未找到")
     cls = registry.get(skill_name)
+    agent_key = _resolve_skill_agent_key(cls.name, getattr(cls, "category", ""))
+    skill_doc, skill_md_meta = _load_skill_markdown_doc(cls.name, cls)
     return {
         "name": cls.name,
         "description": cls.description,
         "category": cls.category,
         "version": cls.version,
-        "triggers": cls.triggers,
+        "triggers": list(cls.triggers or []),
+        "agent_key": agent_key,
+        "requires_llm": cls.name not in _NON_LLM_SKILLS,
+        "class_name": cls.__name__,
+        "module": cls.__module__,
+        "source_file": _resolve_skill_source_file(cls),
+        "docstring": _extract_skill_docstring(cls),
+        "parameters": _extract_skill_parameters(cls),
+        "skill_doc": skill_doc,
+        "skill_md_meta": skill_md_meta,
     }
 
 

@@ -1,5 +1,7 @@
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, Check, ChevronRight } from 'lucide-react';
+import { ArrowRight, Check, ChevronRight, Lock } from 'lucide-react';
+import { useAppStore } from '../../stores/appStore';
+import { getProjectWorkflowState } from '../../utils/workflow';
 
 export interface StepHeaderProps {
   step: number;
@@ -18,6 +20,12 @@ const pipelineSteps = [
 
 export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel }: StepHeaderProps) {
   const navigate = useNavigate();
+  const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const projects = useAppStore((s) => s.projects);
+  const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const workflowState = getProjectWorkflowState(currentProject);
+  const nextAccess = nextPath ? workflowState.getStepByPath(nextPath) : null;
+  const isNextLocked = Boolean(nextAccess && !nextAccess.unlocked);
 
   return (
     <div
@@ -129,15 +137,28 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
           }}
         >
           {pipelineSteps.map((s, idx) => {
+            const stepAccess = workflowState.steps[idx];
             const isCurrent = idx + 1 === step;
-            const isPast = idx + 1 < step;
+            const isCompleted = stepAccess.completed;
+            const isLocked = !stepAccess.unlocked && !isCurrent;
 
             return (
               <div key={s.path} style={{ display: 'inline-flex', alignItems: 'center' }}>
                 <button
                   type="button"
-                  onClick={() => navigate(s.path)}
-                  title={`前往第 ${idx + 1} 步：${s.fullLabel}`}
+                  disabled={isLocked}
+                  onClick={() => {
+                    if (!isLocked && !isCurrent) {
+                      navigate(s.path);
+                    }
+                  }}
+                  title={
+                    isLocked
+                      ? stepAccess.disabledReason
+                      : isCurrent
+                        ? `当前第 ${idx + 1} 步：${s.fullLabel}`
+                        : `前往第 ${idx + 1} 步：${s.fullLabel}`
+                  }
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -146,13 +167,14 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
                     padding: '0 10px',
                     borderRadius: '999px',
                     border: 'none',
-                    cursor: 'pointer',
+                    cursor: isLocked ? 'not-allowed' : isCurrent ? 'default' : 'pointer',
+                    opacity: isLocked ? 0.52 : 1,
                     fontSize: '12px',
                     fontWeight: isCurrent ? 600 : 500,
                     background: isCurrent ? 'var(--color-surface)' : 'transparent',
                     color: isCurrent
                       ? 'var(--color-text)'
-                      : isPast
+                      : isCompleted
                         ? 'var(--color-text-body)'
                         : 'var(--color-text-secondary)',
                     boxShadow: isCurrent ? 'var(--shadow-xs)' : 'none',
@@ -170,14 +192,19 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
                       justifyContent: 'center',
                       fontSize: '11px',
                       fontWeight: 700,
-                      background: isCurrent ? s.color : isPast ? `${s.color}18` : 'var(--color-surface-muted)',
-                      color: isCurrent ? '#ffffff' : isPast ? s.color : 'var(--color-text-muted)',
+                      background: isCurrent
+                        ? s.color
+                        : isCompleted
+                          ? `${s.color}18`
+                          : 'var(--color-surface-muted)',
+                      color: isCurrent ? '#ffffff' : isCompleted ? s.color : 'var(--color-text-muted)',
                       flexShrink: 0,
                     }}
                   >
-                    {isPast ? <Check size={10} strokeWidth={2.8} /> : idx + 1}
+                    {!isCurrent && isCompleted ? <Check size={10} strokeWidth={2.8} /> : idx + 1}
                   </span>
                   <span>{s.label}</span>
+                  {isLocked && <Lock size={10} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />}
                 </button>
                 {idx < pipelineSteps.length - 1 && (
                   <ChevronRight
@@ -194,12 +221,23 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
         {nextPath && nextLabel && (
           <button
             type="button"
-            onClick={() => navigate(nextPath)}
+            disabled={isNextLocked}
+            onClick={() => {
+              if (!isNextLocked) {
+                navigate(nextPath);
+              }
+            }}
+            title={isNextLocked ? nextAccess?.disabledReason : nextLabel}
             className="bm-btn bm-btn-primary bm-btn-sm"
-            style={{ height: '32px', padding: '0 13px', fontSize: '12.5px' }}
+            style={{
+              height: '32px',
+              padding: '0 13px',
+              fontSize: '12.5px',
+              cursor: isNextLocked ? 'not-allowed' : 'pointer',
+            }}
           >
             <span>{nextLabel}</span>
-            <ArrowRight size={13} />
+            {isNextLocked ? <Lock size={12} /> : <ArrowRight size={13} />}
           </button>
         )}
       </div>

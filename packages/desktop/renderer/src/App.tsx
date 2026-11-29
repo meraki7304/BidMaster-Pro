@@ -12,6 +12,7 @@ import NewsPage from './pages/NewsPage';
 import SettingsPage from './pages/SettingsPage';
 import LoginPage from './pages/LoginPage';
 import { DEFAULT_LOCAL_USER, useAppStore } from './stores/appStore';
+import { getProjectWorkflowState, type WorkflowStepNumber } from './utils/workflow';
 import {
   authApi,
   checkHealth,
@@ -213,6 +214,41 @@ function PublicOnlyRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function WorkflowStepGuard({
+  requiredStep,
+  children,
+}: {
+  requiredStep: WorkflowStepNumber;
+  children: React.ReactNode;
+}) {
+  const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const projects = useAppStore((s) => s.projects);
+  const projectsLoaded = useAppStore((s) => s.projectsLoaded);
+
+  // 首屏项目列表尚未拉取完成且已有本地选中项目时先等待，避免误将已完成前置步骤的项目重定向
+  if (!projectsLoaded && currentProjectId) {
+    return (
+      <div className="bm-page">
+        <div className="bm-card bm-empty" style={{ padding: '48px 20px' }}>
+          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
+            正在校验项目流程进度...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const workflowState = getProjectWorkflowState(currentProject);
+  const targetStep = workflowState.getStep(requiredStep);
+
+  if (!targetStep.unlocked) {
+    return <Navigate to={workflowState.recommendedPath} replace />;
+  }
+
+  return <>{children}</>;
+}
+
 export default function App() {
   useBackendAuthSync();
 
@@ -223,8 +259,22 @@ export default function App() {
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
         <Route path="/dashboard" element={<DashboardPage />} />
         <Route path="/interpret" element={<InterpretPage />} />
-        <Route path="/generate" element={<GeneratePage />} />
-        <Route path="/export" element={<ExportPage />} />
+        <Route
+          path="/generate"
+          element={
+            <WorkflowStepGuard requiredStep={2}>
+              <GeneratePage />
+            </WorkflowStepGuard>
+          }
+        />
+        <Route
+          path="/export"
+          element={
+            <WorkflowStepGuard requiredStep={3}>
+              <ExportPage />
+            </WorkflowStepGuard>
+          }
+        />
         <Route path="/check" element={<CheckPage />} />
         <Route path="/format" element={<FormatPage />} />
         <Route path="/knowledge" element={<KnowledgePage />} />

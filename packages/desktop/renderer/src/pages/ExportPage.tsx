@@ -44,7 +44,7 @@ interface TemplateCardOption {
 
 export default function ExportPage() {
   const navigate = useNavigate();
-  const { currentProjectId, projects, setCurrentProject } = useAppStore();
+  const { currentProjectId, projects, setCurrentProject, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
 
   const [chapters, setChapters] = useState<ChapterInfo[]>([]);
@@ -350,6 +350,7 @@ export default function ExportPage() {
         try { text += `。注意：${decodeURIComponent(String(rawWarning))}`; } catch { /* 忽略解码失败 */ }
       }
       setExportMsg({ type: 'success', text });
+      void refreshProjects().catch(() => undefined);
     } catch (e: unknown) {
       let msg = '';
       const err = e as { response?: { status?: number; data?: unknown } };

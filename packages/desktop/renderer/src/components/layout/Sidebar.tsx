@@ -10,9 +10,11 @@ import {
   Newspaper,
   Settings,
   Check,
+  Lock,
 } from 'lucide-react';
 import logoImg from '../../assets/logo.png';
 import { useAppStore } from '../../stores/appStore';
+import { getProjectWorkflowState } from '../../utils/workflow';
 
 const pipelineSteps = [
   {
@@ -53,7 +55,12 @@ export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const authRequired = useAppStore((s) => s.authRequired);
+  const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const projects = useAppStore((s) => s.projects);
   const currentPath = location.pathname;
+
+  const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const workflowState = getProjectWorkflowState(currentProject);
 
   const otherNavItems = [
     { path: '/knowledge', icon: BookOpen, label: '企业知识库', desc: '历史标书/企业资料' },
@@ -65,15 +72,6 @@ export default function Sidebar() {
       desc: authRequired ? '模型/权限/技能' : '模型/连接/技能',
     },
   ];
-
-  const getStepStatus = (stepPath: string, stepIndex: number): 'completed' | 'active' | 'upcoming' => {
-    if (currentPath === stepPath) return 'active';
-    const pipelinePaths = pipelineSteps.map((s) => s.path);
-    const currentIdx = pipelinePaths.indexOf(currentPath);
-    if (currentIdx === -1) return 'upcoming';
-    if (stepIndex < currentIdx) return 'completed';
-    return 'upcoming';
-  };
 
   return (
     <aside
@@ -181,10 +179,111 @@ export default function Sidebar() {
 
       <div style={{ position: 'relative', paddingBottom: '6px' }}>
         {pipelineSteps.map((step, idx) => {
-          const status = getStepStatus(step.path, idx);
+          const stepAccess = workflowState.steps[idx];
           const isLast = idx === pipelineSteps.length - 1;
-          const isActive = status === 'active';
-          const isCompleted = status === 'completed';
+          const isActive = currentPath === step.path;
+          const isCompleted = stepAccess.completed;
+          const isLocked = !stepAccess.unlocked && !isActive;
+
+          const itemInner = (
+            <>
+              <div
+                style={{
+                  width: '26px',
+                  height: '26px',
+                  borderRadius: '50%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                  position: 'relative',
+                  zIndex: 1,
+                  background: isActive
+                    ? step.color
+                    : isCompleted
+                      ? step.tint
+                      : 'var(--color-surface-subtle)',
+                  border: isActive
+                    ? `1.5px solid ${step.color}`
+                    : isCompleted
+                      ? `1.5px solid ${step.color}`
+                      : '1.5px solid var(--color-border-strong)',
+                  color: isActive ? '#ffffff' : isCompleted ? step.color : 'var(--color-text-secondary)',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  transition: 'all var(--transition-fast)',
+                }}
+              >
+                {!isActive && isCompleted ? <Check size={13} strokeWidth={2.6} /> : <span>{step.step}</span>}
+              </div>
+
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '6px',
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: '13px',
+                      fontWeight: isActive ? 600 : 500,
+                      color: isLocked
+                        ? 'var(--color-text-muted)'
+                        : isActive
+                          ? 'var(--color-text)'
+                          : 'var(--color-text-body)',
+                    }}
+                  >
+                    {step.label}
+                  </span>
+                  {isActive ? (
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        lineHeight: 1,
+                        padding: '3px 6px',
+                        borderRadius: '999px',
+                        background: '#ffffff',
+                        color: step.color,
+                        border: `1px solid ${step.color}30`,
+                        fontWeight: 600,
+                        flexShrink: 0,
+                      }}
+                    >
+                      进行中
+                    </span>
+                  ) : isLocked ? (
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                        fontSize: '11px',
+                        color: 'var(--color-text-muted)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Lock size={11} />
+                    </span>
+                  ) : isCompleted ? (
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        color: step.color,
+                        fontWeight: 500,
+                        flexShrink: 0,
+                      }}
+                    >
+                      已完成
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            </>
+          );
 
           return (
             <div key={step.path} style={{ position: 'relative' }}>
@@ -205,87 +304,29 @@ export default function Sidebar() {
                 />
               )}
 
-              <NavLink
-                to={step.path}
-                title={step.desc}
-                className="bm-step-nav-item"
-                style={{
-                  background: isActive ? step.tint : undefined,
-                  color: isActive ? step.color : isCompleted ? 'var(--color-text)' : 'var(--color-text-body)',
-                }}
-              >
-                <div
+              {isLocked ? (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  title={stepAccess.disabledReason}
+                  className="bm-step-nav-item is-locked"
+                >
+                  {itemInner}
+                </button>
+              ) : (
+                <NavLink
+                  to={step.path}
+                  title={step.desc}
+                  className="bm-step-nav-item"
                   style={{
-                    width: '26px',
-                    height: '26px',
-                    borderRadius: '50%',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                    position: 'relative',
-                    zIndex: 1,
-                    background: isActive
-                      ? step.color
-                      : isCompleted
-                        ? step.tint
-                        : 'var(--color-surface-subtle)',
-                    border: isActive
-                      ? `1.5px solid ${step.color}`
-                      : isCompleted
-                        ? `1.5px solid ${step.color}`
-                        : '1.5px solid var(--color-border-strong)',
-                    color: isActive ? '#ffffff' : isCompleted ? step.color : 'var(--color-text-secondary)',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    transition: 'all var(--transition-fast)',
+                    background: isActive ? step.tint : undefined,
+                    color: isActive ? step.color : isCompleted ? 'var(--color-text)' : 'var(--color-text-body)',
                   }}
                 >
-                  {isCompleted ? <Check size={13} strokeWidth={2.6} /> : <span>{step.step}</span>}
-                </div>
-
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '6px',
-                    }}
-                  >
-                    <span
-                      style={{
-                        fontSize: '13px',
-                        fontWeight: isActive ? 600 : 500,
-                        color: isActive
-                          ? 'var(--color-text)'
-                          : isCompleted
-                            ? 'var(--color-text-body)'
-                            : 'var(--color-text-body)',
-                      }}
-                    >
-                      {step.label}
-                    </span>
-                    {isActive && (
-                      <span
-                        style={{
-                          fontSize: '11px',
-                          lineHeight: 1,
-                          padding: '3px 6px',
-                          borderRadius: '999px',
-                          background: '#ffffff',
-                          color: step.color,
-                          border: `1px solid ${step.color}30`,
-                          fontWeight: 600,
-                          flexShrink: 0,
-                        }}
-                      >
-                        进行中
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </NavLink>
+                  {itemInner}
+                </NavLink>
+              )}
             </div>
           );
         })}

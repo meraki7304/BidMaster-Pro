@@ -34,6 +34,7 @@ import {
   RotateCcw,
   Wand2,
   Workflow,
+  Lock,
 } from 'lucide-react';
 import {
   generateApi,
@@ -680,7 +681,7 @@ function ScoreCoveragePanel({
 
 export default function GeneratePage() {
   const navigate = useNavigate();
-  const { currentProjectId } = useAppStore();
+  const { currentProjectId, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
   const [activeSection, setActiveSection] = useState<'outline' | 'generate' | 'gate'>('outline');
   const [error, setError] = useState<string>('');
@@ -916,10 +917,14 @@ export default function GeneratePage() {
         if (prev && list.some((c) => c.id === prev)) return prev;
         return list[0]?.id || '';
       });
+      if (list.length === 0) {
+        setActiveSection((prev) => (prev === 'generate' ? 'outline' : prev));
+      }
+      void refreshProjects().catch(() => undefined);
     } catch (e) {
       console.error('加载章节列表失败', e);
     }
-  }, []);
+  }, [refreshProjects]);
 
   const evaluateCoverage = useCallback(
     async (
@@ -2621,10 +2626,22 @@ export default function GeneratePage() {
             type="button"
             role="tab"
             aria-selected={activeSection === 'generate'}
-            onClick={() => setActiveSection('generate')}
+            disabled={chapters.length === 0 && activeSection !== 'generate'}
+            onClick={() => {
+              if (chapters.length > 0) setActiveSection('generate');
+            }}
+            title={
+              chapters.length === 0
+                ? '请先在「① 大纲编排与评分覆盖」中生成或保存标书大纲后解锁'
+                : '进入章节正文生成与精修'
+            }
             className={`bm-segmented-item ${activeSection === 'generate' ? 'is-active' : ''}`}
+            style={{
+              cursor: chapters.length === 0 && activeSection !== 'generate' ? 'not-allowed' : 'pointer',
+              opacity: chapters.length === 0 && activeSection !== 'generate' ? 0.52 : 1,
+            }}
           >
-            <PenTool size={14} />
+            {chapters.length === 0 && activeSection !== 'generate' ? <Lock size={13} /> : <PenTool size={14} />}
             <span>② 章节正文生成与精修</span>
             {chapters.length > 0 && (
               <span className="bm-tab-count">
@@ -5674,7 +5691,16 @@ export default function GeneratePage() {
                               {preview.jumpTo && gate.status === 'pending' && (
                                 <button
                                   type="button"
-                                  onClick={() => setActiveSection(preview.jumpTo!)}
+                                  disabled={preview.jumpTo === 'generate' && chapters.length === 0}
+                                  title={
+                                    preview.jumpTo === 'generate' && chapters.length === 0
+                                      ? '请先在「① 大纲编排与评分覆盖」中生成或保存标书大纲'
+                                      : undefined
+                                  }
+                                  onClick={() => {
+                                    if (preview.jumpTo === 'generate' && chapters.length === 0) return;
+                                    setActiveSection(preview.jumpTo!);
+                                  }}
                                   className="bm-btn bm-btn-soft bm-btn-sm"
                                   style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
                                 >

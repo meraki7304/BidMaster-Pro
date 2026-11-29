@@ -278,11 +278,23 @@ api.interceptors.response.use(
   }
 );
 
+export interface ProjectWorkflow {
+  has_tender_doc: boolean;
+  has_parsed_doc: boolean;
+  interpret_completed: boolean;
+  has_outline: boolean;
+  total_chapters: number;
+  generated_chapters: number;
+  can_enter_generate: boolean;
+  can_enter_export: boolean;
+}
+
 export interface Project {
   id: string;
   name: string;
   status: string;
   created_at: string;
+  workflow?: ProjectWorkflow;
 }
 
 export interface TenderKeyPointsSummary {
@@ -1203,11 +1215,28 @@ export const formatApi = {
   },
 };
 
+export interface SkillDetail {
+  name: string;
+  description: string;
+  category: string;
+  version?: string;
+  triggers?: string[];
+  agent_key?: string | null;
+  requires_llm?: boolean;
+  class_name?: string;
+  module?: string;
+  source_file?: string;
+  docstring?: string;
+  parameters?: string[];
+  skill_doc?: string;
+  skill_md_meta?: Record<string, unknown>;
+}
+
 export const skillApi = {
   list: () => api.get('/skills/'),
-  get: (name: string) => api.get(`/skills/${name}`),
+  get: (name: string) => api.get<SkillDetail>(`/skills/${encodeURIComponent(name)}`),
   execute: (name: string, parameters: Record<string, unknown>, projectId: string = '') =>
-    api.post(`/skills/${name}/execute?project_id=${projectId}`, parameters),
+    api.post(`/skills/${encodeURIComponent(name)}/execute?project_id=${projectId}`, parameters),
 };
 
 export type ModelCapability = 'llm' | 'embedding' | 'image';
@@ -2102,8 +2131,10 @@ export const rbacApi = {
   assignPermissions: (roleId: string, permissionIds: string[]) => api.post(`/rbac/roles/${roleId}/permissions`, { permission_ids: permissionIds }),
   removePermission: (roleId: string, permissionId: string) => api.delete(`/rbac/roles/${roleId}/permissions/${permissionId}`),
   listUsers: () => api.get('/rbac/users'),
-  createUser: (data: { email: string; name: string; password: string }) => api.post('/rbac/users', data),
-  updateUser: (id: string, data: { name?: string; email?: string }) => api.put(`/rbac/users/${id}`, data),
+  createUser: (data: { email: string; name: string; password: string; role_name?: string; role_ids?: string[] }) =>
+    api.post('/rbac/users', data),
+  updateUser: (id: string, data: { name?: string; email?: string; password?: string; role_ids?: string[] }) =>
+    api.put(`/rbac/users/${id}`, data),
   deleteUser: (id: string) => api.delete(`/rbac/users/${id}`),
   assignRoles: (userId: string, roleIds: string[]) => api.post(`/rbac/users/${userId}/roles`, { role_ids: roleIds }),
   removeRole: (userId: string, roleId: string) => api.delete(`/rbac/users/${userId}/roles/${roleId}`),

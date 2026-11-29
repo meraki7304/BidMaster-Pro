@@ -20,8 +20,11 @@ import {
   ArrowRight,
   Info,
   GitCompareArrows,
+  Lock,
 } from 'lucide-react';
 import { formatApi, getApiErrorMessage } from '../services/api';
+import { useAppStore } from '../stores/appStore';
+import { getProjectWorkflowState } from '../utils/workflow';
 
 type FormatMode = 'format' | 'pdf' | 'check' | 'diff' | 'beautify';
 type FormatSubMode = 'format' | 'pdf' | 'beautify';
@@ -275,6 +278,10 @@ function parseInitialTab(rawTab: string | null): PageTab {
 export default function FormatPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const projects = useAppStore((s) => s.projects);
+  const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const exportStepAccess = getProjectWorkflowState(currentProject).getStep(3);
 
   const initialTab = parseInitialTab(searchParams.get('tab'));
   const [pageTab, setPageTab] = useState<PageTab>(initialTab);
@@ -1261,11 +1268,16 @@ export default function FormatPage() {
         </div>
         <button
           type="button"
-          onClick={() => navigate('/export')}
+          disabled={!exportStepAccess.unlocked}
+          onClick={() => {
+            if (exportStepAccess.unlocked) navigate('/export');
+          }}
+          title={exportStepAccess.unlocked ? '前往第 3 步：标书导出' : exportStepAccess.disabledReason}
           className="bm-btn bm-btn-soft bm-btn-sm"
+          style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
         >
           <span>前往标书导出使用模板</span>
-          <ArrowRight size={12} />
+          {exportStepAccess.unlocked ? <ArrowRight size={12} /> : <Lock size={12} />}
         </button>
       </div>
 
@@ -1781,11 +1793,16 @@ export default function FormatPage() {
         <div className="bm-page-header-actions">
           <button
             type="button"
-            onClick={() => navigate('/export')}
+            disabled={!exportStepAccess.unlocked}
+            onClick={() => {
+              if (exportStepAccess.unlocked) navigate('/export');
+            }}
+            title={exportStepAccess.unlocked ? '前往第 3 步：标书导出' : exportStepAccess.disabledReason}
             className="bm-btn bm-btn-secondary"
+            style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
           >
             <span>去导出站内项目标书</span>
-            <ArrowRight size={14} />
+            {exportStepAccess.unlocked ? <ArrowRight size={14} /> : <Lock size={13} />}
           </button>
         </div>
       </div>

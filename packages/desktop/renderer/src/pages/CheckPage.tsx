@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2 } from 'lucide-react';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock } from 'lucide-react';
 import { checkApi, getApiErrorMessage } from '../services/api';
 import { useAppStore } from '../stores/appStore';
+import { getProjectWorkflowState } from '../utils/workflow';
 
 type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
@@ -2077,6 +2078,7 @@ export default function CheckPage() {
   const { currentProjectId, projects, setCurrentProject } = useAppStore();
   const selectedProjectId = currentProjectId || '';
   const selectedProject = projects.find((p) => p.id === selectedProjectId) || null;
+  const exportStepAccess = getProjectWorkflowState(selectedProject).getStep(3);
 
   useEffect(() => {
     const urlMode = searchParams.get('mode');
@@ -2884,14 +2886,18 @@ export default function CheckPage() {
           <div className="bm-page-header-actions">
             <button
               type="button"
+              disabled={!exportStepAccess.unlocked}
               onClick={() => {
+                if (!exportStepAccess.unlocked) return;
                 if (selectedProjectId) setCurrentProject(selectedProjectId);
                 navigate('/export');
               }}
+              title={exportStepAccess.unlocked ? '前往第 3 步：标书导出' : exportStepAccess.disabledReason}
               className="bm-btn bm-btn-secondary"
+              style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
             >
               <span>前往标书导出</span>
-              <ArrowRight size={14} />
+              {exportStepAccess.unlocked ? <ArrowRight size={14} /> : <Lock size={13} />}
             </button>
           </div>
         )}

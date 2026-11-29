@@ -60,11 +60,13 @@ import {
   type ModelCapability,
   type ModelProviderItem,
   type ModelProviderModels,
+  type SkillDetail,
   type UpdateModelProviderRequest,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
+import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
 
-type SettingsTab = 'agents' | 'llm' | 'connection' | 'rbac' | 'skills';
+type SettingsTab = 'users' | 'rbac' | 'agents' | 'llm' | 'skills' | 'connection';
 
 const DEFAULT_LLM_PROTOCOLS: LlmProtocolInfo[] = [
   {
@@ -455,11 +457,14 @@ function resolveTabParam(param: string | null, authRequired: boolean, isElectron
   if (param === 'agents' || param === 'llm' || param === 'skills') {
     return param;
   }
-  if (param === 'connection') {
-    return isElectron ? 'connection' : 'agents';
+  if (param === 'users') {
+    return authRequired ? 'users' : 'agents';
   }
   if (param === 'rbac') {
     return authRequired ? 'rbac' : 'agents';
+  }
+  if (param === 'connection') {
+    return isElectron ? 'connection' : authRequired ? 'users' : 'agents';
   }
   return null;
 }
@@ -471,6 +476,7 @@ interface RbacRole {
   name: string;
   display_name: string;
   description: string;
+  is_system?: boolean;
   permissions?: RbacPermission[];
   users?: RbacUser[];
 }
@@ -508,7 +514,7 @@ export default function SettingsPage() {
   // 服务连接页签状态（仅 Electron 桌面端可见）
   const isElectron = isElectronApp();
   const [activeTab, setActiveTab] = useState<SettingsTab>(
-    () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || 'agents'
+    () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || (authRequired ? 'users' : 'agents')
   );
   const [connActiveMode, setConnActiveMode] = useState<ConnectionMode>(() =>
     isLocalApiBase(getApiBase()) ? 'local' : 'remote'
@@ -561,11 +567,6 @@ export default function SettingsPage() {
     model: '',
     default_size: 'landscape_16_9',
     remove_watermark: true,
-  });
-  const [bindModelFilter, setBindModelFilter] = useState<Record<ModelCapability, string>>({
-    llm: '',
-    embedding: '',
-    image: '',
   });
   const [bindTesting, setBindTesting] = useState<Record<ModelCapability, boolean>>({
     llm: false,
@@ -630,6 +631,10 @@ export default function SettingsPage() {
 
   const [skills, setSkills] = useState<Array<Record<string, unknown>>>([]);
   const [skillFilter, setSkillFilter] = useState('');
+  const [viewingSkillSummary, setViewingSkillSummary] = useState<Record<string, unknown> | null>(null);
+  const [viewingSkillDetail, setViewingSkillDetail] = useState<SkillDetail | null>(null);
+  const [viewingSkillLoading, setViewingSkillLoading] = useState(false);
+  const [viewingSkillError, setViewingSkillError] = useState<string | null>(null);
 
   const [rbacRoles, setRbacRoles] = useState<RbacRole[]>([]);
   const [rbacPermissions, setRbacPermissions] = useState<RbacPermission[]>([]);
@@ -642,13 +647,17 @@ export default function SettingsPage() {
   const [newRoleName, setNewRoleName] = useState('');
   const [newRoleDisplayName, setNewRoleDisplayName] = useState('');
   const [newRoleDescription, setNewRoleDescription] = useState('');
+  const [userSearch, setUserSearch] = useState('');
+  const [userSaving, setUserSaving] = useState(false);
   const [showCreateUserDialog, setShowCreateUserDialog] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRoleIds, setNewUserRoleIds] = useState<string[]>([]);
   const [editingUserId, setEditingUserId] = useState<string>('');
   const [editUserName, setEditUserName] = useState('');
   const [editUserEmail, setEditUserEmail] = useState('');
+  const [editUserRoleIds, setEditUserRoleIds] = useState<string[]>([]);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string>('');
 
   const clearConnPollTimer = useCallback(() => {
@@ -913,8 +922,15 @@ export default function SettingsPage() {
         rbacApi.listPermissions(),
         rbacApi.listUsers(),
       ]);
+      const errors: string[] = [];
       if (rolesRes.status === 'fulfilled') {
-        setRbacRoles(rolesRes.value.data.roles || rolesRes.value.data || []);
+        const nextRoles: RbacRole[] = rolesRes.value.data.roles || rolesRes.value.data || [];
+        setRbacRoles(nextRoles);
+        setSelectedRoleId((prev) =>
+          prev && nextRoles.some((r) => r.id === prev) ? prev : (nextRoles[0]?.id || ''),
+        );
+      } else {
+        errors.push(getApiErrorMessage(rolesRes.reason, '加载角色列表失败'));
       }
       if (permsRes.status === 'fulfilled') {
         let perms = (permsRes.value.data.permissions || permsRes.value.data || []) as RbacPermission[];
@@ -932,12 +948,19 @@ export default function SettingsPage() {
         setRbacPermissions(perms);
         const categories = new Set<string>(perms.map((p) => p.category));
         setExpandedCategories(categories);
+      } else {
+        errors.push(getApiErrorMessage(permsRes.reason, '加载权限列表失败'));
       }
       if (usersRes.status === 'fulfilled') {
         setRbacUsers(usersRes.value.data.users || usersRes.value.data || []);
+      } else {
+        errors.push(getApiErrorMessage(usersRes.reason, '加载用户列表失败'));
       }
-    } catch (e) {
-      console.error('加载RBAC数据失败', e);
+      if (errors.length > 0) {
+        setRbacMessage({ type: 'error', text: errors[0] });
+      }
+    } catch (e: unknown) {
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '加载用户与权限数据失败') });
     } finally {
       setRbacLoading(false);
     }
@@ -951,7 +974,10 @@ export default function SettingsPage() {
   }, [searchParams, authRequired, isElectron]);
 
   useEffect(() => {
-    if ((!authRequired && activeTab === 'rbac') || (!isElectron && activeTab === 'connection')) {
+    if (
+      (!authRequired && (activeTab === 'users' || activeTab === 'rbac')) ||
+      (!isElectron && activeTab === 'connection')
+    ) {
       setActiveTab('agents');
     }
   }, [authRequired, isElectron, activeTab]);
@@ -961,10 +987,23 @@ export default function SettingsPage() {
   }, [loadData]);
 
   useEffect(() => {
-    if (activeTab === 'rbac' && authRequired) {
-      loadRbacData();
+    if ((activeTab === 'users' || activeTab === 'rbac') && authRequired) {
+      void loadRbacData();
     }
   }, [activeTab, authRequired, loadRbacData]);
+
+  useEffect(() => {
+    if (!viewingSkillSummary) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setViewingSkillSummary(null);
+        setViewingSkillDetail(null);
+        setViewingSkillError(null);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [viewingSkillSummary]);
 
   useEffect(() => {
     if (isElectron && activeTab === 'connection') {
@@ -1873,17 +1912,21 @@ export default function SettingsPage() {
   const [agentUseCustom, setAgentUseCustom] = useState<string>('');
 
   const handleCreateRole = async () => {
-    if (!newRoleName || !newRoleDisplayName) return;
+    if (!newRoleName.trim() || !newRoleDisplayName.trim()) return;
     try {
-      await rbacApi.createRole({ name: newRoleName, display_name: newRoleDisplayName, description: newRoleDescription });
+      await rbacApi.createRole({
+        name: newRoleName.trim(),
+        display_name: newRoleDisplayName.trim(),
+        description: newRoleDescription.trim(),
+      });
       setShowCreateRoleDialog(false);
       setNewRoleName('');
       setNewRoleDisplayName('');
       setNewRoleDescription('');
       setRbacMessage({ type: 'success', text: '角色创建成功' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '创建角色失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '创建角色失败') });
     }
   };
 
@@ -1891,9 +1934,9 @@ export default function SettingsPage() {
     try {
       await rbacApi.updateRole(role.id, { display_name: role.display_name, description: role.description });
       setRbacMessage({ type: 'success', text: '角色更新成功' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '更新角色失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '更新角色失败') });
     }
   };
 
@@ -1902,9 +1945,9 @@ export default function SettingsPage() {
       await rbacApi.deleteRole(roleId);
       setSelectedRoleId('');
       setRbacMessage({ type: 'success', text: '角色已删除' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '删除角色失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '删除角色失败') });
     }
   };
 
@@ -1920,36 +1963,76 @@ export default function SettingsPage() {
           : [...currentPermIds, permissionId];
         await rbacApi.assignPermissions(roleId, newPermIds);
       }
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '权限操作失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '权限操作失败') });
     }
   };
 
+  const toggleRoleSelection = (
+    setter: React.Dispatch<React.SetStateAction<string[]>>,
+    roleId: string,
+  ) => {
+    setter((prev) =>
+      prev.includes(roleId) ? prev.filter((id) => id !== roleId) : [...prev, roleId],
+    );
+  };
+
+  const resetCreateUserDialog = () => {
+    setShowCreateUserDialog(false);
+    setNewUserName('');
+    setNewUserEmail('');
+    setNewUserPassword('');
+    setNewUserRoleIds([]);
+  };
+
+  const closeEditUserDialog = () => {
+    setEditingUserId('');
+    setEditUserName('');
+    setEditUserEmail('');
+    setEditUserRoleIds([]);
+  };
+
   const handleCreateUser = async () => {
-    if (!newUserEmail || !newUserName || !newUserPassword) return;
+    const email = newUserEmail.trim();
+    const name = newUserName.trim();
+    if (!email || !name || !newUserPassword) return;
+    setUserSaving(true);
     try {
-      await rbacApi.createUser({ email: newUserEmail, name: newUserName, password: newUserPassword });
-      setShowCreateUserDialog(false);
-      setNewUserName('');
-      setNewUserEmail('');
-      setNewUserPassword('');
+      await rbacApi.createUser({
+        email,
+        name,
+        password: newUserPassword,
+        role_ids: newUserRoleIds,
+      });
+      resetCreateUserDialog();
       setRbacMessage({ type: 'success', text: '用户创建成功' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '创建用户失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '创建用户失败') });
+    } finally {
+      setUserSaving(false);
     }
   };
 
   const handleUpdateUser = async () => {
-    if (!editingUserId) return;
+    const name = editUserName.trim();
+    const email = editUserEmail.trim();
+    if (!editingUserId || !name || !email) return;
+    setUserSaving(true);
     try {
-      await rbacApi.updateUser(editingUserId, { name: editUserName, email: editUserEmail });
-      setEditingUserId('');
+      await rbacApi.updateUser(editingUserId, {
+        name,
+        email,
+        role_ids: editUserRoleIds,
+      });
+      closeEditUserDialog();
       setRbacMessage({ type: 'success', text: '用户更新成功' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '更新用户失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '更新用户失败') });
+    } finally {
+      setUserSaving(false);
     }
   };
 
@@ -1958,9 +2041,9 @@ export default function SettingsPage() {
       await rbacApi.deleteUser(userId);
       setDeleteConfirmId('');
       setRbacMessage({ type: 'success', text: '用户已删除' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '删除用户失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '删除用户失败') });
     }
   };
 
@@ -1968,9 +2051,9 @@ export default function SettingsPage() {
     try {
       await rbacApi.removeRole(userId, roleId);
       setRbacMessage({ type: 'success', text: '已移除用户角色' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '移除角色失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '移除角色失败') });
     }
   };
 
@@ -1978,10 +2061,33 @@ export default function SettingsPage() {
     try {
       await rbacApi.initRbac();
       setRbacMessage({ type: 'success', text: 'RBAC初始化成功' });
-      loadRbacData();
+      void loadRbacData();
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: e instanceof Error ? e.message : '初始化失败' });
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '初始化失败') });
     }
+  };
+
+  const handleViewSkillDetail = async (skill: Record<string, unknown>) => {
+    const skillName = String(skill.name || '').trim();
+    if (!skillName) return;
+    setViewingSkillSummary(skill);
+    setViewingSkillDetail(null);
+    setViewingSkillError(null);
+    setViewingSkillLoading(true);
+    try {
+      const res = await skillApi.get(skillName);
+      setViewingSkillDetail(res.data);
+    } catch (e: unknown) {
+      setViewingSkillError(getApiErrorMessage(e, '加载 Skill 详情失败'));
+    } finally {
+      setViewingSkillLoading(false);
+    }
+  };
+
+  const closeSkillDetailModal = () => {
+    setViewingSkillSummary(null);
+    setViewingSkillDetail(null);
+    setViewingSkillError(null);
   };
 
   const toggleCategory = (category: string) => {
@@ -2004,20 +2110,22 @@ export default function SettingsPage() {
 
   const selectedRole = rbacRoles.find(r => r.id === selectedRoleId);
   const selectedRolePermissionIds = new Set((selectedRole?.permissions || []).map(p => p.id));
+  const selectedRoleUsers = selectedRole
+    ? rbacUsers.filter((u) => (u.roles || []).some((r) => r.id === selectedRole.id))
+    : [];
 
   const renderLLMTab = () => {
-    const buildAvailableModelGroups = (cap: ModelCapability) => {
-      const groups: Array<{
-        provider: ModelProviderItem;
-        items: Array<{ value: string; label: string; model: string }>;
-      }> = [];
+    const buildAvailableModelGroups = (cap: ModelCapability): ModelOptionGroup[] => {
+      const groups: ModelOptionGroup[] = [];
       for (const p of hubProviders) {
         if (!p.enabled || !p.capabilities.includes(cap)) continue;
         if (!p.configured) continue;
         const modelList = Array.from(new Set((p.models?.[cap] || []).filter(Boolean)));
         if (modelList.length === 0) continue;
         groups.push({
-          provider: p,
+          providerId: p.id,
+          providerName: p.name,
+          isBuiltin: p.is_builtin,
           items: modelList.map((m) => ({
             value: encodeBindingValue(p.id, m),
             label: m,
@@ -2043,19 +2151,6 @@ export default function SettingsPage() {
       const { cap } = opts;
       const allGroups = buildAvailableModelGroups(cap);
       const totalAvailableCount = allGroups.reduce((acc, g) => acc + g.items.length, 0);
-      const keyword = bindModelFilter[cap].trim().toLowerCase();
-      const filteredGroups = keyword
-        ? allGroups
-            .map((g) => {
-              const providerMatch = g.provider.name.toLowerCase().includes(keyword);
-              const matchedItems = providerMatch
-                ? g.items
-                : g.items.filter((item) => item.label.toLowerCase().includes(keyword));
-              return { ...g, items: matchedItems };
-            })
-            .filter((g) => g.items.length > 0)
-        : allGroups;
-      const filteredItemCount = filteredGroups.reduce((acc, g) => acc + g.items.length, 0);
 
       const activeProvider = hubProviders.find((p) => p.id === opts.providerId) || null;
       const hasMeaningfulSelection = Boolean(
@@ -2065,9 +2160,6 @@ export default function SettingsPage() {
       const selectedValue = hasMeaningfulSelection
         ? encodeBindingValue(opts.providerId, opts.modelValue)
         : '';
-      const currentInFiltered =
-        Boolean(selectedValue) &&
-        filteredGroups.some((g) => g.items.some((item) => item.value === selectedValue));
       const testingCap = bindTesting[cap];
       const savingCap = bindSaving[cap];
       const feedback = bindFeedback[cap];
@@ -2161,7 +2253,7 @@ export default function SettingsPage() {
             </span>
           </div>
 
-          {/* 统一可用模型选择器：三列同 Y 轴起点 */}
+          {/* 统一可用模型选择器（下拉内置输入筛选）：三列同 Y 轴起点 */}
           <div>
             <div
               style={{
@@ -2177,69 +2269,35 @@ export default function SettingsPage() {
                 可用模型
               </label>
               {totalAvailableCount > 0 && (
-                <span className="bm-badge bm-badge-neutral">
-                  {keyword ? `${filteredItemCount}/${totalAvailableCount}` : `${totalAvailableCount} 个可选`}
-                </span>
+                <span className="bm-badge bm-badge-neutral">{totalAvailableCount} 个可选</span>
               )}
             </div>
 
-            <select
+            <SearchableModelSelect
+              ariaLabel={`${opts.title}可用模型`}
               value={selectedValue}
-              onChange={(e) => handleBindingSelectionChange(cap, e.target.value)}
-              className="bm-select"
-            >
-              {!currentInFiltered && selectedValue && (
-                <option value={selectedValue}>{currentFallbackLabel}</option>
+              groups={allGroups}
+              fallbackLabel={currentFallbackLabel}
+              placeholder="请选择可用模型"
+              emptyPlaceholder="请先在下方配置供应商并拉取/添加模型"
+              searchPlaceholder="按供应商或模型名称筛选..."
+              onChange={(nextValue) => handleBindingSelectionChange(cap, nextValue)}
+              renderProviderIcon={(pid, isBuiltin) => (
+                <ProviderIcon providerId={pid} isBuiltin={isBuiltin} size={18} />
               )}
-              {!selectedValue && totalAvailableCount > 0 && filteredItemCount > 0 && (
-                <option value="">请选择可用模型</option>
-              )}
-              {totalAvailableCount === 0 && !selectedValue && (
-                <option value="">请先在下方配置供应商并拉取/添加模型</option>
-              )}
-              {totalAvailableCount > 0 && filteredItemCount === 0 && (
-                <option value="" disabled>
-                  无匹配「{bindModelFilter[cap]}」的模型
-                </option>
-              )}
-              {filteredGroups.map((group) => (
-                <optgroup key={group.provider.id} label={group.provider.name}>
-                  {group.items.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+            />
           </div>
 
-          {/* 弹性中间辅助区：保证三列底部按钮严格同水平线 */}
+          {/* 统一高度单行辅助区：紧贴模型选择器且三列严格同水平线对齐 */}
           <div
             style={{
-              flex: 1,
+              minHeight: 'var(--control-height-sm)',
               display: 'flex',
-              flexDirection: 'column',
-              gap: '10px',
+              alignItems: 'center',
               marginTop: '10px',
               marginBottom: '14px',
             }}
           >
-            {totalAvailableCount > 5 && (
-              <div className="bm-search-box" style={{ width: '100%' }}>
-                <span className="bm-search-icon">
-                  <Search size={13} />
-                </span>
-                <input
-                  type="text"
-                  value={bindModelFilter[cap]}
-                  onChange={(e) => setBindModelFilter((prev) => ({ ...prev, [cap]: e.target.value }))}
-                  placeholder={`按供应商或模型名筛选（${filteredItemCount}/${totalAvailableCount}）`}
-                  className="bm-input bm-input-sm"
-                />
-              </div>
-            )}
-
             {opts.middleExtra}
           </div>
 
@@ -2384,6 +2442,20 @@ export default function SettingsPage() {
               testLabel: '测试连接',
               providerId: llmBindDraft.provider_id,
               modelValue: llmBindDraft.model,
+              middleExtra: (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('agents')}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ padding: '0 8px', color: 'var(--color-primary)' }}
+                  >
+                    <Bot size={12} />
+                    <span>智能体模型配置</span>
+                    <ArrowRight size={11} />
+                  </button>
+                </div>
+              ),
             })}
 
             {renderBindingCard({
@@ -2397,12 +2469,12 @@ export default function SettingsPage() {
               providerId: embBindDraft.provider_id,
               modelValue: embBindDraft.model,
               middleExtra: (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', marginTop: 'auto' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
                   <button
                     type="button"
                     onClick={() => navigate('/knowledge')}
                     className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ height: '28px', padding: '0 8px', color: 'var(--color-primary)' }}
+                    style={{ padding: '0 8px', color: 'var(--color-primary)' }}
                   >
                     <BookOpen size={12} />
                     <span>前往知识库</span>
@@ -2428,7 +2500,7 @@ export default function SettingsPage() {
                     display: 'flex',
                     alignItems: 'center',
                     gap: '10px',
-                    marginTop: 'auto',
+                    width: '100%',
                   }}
                 >
                   <select
@@ -4290,6 +4362,8 @@ export default function SettingsPage() {
                   <button
                     type="button"
                     onClick={() => handleDeleteRole(selectedRole.id)}
+                    disabled={Boolean(selectedRole.is_system)}
+                    title={selectedRole.is_system ? '系统内置角色不可删除' : undefined}
                     className="bm-btn bm-btn-danger bm-btn-sm"
                   >
                     <Trash2 size={13} />
@@ -4387,12 +4461,32 @@ export default function SettingsPage() {
               </div>
 
               <div>
-                <h4 className="bm-section-title" style={{ fontSize: '14px', marginBottom: '10px' }}>
-                  <Users size={14} color="var(--color-primary)" />
-                  <span>拥有此角色的用户</span>
-                  <span className="bm-tab-count">{(selectedRole.users || []).length}</span>
-                </h4>
-                {(selectedRole.users || []).length > 0 ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    marginBottom: '10px',
+                  }}
+                >
+                  <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
+                    <Users size={14} color="var(--color-primary)" />
+                    <span>拥有此角色的用户</span>
+                    <span className="bm-tab-count">{selectedRoleUsers.length}</span>
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('users')}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ color: 'var(--color-primary)' }}
+                  >
+                    <span>前往用户管理分配</span>
+                    <ArrowRight size={12} />
+                  </button>
+                </div>
+                {selectedRoleUsers.length > 0 ? (
                   <div className="bm-table-wrap">
                     <table className="bm-table">
                       <thead>
@@ -4403,7 +4497,7 @@ export default function SettingsPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {(selectedRole.users || []).map((user) => (
+                        {selectedRoleUsers.map((user) => (
                           <tr key={user.id}>
                             <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
                             <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
@@ -4432,7 +4526,7 @@ export default function SettingsPage() {
                       fontSize: '13px',
                     }}
                   >
-                    暂无用户拥有此角色
+                    暂无用户拥有此角色，可在「用户管理」中新建或编辑用户时勾选分配
                   </div>
                 )}
               </div>
@@ -4446,106 +4540,16 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      <section className="bm-card bm-card-pad">
-        <div className="bm-card-header">
-          <h3 className="bm-section-title">
-            <Users size={16} color="var(--color-primary)" />
-            <span>用户管理</span>
-            <span className="bm-tab-count">{rbacUsers.length}</span>
-          </h3>
-          <button
-            type="button"
-            onClick={() => setShowCreateUserDialog(true)}
-            className="bm-btn bm-btn-primary bm-btn-sm"
-          >
-            <UserPlus size={13} />
-            <span>新建用户</span>
-          </button>
-        </div>
-
-        {rbacUsers.length > 0 ? (
-          <div className="bm-table-wrap">
-            <table className="bm-table">
-              <thead>
-                <tr>
-                  <th>姓名</th>
-                  <th>邮箱</th>
-                  <th>角色</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rbacUsers.map((user) => (
-                  <tr key={user.id}>
-                    <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
-                    <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
-                    <td>
-                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                        {(user.roles || []).map((role) => (
-                          <span key={role.id} className="bm-badge bm-badge-primary">
-                            {role.display_name}
-                          </span>
-                        ))}
-                        {(user.roles || []).length === 0 && (
-                          <span className="bm-badge bm-badge-neutral">无角色</span>
-                        )}
-                      </div>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <div style={{ display: 'inline-flex', gap: '6px', justifyContent: 'flex-end' }}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingUserId(user.id);
-                            setEditUserName(user.name);
-                            setEditUserEmail(user.email);
-                          }}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                        >
-                          编辑
-                        </button>
-                        {deleteConfirmId === user.id ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteUser(user.id)}
-                              className="bm-btn bm-btn-danger bm-btn-sm"
-                            >
-                              确认
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteConfirmId('')}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
-                            >
-                              取消
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setDeleteConfirmId(user.id)}
-                            className="bm-btn bm-btn-danger bm-btn-sm"
-                          >
-                            删除
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
-            暂无用户数据
-          </div>
-        )}
-      </section>
-
       {showCreateRoleDialog && (
         <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowCreateRoleDialog(false);
+              setNewRoleName('');
+              setNewRoleDisplayName('');
+              setNewRoleDescription('');
+            }
+          }}
           style={{
             position: 'fixed',
             inset: 0,
@@ -4623,7 +4627,7 @@ export default function SettingsPage() {
               <button
                 type="button"
                 onClick={handleCreateRole}
-                disabled={!newRoleName || !newRoleDisplayName}
+                disabled={!newRoleName.trim() || !newRoleDisplayName.trim()}
                 className="bm-btn bm-btn-primary"
               >
                 创建角色
@@ -4632,163 +4636,469 @@ export default function SettingsPage() {
           </div>
         </div>
       )}
+    </div>
+  );
 
-      {showCreateUserDialog && (
+  const renderRoleSelector = (
+    selectedIds: string[],
+    onToggle: (roleId: string) => void,
+  ) => (
+    <div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          marginBottom: '6px',
+          gap: '8px',
+        }}
+      >
+        <label className="bm-label" style={{ marginBottom: 0 }}>
+          分配角色
+        </label>
+        <span className="bm-section-meta">
+          {selectedIds.length > 0 ? `已选 ${selectedIds.length} 个角色` : '可多选，留空则暂不分配'}
+        </span>
+      </div>
+      {rbacRoles.length > 0 ? (
         <div
           style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.42)',
             display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1000,
+            flexDirection: 'column',
+            gap: '6px',
+            maxHeight: '188px',
+            overflowY: 'auto',
+            padding: '2px',
           }}
         >
-          <div
-            className="bm-card bm-card-pad"
-            style={{ width: '420px', maxWidth: '90vw', boxShadow: 'var(--shadow-popover)' }}
-          >
-            <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-              <h3 className="bm-section-title">新建用户</h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCreateUserDialog(false);
-                  setNewUserName('');
-                  setNewUserEmail('');
-                  setNewUserPassword('');
+          {rbacRoles.map((role) => {
+            const checked = selectedIds.includes(role.id);
+            return (
+              <label
+                key={role.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-md)',
+                  border: `1px solid ${checked ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
+                  background: checked ? '#f8fbff' : 'var(--color-surface)',
+                  cursor: 'pointer',
+                  transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
                 }}
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
               >
-                <X size={15} />
-              </button>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
-              <div>
-                <label className="bm-label">姓名</label>
-                <input
-                  type="text"
-                  value={newUserName}
-                  onChange={(e) => setNewUserName(e.target.value)}
-                  placeholder="用户姓名"
-                  className="bm-input"
-                />
-              </div>
-              <div>
-                <label className="bm-label">邮箱</label>
-                <input
-                  type="email"
-                  value={newUserEmail}
-                  onChange={(e) => setNewUserEmail(e.target.value)}
-                  placeholder="user@example.com"
-                  className="bm-input"
-                />
-              </div>
-              <div>
-                <label className="bm-label">密码</label>
-                <input
-                  type="password"
-                  value={newUserPassword}
-                  onChange={(e) => setNewUserPassword(e.target.value)}
-                  placeholder="设置密码"
-                  className="bm-input"
-                />
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCreateUserDialog(false);
-                  setNewUserName('');
-                  setNewUserEmail('');
-                  setNewUserPassword('');
-                }}
-                className="bm-btn bm-btn-secondary"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleCreateUser}
-                disabled={!newUserName || !newUserEmail || !newUserPassword}
-                className="bm-btn bm-btn-primary"
-              >
-                创建用户
-              </button>
-            </div>
-          </div>
+                <span style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', minWidth: 0, flex: 1 }}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onToggle(role.id)}
+                    style={{ width: '15px', height: '15px', marginTop: '2px', cursor: 'pointer', flexShrink: 0 }}
+                  />
+                  <span style={{ minWidth: 0 }}>
+                    <span
+                      style={{
+                        display: 'block',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: checked ? 'var(--color-primary-hover)' : 'var(--color-text)',
+                        lineHeight: 1.35,
+                      }}
+                    >
+                      {role.display_name}
+                    </span>
+                    {role.description && (
+                      <span
+                        style={{
+                          display: 'block',
+                          fontSize: '12px',
+                          color: 'var(--color-text-secondary)',
+                          marginTop: '1px',
+                          lineHeight: 1.35,
+                        }}
+                      >
+                        {role.description}
+                      </span>
+                    )}
+                  </span>
+                </span>
+                <span className="bm-badge bm-badge-neutral" style={{ flexShrink: 0 }}>
+                  {(role.permissions || []).length} 项权限
+                </span>
+              </label>
+            );
+          })}
         </div>
-      )}
-
-      {editingUserId && (
+      ) : (
         <div
           style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.42)',
+            padding: '12px',
+            borderRadius: 'var(--radius-md)',
+            border: '1px dashed var(--color-border-strong)',
+            background: 'var(--color-surface-subtle)',
+            fontSize: '12px',
+            color: 'var(--color-text-secondary)',
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1000,
+            justifyContent: 'space-between',
+            gap: '8px',
           }}
         >
-          <div
-            className="bm-card bm-card-pad"
-            style={{ width: '420px', maxWidth: '90vw', boxShadow: 'var(--shadow-popover)' }}
+          <span>暂无可选角色</span>
+          <button
+            type="button"
+            onClick={() => {
+              resetCreateUserDialog();
+              closeEditUserDialog();
+              handleSelectTab('rbac');
+            }}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
+            style={{ color: 'var(--color-primary)', padding: '0 6px' }}
           >
-            <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-              <h3 className="bm-section-title">编辑用户</h3>
-              <button
-                type="button"
-                onClick={() => setEditingUserId('')}
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
-              <div>
-                <label className="bm-label">姓名</label>
-                <input
-                  type="text"
-                  value={editUserName}
-                  onChange={(e) => setEditUserName(e.target.value)}
-                  className="bm-input"
-                />
-              </div>
-              <div>
-                <label className="bm-label">邮箱</label>
-                <input
-                  type="email"
-                  value={editUserEmail}
-                  onChange={(e) => setEditUserEmail(e.target.value)}
-                  className="bm-input"
-                />
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                onClick={() => setEditingUserId('')}
-                className="bm-btn bm-btn-secondary"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleUpdateUser}
-                className="bm-btn bm-btn-primary"
-              >
-                保存配置
-              </button>
-            </div>
-          </div>
+            前往权限管理
+          </button>
         </div>
       )}
     </div>
   );
+
+  const renderUsersTab = () => {
+    const keyword = userSearch.trim().toLowerCase();
+    const filteredUsers = keyword
+      ? rbacUsers.filter((user) => {
+          const nameHit = (user.name || '').toLowerCase().includes(keyword);
+          const emailHit = (user.email || '').toLowerCase().includes(keyword);
+          const roleHit = (user.roles || []).some(
+            (r) =>
+              (r.display_name || '').toLowerCase().includes(keyword) ||
+              (r.name || '').toLowerCase().includes(keyword),
+          );
+          return nameHit || emailHit || roleHit;
+        })
+      : rbacUsers;
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+        {rbacLoading && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+            <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> 正在加载用户与角色数据...
+          </div>
+        )}
+
+        {rbacMessage && (
+          <div
+            className={`bm-callout ${rbacMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+            style={{ alignItems: 'center', justifyContent: 'space-between' }}
+          >
+            <span>{rbacMessage.text}</span>
+            <button
+              type="button"
+              onClick={() => setRbacMessage(null)}
+              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              style={{ width: '24px', height: '24px' }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        <section className="bm-card bm-card-pad">
+          <div className="bm-card-header">
+            <div>
+              <h3 className="bm-section-title">
+                <Users size={16} color="var(--color-primary)" />
+                <span>用户管理</span>
+                <span className="bm-tab-count">{rbacUsers.length}</span>
+              </h3>
+              <p className="bm-section-meta" style={{ marginTop: '3px' }}>
+                管理团队成员账号及所属权限角色，角色权限范围可在「权限管理」中维护
+              </p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {rbacUsers.length > 0 && (
+                <div className="bm-search-box" style={{ width: '220px', maxWidth: '100%' }}>
+                  <span className="bm-search-icon">
+                    <Search size={13} />
+                  </span>
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="按姓名、邮箱或角色筛选..."
+                    className="bm-input bm-input-sm"
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setNewUserName('');
+                  setNewUserEmail('');
+                  setNewUserPassword('');
+                  setNewUserRoleIds([]);
+                  setShowCreateUserDialog(true);
+                }}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <UserPlus size={13} />
+                <span>新建用户</span>
+              </button>
+            </div>
+          </div>
+
+          {rbacUsers.length === 0 ? (
+            <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
+              暂无用户数据
+            </div>
+          ) : filteredUsers.length === 0 ? (
+            <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
+              未找到匹配「{userSearch}」的用户
+            </div>
+          ) : (
+            <div className="bm-table-wrap">
+              <table className="bm-table">
+                <thead>
+                  <tr>
+                    <th>姓名</th>
+                    <th>邮箱</th>
+                    <th>角色</th>
+                    <th style={{ textAlign: 'right' }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredUsers.map((user) => (
+                    <tr key={user.id}>
+                      <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
+                      <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
+                      <td>
+                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                          {(user.roles || []).map((role) => (
+                            <span key={role.id} className="bm-badge bm-badge-primary">
+                              {role.display_name}
+                            </span>
+                          ))}
+                          {(user.roles || []).length === 0 && (
+                            <span className="bm-badge bm-badge-neutral">无角色</span>
+                          )}
+                        </div>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <div style={{ display: 'inline-flex', gap: '6px', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingUserId(user.id);
+                              setEditUserName(user.name);
+                              setEditUserEmail(user.email);
+                              setEditUserRoleIds((user.roles || []).map((r) => r.id));
+                            }}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                          >
+                            编辑
+                          </button>
+                          {deleteConfirmId === user.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteUser(user.id)}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
+                              >
+                                确认
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteConfirmId('')}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteConfirmId(user.id)}
+                              className="bm-btn bm-btn-danger bm-btn-sm"
+                            >
+                              删除
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {showCreateUserDialog && (
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !userSaving) resetCreateUserDialog();
+            }}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(15, 23, 42, 0.42)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+            }}
+          >
+            <div
+              className="bm-card bm-card-pad"
+              style={{ width: '460px', maxWidth: '92vw', maxHeight: '90vh', overflowY: 'auto', boxShadow: 'var(--shadow-popover)' }}
+            >
+              <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+                <h3 className="bm-section-title">新建用户</h3>
+                <button
+                  type="button"
+                  onClick={resetCreateUserDialog}
+                  disabled={userSaving}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+                <div>
+                  <label className="bm-label">姓名</label>
+                  <input
+                    type="text"
+                    value={newUserName}
+                    onChange={(e) => setNewUserName(e.target.value)}
+                    placeholder="用户姓名"
+                    className="bm-input"
+                  />
+                </div>
+                <div>
+                  <label className="bm-label">邮箱</label>
+                  <input
+                    type="email"
+                    value={newUserEmail}
+                    onChange={(e) => setNewUserEmail(e.target.value)}
+                    placeholder="user@example.com"
+                    className="bm-input"
+                  />
+                </div>
+                <div>
+                  <label className="bm-label">密码</label>
+                  <input
+                    type="password"
+                    value={newUserPassword}
+                    onChange={(e) => setNewUserPassword(e.target.value)}
+                    placeholder="设置密码"
+                    className="bm-input"
+                  />
+                </div>
+                {renderRoleSelector(newUserRoleIds, (roleId) =>
+                  toggleRoleSelection(setNewUserRoleIds, roleId),
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  onClick={resetCreateUserDialog}
+                  disabled={userSaving}
+                  className="bm-btn bm-btn-secondary"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateUser}
+                  disabled={userSaving || !newUserName.trim() || !newUserEmail.trim() || !newUserPassword}
+                  className="bm-btn bm-btn-primary"
+                >
+                  {userSaving ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                  <span>{userSaving ? '创建中...' : '创建用户'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {editingUserId && (
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !userSaving) closeEditUserDialog();
+            }}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(15, 23, 42, 0.42)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+            }}
+          >
+            <div
+              className="bm-card bm-card-pad"
+              style={{ width: '460px', maxWidth: '92vw', maxHeight: '90vh', overflowY: 'auto', boxShadow: 'var(--shadow-popover)' }}
+            >
+              <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+                <h3 className="bm-section-title">编辑用户</h3>
+                <button
+                  type="button"
+                  onClick={closeEditUserDialog}
+                  disabled={userSaving}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+                <div>
+                  <label className="bm-label">姓名</label>
+                  <input
+                    type="text"
+                    value={editUserName}
+                    onChange={(e) => setEditUserName(e.target.value)}
+                    className="bm-input"
+                  />
+                </div>
+                <div>
+                  <label className="bm-label">邮箱</label>
+                  <input
+                    type="email"
+                    value={editUserEmail}
+                    onChange={(e) => setEditUserEmail(e.target.value)}
+                    className="bm-input"
+                  />
+                </div>
+                {renderRoleSelector(editUserRoleIds, (roleId) =>
+                  toggleRoleSelection(setEditUserRoleIds, roleId),
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  onClick={closeEditUserDialog}
+                  disabled={userSaving}
+                  className="bm-btn bm-btn-secondary"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleUpdateUser}
+                  disabled={userSaving || !editUserName.trim() || !editUserEmail.trim()}
+                  className="bm-btn bm-btn-primary"
+                >
+                  {userSaving ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                  <span>{userSaving ? '保存中...' : '保存配置'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderSkillsTab = () => {
     const keyword = skillFilter.trim().toLowerCase();
@@ -4798,9 +5108,24 @@ export default function SettingsPage() {
           const name = String(rec.name || '').toLowerCase();
           const desc = String(rec.description || '').toLowerCase();
           const cat = String(rec.category || '').toLowerCase();
-          return name.includes(keyword) || desc.includes(keyword) || cat.includes(keyword);
+          const triggers = Array.isArray(rec.triggers)
+            ? rec.triggers.map((t) => String(t).toLowerCase()).join(' ')
+            : '';
+          return name.includes(keyword) || desc.includes(keyword) || cat.includes(keyword) || triggers.includes(keyword);
         })
       : skills;
+
+    const modalName = String(viewingSkillDetail?.name || viewingSkillSummary?.name || '');
+    const modalCategory = String(viewingSkillDetail?.category || viewingSkillSummary?.category || '通用');
+    const modalVersion = String(viewingSkillDetail?.version || viewingSkillSummary?.version || '');
+    const modalDesc = String(viewingSkillDetail?.description || viewingSkillSummary?.description || '暂无说明');
+    const modalTriggers: string[] = Array.isArray(viewingSkillDetail?.triggers)
+      ? viewingSkillDetail.triggers
+      : Array.isArray(viewingSkillSummary?.triggers)
+      ? (viewingSkillSummary.triggers as unknown[]).map((t) => String(t))
+      : [];
+    const modalAgentKey = viewingSkillDetail?.agent_key || '';
+    const matchedAgent = modalAgentKey ? agents.find((a) => a.name === modalAgentKey) : null;
 
     return (
       <section className="bm-card bm-card-pad">
@@ -4824,7 +5149,7 @@ export default function SettingsPage() {
                 type="text"
                 value={skillFilter}
                 onChange={(e) => setSkillFilter(e.target.value)}
-                placeholder="筛选 Skill 名称或分类..."
+                placeholder="筛选 Skill 名称、分类或触发词..."
                 className="bm-input bm-input-sm"
               />
             </div>
@@ -4853,6 +5178,10 @@ export default function SettingsPage() {
               const name = (rec.name as string) || '-';
               const desc = (rec.description as string) || '暂无说明';
               const category = (rec.category as string) || '通用';
+              const version = (rec.version as string) || '';
+              const triggers = Array.isArray(rec.triggers)
+                ? (rec.triggers as unknown[]).map((t) => String(t)).filter(Boolean)
+                : [];
               return (
                 <div
                   key={`${name}-${i}`}
@@ -4864,24 +5193,302 @@ export default function SettingsPage() {
                     display: 'flex',
                     flexDirection: 'column',
                     justifyContent: 'space-between',
-                    gap: '8px',
+                    gap: '10px',
                     height: '100%',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
-                    <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.4 }}>
-                      {name}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                      <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.4, wordBreak: 'break-word' }}>
+                        {name}
+                      </div>
+                      <span className="bm-badge bm-badge-primary" style={{ flexShrink: 0 }}>
+                        {category}
+                      </span>
                     </div>
-                    <span className="bm-badge bm-badge-primary" style={{ flexShrink: 0 }}>
-                      {category}
-                    </span>
+                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                      {desc}
+                    </div>
                   </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
-                    {desc}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      paddingTop: '8px',
+                      borderTop: '1px solid var(--color-surface-muted)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' }}>
+                      {version && (
+                        <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                          v{version}
+                        </span>
+                      )}
+                      {triggers.length > 0 && (
+                        <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                          {triggers.length} 个触发词
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleViewSkillDetail(rec)}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                      style={{ flexShrink: 0 }}
+                    >
+                      <Eye size={13} />
+                      <span>查看</span>
+                    </button>
                   </div>
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {viewingSkillSummary && (
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closeSkillDetailModal();
+            }}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(15, 23, 42, 0.42)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+              padding: '16px',
+            }}
+          >
+            <div
+              className="bm-card bm-card-pad"
+              style={{
+                width: '660px',
+                maxWidth: '94vw',
+                maxHeight: '86vh',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '16px',
+                boxShadow: 'var(--shadow-popover)',
+                overflow: 'hidden',
+              }}
+            >
+              <div className="bm-card-header" style={{ marginBottom: 0, flexShrink: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+                  <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
+                    <Settings size={16} color="var(--color-primary)" />
+                    <span style={{ fontFamily: 'var(--font-mono)' }}>{modalName}</span>
+                  </h3>
+                  <span className="bm-badge bm-badge-primary">{modalCategory}</span>
+                  {modalVersion && (
+                    <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)' }}>
+                      v{modalVersion}
+                    </span>
+                  )}
+                  {viewingSkillDetail && (
+                    <span
+                      className={`bm-badge ${
+                        viewingSkillDetail.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'
+                      }`}
+                    >
+                      {viewingSkillDetail.requires_llm ? '调用大模型' : '确定性规则引擎'}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={closeSkillDetailModal}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  aria-label="关闭 Skill 详情"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '2px' }}>
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-surface-subtle)',
+                    border: '1px solid var(--color-border)',
+                    fontSize: '13px',
+                    color: 'var(--color-text-body)',
+                    lineHeight: 1.6,
+                  }}
+                >
+                  {modalDesc}
+                </div>
+
+                {viewingSkillLoading && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                    <span>正在加载 Skill 详细配置与说明...</span>
+                  </div>
+                )}
+
+                {viewingSkillError && (
+                  <div className="bm-callout bm-callout-danger" style={{ fontSize: '12px', padding: '9px 12px' }}>
+                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                    <span>{viewingSkillError}</span>
+                  </div>
+                )}
+
+                {viewingSkillDetail && (
+                  <>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                        gap: '10px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1px solid var(--color-border)',
+                          background: 'var(--color-surface)',
+                        }}
+                      >
+                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
+                          关联智能体路由
+                        </div>
+                        <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)' }}>
+                          {!viewingSkillDetail.requires_llm
+                            ? '无需调用模型（纯本地逻辑）'
+                            : matchedAgent
+                            ? `${matchedAgent.display_name} (${modalAgentKey})`
+                            : modalAgentKey
+                            ? modalAgentKey
+                            : '默认全局对话模型'}
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1px solid var(--color-border)',
+                          background: 'var(--color-surface)',
+                        }}
+                      >
+                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
+                          实现类与源码位置
+                        </div>
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontFamily: 'var(--font-mono)',
+                            color: 'var(--color-text)',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          {viewingSkillDetail.class_name || '-'}
+                        </div>
+                        {viewingSkillDetail.source_file && (
+                          <div
+                            style={{
+                              fontSize: '11px',
+                              fontFamily: 'var(--font-mono)',
+                              color: 'var(--color-text-secondary)',
+                              marginTop: '2px',
+                              wordBreak: 'break-all',
+                            }}
+                          >
+                            {viewingSkillDetail.source_file}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+                        触发关键词
+                      </div>
+                      {modalTriggers.length > 0 ? (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          {modalTriggers.map((t) => (
+                            <span key={t} className="bm-badge bm-badge-neutral">
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                          无特定自然语言触发词（由业务流程或 Agent 显式调用）
+                        </div>
+                      )}
+                    </div>
+
+                    {Array.isArray(viewingSkillDetail.parameters) && viewingSkillDetail.parameters.length > 0 && (
+                      <div>
+                        <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+                          输入参数
+                        </div>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          {viewingSkillDetail.parameters.map((param) => (
+                            <code
+                              key={param}
+                              style={{
+                                fontSize: '12px',
+                                fontFamily: 'var(--font-mono)',
+                                padding: '2px 8px',
+                                borderRadius: 'var(--radius-sm)',
+                                background: 'var(--color-surface-muted)',
+                                border: '1px solid var(--color-border)',
+                                color: 'var(--color-text-body)',
+                              }}
+                            >
+                              {param}
+                            </code>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {(viewingSkillDetail.skill_doc || viewingSkillDetail.docstring) && (
+                      <div>
+                        <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+                          {viewingSkillDetail.skill_doc ? '技能说明文档 (SKILL.md)' : '实现说明'}
+                        </div>
+                        <pre
+                          style={{
+                            margin: 0,
+                            padding: '12px 14px',
+                            borderRadius: 'var(--radius-md)',
+                            border: '1px solid var(--color-border)',
+                            background: 'var(--color-surface-subtle)',
+                            fontSize: '12px',
+                            lineHeight: 1.65,
+                            color: 'var(--color-text-body)',
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                            fontFamily: 'var(--font-sans)',
+                          }}
+                        >
+                          {viewingSkillDetail.skill_doc || viewingSkillDetail.docstring}
+                        </pre>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', flexShrink: 0, paddingTop: '4px' }}>
+                <button
+                  type="button"
+                  onClick={closeSkillDetailModal}
+                  className="bm-btn bm-btn-secondary"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </section>
@@ -5259,22 +5866,25 @@ export default function SettingsPage() {
   };
 
   const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
+    ...(authRequired
+      ? [
+          { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} />, count: rbacUsers.length || undefined },
+          { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} />, count: rbacRoles.length || undefined },
+        ]
+      : []),
     { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
     { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
+    { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
     ...(isElectron
       ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server size={14} /> }]
       : []),
-    ...(authRequired
-      ? [{ key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} /> }]
-      : []),
-    { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
   ];
 
   const subtitleParts = [
+    ...(authRequired ? ['用户与权限管理'] : []),
     '多智能体模型路由',
     '供应商池与模型能力',
     ...(isElectron ? ['服务连接'] : []),
-    ...(authRequired ? ['角色权限'] : []),
   ];
 
   return (
@@ -5308,11 +5918,12 @@ export default function SettingsPage() {
         })}
       </div>
 
-      {activeTab === 'llm' && renderLLMTab()}
-      {activeTab === 'agents' && renderAgentsTab()}
-      {activeTab === 'connection' && isElectron && renderConnectionTab()}
+      {activeTab === 'users' && authRequired && renderUsersTab()}
       {activeTab === 'rbac' && authRequired && renderRbacTab()}
+      {activeTab === 'agents' && renderAgentsTab()}
+      {activeTab === 'llm' && renderLLMTab()}
       {activeTab === 'skills' && renderSkillsTab()}
+      {activeTab === 'connection' && isElectron && renderConnectionTab()}
     </div>
   );
 }

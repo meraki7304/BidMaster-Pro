@@ -40,12 +40,14 @@ class UserCreate(BaseModel):
     name: str
     password: str = ""
     role_name: str | None = None
+    role_ids: list[str] | None = None
 
 
 class UserUpdate(BaseModel):
     name: str | None = None
     email: str | None = None
     password: str | None = None
+    role_ids: list[str] | None = None
 
 
 class PermissionAssign(BaseModel):
@@ -372,24 +374,73 @@ async def list_users(db: AsyncSession = Depends(get_db)):
     }
 
 
+async def _sync_user_roles(
+    db: AsyncSession, user_id: str, role_ids: list[str]
+) -> list[dict]:
+    """全量同步指定用户的角色绑定（去重且仅保留已存在的角色）。"""
+    deduped_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in role_ids:
+        rid = str(raw_id or "").strip()
+        if rid and rid not in seen:
+            seen.add(rid)
+            deduped_ids.append(rid)
+
+    await db.execute(
+        sa_delete(RBACUserRole).where(RBACUserRole.user_id == user_id)
+    )
+
+    if not deduped_ids:
+        await db.flush()
+        return []
+
+    role_result = await db.execute(
+        select(RBACRole).where(RBACRole.id.in_(deduped_ids))
+    )
+    role_by_id = {str(r.id): r for r in role_result.scalars().all()}
+
+    bound_roles: list[dict] = []
+    for rid in deduped_ids:
+        role = role_by_id.get(rid)
+        if not role:
+            continue
+        db.add(RBACUserRole(user_id=user_id, role_id=role.id))
+        bound_roles.append({
+            "id": str(role.id),
+            "name": role.name,
+            "display_name": role.display_name,
+        })
+
+    await db.flush()
+    return bound_roles
+
+
 @router.post("/users")
 async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
+    email = data.email.strip()
+    name = data.name.strip()
+    if not email or not name:
+        raise HTTPException(status_code=400, detail="姓名和邮箱不能为空")
+
     existing = await db.execute(
-        select(User).where(User.email == data.email)
+        select(User).where(User.email == email)
     )
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="邮箱已存在")
 
     pw_hash = _hash_password(data.password) if data.password else None
     user = User(
-        email=data.email,
-        name=data.name,
+        email=email,
+        name=name,
         password_hash=pw_hash,
     )
     db.add(user)
     await db.flush()
 
-    if data.role_name:
+    bound_roles: list[dict] = []
+    if data.role_ids is not None:
+        bound_roles = await _sync_user_roles(db, str(user.id), data.role_ids)
+    elif data.role_name:
         role_result = await db.execute(
             select(RBACRole).where(RBACRole.name == data.role_name)
         )
@@ -397,11 +448,17 @@ async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
         if role:
             db.add(RBACUserRole(user_id=user.id, role_id=role.id))
             await db.flush()
+            bound_roles.append({
+                "id": str(role.id),
+                "name": role.name,
+                "display_name": role.display_name,
+            })
 
     return {
         "id": str(user.id),
         "email": user.email,
         "name": user.name,
+        "roles": bound_roles,
     }
 
 
@@ -417,23 +474,37 @@ async def update_user(
         raise HTTPException(status_code=404, detail="用户不存在")
 
     if data.name is not None:
-        user.name = data.name
+        cleaned_name = data.name.strip()
+        if not cleaned_name:
+            raise HTTPException(status_code=400, detail="姓名不能为空")
+        user.name = cleaned_name
     if data.email is not None:
+        cleaned_email = data.email.strip()
+        if not cleaned_email:
+            raise HTTPException(status_code=400, detail="邮箱不能为空")
         existing = await db.execute(
-            select(User).where(User.email == data.email, User.id != user.id)
+            select(User).where(User.email == cleaned_email, User.id != user.id)
         )
         if existing.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="邮箱已被使用")
-        user.email = data.email
-    if data.password is not None:
+        user.email = cleaned_email
+    if data.password:
         user.password_hash = _hash_password(data.password)
 
-    await db.flush()
-    return {
+    bound_roles: list[dict] | None = None
+    if data.role_ids is not None:
+        bound_roles = await _sync_user_roles(db, str(user.id), data.role_ids)
+    else:
+        await db.flush()
+
+    resp = {
         "id": str(user.id),
         "email": user.email,
         "name": user.name,
     }
+    if bound_roles is not None:
+        resp["roles"] = bound_roles
+    return resp
 
 
 @router.delete("/users/{user_id}")

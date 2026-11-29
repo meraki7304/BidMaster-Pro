@@ -21,6 +21,7 @@ export const DEFAULT_LOCAL_USER: LoginUser = {
 interface AppState {
   currentProjectId: string | null;
   projects: Project[];
+  projectsLoaded: boolean;
   sidebarCollapsed: boolean;
   user: LoginUser | null;
   token: string | null;
@@ -46,6 +47,7 @@ export const useAppStore = create<AppState>()(
     (set) => ({
       currentProjectId: null,
       projects: [],
+      projectsLoaded: false,
       sidebarCollapsed: false,
       user: null,
       token: null,
@@ -53,20 +55,26 @@ export const useAppStore = create<AppState>()(
       dbType: 'sqlite',
       _hydrated: false,
       setCurrentProject: (id) => set({ currentProjectId: id }),
-      setProjects: (projects) => set({ projects }),
+      setProjects: (projects) => set({ projects, projectsLoaded: true }),
       refreshProjects: async () => {
-        const res = await projectApi.list();
-        const list = res.data.projects || [];
-        set((state) => {
-          const exists = state.currentProjectId
-            ? list.some((p) => p.id === state.currentProjectId)
-            : false;
-          return {
-            projects: list,
-            currentProjectId: state.currentProjectId && !exists ? null : state.currentProjectId,
-          };
-        });
-        return list;
+        try {
+          const res = await projectApi.list();
+          const list = res.data.projects || [];
+          set((state) => {
+            const exists = state.currentProjectId
+              ? list.some((p) => p.id === state.currentProjectId)
+              : false;
+            return {
+              projects: list,
+              projectsLoaded: true,
+              currentProjectId: state.currentProjectId && !exists ? null : state.currentProjectId,
+            };
+          });
+          return list;
+        } catch (err) {
+          set({ projectsLoaded: true });
+          throw err;
+        }
       },
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setUser: (user) => set({ user }),
@@ -77,7 +85,7 @@ export const useAppStore = create<AppState>()(
       logout: () => {
         localStorage.removeItem('bidmaster_token');
         localStorage.removeItem('bidmaster_user');
-        set({ user: null, token: null, currentProjectId: null, projects: [] });
+        set({ user: null, token: null, currentProjectId: null, projects: [], projectsLoaded: false });
       },
     }),
     {

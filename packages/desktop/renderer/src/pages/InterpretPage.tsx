@@ -1133,7 +1133,7 @@ const DIMENSION_ORDER = Object.keys(DIMENSION_META);
 
 export default function InterpretPage() {
   const [files, setFiles] = useState<File[]>([]);
-  const { currentProjectId, projects } = useAppStore();
+  const { currentProjectId, projects, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
   const [currentStep, setCurrentStep] = useState<Step>('upload');
   const [loading, setLoading] = useState(false);
@@ -1375,6 +1375,7 @@ export default function InterpretPage() {
       await interpretApi.upload(selectedProjectId, files);
       setFiles([]);
       await loadDocuments();
+      void refreshProjects().catch(() => undefined);
       setCurrentStep('parse');
     } catch (e: unknown) {
       setError(getApiErrorMessage(e, '上传失败'));
@@ -1442,6 +1443,7 @@ export default function InterpretPage() {
       if (result.warnings && result.warnings.length > 0) {
         setNotices(result.warnings);
       }
+      void refreshProjects().catch(() => undefined);
       setCurrentStep('interpret');
     } catch (e: unknown) {
       setError(getApiErrorMessage(e, '解析失败'));
@@ -1500,6 +1502,7 @@ export default function InterpretPage() {
       if (result.warnings && result.warnings.length > 0) {
         setNotices(result.warnings);
       }
+      void refreshProjects().catch(() => undefined);
       setActiveTab('key_points');
       setCurrentStep('done');
     } catch (e: unknown) {
@@ -1548,6 +1551,7 @@ export default function InterpretPage() {
         } catch {
           /* ignore silent sync error */
         }
+        void refreshProjects().catch(() => undefined);
       }
       if (body.warnings && body.warnings.length > 0) {
         setNotices(body.warnings);

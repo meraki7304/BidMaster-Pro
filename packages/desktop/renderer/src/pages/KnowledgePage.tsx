@@ -20,6 +20,7 @@ import {
   X,
   ChevronDown,
   ChevronRight,
+  Lock,
 } from 'lucide-react';
 import {
   knowledgeApi,
@@ -29,6 +30,8 @@ import {
   type KnowledgeBaseItem,
   type KnowledgeSearchResult,
 } from '../services/api';
+import { useAppStore } from '../stores/appStore';
+import { getProjectWorkflowState } from '../utils/workflow';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.md', '.html'];
 
@@ -70,6 +73,10 @@ function getFileExt(name: string): string {
 
 export default function KnowledgePage() {
   const navigate = useNavigate();
+  const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const projects = useAppStore((s) => s.projects);
+  const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const generateStepAccess = getProjectWorkflowState(currentProject).getStep(2);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseItem[]>([]);
@@ -874,11 +881,16 @@ export default function KnowledgePage() {
               </div>
               <button
                 type="button"
-                onClick={() => navigate('/generate')}
+                disabled={!generateStepAccess.unlocked}
+                onClick={() => {
+                  if (generateStepAccess.unlocked) navigate('/generate');
+                }}
+                title={generateStepAccess.unlocked ? '前往第 2 步：投标生成' : generateStepAccess.disabledReason}
                 className="bm-btn bm-btn-soft bm-btn-sm"
+                style={{ cursor: generateStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
               >
                 <span>前往投标生成使用</span>
-                <ArrowRight size={13} />
+                {generateStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
               </button>
             </section>
 

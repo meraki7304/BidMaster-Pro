@@ -423,24 +423,9 @@ def _build_fallback_provider_records() -> tuple[dict[str, _ProviderRecord], dict
         )
 
     bindings = {
-        "llm": _BindingRecord(
-            "llm",
-            DEFAULT_LLM_PROVIDER_ID if DEFAULT_LLM_PROVIDER_ID in providers else "",
-            DEFAULT_LLM_MODEL,
-            {},
-        ),
-        "embedding": _BindingRecord(
-            "embedding",
-            DEFAULT_EMBEDDING_PROVIDER_ID if DEFAULT_EMBEDDING_PROVIDER_ID in providers else "",
-            DEFAULT_EMBEDDING_MODEL,
-            {"protocol": "openai"},
-        ),
-        "image": _BindingRecord(
-            "image",
-            "",
-            "",
-            dict(DEFAULT_IMAGE_BINDING_CONFIG),
-        ),
+        "llm": _BindingRecord("llm", "", "", {}),
+        "embedding": _BindingRecord("embedding", "", "", {"protocol": "openai"}),
+        "image": _BindingRecord("image", "", "", dict(DEFAULT_IMAGE_BINDING_CONFIG)),
     }
     return providers, bindings
 
@@ -468,7 +453,7 @@ def _resolve_from_maps(
     elif binding and binding.provider_id:
         target_pid = binding.provider_id
     else:
-        target_pid = {"llm": "deepseek", "embedding": "dashscope", "image": ""}[cap]
+        target_pid = ""
 
     rec = providers.get(target_pid) if target_pid else None
     b_cfg = _merge_binding_config(cap, binding.config if binding else None)
@@ -678,37 +663,70 @@ async def _seed_builtin_providers(db: AsyncSession) -> dict[str, ModelProvider]:
     return provider_map
 
 
+_LEGACY_DEFAULT_BINDINGS: dict[str, tuple[str, str]] = {
+    "llm": (DEFAULT_LLM_PROVIDER_ID, DEFAULT_LLM_MODEL),
+    "embedding": (DEFAULT_EMBEDDING_PROVIDER_ID, DEFAULT_EMBEDDING_MODEL),
+}
+
+
 async def _seed_default_bindings(
     db: AsyncSession,
     provider_map: dict[str, ModelProvider],
 ) -> None:
-    """首次启动时（对应能力尚无绑定记录）初始化内置默认能力绑定（纯数据库，不读 .env/环境变量）。"""
+    """初始化能力绑定记录；未配置供应商密钥时不预设默认供应商与模型。
+
+    同时清理旧版本在未配置凭证时自动写入的占位绑定（deepseek / dashscope），
+    已配置过 API Key 或认证头的用户绑定保持不变。
+    """
     existing_bindings = {
         b.capability: b
         for b in (await db.execute(select(ModelBinding))).scalars().all()
     }
-    if all(cap in existing_bindings for cap in CAPABILITIES):
-        return
+    mutated = False
+
+    for cap, (legacy_pid, legacy_model) in _LEGACY_DEFAULT_BINDINGS.items():
+        row = existing_bindings.get(cap)
+        if row is None:
+            continue
+        if (row.provider_id or "").strip() == legacy_pid and (row.model or "").strip() == legacy_model:
+            prov = provider_map.get(legacy_pid)
+            configured = bool(
+                prov is not None
+                and is_provider_configured(
+                    prov.id,
+                    prov.api_base,
+                    prov.api_key,
+                    prov.image_protocol,
+                    custom_headers=normalize_custom_headers((prov.extra or {}).get("custom_headers")),
+                )
+            )
+            if not configured:
+                row.provider_id = ""
+                row.model = ""
+                row.updated_at = datetime.now()
+                mutated = True
 
     if "llm" not in existing_bindings:
         db.add(
             ModelBinding(
                 capability="llm",
-                provider_id=DEFAULT_LLM_PROVIDER_ID if DEFAULT_LLM_PROVIDER_ID in provider_map else "",
-                model=DEFAULT_LLM_MODEL,
+                provider_id="",
+                model="",
                 config={},
             )
         )
+        mutated = True
 
     if "embedding" not in existing_bindings:
         db.add(
             ModelBinding(
                 capability="embedding",
-                provider_id=DEFAULT_EMBEDDING_PROVIDER_ID if DEFAULT_EMBEDDING_PROVIDER_ID in provider_map else "",
-                model=DEFAULT_EMBEDDING_MODEL,
+                provider_id="",
+                model="",
                 config={"protocol": "openai"},
             )
         )
+        mutated = True
 
     if "image" not in existing_bindings:
         db.add(
@@ -719,8 +737,10 @@ async def _seed_default_bindings(
                 config=dict(DEFAULT_IMAGE_BINDING_CONFIG),
             )
         )
+        mutated = True
 
-    await db.flush()
+    if mutated:
+        await db.flush()
 
 
 def _reset_downstream_runtime_caches() -> None:

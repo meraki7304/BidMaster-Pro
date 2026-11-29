@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight } from 'lucide-react';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2 } from 'lucide-react';
 import { checkApi, getApiErrorMessage } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 
@@ -64,6 +64,13 @@ const CHECK_TYPE_LABELS: Record<string, string> = {
 };
 
 const DIMENSION_LABELS: Record<string, string> = {
+  // C3 五维综合风控
+  disqualification: '废标与资格红线',
+  pricing: '报价合规与逻辑',
+  consistency: '跨章一致性与查重',
+  formality: '签章与形式规范',
+  quality: '文本质量与贴合度',
+  // 贴合度与旧维度兼容
   content_fit: '内容贴合度',
   technical_targeting: '技术方案针对性',
   scoring_coverage: '评分项覆盖率',
@@ -133,6 +140,11 @@ const FIELD_ZH_LABELS: Record<string, string> = {
   deterministic_starred_count: '原文★▲条款扫描数',
   budget_display: '招标预算/限价',
   summary: '核查汇总',
+  veto: '是否触发一票否决',
+  veto_reasons: '一票否决原因',
+  coverage: '已评估维度覆盖',
+  blocking_reasons: '投递阻断原因',
+  manual_confirm_required: '待人工确认项',
 };
 
 function strVal(obj: Record<string, unknown>, ...keys: string[]): string {
@@ -506,20 +518,175 @@ function renderScalarValue(val: unknown): string {
   return String(val);
 }
 
+function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: number }> }) {
+  if (entries.length < 3) return null;
+  const size = 210;
+  const cx = size / 2;
+  const cy = size / 2;
+  const radius = 72;
+  const count = entries.length;
+
+  const pointAt = (idx: number, ratio: number) => {
+    const angle = -Math.PI / 2 + (idx * 2 * Math.PI) / count;
+    return {
+      x: cx + Math.cos(angle) * radius * ratio,
+      y: cy + Math.sin(angle) * radius * ratio,
+    };
+  };
+
+  const rings = [0.25, 0.5, 0.75, 1];
+  const dataPoints = entries.map((e, i) => pointAt(i, Math.min(1, Math.max(0.05, e.score / 100))));
+  const polyPath = dataPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ flexShrink: 0 }} aria-label="五维风险雷达图">
+      {rings.map((r) => {
+        const pts = entries.map((_, i) => pointAt(i, r)).map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+        return (
+          <polygon
+            key={r}
+            points={pts}
+            fill="none"
+            stroke="var(--color-border)"
+            strokeWidth="1"
+            strokeDasharray={r < 1 ? '2,2' : undefined}
+          />
+        );
+      })}
+      {entries.map((entry, idx) => {
+        const end = pointAt(idx, 1);
+        const lbl = pointAt(idx, 1.24);
+        return (
+          <g key={entry.label}>
+            <line x1={cx} y1={cy} x2={end.x} y2={end.y} stroke="var(--color-border)" strokeWidth="1" />
+            <text
+              x={lbl.x}
+              y={lbl.y}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              fontSize="10"
+              fill="var(--color-text-secondary)"
+            >
+              {entry.label.slice(0, 6)}
+            </text>
+          </g>
+        );
+      })}
+      <polygon points={polyPath} fill="rgba(220, 38, 38, 0.16)" stroke="#dc2626" strokeWidth="1.8" />
+      {dataPoints.map((p, idx) => (
+        <circle key={idx} cx={p.x} cy={p.y} r="3" fill="#dc2626" />
+      ))}
+    </svg>
+  );
+}
+
+const MANUAL_SELFCHECK_IDS = new Set(['SC-04', 'SC-11', 'SC-12', 'SC-19']);
+
+interface SelfcheckFlatItem {
+  id: string;
+  category: string;
+  name: string;
+  status: 'pass' | 'fail' | 'pending' | 'manual';
+  isManualItem: boolean;
+  detail: string;
+  suggestion: string;
+}
+
+function extractSelfcheckItems(payload: Record<string, unknown>): SelfcheckFlatItem[] {
+  const out: SelfcheckFlatItem[] = [];
+  const pushOne = (raw: Record<string, unknown>, category: string, idx: number) => {
+    const id = strVal(raw, 'id', 'code', 'item_id') || `SC-${String(idx + 1).padStart(2, '0')}`;
+    const name = strVal(raw, 'name', 'title', 'check_name', 'item', 'requirement', 'content') || id;
+    const rawSt = strVal(raw, 'status').toLowerCase();
+    const isManualItem =
+      MANUAL_SELFCHECK_IDS.has(id) ||
+      rawSt === 'manual' ||
+      raw.requires_manual === true ||
+      raw.manual === true;
+    let status: 'pass' | 'fail' | 'pending' | 'manual' = 'pending';
+    if (rawSt === 'pass' || rawSt === 'passed' || rawSt === 'ok' || rawSt === 'confirmed') status = 'pass';
+    else if (rawSt === 'fail' || rawSt === 'failed' || rawSt === 'error') status = 'fail';
+    else if (rawSt === 'manual' || raw.requires_manual === true || raw.manual === true) status = 'manual';
+    else status = 'pending';
+    out.push({
+      id,
+      category: category || strVal(raw, 'category'),
+      name,
+      status,
+      isManualItem,
+      detail: strVal(raw, 'detail', 'reason', 'evidence', 'message'),
+      suggestion: strVal(raw, 'suggestion', 'action'),
+    });
+  };
+
+  if (Array.isArray(payload.categories)) {
+    let idx = 0;
+    for (const cat of payload.categories) {
+      if (cat && typeof cat === 'object') {
+        const catObj = cat as Record<string, unknown>;
+        const catName = strVal(catObj, 'category', 'name');
+        if (Array.isArray(catObj.items)) {
+          for (const sub of catObj.items) {
+            if (sub && typeof sub === 'object') {
+              pushOne(sub as Record<string, unknown>, catName, idx++);
+            }
+          }
+        }
+      }
+    }
+  } else if (Array.isArray(payload.items)) {
+    payload.items.forEach((sub, idx) => {
+      if (sub && typeof sub === 'object') {
+        pushOne(sub as Record<string, unknown>, '', idx);
+      }
+    });
+  }
+  return out;
+}
+
 function StructuredCheckView({
   raw,
   checkType,
   compact = false,
+  onSaveSelfcheckManual,
+  onRerunSelfcheckMissing,
+  selfcheckBusy = false,
 }: {
   raw: unknown;
   checkType?: string;
   compact?: boolean;
+  onSaveSelfcheckManual?: (confirmations: Record<string, boolean>) => Promise<void>;
+  onRerunSelfcheckMissing?: () => Promise<void>;
+  selfcheckBusy?: boolean;
 }) {
   const [statusFilter, setStatusFilter] = useState<'all' | StatusBucket>('all');
+  const [selfcheckFilter, setSelfcheckFilter] = useState<'all' | 'pass' | 'fail' | 'pending' | 'manual'>('all');
+  const [manualChecked, setManualChecked] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
 
   const { payload, failed, errorMessage, warnings } = unwrapCheckPayload(raw);
   const normalized = normalizeCompareRows(payload, checkType);
+  const isSelfcheckMode =
+    checkType === 'selfcheck' ||
+    (payload.can_submit !== undefined && (Array.isArray(payload.categories) || Array.isArray(payload.items)));
+
+  // 初始化人工确认项勾选状态：将已转为 pass 或在 manual_confirmed_ids 中的人工项预置勾选，避免保存时丢失历史确认
+  useEffect(() => {
+    if (!isSelfcheckMode) return;
+    const flatItems = extractSelfcheckItems(payload);
+    const confirmedFromPayload = new Set<string>(
+      Array.isArray(payload.manual_confirmed_ids)
+        ? payload.manual_confirmed_ids.map((x) => String(x).trim()).filter(Boolean)
+        : [],
+    );
+    const nextChecked: Record<string, boolean> = {};
+    for (const it of flatItems) {
+      if (it.isManualItem) {
+        nextChecked[it.id] = it.status === 'pass' || confirmedFromPayload.has(it.id);
+      }
+    }
+    setManualChecked(nextChecked);
+  }, [raw, isSelfcheckMode]);
 
   // 推断风险等级
   let riskLevel = strVal(payload, 'risk_level', 'overall_risk').toLowerCase();
@@ -623,8 +790,218 @@ function StructuredCheckView({
         </div>
       )}
 
+      {/* ════════════════ 模式 S: 20 项废标自查四态视图 (selfcheck) ════════════════ */}
+      {isSelfcheckMode && (() => {
+        const items = extractSelfcheckItems(payload);
+        const passCnt = items.filter((i) => (i.isManualItem ? Boolean(manualChecked[i.id]) : i.status === 'pass')).length;
+        const failCnt = items.filter((i) => i.status === 'fail').length;
+        const pendingCnt = items.filter((i) => i.status === 'pending').length;
+        const manualCnt = items.filter((i) => i.isManualItem).length;
+        const manualUncheckedCnt = items.filter((i) => i.isManualItem && !manualChecked[i.id]).length;
+
+        const canSubmit = Boolean(payload.can_submit) && failCnt === 0;
+        const blockingReasons = Array.isArray(payload.blocking_reasons)
+          ? payload.blocking_reasons.map((x) => String(x)).filter(Boolean)
+          : [];
+        const manualRequiredList = Array.isArray(payload.manual_confirm_required)
+          ? payload.manual_confirm_required.map((x) => String(x)).filter(Boolean)
+          : [];
+        const covObj = (payload.coverage && typeof payload.coverage === 'object')
+          ? (payload.coverage as Record<string, unknown>)
+          : null;
+
+        const filteredItems = items.filter((it) => {
+          if (selfcheckFilter === 'manual') {
+            if (!it.isManualItem) return false;
+          } else if (selfcheckFilter !== 'all' && it.status !== selfcheckFilter) {
+            return false;
+          }
+          if (q) {
+            const hay = `${it.id} ${it.category} ${it.name} ${it.detail} ${it.suggestion}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            {/* 投递就绪结论卡片 */}
+            <div
+              className={`bm-callout ${canSubmit ? 'bm-callout-success' : 'bm-callout-danger'}`}
+              style={{ flexDirection: 'column', gap: '8px' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', width: '100%' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px' }}>
+                  {canSubmit ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
+                  <span>{canSubmit ? '投递就绪：全部自动核查项已通过，满足投递条件' : '存在阻断项，当前暂不建议投递'}</span>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {onRerunSelfcheckMissing && pendingCnt > 0 && (
+                    <button
+                      type="button"
+                      disabled={selfcheckBusy}
+                      onClick={() => void onRerunSelfcheckMissing()}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      <RefreshCw size={13} />
+                      <span>{selfcheckBusy ? '补跑中...' : `补跑缺失自动项 (${pendingCnt})`}</span>
+                    </button>
+                  )}
+                  {onSaveSelfcheckManual && manualCnt > 0 && (
+                    <button
+                      type="button"
+                      disabled={selfcheckBusy}
+                      onClick={() => void onSaveSelfcheckManual(manualChecked)}
+                      className="bm-btn bm-btn-primary bm-btn-sm"
+                    >
+                      <ClipboardCheck size={13} />
+                      <span>{selfcheckBusy ? '保存中...' : '保存人工确认状态'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              {blockingReasons.length > 0 && (
+                <div style={{ fontSize: '12.5px', lineHeight: 1.6 }}>
+                  <strong>阻断原因：</strong>
+                  {blockingReasons.join('；')}
+                </div>
+              )}
+              {(manualRequiredList.length > 0 || manualUncheckedCnt > 0) && (
+                <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                  <strong>需人工确认项（线下盖章/密封/原件核验）：</strong>
+                  {manualRequiredList.length > 0 ? manualRequiredList.join('、') : `剩余 ${manualUncheckedCnt} 项待勾选确认`}
+                </div>
+              )}
+              {covObj && (
+                <div style={{ fontSize: '12px', opacity: 0.9 }}>
+                  覆盖度：{renderScalarValue(covObj)}
+                </div>
+              )}
+            </div>
+
+            {/* 四态统计 KPI */}
+            <div className="bm-kpi-grid">
+              <div className="bm-kpi-card bm-kpi-accent-success">
+                <span className="bm-kpi-label">已通过 (pass)</span>
+                <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>{passCnt}</div>
+              </div>
+              <div className={`bm-kpi-card ${failCnt > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">不通过 (fail)</span>
+                <div className="bm-kpi-value" style={{ color: failCnt > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>{failCnt}</div>
+              </div>
+              <div className={`bm-kpi-card ${pendingCnt > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">待检测 (pending)</span>
+                <div className="bm-kpi-value" style={{ color: pendingCnt > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>{pendingCnt}</div>
+              </div>
+              <div className="bm-kpi-card bm-kpi-accent-primary">
+                <span className="bm-kpi-label">人工确认 (manual)</span>
+                <div className="bm-kpi-value" style={{ color: 'var(--color-primary)' }}>{manualCnt}</div>
+              </div>
+            </div>
+
+            {/* 四态筛选条 */}
+            <div className="bm-toolbar">
+              <div className="bm-segmented" role="tablist" aria-label="自查清单状态筛选">
+                {([
+                  { key: 'all' as const, label: '全部', count: items.length },
+                  { key: 'fail' as const, label: '不通过', count: failCnt },
+                  { key: 'pending' as const, label: '待检测', count: pendingCnt },
+                  { key: 'manual' as const, label: '人工确认', count: manualCnt },
+                  { key: 'pass' as const, label: '通过', count: items.filter((i) => i.status === 'pass').length },
+                ]).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selfcheckFilter === tab.key}
+                    onClick={() => setSelfcheckFilter(tab.key)}
+                    className={`bm-segmented-item${selfcheckFilter === tab.key ? ' is-active' : ''}`}
+                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="bm-tab-count">{tab.count}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="bm-search-box" style={{ minWidth: '210px', flex: '0 1 280px' }}>
+                <span className="bm-search-icon"><Search size={13} /></span>
+                <input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索编号、自查项或说明..."
+                  className="bm-input bm-input-sm"
+                />
+              </div>
+            </div>
+
+            {/* 自查四态明细表 */}
+            <div className="bm-table-wrap">
+              <table className="bm-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '92px' }}>编号</th>
+                    <th style={{ width: '110px' }}>分类</th>
+                    <th>自查项目</th>
+                    <th style={{ width: '130px' }}>当前状态</th>
+                    <th>详情与处理建议</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredItems.map((it) => {
+                    const isManualConfirmed = it.isManualItem && Boolean(manualChecked[it.id]);
+                    const badgeCls = it.isManualItem
+                      ? (isManualConfirmed ? 'bm-badge-success' : 'bm-badge-primary')
+                      : it.status === 'pass'
+                        ? 'bm-badge-success'
+                        : it.status === 'fail'
+                          ? 'bm-badge-danger'
+                          : 'bm-badge-warning';
+                    const statusText = it.isManualItem
+                      ? (isManualConfirmed ? '已人工确认' : '待人工确认')
+                      : it.status === 'pass'
+                        ? '通过 (pass)'
+                        : it.status === 'fail'
+                          ? '不通过 (fail)'
+                          : '待检测 (pending)';
+                    return (
+                      <tr key={it.id} style={it.status === 'fail' ? { background: '#fffafa' } : undefined}>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{it.id}</td>
+                        <td><span className="bm-badge bm-badge-neutral">{it.category || '常规'}</span></td>
+                        <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{it.name}</td>
+                        <td>
+                          {it.isManualItem ? (
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={isManualConfirmed}
+                                onChange={(e) =>
+                                  setManualChecked((prev) => ({ ...prev, [it.id]: e.target.checked }))
+                                }
+                                style={{ accentColor: 'var(--color-primary)' }}
+                              />
+                              <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
+                            </label>
+                          ) : (
+                            <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
+                          )}
+                        </td>
+                        <td style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                          {it.detail && <div>{it.detail}</div>}
+                          {it.suggestion && <div style={{ color: 'var(--color-primary)', marginTop: '3px' }}>建议：{it.suggestion}</div>}
+                          {!it.detail && !it.suggestion && '-'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* ════════════════ 模式 B: 跨章节一致性对比表 (consistency) ════════════════ */}
-      {normalized.mode === 'consistency' && (() => {
+      {!isSelfcheckMode && normalized.mode === 'consistency' && (() => {
         const rows = normalized.consistencyRows;
         const passCnt = rows.filter((c) => strVal(c, 'status').toLowerCase() === 'consistent').length;
         const failCnt = rows.filter((c) => strVal(c, 'status').toLowerCase() === 'inconsistent').length;
@@ -820,7 +1197,7 @@ function StructuredCheckView({
       })()}
 
       {/* ════════════════ 模式 A: 招投标逐点对比明细表 ════════════════ */}
-      {normalized.mode === 'compare' && (() => {
+      {!isSelfcheckMode && normalized.mode === 'compare' && (() => {
         const allRows = normalized.rows;
         const passCnt = allRows.filter((r) => r.bucket === 'pass').length;
         const partialCnt = allRows.filter((r) => r.bucket === 'partial').length;
@@ -1139,7 +1516,7 @@ function StructuredCheckView({
       })()}
 
       {/* ════════════════ 模式 C: 评分 / 查重 / 综合评估类结果 ════════════════ */}
-      {normalized.mode === 'summary' && (() => {
+      {!isSelfcheckMode && normalized.mode === 'summary' && (() => {
         // 识别综合得分字段
         let scoreTitle = '';
         let scoreNum: number | null = null;
@@ -1151,7 +1528,7 @@ function StructuredCheckView({
           scoreNum = Number(payload.fit_score);
           higherIsBetter = true;
         } else if (payload.composite_score !== undefined && payload.composite_score !== null) {
-          scoreTitle = '6维度加权综合风险分';
+          scoreTitle = '5 维度加权综合风险分';
           scoreNum = Number(payload.composite_score);
           higherIsBetter = false;
         } else if (payload.overall_score !== undefined && payload.overall_score !== null) {
@@ -1236,9 +1613,59 @@ function StructuredCheckView({
         const remainingEntries = Object.entries(payload).filter(([k, v]) => !consumedKeys.has(k) && v !== undefined && v !== null && v !== '');
 
         const isRiskScoreType = checkType === 'riskScore' || payload.composite_score !== undefined;
+        const isVetoTriggered = Boolean(payload.veto);
+        const vetoReasons = Array.isArray(payload.veto_reasons)
+          ? payload.veto_reasons.map((x) => String(x)).filter(Boolean)
+          : [];
+        const evalCoverage = payload.coverage;
+        const radarEntries = dimensions
+          ? Object.entries(dimensions)
+              .map(([dk, dv]) => {
+                const obj = (dv && typeof dv === 'object' && !Array.isArray(dv))
+                  ? (dv as Record<string, unknown>)
+                  : { score: dv };
+                const statusStr = String(obj.status || '').toLowerCase();
+                const isNotAssessed =
+                  statusStr === 'not_assessed' ||
+                  obj.score === null ||
+                  obj.score === undefined ||
+                  Number.isNaN(Number(obj.score));
+                if (isNotAssessed) return null;
+                return {
+                  label: DIMENSION_LABELS[dk] || dk,
+                  score: Number(obj.score),
+                };
+              })
+              .filter((item): item is { label: string; score: number } => item !== null)
+          : [];
 
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* 一票否决红色警示横幅 */}
+            {isRiskScoreType && isVetoTriggered && (
+              <div
+                className="bm-callout bm-callout-danger"
+                style={{
+                  borderWidth: '1.5px',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  background: '#fef2f2',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14.5px', color: '#b91c1c' }}>
+                  <XCircle size={18} />
+                  <span>触发废标一票否决（Veto）—— 综合风险分已锁定 ≥ 80 分</span>
+                </div>
+                {vetoReasons.length > 0 && (
+                  <ul style={{ margin: '2px 0 0 18px', padding: 0, fontSize: '13px', color: '#991b1b', lineHeight: 1.6 }}>
+                    {vetoReasons.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
             {/* 综合得分纯白人因卡片 */}
             {scoreNum !== null && !Number.isNaN(scoreNum) && (() => {
               const sColor = getScoreColor(scoreNum, higherIsBetter);
@@ -1282,6 +1709,11 @@ function StructuredCheckView({
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)' }}>{scoreTitle}</span>
                       <span className={`bm-badge ${badgeCls}`}>{riskLabel}</span>
+                      {evalCoverage !== undefined && evalCoverage !== null && (
+                        <span className="bm-badge bm-badge-primary">
+                          已评估覆盖度：{typeof evalCoverage === 'object' ? renderScalarValue(evalCoverage) : String(evalCoverage)}
+                        </span>
+                      )}
                       {typeof payload.method === 'string' && (
                         <span className="bm-badge bm-badge-neutral">检测模式：{payload.method}</span>
                       )}
@@ -1299,6 +1731,9 @@ function StructuredCheckView({
                       </div>
                     )}
                   </div>
+                  {isRiskScoreType && radarEntries.length >= 3 && (
+                    <RiskRadarChart entries={radarEntries} />
+                  )}
                 </div>
               );
             })()}
@@ -1312,23 +1747,43 @@ function StructuredCheckView({
                     const obj = (dimVal && typeof dimVal === 'object' && !Array.isArray(dimVal))
                       ? (dimVal as Record<string, unknown>)
                       : { score: dimVal };
-                    const dimScore = Number(obj.score ?? 0);
+                    const dimStatus = String(obj.status || '').toLowerCase();
+                    const isNotAssessed =
+                      dimStatus === 'not_assessed' ||
+                      obj.score === null ||
+                      obj.score === undefined ||
+                      Number.isNaN(Number(obj.score));
+                    const dimScore = isNotAssessed ? 0 : Number(obj.score);
                     const dimWeight = typeof obj.weight === 'number' ? `${Math.round(obj.weight * 100)}%` : '';
-                    const dimColor = getScoreColor(dimScore, !isRiskScoreType);
+                    const dimColor = isNotAssessed ? '#94a3b8' : getScoreColor(dimScore, !isRiskScoreType);
                     const dimTitle = DIMENSION_LABELS[dimKey] || dimKey;
-                    const dimDetail = strVal(obj, 'detail', 'description');
+                    const dimDetail =
+                      strVal(obj, 'detail', 'description') ||
+                      (isNotAssessed ? '尚未运行对应专项检查，未计入综合风险分' : '');
 
                     return (
-                      <div key={dimKey} className="bm-card" style={{ padding: '12px 14px' }}>
+                      <div
+                        key={dimKey}
+                        className="bm-card"
+                        style={{
+                          padding: '12px 14px',
+                          background: isNotAssessed ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
+                          opacity: isNotAssessed ? 0.85 : 1,
+                        }}
+                      >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                           <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
                             {dimTitle}
                             {dimWeight && <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: 400, marginLeft: '6px' }}>权重 {dimWeight}</span>}
                           </span>
-                          <span style={{ fontSize: '14px', fontWeight: 700, color: dimColor, fontVariantNumeric: 'tabular-nums' }}>{dimScore} 分</span>
+                          {isNotAssessed ? (
+                            <span className="bm-badge bm-badge-neutral">未评估</span>
+                          ) : (
+                            <span style={{ fontSize: '14px', fontWeight: 700, color: dimColor, fontVariantNumeric: 'tabular-nums' }}>{dimScore} 分</span>
+                          )}
                         </div>
                         <div style={{ height: '6px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: dimDetail ? '8px' : 0 }}>
-                          <div style={{ width: `${Math.min(100, Math.max(0, dimScore))}%`, height: '100%', background: dimColor }} />
+                          <div style={{ width: isNotAssessed ? '0%' : `${Math.min(100, Math.max(0, dimScore))}%`, height: '100%', background: dimColor }} />
                         </div>
                         {dimDetail && (
                           <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{dimDetail}</div>
@@ -1590,6 +2045,16 @@ export default function CheckPage() {
 
   const [checkMode, setCheckMode] = useState<CheckMode>(initialMode);
   const [loading, setLoading] = useState(false);
+  const [taskProgress, setTaskProgress] = useState<{
+    taskId: string;
+    progress: number;
+    message: string;
+    elapsed: number;
+  } | null>(null);
+  const pollRunTokenRef = useRef(0);
+  const reportsSeqRef = useRef(0);
+  const [selfcheckBusy, setSelfcheckBusy] = useState(false);
+  const [reportExportMsg, setReportExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [results, setResults] = useState<Record<string, unknown> | null>(null);
   const [resultCheckType, setResultCheckType] = useState<CheckType>('fullCheck');
   const [fullCheckFilter, setFullCheckFilter] = useState<'all' | 'risk'>('all');
@@ -1654,52 +2119,124 @@ export default function CheckPage() {
     { key: 'selfcheck', label: '废标自查', description: '20项自查清单', color: '#be185d' },
     { key: 'crossCheck', label: '交叉比对', description: '评分标准↔投标内容逐项对照', color: '#1a56db' },
     { key: 'aiTextCheck', label: 'AI文本检查', description: '拼写/标点/实体识别', color: '#059669' },
-    { key: 'riskScore', label: '风险评分', description: '6维度加权综合风险评分', color: '#dc2626' },
+    { key: 'riskScore', label: '风险评分', description: '5维度加权综合风险评分与一票否决', color: '#dc2626' },
     { key: 'sampleReport', label: '样品/检测报告', description: 'CMA/CNAS/检测项核查', color: '#d97706' },
     { key: 'jointBid', label: '联合投标协议', description: '联合体协议完整性核查', color: '#475569' },
     { key: 'ebidSubmit', label: '电子投标提交', description: 'OFD/PDF/CA签章核查', color: '#0f766e' },
     { key: 'pricingLogic', label: '报价逻辑闭环', description: '人天×单价/成本分配验证', color: '#be185d' },
   ];
 
+  useEffect(() => {
+    return () => {
+      pollRunTokenRef.current += 1;
+      reportsSeqRef.current += 1;
+    };
+  }, []);
+
+  const pollCheckTask = async (
+    taskId: string,
+    checkType: CheckType,
+    runToken: number,
+    reqProjectId: string,
+  ): Promise<void> => {
+    const toPct = (raw: unknown): number => {
+      const n = Number(raw ?? 0);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+    };
+
+    setTaskProgress({ taskId, progress: 5, message: '后台全面检查任务已启动...', elapsed: 0 });
+    const maxPolls = 240;
+    for (let i = 0; i < maxPolls; i++) {
+      if (pollRunTokenRef.current !== runToken) return;
+      await new Promise((r) => setTimeout(r, 2500));
+      if (pollRunTokenRef.current !== runToken) return;
+      try {
+        const statusRes = await checkApi.getTask(taskId);
+        if (pollRunTokenRef.current !== runToken) return;
+        const t = statusRes.data;
+        setTaskProgress({
+          taskId,
+          progress: toPct(t.progress),
+          message: String(t.progress_message || '正在执行多维度合规检查...'),
+          elapsed: Math.round(Number(t.elapsed_seconds ?? 0)),
+        });
+        if (t.status === 'completed') {
+          setTaskProgress(null);
+          setResultCheckType(checkType);
+          setResults((t.result as Record<string, unknown>) || {});
+          if (reqProjectId) void loadReports(reqProjectId);
+          return;
+        }
+        if (t.status === 'failed' || t.status === 'cancelled') {
+          setTaskProgress(null);
+          setError(t.error || (t.status === 'cancelled' ? '全面检查任务已取消' : '全面检查任务执行失败'));
+          return;
+        }
+      } catch {
+        // 轮询瞬时错误继续重试
+      }
+    }
+    if (pollRunTokenRef.current === runToken) {
+      setTaskProgress(null);
+      setError('全面检查任务等待超时，请稍后刷新报告列表查看结果');
+    }
+  };
+
   const handleProjectCheck = async () => {
     if (!selectedProjectId) return;
+    const runToken = ++pollRunTokenRef.current;
+    const reqProjectId = selectedProjectId;
+    const reqCheckType = activeCheck;
     setLoading(true);
     setError('');
     setResults(null);
+    setTaskProgress(null);
     setExpandedChecks({});
     setFullCheckFilter('all');
     try {
       let res;
-      switch (activeCheck) {
-        case 'compliance': res = await checkApi.compliance(selectedProjectId); break;
-        case 'disqualification': res = await checkApi.disqualification(selectedProjectId); break;
-        case 'qualification': res = await checkApi.qualification(selectedProjectId); break;
-        case 'pricing': res = await checkApi.pricing(selectedProjectId); break;
-        case 'fitScore': res = await checkApi.fitScore(selectedProjectId); break;
-        case 'selfcheck': res = await checkApi.selfcheck(selectedProjectId); break;
-        case 'deposit': res = await checkApi.deposit(selectedProjectId); break;
-        case 'signature': res = await checkApi.signature(selectedProjectId); break;
-        case 'validity': res = await checkApi.validity(selectedProjectId); break;
-        case 'consistency': res = await checkApi.consistency(selectedProjectId); break;
-        case 'duplicate': res = await checkApi.duplicate(selectedProjectId); break;
-        case 'mandatoryReq': res = await checkApi.mandatoryReq(selectedProjectId); break;
-        case 'docIntegrity': res = await checkApi.docIntegrity(selectedProjectId); break;
-        case 'aiTextCheck': res = await checkApi.aiTextCheck(selectedProjectId); break;
-        case 'riskScore': res = await checkApi.riskScore(selectedProjectId); break;
-        case 'crossCheck': res = await checkApi.crossCheck(selectedProjectId); break;
-        case 'sampleReport': res = await checkApi.sampleReport(selectedProjectId); break;
-        case 'jointBid': res = await checkApi.jointBid(selectedProjectId); break;
-        case 'ebidSubmit': res = await checkApi.ebidSubmit(selectedProjectId); break;
-        case 'pricingLogic': res = await checkApi.pricingLogic(selectedProjectId); break;
+      switch (reqCheckType) {
+        case 'compliance': res = await checkApi.compliance(reqProjectId); break;
+        case 'disqualification': res = await checkApi.disqualification(reqProjectId); break;
+        case 'qualification': res = await checkApi.qualification(reqProjectId); break;
+        case 'pricing': res = await checkApi.pricing(reqProjectId); break;
+        case 'fitScore': res = await checkApi.fitScore(reqProjectId); break;
+        case 'selfcheck': res = await checkApi.selfcheck(reqProjectId); break;
+        case 'deposit': res = await checkApi.deposit(reqProjectId); break;
+        case 'signature': res = await checkApi.signature(reqProjectId); break;
+        case 'validity': res = await checkApi.validity(reqProjectId); break;
+        case 'consistency': res = await checkApi.consistency(reqProjectId); break;
+        case 'duplicate': res = await checkApi.duplicate(reqProjectId); break;
+        case 'mandatoryReq': res = await checkApi.mandatoryReq(reqProjectId); break;
+        case 'docIntegrity': res = await checkApi.docIntegrity(reqProjectId); break;
+        case 'aiTextCheck': res = await checkApi.aiTextCheck(reqProjectId); break;
+        case 'riskScore': res = await checkApi.riskScore(reqProjectId); break;
+        case 'crossCheck': res = await checkApi.crossCheck(reqProjectId); break;
+        case 'sampleReport': res = await checkApi.sampleReport(reqProjectId); break;
+        case 'jointBid': res = await checkApi.jointBid(reqProjectId); break;
+        case 'ebidSubmit': res = await checkApi.ebidSubmit(reqProjectId); break;
+        case 'pricingLogic': res = await checkApi.pricingLogic(reqProjectId); break;
         case 'fullCheck':
-        default: res = await checkApi.fullCheck(selectedProjectId); break;
+        default: res = await checkApi.fullCheck(reqProjectId); break;
       }
-      setResultCheckType(activeCheck);
-      setResults(res.data);
+      if (pollRunTokenRef.current !== runToken) return;
+      const dataObj = res.data as Record<string, unknown>;
+      if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
+        await pollCheckTask(dataObj.task_id, reqCheckType, runToken, reqProjectId);
+      } else {
+        setResultCheckType(reqCheckType);
+        setResults(dataObj);
+        void loadReports(reqProjectId);
+      }
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '检查失败'));
+      if (pollRunTokenRef.current === runToken) {
+        setError(getApiErrorMessage(e, '检查失败'));
+      }
     } finally {
-      setLoading(false);
+      if (pollRunTokenRef.current === runToken) {
+        setLoading(false);
+      }
     }
   };
 
@@ -1708,19 +2245,69 @@ export default function CheckPage() {
       setError('请先上传投标文件');
       return;
     }
+    const runToken = ++pollRunTokenRef.current;
+    const reqProjectId = selectedProjectId || currentProjectId || '';
+    const reqCheckType = activeCheck;
     setLoading(true);
     setError('');
     setResults(null);
+    setTaskProgress(null);
     setExpandedChecks({});
     setFullCheckFilter('all');
     try {
-      const res = await checkApi.uploadCheck(bidFile, tenderFile, activeCheck, selectedProjectId || currentProjectId || undefined);
-      setResultCheckType(activeCheck);
-      setResults(res.data);
+      const res = await checkApi.uploadCheck(bidFile, tenderFile, reqCheckType, reqProjectId || undefined);
+      if (pollRunTokenRef.current !== runToken) return;
+      const dataObj = res.data as Record<string, unknown>;
+      if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
+        await pollCheckTask(dataObj.task_id, reqCheckType, runToken, reqProjectId);
+      } else {
+        setResultCheckType(reqCheckType);
+        setResults(dataObj);
+      }
     } catch (e: unknown) {
-      setError(getApiErrorMessage(e, '检查失败'));
+      if (pollRunTokenRef.current === runToken) {
+        setError(getApiErrorMessage(e, '检查失败'));
+      }
     } finally {
-      setLoading(false);
+      if (pollRunTokenRef.current === runToken) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleSaveSelfcheckManual = async (confirmations: Record<string, boolean>) => {
+    if (!selectedProjectId) return;
+    setSelfcheckBusy(true);
+    setError('');
+    try {
+      const manualConfirmedIds = Object.entries(confirmations)
+        .filter(([, checked]) => checked)
+        .map(([id]) => id);
+      const res = await checkApi.selfcheck(selectedProjectId, {
+        rerun_missing: false,
+        manual_confirmed_ids: manualConfirmedIds,
+      });
+      setResults(res.data);
+      void loadReports();
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '保存人工确认状态失败'));
+    } finally {
+      setSelfcheckBusy(false);
+    }
+  };
+
+  const handleRerunSelfcheckMissing = async () => {
+    if (!selectedProjectId) return;
+    setSelfcheckBusy(true);
+    setError('');
+    try {
+      const res = await checkApi.selfcheck(selectedProjectId, { rerun_missing: true });
+      setResults(res.data);
+      void loadReports();
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '补跑缺失自查项失败'));
+    } finally {
+      setSelfcheckBusy(false);
     }
   };
 
@@ -1757,40 +2344,78 @@ export default function CheckPage() {
     }
   };
 
-  const loadReports = async () => {
-    if (!selectedProjectId) return;
+  const loadReports = async (targetProjectId?: string) => {
+    const pid = targetProjectId ?? selectedProjectId;
+    if (!pid) return;
+    const seq = ++reportsSeqRef.current;
     try {
-      const res = await checkApi.listReports(selectedProjectId);
+      const res = await checkApi.listReports(pid);
+      if (reportsSeqRef.current !== seq) return;
       setReports(res.data.reports || []);
     } catch (e) {
       console.error('加载报告列表失败', e);
     }
   };
 
-  const handleExportReport = async (reportId: string, format: string = 'markdown') => {
+  const handleExportReport = async (reportId: string, format: 'markdown' | 'html' | 'pdf' = 'markdown') => {
     if (!selectedProjectId) return;
+    setReportExportMsg(null);
     try {
       const res = await checkApi.exportReport(selectedProjectId, reportId, format);
-      const blob = new Blob([res.data as unknown as BlobPart], { type: 'text/markdown' });
+      const mimeMap: Record<string, string> = {
+        markdown: 'text/markdown;charset=utf-8',
+        html: 'text/html;charset=utf-8',
+        pdf: 'application/pdf',
+      };
+      const extMap: Record<string, string> = {
+        markdown: 'md',
+        html: 'html',
+        pdf: 'pdf',
+      };
+      const blob = new Blob([res.data as unknown as BlobPart], { type: mimeMap[format] || 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `check_report_${reportId.slice(0, 8)}.${format === 'markdown' ? 'md' : format === 'html' ? 'html' : 'json'}`;
+      a.download = `check_report_${reportId.slice(0, 8)}.${extMap[format] || format}`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) {
-      console.error('导出报告失败', e);
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      setReportExportMsg({ type: 'success', text: `检查报告（${format.toUpperCase()}）已开始下载` });
+    } catch (e: unknown) {
+      let msg = '';
+      const err = e as { response?: { status?: number; data?: unknown } };
+      if (err?.response?.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          try {
+            const parsed = JSON.parse(text) as { detail?: string };
+            msg = parsed.detail || text.slice(0, 200);
+          } catch {
+            msg = text.slice(0, 200) || `导出失败（HTTP ${err.response?.status ?? '未知'}）`;
+          }
+        } catch {
+          msg = `导出失败（HTTP ${err.response?.status ?? '未知'}）`;
+        }
+      } else {
+        msg = getApiErrorMessage(e, `导出 ${format.toUpperCase()} 报告失败`);
+      }
+      setReportExportMsg({ type: 'error', text: msg });
     }
   };
 
   useEffect(() => {
+    pollRunTokenRef.current += 1;
+    reportsSeqRef.current += 1;
+    setLoading(false);
+    setTaskProgress(null);
     if (checkMode !== 'project') return;
     setResults(null);
     setError('');
     setBidUploadMsg(null);
     setProjectBidFile(null);
     if (selectedProjectId) {
-      void loadReports();
+      void loadReports(selectedProjectId);
     } else {
       setReports([]);
     }
@@ -1960,8 +2585,44 @@ export default function CheckPage() {
 
     const collapseAll = () => setExpandedChecks({});
 
+    const attachedRisk = (fullRaw.risk_score && typeof fullRaw.risk_score === 'object')
+      ? (fullRaw.risk_score as Record<string, unknown>)
+      : null;
+    const attachedSelfcheck = (fullRaw.selfcheck && typeof fullRaw.selfcheck === 'object')
+      ? (fullRaw.selfcheck as Record<string, unknown>)
+      : null;
+
     return (
       <div>
+        {/* 全面检查末尾附带的综合风险评分与自查门禁摘要 */}
+        {(attachedRisk || attachedSelfcheck) && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '12px', marginBottom: '16px' }}>
+            {attachedRisk && (
+              <div className={`bm-callout ${attachedRisk.veto ? 'bm-callout-danger' : 'bm-callout-info'}`} style={{ margin: 0, flexDirection: 'column', gap: '4px' }}>
+                <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                  综合风险分：{String(attachedRisk.composite_score ?? '-')} 分
+                  {attachedRisk.veto ? ' · 已触发一票否决' : ''}
+                </div>
+                {Array.isArray(attachedRisk.veto_reasons) && attachedRisk.veto_reasons.length > 0 && (
+                  <div style={{ fontSize: '12px' }}>否决原因：{attachedRisk.veto_reasons.map(String).join('；')}</div>
+                )}
+              </div>
+            )}
+            {attachedSelfcheck && (
+              <div className={`bm-callout ${attachedSelfcheck.can_submit ? 'bm-callout-success' : 'bm-callout-warning'}`} style={{ margin: 0, flexDirection: 'column', gap: '4px' }}>
+                <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                  20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断项，暂不建议直接投递'}
+                </div>
+                {Array.isArray(attachedSelfcheck.blocking_reasons) && attachedSelfcheck.blocking_reasons.length > 0 && (
+                  <div style={{ fontSize: '12px' }}>
+                    阻断原因：{attachedSelfcheck.blocking_reasons.slice(0, 3).map(String).join('；')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 纯白人因汇总 KPI 卡（仅风险数字 > 0 时语义着色） */}
         <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
           <div className="bm-kpi-card bm-kpi-accent-success">
@@ -2181,7 +2842,14 @@ export default function CheckPage() {
   };
 
   const renderSingleCheckResult = (raw: Record<string, unknown>, checkType: CheckType) => (
-    <StructuredCheckView key={checkType} raw={raw} checkType={checkType} />
+    <StructuredCheckView
+      key={checkType}
+      raw={raw}
+      checkType={checkType}
+      onSaveSelfcheckManual={checkMode === 'project' ? handleSaveSelfcheckManual : undefined}
+      onRerunSelfcheckMissing={checkMode === 'project' ? handleRerunSelfcheckMissing : undefined}
+      selfcheckBusy={selfcheckBusy}
+    />
   );
 
   const activeCheckOption = checkOptions.find((o) => o.key === activeCheck);
@@ -2526,6 +3194,33 @@ export default function CheckPage() {
         </div>
       </section>
 
+      {taskProgress && (
+        <section aria-label="全面检查任务进度" className="bm-card bm-card-pad">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px' }}>
+              <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />
+              <span>全面合规检查后台执行中...</span>
+            </div>
+            <span className="bm-badge bm-badge-primary">
+              {taskProgress.progress}% · 已耗时 {taskProgress.elapsed}s
+            </span>
+          </div>
+          <div style={{ height: '8px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: '8px' }}>
+            <div
+              style={{
+                width: `${Math.min(100, Math.max(5, taskProgress.progress))}%`,
+                height: '100%',
+                background: 'var(--color-primary)',
+                transition: 'width 0.35s ease',
+              }}
+            />
+          </div>
+          <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+            {taskProgress.message}
+          </div>
+        </section>
+      )}
+
       {error && (
         <div className="bm-callout bm-callout-danger">
           <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
@@ -2561,6 +3256,15 @@ export default function CheckPage() {
             <h3 className="bm-section-title">历史检查报告</h3>
             <span className="bm-badge bm-badge-neutral">{reports.length} 份</span>
           </div>
+          {reportExportMsg && (
+            <div
+              className={`bm-callout ${reportExportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+              style={{ marginBottom: '12px' }}
+            >
+              {reportExportMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
+              <span>{reportExportMsg.text}</span>
+            </div>
+          )}
           <div className="bm-table-wrap">
             <table className="bm-table">
               <thead>
@@ -2568,7 +3272,7 @@ export default function CheckPage() {
                   <th>检查类型</th>
                   <th style={{ width: '110px' }}>风险等级</th>
                   <th style={{ width: '200px' }}>生成时间</th>
-                  <th style={{ width: '210px', textAlign: 'right' }}>导出报告</th>
+                  <th style={{ width: '280px', textAlign: 'right' }}>导出报告</th>
                 </tr>
               </thead>
               <tbody>
@@ -2600,6 +3304,14 @@ export default function CheckPage() {
                         >
                           <Download size={12} />
                           <span>HTML</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportReport(report.id, 'pdf')}
+                          className="bm-btn bm-btn-soft bm-btn-sm"
+                        >
+                          <Download size={12} />
+                          <span>PDF</span>
                         </button>
                       </div>
                     </td>

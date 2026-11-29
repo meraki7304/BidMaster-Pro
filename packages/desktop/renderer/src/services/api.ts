@@ -50,6 +50,11 @@ export interface ElectronAPI {
   restartBackend: () => Promise<BackendStatus>;
   selectFile: (options?: Record<string, unknown>) => Promise<SelectFileResult>;
   openExternal?: (url: string) => Promise<{ success: boolean; error?: string }>;
+  showDesktopNotification?: (payload: {
+    title: string;
+    body?: string;
+    silent?: boolean;
+  }) => Promise<{ success: boolean; error?: string }>;
   onMenuAction: (callback: (data: unknown) => void) => (() => void) | void;
 }
 
@@ -121,7 +126,13 @@ function getValidStoredToken(): string | null {
   }
 }
 
+export interface AgentDisabledNotice {
+  agent: string;
+  detail: string;
+}
+
 const apiBaseListeners = new Set<(nextBase: string) => void>();
+const agentDisabledListeners = new Set<(notice: AgentDisabledNotice) => void>();
 let unauthorizedHandler: (() => void) | null = null;
 
 export function subscribeApiBase(listener: (nextBase: string) => void): () => void {
@@ -129,6 +140,23 @@ export function subscribeApiBase(listener: (nextBase: string) => void): () => vo
   return () => {
     apiBaseListeners.delete(listener);
   };
+}
+
+export function subscribeAgentDisabled(listener: (notice: AgentDisabledNotice) => void): () => void {
+  agentDisabledListeners.add(listener);
+  return () => {
+    agentDisabledListeners.delete(listener);
+  };
+}
+
+function emitAgentDisabledNotice(notice: AgentDisabledNotice): void {
+  agentDisabledListeners.forEach((listener) => {
+    try {
+      listener(notice);
+    } catch {
+      // 忽略单个监听异常
+    }
+  });
 }
 
 export function registerUnauthorizedHandler(handler: () => void): void {
@@ -217,6 +245,19 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
+    if (error.response?.status === 409) {
+      const data = error.response?.data as { code?: unknown; detail?: unknown; agent?: unknown } | undefined;
+      if (data && typeof data === 'object' && data.code === 'AGENT_DISABLED') {
+        const agent = String(data.agent || '');
+        const rawDetail = typeof data.detail === 'string' && data.detail.trim()
+          ? data.detail.trim()
+          : `智能体${agent ? `（${agent}）` : ''}已被停用`;
+        emitAgentDisabledNotice({
+          agent,
+          detail: `${rawDetail}。请前往「平台设置 → Agent 模型配置」重新启用后再试。`,
+        });
+      }
+    }
     if (error.response?.status === 401) {
       const requestUrl = String(error.config?.url || '');
       const isLoginRequest = requestUrl.includes('/auth/login');
@@ -437,9 +478,67 @@ export interface OutlineNode {
   title: string;
   level: number;
   children: OutlineNode[];
-  score_mapping?: string[];
+  chapter_type?: 'business' | 'tech' | 'impl' | 'service' | 'deviation' | 'form' | string;
+  score_mapping?: Array<string | { sp_id: string; score?: number }>;
+  req_mapping?: Array<{ req_id: string; marker?: string; clause_no?: string }>;
+  target_words?: number;
   page_target?: number;
   status?: 'pending' | 'generating' | 'done';
+}
+
+export interface OutlineCoverageSummary {
+  unmapped_sp?: Array<string | Record<string, unknown>>;
+  unmapped_req?: Array<string | Record<string, unknown>>;
+  format_missing?: Array<string | Record<string, unknown>>;
+}
+
+export interface BidCoverConfig {
+  project_name?: string;
+  project_code?: string;
+  lot_no?: string;
+  bidder_name?: string;
+  legal_rep?: string;
+  authorized_rep?: string;
+  bid_date?: string;
+  copy_type?: '正本' | '副本' | string;
+}
+
+export interface ChapterExpandRequest {
+  mode: 'expand' | 'polish' | 'condense' | 'quantify';
+  selection?: string;
+  instruction?: string;
+  target_words?: number;
+}
+
+export interface ChapterExpandData {
+  original: string;
+  revised: string;
+  word_count: number;
+  applied?: boolean;
+  mode?: string;
+  changes_summary?: string;
+}
+
+export interface ChapterExpandResponse {
+  success: boolean;
+  data?: ChapterExpandData;
+  error?: string;
+  warnings?: string[];
+  original?: string;
+  revised?: string;
+  word_count?: number;
+  applied?: boolean;
+}
+
+export interface BackgroundTaskResponse {
+  task_id: string;
+  task_type?: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+  progress?: number;
+  progress_message?: string;
+  result?: unknown;
+  error?: string | null;
+  elapsed_seconds?: number;
 }
 
 export interface GateInfo {
@@ -464,6 +563,10 @@ export interface LoginUser {
 export function getApiErrorMessage(e: unknown, fallback = '请求失败'): string {
   if (axios.isAxiosError(e)) {
     const data: unknown = e.response?.data;
+    if (e.response?.status === 409 && data && typeof data === 'object' && (data as { code?: unknown }).code === 'AGENT_DISABLED') {
+      const detail = String((data as { detail?: unknown }).detail || '对应智能体当前已停用');
+      return `${detail}（请前往「平台设置 → Agent 模型配置」重新开启）`;
+    }
     const detail = (data && typeof data === 'object' ? (data as { detail?: unknown }).detail : undefined);
     if (typeof detail === 'string' && detail) return detail;
     if (detail !== undefined && detail !== null) return JSON.stringify(detail);
@@ -559,6 +662,22 @@ export const interpretApi = {
     api.post(`/interpret/export/${projectId}?format=${encodeURIComponent(format)}`, null, { responseType: 'blob' }),
 };
 
+export interface RevisionHistoryItem {
+  id: string;
+  instruction: string;
+  created_at: string;
+}
+
+export interface ChapterVersionItem {
+  id: string;
+  content: string;
+  preview: string;
+  word_count: number;
+  source: 'ai_generate' | 'ai_rewrite' | 'manual_edit' | 'rollback_backup' | string;
+  note: string;
+  created_at: string;
+}
+
 export interface ChapterInfo {
   id: string;
   title: string;
@@ -567,6 +686,8 @@ export interface ChapterInfo {
   word_count: number;
   sort_order: number;
   has_supplement?: boolean;
+  revision_count?: number;
+  version_count?: number;
 }
 
 export interface ChapterHints {
@@ -598,7 +719,7 @@ export const generateApi = {
   getTaskStatus: (taskId: string) =>
     api.get(`/generate/task/${taskId}`),
   listChapters: (projectId: string) => api.get<{ success: boolean; chapters: ChapterInfo[] }>(`/generate/${projectId}/chapters`),
-  // 读取章节已生成正文、补充说明及关联招标要点（重开项目/切换章节自动回显）
+  // 读取章节已生成正文、补充说明、多轮修改记忆、历史版本及关联招标要点（重开项目/切换章节自动回显）
   getChapterContent: (projectId: string, chapterId: string) =>
     api.get<{
       success: boolean;
@@ -607,6 +728,8 @@ export const generateApi = {
         supplement?: string;
         has_illustration?: boolean;
         chapter_hints?: ChapterHints;
+        revision_history?: RevisionHistoryItem[];
+        versions?: ChapterVersionItem[];
       };
     }>(`/generate/${projectId}/content/${chapterId}`),
   // 保存手动修改的章节正文或本章补充说明
@@ -621,8 +744,32 @@ export const generateApi = {
         content: string;
         supplement?: string;
         has_illustration?: boolean;
+        revision_history?: RevisionHistoryItem[];
+        versions?: ChapterVersionItem[];
       };
     }>(`/generate/${projectId}/content/${chapterId}`, payload),
+  // 删除单条章节历史修改建议约束
+  deleteChapterRevision: (projectId: string, chapterId: string, revisionId: string) =>
+    api.delete<{ success: boolean; revision_history: RevisionHistoryItem[] }>(
+      `/generate/${projectId}/content/${chapterId}/revisions/${revisionId}`,
+    ),
+  // 清空章节全部历史修改建议约束
+  clearChapterRevisions: (projectId: string, chapterId: string) =>
+    api.delete<{ success: boolean; revision_history: RevisionHistoryItem[] }>(
+      `/generate/${projectId}/content/${chapterId}/revisions`,
+    ),
+  // 一键回退章节正文至指定历史版本快照（回退前自动备份当前正文）
+  restoreChapterVersion: (projectId: string, chapterId: string, versionId: string) =>
+    api.post<{
+      success: boolean;
+      chapter: ChapterInfo & {
+        content: string;
+        supplement?: string;
+        has_illustration?: boolean;
+        revision_history?: RevisionHistoryItem[];
+        versions?: ChapterVersionItem[];
+      };
+    }>(`/generate/${projectId}/content/${chapterId}/versions/${versionId}/restore`),
   generateChapter: (projectId: string, chapterId: string, mode: string = 'A') =>
     api.post(`/generate/${projectId}/content/${chapterId}?mode=${mode}`, {}, { timeout: 300000 }),
   streamChapter: (
@@ -658,7 +805,7 @@ export const generateApi = {
     // EventSource 不走 axios 实例，必须动态读取当前 API 基址以支持运行期切换服务模式
     return `${getApiBase()}/generate/${projectId}/content/stream/${chapterId}?${params.toString()}`;
   },
-  // POST 流式生成/按建议重写章节正文（支持长文本补充素材与修改建议，不受 URL 长度限制）
+  // POST 流式生成/按建议重写章节正文（支持长文本补充素材、多轮修改记忆与未保存草稿自动同步，不受 URL 长度限制）
   streamChapterPost: async (
     projectId: string,
     chapterId: string,
@@ -667,6 +814,8 @@ export const generateApi = {
       supplement?: string;
       revision_instruction?: string;
       use_existing_content?: boolean;
+      apply_revision_history?: boolean;
+      current_content?: string;
       enable_illustration?: boolean;
       illustration_provider?: string;
       illustration_model?: string;
@@ -676,7 +825,14 @@ export const generateApi = {
     },
     handlers: {
       onChunk: (chunk: string) => void;
-      onDone: (meta: { word_count?: number; illustration_saved?: boolean }) => void;
+      onDone: (meta: {
+        word_count?: number;
+        illustration_saved?: boolean;
+        revision_count?: number;
+        version_count?: number;
+        lint?: Record<string, unknown>;
+        selfcheck?: Record<string, unknown>;
+      }) => void;
       onError: (err: string) => void;
     },
     signal?: AbortSignal,
@@ -692,7 +848,14 @@ export const generateApi = {
       }
     };
 
-    const emitDone = (meta: { word_count?: number; illustration_saved?: boolean }) => {
+    const emitDone = (meta: {
+      word_count?: number;
+      illustration_saved?: boolean;
+      revision_count?: number;
+      version_count?: number;
+      lint?: Record<string, unknown>;
+      selfcheck?: Record<string, unknown>;
+    }) => {
       if (!doneCalled && !errorCalled) {
         doneCalled = true;
         handlers.onDone(meta);
@@ -715,13 +878,20 @@ export const generateApi = {
         try {
           const errJson = await res.json();
           if (errJson && typeof errJson === 'object') {
-            const detail =
-              (errJson as { detail?: unknown; error?: unknown }).detail ??
-              (errJson as { error?: unknown }).error;
+            const errObj = errJson as { code?: unknown; agent?: unknown; detail?: unknown; error?: unknown };
+            const detail = errObj.detail ?? errObj.error;
             if (typeof detail === 'string' && detail.trim()) {
               errText = detail.trim();
             } else if (detail !== undefined && detail !== null) {
               errText = JSON.stringify(detail);
+            }
+            if (res.status === 409 && errObj.code === 'AGENT_DISABLED') {
+              const agent = String(errObj.agent || '');
+              emitAgentDisabledNotice({
+                agent,
+                detail: `${errText}。请前往「平台设置 → Agent 模型配置」重新启用后再试。`,
+              });
+              errText = `${errText}（请前往「平台设置 → Agent 模型配置」重新开启）`;
             }
           }
         } catch {
@@ -756,6 +926,10 @@ export const generateApi = {
             done?: boolean;
             word_count?: number;
             illustration_saved?: boolean;
+            revision_count?: number;
+            version_count?: number;
+            lint?: Record<string, unknown>;
+            selfcheck?: Record<string, unknown>;
             error?: string;
           };
           if (parsed.error) {
@@ -769,6 +943,10 @@ export const generateApi = {
             emitDone({
               word_count: parsed.word_count,
               illustration_saved: parsed.illustration_saved,
+              revision_count: parsed.revision_count,
+              version_count: parsed.version_count,
+              lint: parsed.lint,
+              selfcheck: parsed.selfcheck,
             });
           }
         } catch {
@@ -825,51 +1003,116 @@ export const generateApi = {
     chapterId: string,
     payload: { image_url?: string; base64?: string },
   ) => api.put(`/generate/${projectId}/content/${chapterId}/illustration`, payload),
+  // 章节局部/全文 AI 扩写/润色/精简/量化（不自动保存，供预览确认后再落库）
+  expandChapter: (
+    projectId: string,
+    chapterId: string,
+    payload: ChapterExpandRequest,
+  ) =>
+    api.post<ChapterExpandResponse>(
+      `/generate/${projectId}/content/${chapterId}/expand`,
+      payload,
+      { timeout: 300000 },
+    ),
+  // 一键智能流水线（含人工审核闸门）
+  startPipeline: (
+    projectId: string,
+    payload?: { start_stage?: string; skip_gates?: boolean },
+  ) =>
+    api.post<{ task_id: string; status?: string; already_running?: boolean }>(
+      `/generate/${projectId}/pipeline`,
+      payload || {},
+    ),
+  getPipelineGates: (projectId: string) =>
+    api.get<{ gates?: GateInfo[]; current_stage?: string; [key: string]: unknown }>(
+      `/generate/${projectId}/pipeline/gates`,
+    ),
+  approvePipelineGate: (projectId: string, stage: string, notes?: string) =>
+    api.post(`/generate/${projectId}/pipeline/gates/${encodeURIComponent(stage)}/approve`, {
+      notes: notes || '',
+    }),
+  resetPipelineGate: (projectId: string, stage: string) =>
+    api.delete(`/generate/${projectId}/pipeline/gates/${encodeURIComponent(stage)}`),
   mandatoryExtract: (projectId: string) =>
-    api.post(`/generate/${projectId}/mandatory-extract`),
+    api.post(`/generate/${projectId}/mandatory-extract`, {}, { timeout: 300000 }),
   getMandatoryExtract: (projectId: string) =>
     api.get<{ success: boolean; has_data: boolean; data: Record<string, unknown> | null }>(
       `/generate/${projectId}/mandatory-extract`,
     ),
   generateStructure: (projectId: string, structureType: string) =>
-    api.post(`/generate/${projectId}/structure/${structureType}`),
+    api.post(`/generate/${projectId}/structure/${structureType}`, {}, { timeout: 300000 }),
   scoreCoverage: (projectId: string) =>
     api.get(`/generate/${projectId}/score-coverage`),
   evaluateScoreCoverage: (projectId: string, nodes?: OutlineNode[], autoSave?: boolean) =>
     api.post(`/generate/${projectId}/score-coverage`, { nodes, auto_save: Boolean(autoSave) }),
-  exportDocx: (projectId: string, template: string = 'default') =>
-    api.get(`/generate/${projectId}/export/docx?template=${encodeURIComponent(template)}`, { responseType: 'blob', timeout: 180000 }),
-  exportPdf: (projectId: string, template: string = 'default') =>
-    api.get(`/generate/${projectId}/export/pdf?template=${encodeURIComponent(template)}`, { responseType: 'blob', timeout: 300000 }),
-  exportPackage: (projectId: string, template: string = 'default', includePdf: boolean = true) =>
-    api.get(`/generate/${projectId}/export/package?template=${encodeURIComponent(template)}&include_pdf=${includePdf}`, { responseType: 'blob', timeout: 300000 }),
+  exportDocx: (projectId: string, template: string = '通用标准标书', copyType: string = '正本') =>
+    api.get(
+      `/generate/${projectId}/export/docx?template=${encodeURIComponent(template)}&copy_type=${encodeURIComponent(copyType)}`,
+      { responseType: 'blob', timeout: 180000 },
+    ),
+  exportPdf: (projectId: string, template: string = '通用标准标书', copyType: string = '正本') =>
+    api.get(
+      `/generate/${projectId}/export/pdf?template=${encodeURIComponent(template)}&copy_type=${encodeURIComponent(copyType)}`,
+      { responseType: 'blob', timeout: 300000 },
+    ),
+  exportPackage: (
+    projectId: string,
+    template: string = '通用标准标书',
+    includePdf: boolean = true,
+    copyType: string = '正本',
+  ) =>
+    api.get(
+      `/generate/${projectId}/export/package?template=${encodeURIComponent(template)}&include_pdf=${includePdf}&copy_type=${encodeURIComponent(copyType)}`,
+      { responseType: 'blob', timeout: 300000 },
+    ),
+};
+
+export const agentApi = {
+  run: (projectId: string, payload?: Record<string, unknown>) =>
+    api.post<{ task_id: string; status?: string }>('/agent/run', { project_id: projectId, ...(payload || {}) }),
+  resume: (projectId: string) =>
+    api.post<{ task_id: string; status?: string }>(`/agent/resume/${projectId}`),
+  getTask: (taskId: string) =>
+    api.get<BackgroundTaskResponse>(`/agent/task/${encodeURIComponent(taskId)}`),
+  status: (projectId: string) =>
+    api.get(`/agent/status/${projectId}`),
 };
 
 export const checkApi = {
-  compliance: (projectId: string) => api.post(`/check/${projectId}/compliance`),
-  disqualification: (projectId: string) => api.post(`/check/${projectId}/disqualification`),
-  qualification: (projectId: string) => api.post(`/check/${projectId}/qualification`),
-  pricing: (projectId: string) => api.post(`/check/${projectId}/pricing`),
-  fitScore: (projectId: string) => api.post(`/check/${projectId}/fit-score`),
-  selfcheck: (projectId: string) => api.post(`/check/${projectId}/selfcheck`),
+  compliance: (projectId: string) => api.post(`/check/${projectId}/compliance`, {}, { timeout: 300000 }),
+  disqualification: (projectId: string) => api.post(`/check/${projectId}/disqualification`, {}, { timeout: 300000 }),
+  qualification: (projectId: string) => api.post(`/check/${projectId}/qualification`, {}, { timeout: 300000 }),
+  pricing: (projectId: string) => api.post(`/check/${projectId}/pricing`, {}, { timeout: 300000 }),
+  fitScore: (projectId: string) => api.post(`/check/${projectId}/fit-score`, {}, { timeout: 300000 }),
+  selfcheck: (
+    projectId: string,
+    payload?: { rerun_missing?: boolean; manual_confirmed_ids?: string[] },
+  ) =>
+    api.post(`/check/${projectId}/selfcheck`, payload || {}, {
+      timeout: payload?.rerun_missing ? 600000 : 300000,
+    }),
   fullCheck: (projectId: string) => api.post(`/check/${projectId}/full-check`, {}, { timeout: 300000 }),
-  deposit: (projectId: string) => api.post(`/check/${projectId}/deposit`),
-  signature: (projectId: string) => api.post(`/check/${projectId}/signature`),
-  validity: (projectId: string) => api.post(`/check/${projectId}/validity`),
-  consistency: (projectId: string) => api.post(`/check/${projectId}/consistency`),
-  duplicate: (projectId: string) => api.post(`/check/${projectId}/duplicate`),
-  mandatoryReq: (projectId: string) => api.post(`/check/${projectId}/mandatory-req`),
-  docIntegrity: (projectId: string) => api.post(`/check/${projectId}/doc-integrity`),
-  aiTextCheck: (projectId: string) => api.post(`/check/${projectId}/ai-text-check`),
-  riskScore: (projectId: string) => api.post(`/check/${projectId}/risk-score`),
-  crossCheck: (projectId: string) => api.post(`/check/${projectId}/cross-check`),
-  sampleReport: (projectId: string) => api.post(`/check/${projectId}/sample-report`),
-  jointBid: (projectId: string) => api.post(`/check/${projectId}/joint-bid`),
-  ebidSubmit: (projectId: string) => api.post(`/check/${projectId}/ebid-submit`),
-  pricingLogic: (projectId: string) => api.post(`/check/${projectId}/pricing-logic`),
+  getTask: (taskId: string) => api.get<BackgroundTaskResponse>(`/check/task/${encodeURIComponent(taskId)}`),
+  deposit: (projectId: string) => api.post(`/check/${projectId}/deposit`, {}, { timeout: 300000 }),
+  signature: (projectId: string) => api.post(`/check/${projectId}/signature`, {}, { timeout: 300000 }),
+  validity: (projectId: string) => api.post(`/check/${projectId}/validity`, {}, { timeout: 300000 }),
+  consistency: (projectId: string) => api.post(`/check/${projectId}/consistency`, {}, { timeout: 300000 }),
+  duplicate: (projectId: string) => api.post(`/check/${projectId}/duplicate`, {}, { timeout: 300000 }),
+  mandatoryReq: (projectId: string) => api.post(`/check/${projectId}/mandatory-req`, {}, { timeout: 300000 }),
+  docIntegrity: (projectId: string) => api.post(`/check/${projectId}/doc-integrity`, {}, { timeout: 300000 }),
+  aiTextCheck: (projectId: string) => api.post(`/check/${projectId}/ai-text-check`, {}, { timeout: 300000 }),
+  riskScore: (projectId: string) => api.post(`/check/${projectId}/risk-score`, {}, { timeout: 300000 }),
+  crossCheck: (projectId: string) => api.post(`/check/${projectId}/cross-check`, {}, { timeout: 300000 }),
+  sampleReport: (projectId: string) => api.post(`/check/${projectId}/sample-report`, {}, { timeout: 300000 }),
+  jointBid: (projectId: string) => api.post(`/check/${projectId}/joint-bid`, {}, { timeout: 300000 }),
+  ebidSubmit: (projectId: string) => api.post(`/check/${projectId}/ebid-submit`, {}, { timeout: 300000 }),
+  pricingLogic: (projectId: string) => api.post(`/check/${projectId}/pricing-logic`, {}, { timeout: 300000 }),
   listReports: (projectId: string) => api.get(`/check/${projectId}/reports`),
-  exportReport: (projectId: string, reportId: string, format: string = 'markdown') =>
-    api.get(`/check/${projectId}/reports/${reportId}/export?format=${format}`, { responseType: 'blob' }),
+  exportReport: (projectId: string, reportId: string, format: 'markdown' | 'html' | 'pdf' | string = 'markdown') =>
+    api.get(`/check/${projectId}/reports/${reportId}/export?format=${encodeURIComponent(format)}`, {
+      responseType: 'blob',
+      timeout: 180000,
+    }),
   uploadCheck: (bidFile: File, tenderFile: File | null, checkType: string = 'fullCheck', projectId?: string) => {
     const formData = new FormData();
     formData.append('bid_file', bidFile);
@@ -939,6 +1182,40 @@ export const formatApi = {
   deleteTemplate: (name: string) => api.delete(`/format/templates/${encodeURIComponent(name)}`),
   downloadFile: (path: string) =>
     api.get(`/format/download?path=${encodeURIComponent(path)}`, { responseType: 'blob' }),
+  getProjectCover: (projectId: string) =>
+    api.get<{ project_id: string; cover: BidCoverConfig; export_template: string }>(
+      `/format/project/${projectId}/cover`,
+    ),
+  saveProjectCover: (projectId: string, payload: BidCoverConfig) =>
+    api.put<{ success: boolean; project_id: string; cover: BidCoverConfig }>(
+      `/format/project/${projectId}/cover`,
+      payload,
+    ),
+  saveProjectExportTemplate: (projectId: string, template: string) =>
+    api.put<{ success: boolean; project_id: string; export_template: string }>(
+      `/format/project/${projectId}/export-template`,
+      { template },
+    ),
+  checkProjectFormat: (projectId: string, payload?: { template?: string; copy_type?: string }) =>
+    api.post<{
+      success: boolean;
+      project_id: string;
+      template: string;
+      output_path?: string;
+      generated_chapters?: string;
+      format_warning?: string | null;
+      data?: Record<string, unknown>;
+      error?: string;
+    }>(`/format/project/${projectId}/check`, payload || {}, { timeout: 180000 }),
+  compareRevisions: (original: File, revised: File, author: string = 'BidMaster-Pro') => {
+    const formData = new FormData();
+    formData.append('original', original);
+    formData.append('revised', revised);
+    return api.post(`/format/revision?author=${encodeURIComponent(author)}`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 180000,
+    });
+  },
 };
 
 export const skillApi = {
@@ -1337,6 +1614,7 @@ export interface TenderBrowserInfo {
   selenium_installed: boolean;
   chrome_found: boolean;
   chrome_path?: string;
+  browser_type?: string;
 }
 
 export interface TenderCatalogResponse {
@@ -1397,11 +1675,17 @@ export interface TenderNoticeSearchParams {
   notice_type?: string;
   area?: string;
   has_annex?: boolean;
+  only_unexpired?: boolean;
+  budget_min?: number;
+  budget_max?: number;
+  sort_by?: 'pub_date' | 'relevance' | 'budget_desc' | string;
   category?: string;
   task_id?: string;
   page?: number;
   page_size?: number;
 }
+
+export type TenderNoticeExportParams = Omit<TenderNoticeSearchParams, 'page' | 'page_size'>;
 
 export interface TenderNoticeSearchResponse {
   total: number;
@@ -1449,6 +1733,56 @@ export interface DirectCrawlResponse {
   error?: string;
 }
 
+export type CrawlStreamEvent =
+  | { type: 'init'; total_sources: number }
+  | {
+      type: 'source_start';
+      source_id: string;
+      site: string;
+      completed: number;
+      total_sources: number;
+    }
+  | {
+      type: 'source_done';
+      source_id: string;
+      site: string;
+      completed: number;
+      total_sources: number;
+      crawled_count: number;
+      duplicates: number;
+      status: 'ok' | 'blocked' | 'manual' | 'error' | string;
+      message?: string;
+    }
+  | { type: 'complete'; data: DirectCrawlResponse }
+  | { type: 'error'; error: string };
+
+export interface NoticeAIPickRequest {
+  company_profile: string;
+  threshold?: number;
+  limit?: number;
+  q?: string;
+  biz_net?: string;
+  source_id?: string;
+  notice_type?: string;
+  area?: string;
+  only_unexpired?: boolean;
+}
+
+export interface NoticeAIPickResponse {
+  success: boolean;
+  scanned_count?: number;
+  matched_count?: number;
+  threshold?: number;
+  items?: TenderNoticeItem[];
+  error?: string;
+}
+
+export interface NewsSchedulerStatus {
+  running: boolean;
+  last_tick_at: string | null;
+  active_tasks_count: number;
+}
+
 export interface CreateManualNoticeRequest {
   title: string;
   url?: string;
@@ -1490,6 +1824,7 @@ export interface MonitorTaskItem {
   lookback_hours?: number;
   max_pages?: number;
   interval_minutes?: number;
+  webhook_url?: string;
   enabled: boolean;
   last_run_at?: string | null;
   created_at?: string | null;
@@ -1505,6 +1840,7 @@ export interface MonitorTaskCreateRequest {
   lookback_hours?: number;
   max_pages?: number;
   interval_minutes?: number;
+  webhook_url?: string;
 }
 
 export interface MonitorTaskUpdateRequest {
@@ -1518,6 +1854,41 @@ export interface MonitorTaskUpdateRequest {
   lookback_hours?: number;
   max_pages?: number;
   interval_minutes?: number;
+  webhook_url?: string;
+}
+
+/** 触发原生系统桌面通知（Electron 走主进程 Notification，Web 环境平滑回退浏览器 Notification API） */
+export async function showDesktopNotification(
+  title: string,
+  body?: string,
+  options?: { silent?: boolean },
+): Promise<boolean> {
+  try {
+    if (typeof window !== 'undefined' && window.electronAPI?.showDesktopNotification) {
+      const res = await window.electronAPI.showDesktopNotification({
+        title,
+        body,
+        silent: options?.silent,
+      });
+      return Boolean(res?.success);
+    }
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'granted') {
+        new Notification(title, { body });
+        return true;
+      }
+      if (Notification.permission === 'default') {
+        const perm = await Notification.requestPermission();
+        if (perm === 'granted') {
+          new Notification(title, { body });
+          return true;
+        }
+      }
+    }
+  } catch {
+    // 忽略受限环境或通知权限拒绝异常
+  }
+  return false;
 }
 
 export const newsApi = {
@@ -1542,12 +1913,143 @@ export const newsApi = {
     api.get(`/news/today-hot?category=${category}&limit=${limit}`),
   refreshHot: () => api.post('/news/refresh-hot', {}, { timeout: 180000 }),
   getCatalog: () => api.get<TenderCatalogResponse>('/news/catalog'),
+  getSchedulerStatus: () => api.get<NewsSchedulerStatus>('/news/scheduler/status'),
   resetBreaker: (sourceId?: string) =>
     api.post<{ success: boolean }>('/news/breaker/reset', { source_id: sourceId ?? null }),
   directCrawl: (data: DirectCrawlRequest) =>
     api.post<DirectCrawlResponse>('/news/crawl', data, { timeout: 180000 }),
+  streamDirectCrawl: async (
+    data: DirectCrawlRequest,
+    onEvent: (event: CrawlStreamEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<DirectCrawlResponse> => {
+    const token = getValidStoredToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const fallbackToDirect = async (): Promise<DirectCrawlResponse> => {
+      const res = await newsApi.directCrawl(data);
+      onEvent({ type: 'complete', data: res.data });
+      return res.data;
+    };
+
+    let response: Response;
+    try {
+      response = await fetch(`${getApiBase()}/news/crawl/stream`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(data),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
+      return fallbackToDirect();
+    }
+
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        return fallbackToDirect();
+      }
+      let detail = `流式采集失败（HTTP ${response.status}）`;
+      try {
+        const errJson = (await response.json()) as { detail?: unknown };
+        if (typeof errJson?.detail === 'string' && errJson.detail) {
+          detail = errJson.detail;
+        }
+      } catch {
+        // 忽略非 JSON 响应体
+      }
+      throw new Error(detail);
+    }
+
+    if (!response.body) {
+      return fallbackToDirect();
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalData: DirectCrawlResponse | null = null;
+    let streamError: string | null = null;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payloadStr = line.slice(5).trim();
+      if (!payloadStr || payloadStr === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(payloadStr) as CrawlStreamEvent;
+        if (!parsed || typeof parsed !== 'object' || !('type' in parsed)) return;
+        onEvent(parsed);
+        if (parsed.type === 'complete' && parsed.data) {
+          finalData = parsed.data;
+        } else if (parsed.type === 'error') {
+          streamError = parsed.error || '采集执行异常';
+        }
+      } catch {
+        // 忽略单行解析异常
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          processLine(line);
+        }
+      }
+      const tail = decoder.decode();
+      if (tail) buffer += tail;
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
+      if (finalData) {
+        return finalData;
+      }
+      return fallbackToDirect();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // 忽略锁释放异常
+      }
+    }
+
+    if (streamError) {
+      throw new Error(streamError);
+    }
+    if (finalData) {
+      return finalData;
+    }
+    return fallbackToDirect();
+  },
   searchNotices: (params: TenderNoticeSearchParams) =>
     api.get<TenderNoticeSearchResponse>('/news/notices', { params }),
+  aiPickNotices: (payload: NoticeAIPickRequest) =>
+    api.post<NoticeAIPickResponse>('/news/notices/ai-pick', payload, { timeout: 300000 }),
+  exportNoticesExcel: (params: TenderNoticeExportParams) =>
+    api.get<Blob>('/news/notices/export', {
+      params,
+      responseType: 'blob',
+      timeout: 120000,
+    }),
   getNoticeDetail: (id: string) => api.get<{ notice: TenderNoticeItem }>(`/news/notices/${id}`),
   createManualNotice: (data: CreateManualNoticeRequest) =>
     api.post<{ success: boolean; duplicate?: boolean; notice: TenderNoticeItem }>('/news/notices', data),

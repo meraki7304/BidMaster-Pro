@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, type ReactNode } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Newspaper,
@@ -44,16 +44,21 @@ import {
   ArrowRight,
   ClipboardPaste,
   Compass,
+  Send,
 } from 'lucide-react';
 import {
   newsApi,
   projectApi,
   getApiErrorMessage,
+  showDesktopNotification,
   type TenderCatalogResponse,
   type TenderNoticeItem,
   type TenderSourceSpec,
   type DirectCrawlResponse,
   type DirectCrawlSiteNotice,
+  type CrawlStreamEvent,
+  type NoticeAIPickResponse,
+  type NewsSchedulerStatus,
   type MonitorTaskItem,
   type UpdateNoticeRequest,
 } from '../services/api';
@@ -61,6 +66,8 @@ import { useAppStore } from '../stores/appStore';
 
 type NewsTab = 'notices' | 'crawler' | 'today-hot' | 'tasks';
 type HotCategory = 'all' | 'hot' | 'business';
+type BudgetRangeKey = '' | '0-100' | '100-500' | '500-2000' | '2000+';
+type NoticeSortKey = 'pub_date' | 'relevance' | 'budget_desc';
 
 interface HotItem extends Partial<TenderNoticeItem> {
   id: string;
@@ -84,6 +91,22 @@ interface CrawlReportState {
   data: DirectCrawlResponse;
 }
 
+interface CrawlProgressItem {
+  source_id: string;
+  site: string;
+  status: 'running' | 'ok' | 'blocked' | 'manual' | 'error';
+  crawled_count?: number;
+  duplicates?: number;
+  message?: string;
+}
+
+interface CrawlProgressState {
+  targetLabel: string;
+  totalSources: number;
+  completedSources: number;
+  items: CrawlProgressItem[];
+}
+
 const COMPANY_PROFILE_STORAGE_KEY = 'bidmaster_news_company_profile';
 
 const FALLBACK_SPANS = [
@@ -98,6 +121,59 @@ const PACE_OPTIONS = [
   { value: 'normal', label: '正常（稳健）' },
   { value: 'calm', label: '从容（低频防封）' },
 ];
+
+const BUDGET_RANGE_OPTIONS: Array<{ value: BudgetRangeKey; label: string }> = [
+  { value: '', label: '不限预算' },
+  { value: '0-100', label: '100万以内' },
+  { value: '100-500', label: '100~500万' },
+  { value: '500-2000', label: '500~2000万' },
+  { value: '2000+', label: '2000万以上' },
+];
+
+const SORT_OPTIONS: Array<{ value: NoticeSortKey; label: string }> = [
+  { value: 'pub_date', label: '最新发布' },
+  { value: 'relevance', label: 'AI 匹配度优先' },
+  { value: 'budget_desc', label: '预算从高到低' },
+];
+
+function resolveBudgetRange(range: BudgetRangeKey): { budget_min?: number; budget_max?: number } {
+  if (range === '0-100') return { budget_max: 100 };
+  if (range === '100-500') return { budget_min: 100, budget_max: 500 };
+  if (range === '500-2000') return { budget_min: 500, budget_max: 2000 };
+  if (range === '2000+') return { budget_min: 2000 };
+  return {};
+}
+
+function getRelevanceReason(item: { extra_meta?: Record<string, unknown> }): string {
+  const raw = item.extra_meta?.relevance_reason;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+}
+
+function formatCrawlCapsuleLabel(item: CrawlProgressItem): string {
+  const shortName = item.site.length > 10 ? `${item.site.slice(0, 10)}…` : item.site;
+  if (item.status === 'running') return `${shortName} 采集中...`;
+  if (item.status === 'ok') {
+    const count = item.crawled_count ?? 0;
+    const dup = item.duplicates ?? 0;
+    if (count > 0) return `${shortName} +${count}`;
+    if (dup > 0) return `${shortName} 已去重 ${dup}`;
+    return `${shortName} 0 条`;
+  }
+  if (item.status === 'blocked') return `${shortName} 验证码跳过`;
+  if (item.status === 'manual') return `${shortName} 网页端查看`;
+  return `${shortName} 异常`;
+}
 
 function getTodayIso(): string {
   const now = new Date();
@@ -343,12 +419,21 @@ export default function NewsPage() {
   const [searchArea, setSearchArea] = useState('');
   const [searchSourceId, setSearchSourceId] = useState('');
   const [searchHasAnnex, setSearchHasAnnex] = useState(false);
+  const [searchOnlyUnexpired, setSearchOnlyUnexpired] = useState(false);
+  const [searchBudgetRange, setSearchBudgetRange] = useState<BudgetRangeKey>('');
+  const [searchSortBy, setSearchSortBy] = useState<NoticeSortKey>('pub_date');
   const [searchTaskId, setSearchTaskId] = useState('');
   const [searchPage, setSearchPage] = useState(1);
   const [searchPageSize, setSearchPageSize] = useState(20);
   const [notices, setNotices] = useState<TenderNoticeItem[]>([]);
   const [noticesTotal, setNoticesTotal] = useState(0);
   const [noticesLoading, setNoticesLoading] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [showAiPickPanel, setShowAiPickPanel] = useState(false);
+  const [aiPickThreshold, setAiPickThreshold] = useState<number>(0.6);
+  const [aiPickLimit, setAiPickLimit] = useState<number>(30);
+  const [aiPickLoading, setAiPickLoading] = useState(false);
+  const [aiPickResult, setAiPickResult] = useState<NoticeAIPickResponse | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingNoticeId, setDeletingNoticeId] = useState<string | null>(null);
   const [convertingId, setConvertingId] = useState<string | null>(null);
@@ -362,9 +447,11 @@ export default function NewsPage() {
   const [crawlMaxPages, setCrawlMaxPages] = useState<number>(2);
   const [crawlPace, setCrawlPace] = useState<string>('fast');
   const [crawlStrictFilter, setCrawlStrictFilter] = useState<boolean>(false);
-  const [crawlingTarget, setCrawlingTarget] = useState<string>(''); // '' | 'batch' | source.id
+  const [crawlingTarget, setCrawlingTarget] = useState<string>(''); // '' | 'net:...' | source.id
+  const [crawlProgress, setCrawlProgress] = useState<CrawlProgressState | null>(null);
   const [crawlReport, setCrawlReport] = useState<CrawlReportState | null>(null);
   const [resettingBreakerId, setResettingBreakerId] = useState<string>('');
+  const crawlAbortRef = useRef<AbortController | null>(null);
 
   // ========== Tab 3: 今日热点/商机 ==========
   const [hotItems, setHotItems] = useState<HotItem[]>([]);
@@ -375,6 +462,7 @@ export default function NewsPage() {
 
   // ========== Tab 4: 定时监控任务 ==========
   const [tasks, setTasks] = useState<MonitorTaskItem[]>([]);
+  const [schedulerStatus, setSchedulerStatus] = useState<NewsSchedulerStatus | null>(null);
   const [showAddTask, setShowAddTask] = useState(false);
   const [newTaskName, setNewTaskName] = useState('');
   const [newTaskKeywords, setNewTaskKeywords] = useState('');
@@ -383,6 +471,7 @@ export default function NewsPage() {
   const [newTaskNets, setNewTaskNets] = useState<string[]>([]);
   const [newTaskSources, setNewTaskSources] = useState<string[]>([]);
   const [newTaskCustomSites, setNewTaskCustomSites] = useState('');
+  const [newTaskWebhook, setNewTaskWebhook] = useState('');
   const [newTaskLookback, setNewTaskLookback] = useState<number>(72);
   const [newTaskMaxPages, setNewTaskMaxPages] = useState<number>(2);
   const [newTaskInterval, setNewTaskInterval] = useState<number>(60);
@@ -400,6 +489,9 @@ export default function NewsPage() {
   const [taskPreviewTitle, setTaskPreviewTitle] = useState<string>('');
   const [taskPreviewTaskId, setTaskPreviewTaskId] = useState<string>('');
   const [taskPreviewItems, setTaskPreviewItems] = useState<TenderNoticeItem[]>([]);
+  const prevTaskRunMapRef = useRef<Map<string, string>>(new Map());
+  const prevTotalCountRef = useRef<number | null>(null);
+  const taskPollBootedRef = useRef(false);
 
   // ========== 右侧结构化详情抽屉 ==========
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -468,6 +560,15 @@ export default function NewsPage() {
     }
   }, []);
 
+  const loadSchedulerStatus = useCallback(async () => {
+    try {
+      const res = await newsApi.getSchedulerStatus();
+      setSchedulerStatus(res.data);
+    } catch {
+      // 调度器状态接口异常不打断主页面
+    }
+  }, []);
+
   const loadNotices = useCallback(
     async (overrides?: {
       q?: string;
@@ -476,6 +577,9 @@ export default function NewsPage() {
       area?: string;
       source_id?: string;
       has_annex?: boolean;
+      only_unexpired?: boolean;
+      budget_range?: BudgetRangeKey;
+      sort_by?: NoticeSortKey;
       task_id?: string;
       page?: number;
       page_size?: number;
@@ -488,9 +592,15 @@ export default function NewsPage() {
         const areaVal = overrides?.area !== undefined ? overrides.area : searchArea;
         const srcVal = overrides?.source_id !== undefined ? overrides.source_id : searchSourceId;
         const annexVal = overrides?.has_annex !== undefined ? overrides.has_annex : searchHasAnnex;
+        const unexpiredVal =
+          overrides?.only_unexpired !== undefined ? overrides.only_unexpired : searchOnlyUnexpired;
+        const budgetRangeVal =
+          overrides?.budget_range !== undefined ? overrides.budget_range : searchBudgetRange;
+        const sortVal = overrides?.sort_by !== undefined ? overrides.sort_by : searchSortBy;
         const taskVal = overrides?.task_id !== undefined ? overrides.task_id : searchTaskId;
         const pageVal = overrides?.page !== undefined ? overrides.page : searchPage;
         const pageSizeVal = overrides?.page_size !== undefined ? overrides.page_size : searchPageSize;
+        const { budget_min, budget_max } = resolveBudgetRange(budgetRangeVal);
 
         const res = await newsApi.searchNotices({
           q: qVal.trim() || undefined,
@@ -499,12 +609,30 @@ export default function NewsPage() {
           area: areaVal || undefined,
           source_id: srcVal || undefined,
           has_annex: annexVal ? true : undefined,
+          only_unexpired: unexpiredVal ? true : undefined,
+          budget_min,
+          budget_max,
+          sort_by: sortVal || 'pub_date',
           task_id: taskVal || undefined,
           page: pageVal,
           page_size: pageSizeVal,
         });
         setNotices(res.data.items || []);
         setNoticesTotal(res.data.total || 0);
+        // 在无筛选条件下记录库内总量快照，供后台定时巡检轮询比对新入库条数
+        if (
+          !qVal.trim() &&
+          !netVal &&
+          !typeVal &&
+          !areaVal &&
+          !srcVal &&
+          !annexVal &&
+          !unexpiredVal &&
+          !budgetRangeVal &&
+          !taskVal
+        ) {
+          prevTotalCountRef.current = res.data.total || 0;
+        }
       } catch (e) {
         setError(getApiErrorMessage(e, '检索标讯库失败'));
       } finally {
@@ -518,6 +646,9 @@ export default function NewsPage() {
       searchArea,
       searchSourceId,
       searchHasAnnex,
+      searchOnlyUnexpired,
+      searchBudgetRange,
+      searchSortBy,
       searchTaskId,
       searchPage,
       searchPageSize,
@@ -527,7 +658,16 @@ export default function NewsPage() {
   const loadTasks = useCallback(async () => {
     try {
       const res = await newsApi.listTasks();
-      setTasks(res.data.tasks || []);
+      const nextTasks = res.data.tasks || [];
+      setTasks(nextTasks);
+      if (!taskPollBootedRef.current) {
+        const snapshot = new Map<string, string>();
+        for (const t of nextTasks) {
+          if (t.last_run_at) snapshot.set(t.id, t.last_run_at);
+        }
+        prevTaskRunMapRef.current = snapshot;
+        taskPollBootedRef.current = true;
+      }
     } catch (e) {
       setError(getApiErrorMessage(e, '加载监控任务失败'));
     }
@@ -555,10 +695,69 @@ export default function NewsPage() {
   useEffect(() => {
     void loadCatalog();
     void loadTasks();
+    void loadSchedulerStatus();
     void loadNotices({ page: 1 });
-    // 仅在首次挂载时拉取基础目录、任务与首页标讯
+    return () => {
+      crawlAbortRef.current?.abort();
+    };
+    // 仅在首次挂载时拉取基础目录、任务、调度状态与首页标讯
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 每 60s 轻量检查内置自动巡检状态与定时任务更新，发现后台巡检新入库标讯时弹出桌面通知
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      try {
+        const [schedRes, tasksRes] = await Promise.all([
+          newsApi.getSchedulerStatus(),
+          newsApi.listTasks(),
+        ]);
+        setSchedulerStatus(schedRes.data);
+        const latestTasks = tasksRes.data.tasks || [];
+        setTasks(latestTasks);
+
+        if (!taskPollBootedRef.current) {
+          const snapshot = new Map<string, string>();
+          for (const t of latestTasks) {
+            if (t.last_run_at) snapshot.set(t.id, t.last_run_at);
+          }
+          prevTaskRunMapRef.current = snapshot;
+          taskPollBootedRef.current = true;
+          return;
+        }
+
+        const updatedTasks: MonitorTaskItem[] = [];
+        for (const t of latestTasks) {
+          const prevRun = prevTaskRunMapRef.current.get(t.id);
+          if (t.last_run_at && t.last_run_at !== prevRun) {
+            updatedTasks.push(t);
+            prevTaskRunMapRef.current.set(t.id, t.last_run_at);
+          }
+        }
+
+        if (updatedTasks.length > 0) {
+          const probeRes = await newsApi.searchNotices({ page: 1, page_size: 5 });
+          const nextTotal = probeRes.data.total || 0;
+          const prevTotal = prevTotalCountRef.current;
+          prevTotalCountRef.current = nextTotal;
+          if (prevTotal !== null && nextTotal > prevTotal) {
+            const added = nextTotal - prevTotal;
+            const firstTitle = probeRes.data.items?.[0]?.title || '';
+            const taskNames = updatedTasks.map((t) => t.name).slice(0, 2).join('、');
+            void showDesktopNotification(
+              `发现 ${added} 条新招投标商机`,
+              firstTitle ? `监控任务「${taskNames}」命中：${firstTitle}` : `监控任务「${taskNames}」自动巡检新增 ${added} 条标讯`,
+            );
+            void loadNotices();
+            void loadTodayHot();
+          }
+        }
+      } catch {
+        // 静默忽略轮询网络抖动
+      }
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [loadNotices, loadTodayHot]);
 
   useEffect(() => {
     void loadTodayHot(hotCategory);
@@ -776,6 +975,9 @@ export default function NewsPage() {
     setSearchArea('');
     setSearchSourceId('');
     setSearchHasAnnex(false);
+    setSearchOnlyUnexpired(false);
+    setSearchBudgetRange('');
+    setSearchSortBy('pub_date');
     setSearchTaskId('');
     setSearchPage(1);
     void loadNotices({
@@ -785,9 +987,78 @@ export default function NewsPage() {
       area: '',
       source_id: '',
       has_annex: false,
+      only_unexpired: false,
+      budget_range: '',
+      sort_by: 'pub_date',
       task_id: '',
       page: 1,
     });
+  };
+
+  const handleExportExcel = async () => {
+    setExportingExcel(true);
+    setError('');
+    try {
+      const { budget_min, budget_max } = resolveBudgetRange(searchBudgetRange);
+      const res = await newsApi.exportNoticesExcel({
+        q: searchQ.trim() || undefined,
+        biz_net: searchNet || undefined,
+        notice_type: searchNoticeType || undefined,
+        area: searchArea || undefined,
+        source_id: searchSourceId || undefined,
+        has_annex: searchHasAnnex ? true : undefined,
+        only_unexpired: searchOnlyUnexpired ? true : undefined,
+        budget_min,
+        budget_max,
+        sort_by: searchSortBy || 'pub_date',
+        task_id: searchTaskId || undefined,
+      });
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      triggerBlobDownload(blob, `标讯检索结果_${getTodayIso()}.xlsx`);
+      showToast('Excel 标讯台账已开始下载');
+    } catch (e) {
+      setError(getApiErrorMessage(e, '导出 Excel 失败'));
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const handleAiPickNotices = async () => {
+    const profile = companyProfile.trim();
+    if (!profile) {
+      setError('请先填写本公司主营业务、核心产品与资质画像，再执行 AI 智能挑标');
+      return;
+    }
+    setAiPickLoading(true);
+    setError('');
+    try {
+      const res = await newsApi.aiPickNotices({
+        company_profile: profile,
+        threshold: aiPickThreshold,
+        limit: aiPickLimit,
+        q: searchQ.trim() || undefined,
+        biz_net: searchNet || undefined,
+        source_id: searchSourceId || undefined,
+        notice_type: searchNoticeType || undefined,
+        area: searchArea || undefined,
+        only_unexpired: searchOnlyUnexpired,
+      });
+      if (!res.data?.success) {
+        setError(res.data?.error || 'AI 智能挑标失败，请检查模型配置');
+        return;
+      }
+      setAiPickResult(res.data);
+      const matched = res.data.matched_count ?? (res.data.items?.length || 0);
+      const scanned = res.data.scanned_count ?? 0;
+      showToast(`AI 智能挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+      void loadNotices();
+    } catch (e) {
+      setError(getApiErrorMessage(e, 'AI 智能挑标失败'));
+    } finally {
+      setAiPickLoading(false);
+    }
   };
 
   const handlePageChange = (nextPage: number) => {
@@ -819,6 +1090,9 @@ export default function NewsPage() {
     setSearchArea('');
     setSearchSourceId('');
     setSearchHasAnnex(false);
+    setSearchOnlyUnexpired(false);
+    setSearchBudgetRange('');
+    setSearchSortBy('pub_date');
     setSearchTaskId('');
     setSearchPage(1);
     setActiveTab('notices');
@@ -829,6 +1103,9 @@ export default function NewsPage() {
       area: '',
       source_id: '',
       has_annex: false,
+      only_unexpired: false,
+      budget_range: '',
+      sort_by: 'pub_date',
       task_id: '',
       page: 1,
     });
@@ -904,65 +1181,165 @@ export default function NewsPage() {
     }
   };
 
-  // ========== 六张网采集台操作 ==========
-  const handleDirectCrawlSource = async (source: TenderSourceSpec) => {
-    setCrawlingTarget(source.id);
+  // ========== 六张网采集台操作（SSE 实时流式进度 + 优雅降级） ==========
+  const handleCancelCrawlWait = () => {
+    crawlAbortRef.current?.abort();
+    crawlAbortRef.current = null;
+    setCrawlProgress(null);
+    setCrawlingTarget('');
+    showToast('已取消等待本次采集进度（已完成入库的标讯已保存在标讯搜索库）');
+  };
+
+  const executeStreamCrawl = async (
+    targetKey: string,
+    targetLabel: string,
+    estimatedTotal: number,
+    payload: {
+      source_ids?: string[];
+      biz_nets?: string[];
+    },
+  ) => {
+    crawlAbortRef.current?.abort();
+    const controller = new AbortController();
+    crawlAbortRef.current = controller;
+
+    setCrawlingTarget(targetKey);
     setError('');
     const kw = crawlKeywords.trim();
+    setCrawlProgress({
+      targetLabel,
+      totalSources: Math.max(1, estimatedTotal),
+      completedSources: 0,
+      items: [],
+    });
+
+    const handleStreamEvent = (evt: CrawlStreamEvent) => {
+      if (evt.type === 'init') {
+        setCrawlProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                totalSources: Math.max(1, evt.total_sources || prev.totalSources),
+              }
+            : prev,
+        );
+        return;
+      }
+      if (evt.type === 'source_start') {
+        setCrawlProgress((prev) => {
+          if (!prev) return prev;
+          const exists = prev.items.some((it) => it.source_id === evt.source_id);
+          const nextItems: CrawlProgressItem[] = exists
+            ? prev.items.map((it) =>
+                it.source_id === evt.source_id ? { ...it, status: 'running' } : it,
+              )
+            : [
+                ...prev.items,
+                {
+                  source_id: evt.source_id,
+                  site: evt.site || evt.source_id,
+                  status: 'running',
+                },
+              ];
+          return {
+            ...prev,
+            totalSources: Math.max(1, evt.total_sources || prev.totalSources),
+            completedSources: evt.completed ?? prev.completedSources,
+            items: nextItems,
+          };
+        });
+        return;
+      }
+      if (evt.type === 'source_done') {
+        const normalizedStatus: CrawlProgressItem['status'] =
+          evt.status === 'blocked'
+            ? 'blocked'
+            : evt.status === 'manual'
+              ? 'manual'
+              : evt.status === 'error'
+                ? 'error'
+                : 'ok';
+        setCrawlProgress((prev) => {
+          if (!prev) return prev;
+          const exists = prev.items.some((it) => it.source_id === evt.source_id);
+          const nextItem: CrawlProgressItem = {
+            source_id: evt.source_id,
+            site: evt.site || evt.source_id,
+            status: normalizedStatus,
+            crawled_count: evt.crawled_count,
+            duplicates: evt.duplicates,
+            message: evt.message,
+          };
+          const nextItems = exists
+            ? prev.items.map((it) => (it.source_id === evt.source_id ? nextItem : it))
+            : [...prev.items, nextItem];
+          return {
+            ...prev,
+            totalSources: Math.max(1, evt.total_sources || prev.totalSources),
+            completedSources: evt.completed ?? prev.completedSources,
+            items: nextItems,
+          };
+        });
+      }
+    };
+
     try {
-      const res = await newsApi.directCrawl({
-        source_ids: [source.id],
-        keywords: kw || undefined,
-        must_contain_keywords: crawlMustContain.trim() || undefined,
-        exclude_keywords: crawlExclude.trim() || undefined,
-        lookback_hours: crawlLookbackHours,
-        max_pages: crawlMaxPages,
-        pace: crawlPace,
-        strict_filter: crawlStrictFilter,
-      });
-      setCrawlReport({ targetLabel: source.name, usedKeywords: kw, data: res.data });
-      showToast(`「${source.name}」采集完成，新增入库 ${res.data.saved_count ?? 0} 条`);
+      const data = await newsApi.streamDirectCrawl(
+        {
+          ...payload,
+          keywords: kw || undefined,
+          must_contain_keywords: crawlMustContain.trim() || undefined,
+          exclude_keywords: crawlExclude.trim() || undefined,
+          lookback_hours: crawlLookbackHours,
+          max_pages: crawlMaxPages,
+          pace: crawlPace,
+          strict_filter: crawlStrictFilter,
+        },
+        handleStreamEvent,
+        controller.signal,
+      );
+      setCrawlProgress(null);
+      setCrawlReport({ targetLabel, usedKeywords: kw, data });
+      const savedCount = data.saved_count ?? 0;
+      showToast(`「${targetLabel}」采集完成，新增入库 ${savedCount} 条`);
+      if (savedCount > 0) {
+        const firstTitle = data.results?.[0]?.title || '';
+        void showDesktopNotification(
+          `采集完成：新增 ${savedCount} 条招投标商机`,
+          firstTitle ? `来源「${targetLabel}」：${firstTitle}` : `「${targetLabel}」已新增入库 ${savedCount} 条标讯`,
+        );
+      }
       void loadCatalog();
       void loadNotices({ page: 1 });
     } catch (e) {
-      setError(getApiErrorMessage(e, `采集「${source.name}」失败`));
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
+        return;
+      }
+      setCrawlProgress(null);
+      setError(getApiErrorMessage(e, `采集「${targetLabel}」失败`));
     } finally {
+      if (crawlAbortRef.current === controller) {
+        crawlAbortRef.current = null;
+      }
       setCrawlingTarget('');
     }
   };
 
+  const handleDirectCrawlSource = async (source: TenderSourceSpec) => {
+    await executeStreamCrawl(source.id, source.name, 1, {
+      source_ids: [source.id],
+    });
+  };
+
   const handleDirectCrawlNet = async (netId: string, label: string) => {
-    setCrawlingTarget(`net:${netId}`);
-    setError('');
-    const kw = crawlKeywords.trim();
-    try {
-      const payload =
-        netId === 'all'
-          ? {
-              source_ids: (catalog?.sources || []).map((s) => s.id),
-            }
-          : {
-              biz_nets: [netId],
-            };
-      const res = await newsApi.directCrawl({
-        ...payload,
-        keywords: kw || undefined,
-        must_contain_keywords: crawlMustContain.trim() || undefined,
-        exclude_keywords: crawlExclude.trim() || undefined,
-        lookback_hours: crawlLookbackHours,
-        max_pages: crawlMaxPages,
-        pace: crawlPace,
-        strict_filter: crawlStrictFilter,
-      });
-      setCrawlReport({ targetLabel: label, usedKeywords: kw, data: res.data });
-      showToast(`「${label}」批量采集完成，新增入库 ${res.data.saved_count ?? 0} 条`);
-      void loadCatalog();
-      void loadNotices({ page: 1 });
-    } catch (e) {
-      setError(getApiErrorMessage(e, `批量采集「${label}」失败`));
-    } finally {
-      setCrawlingTarget('');
-    }
+    const sources = catalog?.sources || [];
+    const targetCount =
+      netId === 'all' ? sources.length : sources.filter((s) => s.net_id === netId).length;
+    const payload =
+      netId === 'all'
+        ? { source_ids: sources.map((s) => s.id) }
+        : { biz_nets: [netId] };
+    await executeStreamCrawl(`net:${netId}`, label, Math.max(1, targetCount), payload);
   };
 
   const handleResetBreaker = async (sourceId?: string) => {
@@ -1036,6 +1413,7 @@ export default function NewsPage() {
         lookback_hours: newTaskLookback,
         max_pages: newTaskMaxPages,
         interval_minutes: newTaskInterval,
+        webhook_url: newTaskWebhook.trim() || undefined,
       });
 
       setNewTaskName('');
@@ -1045,12 +1423,14 @@ export default function NewsPage() {
       setNewTaskNets([]);
       setNewTaskSources([]);
       setNewTaskCustomSites('');
+      setNewTaskWebhook('');
       setNewTaskLookback(72);
       setNewTaskMaxPages(2);
       setNewTaskInterval(60);
       setShowAddTask(false);
       showToast('监控任务创建成功');
       await loadTasks();
+      void loadSchedulerStatus();
     } catch (e) {
       setError(getApiErrorMessage(e, '创建监控任务失败'));
     } finally {
@@ -1069,6 +1449,7 @@ export default function NewsPage() {
       }
       showToast('监控任务已删除');
       await loadTasks();
+      void loadSchedulerStatus();
     } catch (e) {
       setError(getApiErrorMessage(e, '删除监控任务失败'));
     }
@@ -1079,6 +1460,7 @@ export default function NewsPage() {
     try {
       await newsApi.updateTask(task.id, { enabled: !task.enabled });
       await loadTasks();
+      void loadSchedulerStatus();
     } catch (e) {
       setError(getApiErrorMessage(e, '切换任务状态失败'));
     }
@@ -1102,6 +1484,13 @@ export default function NewsPage() {
         setTaskPreviewTitle(`任务「${task.name}」最新采集结果`);
         setTaskPreviewTaskId(task.id);
         setTaskPreviewItems(items);
+        if (saved > 0) {
+          const firstTitle = items[0]?.title || '';
+          void showDesktopNotification(
+            `监控任务发现 ${saved} 条新商机`,
+            firstTitle ? `任务「${task.name}」：${firstTitle}` : `任务「${task.name}」本次新增入库 ${saved} 条标讯`,
+          );
+        }
         void loadNotices({ page: 1 });
       } else {
         setError(res.data.error || '执行任务失败');
@@ -1217,6 +1606,9 @@ export default function NewsPage() {
       (searchArea ? 1 : 0) +
       (searchSourceId ? 1 : 0) +
       (searchHasAnnex ? 1 : 0) +
+      (searchOnlyUnexpired ? 1 : 0) +
+      (searchBudgetRange ? 1 : 0) +
+      (searchSortBy !== 'pub_date' ? 1 : 0) +
       (searchTaskId ? 1 : 0);
 
     return (
@@ -1291,6 +1683,31 @@ export default function NewsPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
               <button
                 type="button"
+                onClick={() => setShowAiPickPanel((prev) => !prev)}
+                className="bm-btn bm-btn-soft"
+                aria-expanded={showAiPickPanel}
+              >
+                <Sparkles size={14} />
+                <span>AI 智能挑标</span>
+                {showAiPickPanel ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleExportExcel()}
+                disabled={exportingExcel || noticesTotal === 0}
+                className="bm-btn bm-btn-secondary"
+              >
+                {exportingExcel ? (
+                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <Download size={14} />
+                )}
+                <span>{exportingExcel ? '导出中...' : '导出 Excel'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowPortalNav((prev) => !prev)}
                 className={`bm-btn ${showPortalNav ? 'bm-btn-soft' : 'bm-btn-ghost'}`}
                 aria-expanded={showPortalNav}
@@ -1315,7 +1732,7 @@ export default function NewsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(158px, 1fr))',
               gap: '10px',
               alignItems: 'center',
             }}
@@ -1387,6 +1804,73 @@ export default function NewsPage() {
                 </option>
               ))}
             </select>
+
+            <select
+              aria-label="按预算范围筛选"
+              value={searchBudgetRange}
+              onChange={(e) => {
+                const nextRange = e.target.value as BudgetRangeKey;
+                setSearchBudgetRange(nextRange);
+                setSearchPage(1);
+                void loadNotices({ budget_range: nextRange, page: 1 });
+              }}
+              className="bm-select"
+            >
+              {BUDGET_RANGE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'all'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="标讯排序方式"
+              value={searchSortBy}
+              onChange={(e) => {
+                const nextSort = e.target.value as NoticeSortKey;
+                setSearchSortBy(nextSort);
+                setSearchPage(1);
+                void loadNotices({ sort_by: nextSort, page: 1 });
+              }}
+              className="bm-select"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  排序：{opt.label}
+                </option>
+              ))}
+            </select>
+
+            <label
+              style={{
+                height: 'var(--control-height)',
+                padding: '0 12px',
+                borderRadius: 'var(--radius-md)',
+                border: `1px solid ${searchOnlyUnexpired ? 'var(--color-primary-border)' : 'var(--color-border-strong)'}`,
+                background: searchOnlyUnexpired ? 'var(--color-primary-light)' : 'var(--color-surface)',
+                color: searchOnlyUnexpired ? 'var(--color-primary-hover)' : 'var(--color-text-body)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                fontSize: '13px',
+                fontWeight: searchOnlyUnexpired ? 600 : 400,
+                cursor: 'pointer',
+                userSelect: 'none',
+                transition: 'all var(--transition-fast)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={searchOnlyUnexpired}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setSearchOnlyUnexpired(checked);
+                  setSearchPage(1);
+                  void loadNotices({ only_unexpired: checked, page: 1 });
+                }}
+              />
+              <span>隐藏已截止</span>
+            </label>
 
             <label
               style={{
@@ -1524,6 +2008,266 @@ export default function NewsPage() {
           )}
         </div>
 
+        {/* 紧贴搜索栏下方的 AI 智能挑标折叠卡片 */}
+        {showAiPickPanel && (
+          <div className="bm-card bm-card-pad" style={{ position: 'relative', overflow: 'hidden' }}>
+            <div
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                bottom: 0,
+                width: '3px',
+                background: 'var(--color-primary)',
+              }}
+            />
+            <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+              <div>
+                <h3 className="bm-section-title">
+                  <Sparkles size={16} color="var(--color-primary)" />
+                  <span>AI 智能挑标（基于本地标讯库，不重复爬取外网）</span>
+                </h3>
+                <p className="bm-section-meta" style={{ marginTop: '3px' }}>
+                  填写企业画像后直接对当前筛选范围内的标讯逐条打分，落库保存匹配分与一句话推荐理由
+                </p>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <label style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <span>匹配阈值</span>
+                  <select
+                    value={aiPickThreshold}
+                    onChange={(e) => setAiPickThreshold(Number(e.target.value))}
+                    className="bm-select bm-select-sm"
+                    style={{ width: 'auto' }}
+                  >
+                    <option value={0.5}>50%（宽泛）</option>
+                    <option value={0.6}>60%（推荐）</option>
+                    <option value={0.7}>70%（精准）</option>
+                    <option value={0.8}>80%（严格）</option>
+                  </select>
+                </label>
+                <label style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <span>扫描上限</span>
+                  <select
+                    value={aiPickLimit}
+                    onChange={(e) => setAiPickLimit(Number(e.target.value))}
+                    className="bm-select bm-select-sm"
+                    style={{ width: 'auto' }}
+                  >
+                    <option value={20}>20 条</option>
+                    <option value={30}>30 条</option>
+                    <option value={50}>50 条</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowAiPickPanel(false)}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  title="收起 AI 智能挑标"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: '12px' }}>
+              <label className="bm-label" style={{ fontSize: '12.5px' }}>
+                本公司主营业务、核心产品与资质画像（自动本地保存，与定时监控任务共用）
+              </label>
+              <textarea
+                rows={3}
+                value={companyProfile}
+                onChange={(e) => setCompanyProfile(e.target.value)}
+                placeholder="例如：本公司具备电子与智能化一级、电力工程施工总承包二级资质，主营华东及华南地区智慧变电站监控、数据中心算力基础设施、工业物联网及政务数字化平台建设项目，优先关注 200 万以上公开招标项目。"
+                className="bm-textarea"
+                style={{ minHeight: '72px' }}
+              />
+            </div>
+
+            <div className="bm-toolbar">
+              <span className="bm-section-meta">
+                将按上方当前关键词、六张网、公告类型、省份地区及「隐藏已截止」条件筛选待评估标讯
+              </span>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                {aiPickResult && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchSortBy('relevance');
+                      setSearchPage(1);
+                      void loadNotices({ sort_by: 'relevance', page: 1 });
+                    }}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <span>主列表按 AI 匹配度排序</span>
+                    <ArrowRight size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleAiPickNotices()}
+                  disabled={aiPickLoading}
+                  className="bm-btn bm-btn-primary"
+                >
+                  {aiPickLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Sparkles size={14} />
+                  )}
+                  <span>{aiPickLoading ? 'AI 评估挑标中...' : '按当前筛选条件 AI 挑标'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* AI 挑标高匹配商机即时结果 */}
+            {aiPickResult && (
+              <div style={{ marginTop: '14px', paddingTop: '14px', borderTop: '1px solid var(--color-border)' }}>
+                <div
+                  className={`bm-callout ${(aiPickResult.items?.length || 0) > 0 ? 'bm-callout-success' : 'bm-callout-info'}`}
+                  style={{ marginBottom: '12px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <Sparkles size={14} style={{ flexShrink: 0 }} />
+                    <span>
+                      本次共评估 <strong>{aiPickResult.scanned_count ?? 0}</strong> 条标讯，命中{' '}
+                      <strong>{aiPickResult.matched_count ?? aiPickResult.items?.length ?? 0}</strong> 条高匹配商机
+                      （阈值 ≥ {((aiPickResult.threshold ?? aiPickThreshold) * 100).toFixed(0)}%）
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAiPickResult(null)}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ height: '24px' }}
+                  >
+                    收起结果
+                  </button>
+                </div>
+
+                {aiPickResult.items && aiPickResult.items.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {aiPickResult.items.map((item) => {
+                      const aiReason = getRelevanceReason(item);
+                      const isConverting = convertingId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className="bm-card"
+                          style={{
+                            padding: '13px 16px',
+                            boxShadow: 'none',
+                            borderLeft: '3px solid var(--color-success)',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'flex-start',
+                            gap: '14px',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ flex: '1 1 360px', minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                              <span
+                                className="bm-badge bm-badge-success"
+                                style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+                              >
+                                <Sparkles size={11} /> AI 匹配 {(item.relevance_score * 100).toFixed(0)}%
+                              </span>
+                              {renderNoticeTypeBadge(item.notice_type)}
+                              {item.area && <span className="bm-badge bm-badge-neutral">{item.area}</span>}
+                              {item.budget && (
+                                <span
+                                  className="bm-badge bm-badge-warning"
+                                  style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+                                >
+                                  预算：{item.budget}
+                                </span>
+                              )}
+                              {item.pub_date && (
+                                <span className="bm-section-meta" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                                  {item.pub_date}
+                                </span>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => void openNoticeDrawer(item)}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                padding: 0,
+                                textAlign: 'left',
+                                cursor: 'pointer',
+                                fontSize: '14px',
+                                fontWeight: 600,
+                                color: 'var(--color-text)',
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {item.title}
+                            </button>
+
+                            {aiReason && (
+                              <div
+                                style={{
+                                  marginTop: '6px',
+                                  padding: '6px 10px',
+                                  borderRadius: 'var(--radius-sm)',
+                                  background: 'var(--color-success-light)',
+                                  border: '1px solid var(--color-success-border)',
+                                  fontSize: '12.5px',
+                                  color: '#065f46',
+                                  lineHeight: 1.5,
+                                }}
+                              >
+                                <strong>AI 推荐理由：</strong>
+                                {aiReason}
+                              </div>
+                            )}
+
+                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                              {item.purchaser && <span>采购人：{item.purchaser}</span>}
+                              {item.tender_end_time && (
+                                <span style={{ color: 'var(--color-danger)' }}>截止：{item.tender_end_time}</span>
+                              )}
+                              {item.source && <span>来源：{item.source}</span>}
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexShrink: 0, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => void openNoticeDrawer(item)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              <Eye size={12} />
+                              <span>详情</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleConvertToProject(item, true)}
+                              disabled={isConverting}
+                              className="bm-btn bm-btn-soft bm-btn-sm"
+                            >
+                              {isConverting ? (
+                                <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
+                              ) : (
+                                <FolderPlus size={12} />
+                              )}
+                              <span>一键立项解读</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 检索结果主体列表 */}
         <div className="bm-card bm-card-pad">
           <div
@@ -1604,6 +2348,7 @@ export default function NewsPage() {
                 const isConverting = convertingId === item.id;
                 const isConfirmDelete = confirmDeleteId === item.id;
                 const isDeleting = deletingNoticeId === item.id;
+                const aiReason = getRelevanceReason(item);
                 return (
                   <div
                     key={item.id}
@@ -1611,6 +2356,7 @@ export default function NewsPage() {
                     style={{
                       padding: '15px 18px',
                       boxShadow: 'none',
+                      borderLeft: item.relevance_score >= 0.6 ? '3px solid var(--color-success)' : undefined,
                       transition: 'border-color var(--transition-fast)',
                     }}
                   >
@@ -1635,6 +2381,14 @@ export default function NewsPage() {
                           }}
                         >
                           {renderNoticeTypeBadge(item.notice_type)}
+                          {item.relevance_score > 0 && (
+                            <span
+                              className={`bm-badge ${item.relevance_score >= 0.6 ? 'bm-badge-success' : 'bm-badge-primary'}`}
+                              style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+                            >
+                              <Sparkles size={11} /> AI 匹配 {(item.relevance_score * 100).toFixed(0)}%
+                            </span>
+                          )}
                           {item.biz_net && (
                             <span className="bm-badge bm-badge-neutral">{item.biz_net}</span>
                           )}
@@ -1758,6 +2512,24 @@ export default function NewsPage() {
                             </span>
                           )}
                         </div>
+
+                        {aiReason && (
+                          <div
+                            style={{
+                              fontSize: '12.5px',
+                              color: '#065f46',
+                              background: 'var(--color-success-light)',
+                              border: '1px solid var(--color-success-border)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: '5px 10px',
+                              marginBottom: item.brief_text ? '7px' : '0',
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            <strong>AI 推荐理由：</strong>
+                            {aiReason}
+                          </div>
+                        )}
 
                         {item.brief_text && (
                           <div
@@ -2147,6 +2919,127 @@ export default function NewsPage() {
             </div>
           </div>
         </div>
+
+        {/* 跨站并发采集实时进度卡片 */}
+        {crawlProgress && (() => {
+          const pct = Math.min(
+            100,
+            Math.round(
+              (crawlProgress.completedSources / Math.max(1, crawlProgress.totalSources)) * 100,
+            ),
+          );
+          return (
+            <div className="bm-card bm-card-pad" style={{ position: 'relative', overflow: 'hidden' }}>
+              <div
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: '3px',
+                  background: 'var(--color-primary)',
+                }}
+              />
+              <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <Loader2
+                    size={16}
+                    color="var(--color-primary)"
+                    style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }}
+                  />
+                  <span className="bm-section-title">
+                    正在跨站并发采集：{crawlProgress.targetLabel}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span
+                    className="bm-badge bm-badge-primary"
+                    style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    已完成 {crawlProgress.completedSources} / {crawlProgress.totalSources} 个源头
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCancelCrawlWait}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <X size={12} />
+                    <span>取消等待</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 进度条 */}
+              <div
+                role="progressbar"
+                aria-valuenow={pct}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                style={{
+                  width: '100%',
+                  height: '7px',
+                  borderRadius: 'var(--radius-pill)',
+                  background: 'var(--color-surface-muted)',
+                  overflow: 'hidden',
+                  marginBottom: '12px',
+                }}
+              >
+                <div
+                  style={{
+                    width: `${Math.max(pct, crawlProgress.completedSources > 0 ? pct : 6)}%`,
+                    height: '100%',
+                    borderRadius: 'var(--radius-pill)',
+                    background: 'var(--color-primary)',
+                    transition: 'width 240ms ease',
+                  }}
+                />
+              </div>
+
+              {/* 各源头实时完成状态胶囊 */}
+              {crawlProgress.items.length > 0 ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '6px',
+                    maxHeight: '132px',
+                    overflowY: 'auto',
+                    paddingTop: '2px',
+                  }}
+                >
+                  {crawlProgress.items.map((it) => {
+                    const badgeClass =
+                      it.status === 'ok'
+                        ? 'bm-badge bm-badge-success'
+                        : it.status === 'blocked'
+                          ? 'bm-badge bm-badge-warning'
+                          : it.status === 'error'
+                            ? 'bm-badge bm-badge-danger'
+                            : it.status === 'manual'
+                              ? 'bm-badge bm-badge-neutral'
+                              : 'bm-badge bm-badge-primary';
+                    return (
+                      <span
+                        key={it.source_id}
+                        className={badgeClass}
+                        title={it.message || it.site}
+                        style={{ fontVariantNumeric: 'tabular-nums' }}
+                      >
+                        {it.status === 'running' && (
+                          <Loader2 size={10} style={{ animation: 'spin 1s linear infinite' }} />
+                        )}
+                        <span>{formatCrawlCapsuleLabel(it)}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="bm-section-meta">正在调度并发抓取通道，首个源头响应后将实时展示完成状态...</div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* 采集战报与即时结果预览 */}
         {crawlReport && (() => {
@@ -3080,20 +3973,49 @@ export default function NewsPage() {
       <div className="bm-card bm-card-pad">
         <div className="bm-card-header" style={{ marginBottom: '16px' }}>
           <div>
-            <h3 className="bm-section-title">
-              <Bell size={16} color="var(--color-primary)" />
-              <span>定时监控任务</span>
-            </h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">
+                <Bell size={16} color="var(--color-primary)" />
+                <span>定时监控任务</span>
+              </h3>
+              {schedulerStatus && (
+                <span
+                  className={`bm-badge ${schedulerStatus.running ? 'bm-badge-success' : 'bm-badge-neutral'}`}
+                  title={
+                    schedulerStatus.last_tick_at
+                      ? `最近巡检：${new Date(schedulerStatus.last_tick_at).toLocaleString()}`
+                      : '内置免 Redis 定时巡检引擎状态'
+                  }
+                >
+                  <span
+                    style={{
+                      width: '6px',
+                      height: '6px',
+                      borderRadius: '50%',
+                      background: schedulerStatus.running ? 'var(--color-success)' : 'var(--color-text-muted)',
+                    }}
+                  />
+                  <span>
+                    {schedulerStatus.running
+                      ? `内置自动巡检运行中（${schedulerStatus.active_tasks_count} 个活跃）`
+                      : '内置自动巡检未启动'}
+                  </span>
+                </span>
+              )}
+            </div>
             <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-              配置多源关键词漏斗规则，支持后台自动周期巡检与跨平台指纹去重入库
+              配置多源关键词漏斗与群机器人 Webhook，内置调度器自动周期巡检并触发桌面通知推送
             </p>
           </div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             <button
               type="button"
-              onClick={() => void loadTasks()}
+              onClick={() => {
+                void loadTasks();
+                void loadSchedulerStatus();
+              }}
               className="bm-btn bm-btn-secondary bm-btn-sm bm-btn-icon"
-              title="刷新任务列表"
+              title="刷新任务列表与巡检状态"
             >
               <RefreshCw size={14} />
             </button>
@@ -3290,18 +4212,32 @@ export default function NewsPage() {
               </div>
             </div>
 
-            {/* 附加自定义网址 */}
-            <div style={{ marginBottom: '16px' }}>
-              <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                附加自定义监控网址（逗号分隔，可选）
-              </label>
-              <input
-                type="text"
-                value={newTaskCustomSites}
-                onChange={(e) => setNewTaskCustomSites(e.target.value)}
-                placeholder="https://example.gov.cn/zbgg, https://..."
-                className="bm-input"
-              />
+            {/* 附加自定义网址与群机器人 Webhook */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px', marginBottom: '16px' }}>
+              <div>
+                <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
+                  附加自定义监控网址（逗号分隔，可选）
+                </label>
+                <input
+                  type="text"
+                  value={newTaskCustomSites}
+                  onChange={(e) => setNewTaskCustomSites(e.target.value)}
+                  placeholder="https://example.gov.cn/zbgg, https://..."
+                  className="bm-input"
+                />
+              </div>
+              <div>
+                <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
+                  群机器人 Webhook（支持飞书 / 企业微信 / 钉钉群机器人自动推送）
+                </label>
+                <input
+                  type="url"
+                  value={newTaskWebhook}
+                  onChange={(e) => setNewTaskWebhook(e.target.value)}
+                  placeholder="选填：https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                  className="bm-input"
+                />
+              </div>
             </div>
 
             <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
@@ -3355,9 +4291,16 @@ export default function NewsPage() {
                         <div style={{ fontWeight: 600, color: 'var(--color-text)', fontSize: '13.5px', marginBottom: '4px' }}>
                           {task.name}
                         </div>
-                        <span className={`bm-badge ${task.enabled ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
-                          {task.enabled ? '自动监控中' : '已暂停'}
-                        </span>
+                        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span className={`bm-badge ${task.enabled ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
+                            {task.enabled ? '自动监控中' : '已暂停'}
+                          </span>
+                          {task.webhook_url && (
+                            <span className="bm-badge bm-badge-primary" title={task.webhook_url}>
+                              <Send size={10} /> 已配群推送
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       <td>
@@ -3618,6 +4561,7 @@ export default function NewsPage() {
       : [];
     const budgetRaw = typeof extraMeta.budget_raw === 'string' ? extraMeta.budget_raw : '';
     const budgetWan = typeof extraMeta.budget_wan === 'number' ? extraMeta.budget_wan : null;
+    const drawerAiReason = getRelevanceReason(drawerNotice);
     const isConverting = Boolean(drawerNotice.id && convertingId === drawerNotice.id);
 
     return (
@@ -3663,6 +4607,14 @@ export default function NewsPage() {
                 {drawerNotice.area && (
                   <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
                     <MapPin size={11} /> {drawerNotice.area}
+                  </span>
+                )}
+                {drawerNotice.relevance_score > 0 && (
+                  <span
+                    className={`bm-badge ${drawerNotice.relevance_score >= 0.6 ? 'bm-badge-success' : 'bm-badge-primary'}`}
+                    style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    <Sparkles size={11} /> AI 匹配 {(drawerNotice.relevance_score * 100).toFixed(0)}%
                   </span>
                 )}
               </div>
@@ -3735,6 +4687,21 @@ export default function NewsPage() {
               <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                 <Loader2 size={15} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
                 <span>正在加载完整清洗正文与结构化元数据...</span>
+              </div>
+            )}
+
+            {(drawerNotice.relevance_score > 0 || drawerAiReason) && (
+              <div className="bm-callout bm-callout-success" style={{ alignItems: 'flex-start' }}>
+                <Sparkles size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: drawerAiReason ? '2px' : 0 }}>
+                    AI 商机匹配度：
+                    {drawerNotice.relevance_score > 0
+                      ? `${(drawerNotice.relevance_score * 100).toFixed(0)}%`
+                      : '已评估'}
+                  </div>
+                  {drawerAiReason && <div>AI 推荐理由：{drawerAiReason}</div>}
+                </div>
               </div>
             )}
 

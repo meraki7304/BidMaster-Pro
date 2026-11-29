@@ -30,6 +30,10 @@ import {
   Eye,
   Layers,
   Target,
+  History,
+  RotateCcw,
+  Wand2,
+  Workflow,
 } from 'lucide-react';
 import {
   generateApi,
@@ -37,9 +41,13 @@ import {
   aiImageApi,
   getApiErrorMessage,
   type OutlineNode,
+  type OutlineCoverageSummary,
   type GateInfo,
   type ChapterInfo,
   type ChapterHints,
+  type RevisionHistoryItem,
+  type ChapterVersionItem,
+  type ChapterExpandData,
   type AiImageProviderItem,
   type AiImageActiveBinding,
 } from '../services/api';
@@ -61,6 +69,37 @@ const QUICK_REVISION_CHIPS = [
   '精简通用套话、突出量化承诺',
   '扩充技术细节与篇幅',
 ];
+
+function formatSnapshotTime(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso.replace('T', ' ').slice(0, 19);
+  }
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+function getVersionSourceMeta(source: string): { label: string; badgeClass: string } {
+  switch (source) {
+    case 'ai_rewrite':
+      return { label: '按建议重写前备份', badgeClass: 'bm-badge-primary' };
+    case 'ai_generate':
+      return { label: '重新生成前备份', badgeClass: 'bm-badge-neutral' };
+    case 'manual_edit':
+      return { label: '手动修改前版本', badgeClass: 'bm-badge-warning' };
+    case 'rollback_backup':
+      return { label: '回退前自动备份', badgeClass: 'bm-badge-success' };
+    default:
+      return { label: source || '历史快照', badgeClass: 'bm-badge-neutral' };
+  }
+}
 
 function CopyableJson({ data, maxheight = '200px' }: { data: unknown; maxheight?: string }) {
   const [copied, setCopied] = useState(false);
@@ -689,8 +728,28 @@ export default function GeneratePage() {
   const [chapterHints, setChapterHints] = useState<ChapterHints | null>(null);
   const [chapterHasIllustration, setChapterHasIllustration] = useState(false);
   const [activeToolDrawer, setActiveToolDrawer] = useState<
-    'none' | 'hints' | 'supplement' | 'revision' | 'illustration'
+    'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration'
   >('none');
+  // AI 扩写 / 润色 / 精简 / 量化
+  const [expandMode, setExpandMode] = useState<'expand' | 'polish' | 'condense' | 'quantify'>('expand');
+  const [expandInstruction, setExpandInstruction] = useState('');
+  const [expandTargetWords, setExpandTargetWords] = useState('');
+  const [expandLoading, setExpandLoading] = useState(false);
+  const [expandApplying, setExpandApplying] = useState(false);
+  const [expandPreview, setExpandPreview] = useState<ChapterExpandData | null>(null);
+  const [expandSelectionRange, setExpandSelectionRange] = useState<{ start: number; end: number } | null>(null);
+  const [chapterLint, setChapterLint] = useState<Record<string, unknown> | null>(null);
+
+  // 一键智能流水线（含人工审核闸门）
+  const [showPipelinePanel, setShowPipelinePanel] = useState(false);
+  const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [pipelineSkipGates, setPipelineSkipGates] = useState(false);
+  const [pipelineProgress, setPipelineProgress] = useState<{ progress: number; message: string; status: string } | null>(null);
+  const [pipelineGates, setPipelineGates] = useState<GateInfo[]>([]);
+  const [pipelineGateNotes, setPipelineGateNotes] = useState<Record<string, string>>({});
+  const [pipelineResumeStage, setPipelineResumeStage] = useState<string | null>(null);
+  const [pipelineMsg, setPipelineMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const pipelineRunTokenRef = useRef(0);
   const [contentDirty, setContentDirty] = useState(false);
   const [supplementDirty, setSupplementDirty] = useState(false);
   const [manualEditMode, setManualEditMode] = useState(false);
@@ -698,11 +757,22 @@ export default function GeneratePage() {
   const [supplementSaving, setSupplementSaving] = useState(false);
   const [chapterSaveMsg, setChapterSaveMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [revisionInstruction, setRevisionInstruction] = useState<string>('');
+  const [revisionHistory, setRevisionHistory] = useState<RevisionHistoryItem[]>([]);
+  const [chapterVersions, setChapterVersions] = useState<ChapterVersionItem[]>([]);
+  const [applyRevisionHistory, setApplyRevisionHistory] = useState<boolean>(true);
+  const [showVersionDrawer, setShowVersionDrawer] = useState<boolean>(false);
+  const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+  const [revisionBusy, setRevisionBusy] = useState<boolean>(false);
   const [contentCopied, setContentCopied] = useState(false);
 
   // Streaming & Batch Generation (POST SSE + AbortController)
   const [isStreaming, setIsStreaming] = useState(false);
   const isStreamingRef = useRef(false);
+  const selectedProjectIdRef = useRef(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
+  const selectedChapterIdRef = useRef(selectedChapterId);
+  selectedChapterIdRef.current = selectedChapterId;
   const streamAbortRef = useRef<AbortController | null>(null);
   const chapterLoadSeqRef = useRef(0);
   const [batchRunning, setBatchRunning] = useState(false);
@@ -730,6 +800,28 @@ export default function GeneratePage() {
   const sectionScoreMap = useMemo(() => buildSectionScoreMap(scoreCoverage), [scoreCoverage]);
   const liveCoverageRate = useMemo(() => parseCoverageRate(scoreCoverage), [scoreCoverage]);
 
+  // C4 大纲根节点 coverage（未映射评分项 / ★条款 / 缺失格式锚点）
+  const outlineRootCoverage = useMemo<OutlineCoverageSummary | null>(() => {
+    if (!outlineResult || typeof outlineResult !== 'object') return null;
+    const root = outlineResult as Record<string, unknown>;
+    const innerOutline =
+      root.outline && typeof root.outline === 'object' && !Array.isArray(root.outline)
+        ? (root.outline as Record<string, unknown>)
+        : root;
+    const cov =
+      innerOutline.coverage && typeof innerOutline.coverage === 'object'
+        ? (innerOutline.coverage as OutlineCoverageSummary)
+        : root.coverage && typeof root.coverage === 'object'
+          ? (root.coverage as OutlineCoverageSummary)
+          : null;
+    if (!cov) return null;
+    const hasAny =
+      (Array.isArray(cov.unmapped_sp) && cov.unmapped_sp.length > 0) ||
+      (Array.isArray(cov.unmapped_req) && cov.unmapped_req.length > 0) ||
+      (Array.isArray(cov.format_missing) && cov.format_missing.length > 0);
+    return hasAny ? cov : null;
+  }, [outlineResult]);
+
   const completedChaptersCount = useMemo(
     () => chapters.filter((c) => c.status === 'generated').length,
     [chapters],
@@ -746,6 +838,7 @@ export default function GeneratePage() {
   // Unmount cleanup
   useEffect(() => {
     return () => {
+      pipelineRunTokenRef.current += 1;
       streamAbortRef.current?.abort();
       streamAbortRef.current = null;
       isStreamingRef.current = false;
@@ -797,6 +890,19 @@ export default function GeneratePage() {
       setGates(res.data.gates || []);
     } catch (e) {
       console.error('加载闸门信息失败', e);
+    }
+  }, []);
+
+  const loadPipelineGates = useCallback(async (projectId: string) => {
+    if (!projectId) return;
+    try {
+      const res = await generateApi.getPipelineGates(projectId);
+      const rawGates = res.data?.gates;
+      if (Array.isArray(rawGates)) {
+        setPipelineGates(rawGates);
+      }
+    } catch {
+      // 若流水线闸门尚未初始化则回退项目闸门
     }
   }, []);
 
@@ -976,6 +1082,7 @@ export default function GeneratePage() {
 
   // 切换项目时重置全部页面状态并重新加载
   useEffect(() => {
+    pipelineRunTokenRef.current += 1;
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
     isStreamingRef.current = false;
@@ -983,6 +1090,8 @@ export default function GeneratePage() {
     setIsStreaming(false);
     setBatchRunning(false);
     setBatchProgress(null);
+    setPipelineRunning(false);
+    setPipelineResumeStage(null);
 
     setError('');
     setOutlineNodes([]);
@@ -1005,23 +1114,41 @@ export default function GeneratePage() {
     setSupplementDirty(false);
     setManualEditMode(false);
     setRevisionInstruction('');
+    setRevisionHistory([]);
+    setChapterVersions([]);
+    setApplyRevisionHistory(true);
+    setShowVersionDrawer(false);
+    setPreviewVersionId(null);
+    setRestoringVersionId(null);
     setChapterSaveMsg(null);
     setGates([]);
+    setPipelineGates([]);
+    setPipelineProgress(null);
+    setPipelineMsg(null);
+    setExpandPreview(null);
+    setExpandSelectionRange(null);
+    setChapterLint(null);
 
     if (selectedProjectId) {
       void loadGates(selectedProjectId);
+      void loadPipelineGates(selectedProjectId);
       void loadChapters(selectedProjectId);
       void loadOutline(selectedProjectId);
     }
-  }, [selectedProjectId, loadGates, loadChapters, loadOutline]);
+  }, [selectedProjectId, loadGates, loadPipelineGates, loadChapters, loadOutline]);
 
-  // 选中章节即自动加载正文、补充说明及关联招标要点（彻底取消手动「查看已生成」按钮）
+  // 选中章节即自动加载正文、补充说明、多轮修改记忆、历史版本及关联招标要点（彻底取消手动「查看已生成」按钮）
   useEffect(() => {
     if (!selectedProjectId || !selectedChapterId) {
       setStreamContent('');
       setChapterSupplement('');
       setChapterHints(null);
       setChapterHasIllustration(false);
+      setRevisionHistory([]);
+      setChapterVersions([]);
+      setShowVersionDrawer(false);
+      setPreviewVersionId(null);
+      setRestoringVersionId(null);
       setContentDirty(false);
       setSupplementDirty(false);
       setChapterLoading(false);
@@ -1037,10 +1164,19 @@ export default function GeneratePage() {
     setChapterSupplement('');
     setChapterHints(null);
     setChapterHasIllustration(false);
+    setRevisionHistory([]);
+    setChapterVersions([]);
+    setApplyRevisionHistory(true);
+    setShowVersionDrawer(false);
+    setPreviewVersionId(null);
+    setRestoringVersionId(null);
     setContentDirty(false);
     setSupplementDirty(false);
     setManualEditMode(false);
     setChapterSaveMsg(null);
+    setExpandPreview(null);
+    setExpandSelectionRange(null);
+    setChapterLint(null);
     setActiveToolDrawer((prev) => (prev === 'hints' ? 'none' : prev));
     setChapterLoading(true);
 
@@ -1053,6 +1189,8 @@ export default function GeneratePage() {
         setChapterSupplement(ch?.supplement || '');
         setChapterHints(ch?.chapter_hints || null);
         setChapterHasIllustration(Boolean(ch?.has_illustration));
+        setRevisionHistory(Array.isArray(ch?.revision_history) ? ch.revision_history : []);
+        setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
         setContentDirty(false);
         setSupplementDirty(false);
       })
@@ -1409,9 +1547,16 @@ export default function GeneratePage() {
     setSupplementSaving(true);
     setError('');
     try {
-      await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
+      const res = await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
         supplement: chapterSupplement,
       });
+      const savedCh = res.data?.chapter;
+      if (Array.isArray(savedCh?.versions)) {
+        setChapterVersions(savedCh.versions);
+      }
+      if (Array.isArray(savedCh?.revision_history)) {
+        setRevisionHistory(savedCh.revision_history);
+      }
       setSupplementDirty(false);
       setChapterSaveMsg({ type: 'success', text: '本章补充说明已保存，AI 生成或重写时将自动融合' });
       await loadChapters(selectedProjectId);
@@ -1429,10 +1574,17 @@ export default function GeneratePage() {
     setChapterSaving(true);
     setError('');
     try {
-      await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
+      const res = await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
         content: streamContent,
         supplement: chapterSupplement,
       });
+      const savedCh = res.data?.chapter;
+      if (Array.isArray(savedCh?.versions)) {
+        setChapterVersions(savedCh.versions);
+      }
+      if (Array.isArray(savedCh?.revision_history)) {
+        setRevisionHistory(savedCh.revision_history);
+      }
       setContentDirty(false);
       setSupplementDirty(false);
       setChapterSaveMsg({
@@ -1448,6 +1600,84 @@ export default function GeneratePage() {
     }
   };
 
+  // 删除单条历史修改建议记忆
+  const handleDeleteRevision = async (revisionId: string) => {
+    if (!selectedProjectId || !selectedChapterId || isStreaming || revisionBusy) return;
+    setRevisionBusy(true);
+    setError('');
+    try {
+      const res = await generateApi.deleteChapterRevision(
+        selectedProjectId,
+        selectedChapterId,
+        revisionId,
+      );
+      setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
+      await loadChapters(selectedProjectId);
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '删除历史修改建议失败'));
+    } finally {
+      setRevisionBusy(false);
+    }
+  };
+
+  // 清空本章全部历史修改建议记忆
+  const handleClearRevisions = async () => {
+    if (!selectedProjectId || !selectedChapterId || isStreaming || revisionBusy) return;
+    setRevisionBusy(true);
+    setError('');
+    try {
+      const res = await generateApi.clearChapterRevisions(selectedProjectId, selectedChapterId);
+      setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
+      await loadChapters(selectedProjectId);
+      setChapterSaveMsg({
+        type: 'success',
+        text: '已清空本章多轮修改建议记忆',
+      });
+      setTimeout(() => setChapterSaveMsg(null), 3500);
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '清空历史修改建议失败'));
+    } finally {
+      setRevisionBusy(false);
+    }
+  };
+
+  // 一键回退至所选历史版本快照
+  const handleRestoreVersion = async (versionId: string) => {
+    if (!selectedProjectId || !selectedChapterId || isStreaming || batchRunning || restoringVersionId) return;
+    setRestoringVersionId(versionId);
+    setError('');
+    try {
+      const res = await generateApi.restoreChapterVersion(
+        selectedProjectId,
+        selectedChapterId,
+        versionId,
+      );
+      const ch = res.data?.chapter;
+      if (ch) {
+        setStreamContent(ch.content || '');
+        setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
+        if (Array.isArray(ch.revision_history)) {
+          setRevisionHistory(ch.revision_history);
+        }
+        if (ch.has_illustration !== undefined) {
+          setChapterHasIllustration(Boolean(ch.has_illustration));
+        }
+      }
+      setContentDirty(false);
+      setPreviewVersionId(null);
+      await loadChapters(selectedProjectId);
+      setChapterSaveMsg({
+        type: 'success',
+        text: '已回退至所选历史版本（回退前的正文也已自动备份，可随时切回）',
+      });
+      setTimeout(() => setChapterSaveMsg(null), 5000);
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '回退历史版本失败'));
+    } finally {
+      setRestoringVersionId(null);
+    }
+  };
+
   // Core POST SSE streaming helper
   const runStreamOnce = useCallback(
     async (
@@ -1457,6 +1687,8 @@ export default function GeneratePage() {
         supplement?: string;
         revisionInstruction?: string;
         useExistingContent?: boolean;
+        applyRevisionHistory?: boolean;
+        currentContent?: string;
       },
     ): Promise<boolean> => {
       if (!selectedProjectId) return false;
@@ -1471,7 +1703,12 @@ export default function GeneratePage() {
       setStreamContent('');
       setContentDirty(false);
       setManualEditMode(false);
+      setShowVersionDrawer(false);
+      setPreviewVersionId(null);
       setChapterSaveMsg(null);
+      setExpandPreview(null);
+      setExpandSelectionRange(null);
+      setChapterLint(null);
       setError('');
 
       let succeeded = false;
@@ -1485,6 +1722,8 @@ export default function GeneratePage() {
           ...(options.supplement !== undefined ? { supplement: options.supplement } : {}),
           ...(options.revisionInstruction ? { revision_instruction: options.revisionInstruction } : {}),
           use_existing_content: Boolean(options.useExistingContent),
+          apply_revision_history: options.applyRevisionHistory ?? true,
+          ...(options.currentContent !== undefined ? { current_content: options.currentContent } : {}),
           enable_illustration: enableIllustration,
           ...(enableIllustration
             ? {
@@ -1503,6 +1742,9 @@ export default function GeneratePage() {
             succeeded = true;
             if (meta.illustration_saved) {
               setChapterHasIllustration(true);
+            }
+            if (meta.lint && typeof meta.lint === 'object') {
+              setChapterLint(meta.lint);
             }
           },
           onError: (err) => {
@@ -1536,6 +1778,32 @@ export default function GeneratePage() {
         }
         setContentDirty(false);
         await loadChapters(projectId);
+        // 静默同步最新多轮建议记忆与版本快照，避免重设 streamContent 引发闪烁
+        if (
+          !isStreamingRef.current &&
+          selectedProjectIdRef.current === projectId &&
+          selectedChapterIdRef.current === chapterId
+        ) {
+          try {
+            const detailRes = await generateApi.getChapterContent(projectId, chapterId);
+            if (
+              !isStreamingRef.current &&
+              selectedProjectIdRef.current === projectId &&
+              selectedChapterIdRef.current === chapterId
+            ) {
+              const ch = detailRes.data?.chapter;
+              if (ch) {
+                setRevisionHistory(Array.isArray(ch.revision_history) ? ch.revision_history : []);
+                setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
+                if (ch.has_illustration !== undefined) {
+                  setChapterHasIllustration(Boolean(ch.has_illustration));
+                }
+              }
+            }
+          } catch {
+            // 静默同步失败不影响已生成的正文
+          }
+        }
         return true;
       }
 
@@ -1557,17 +1825,25 @@ export default function GeneratePage() {
     opts?: { revisionInstruction?: string; useExistingContent?: boolean },
   ) => {
     if (!selectedProjectId || isStreaming || batchRunning || !chapterId) return;
+    const trimmedRevision = opts?.revisionInstruction?.trim() || '';
+    const unsavedDraft =
+      contentDirty && streamContent.trim() ? streamContent : undefined;
     const ok = await runStreamOnce(chapterId, {
       mode: genMode,
       supplement: chapterSupplement,
-      revisionInstruction: opts?.revisionInstruction,
+      revisionInstruction: trimmedRevision || undefined,
       useExistingContent: opts?.useExistingContent,
+      applyRevisionHistory,
+      currentContent: unsavedDraft,
     });
     if (ok) {
+      if (trimmedRevision) {
+        setRevisionInstruction('');
+      }
       setChapterSaveMsg({
         type: 'success',
-        text: opts?.revisionInstruction
-          ? '已按修改建议重新生成本章正文并自动保存'
+        text: trimmedRevision
+          ? '已按修改建议重新生成本章正文并自动保存，本轮建议已记入多轮上下文记忆'
           : '本章正文已生成完成并自动保存',
       });
       setTimeout(() => setChapterSaveMsg(null), 4000);
@@ -1793,9 +2069,18 @@ export default function GeneratePage() {
     const isEditing = editingNode === node.id;
     const hasChildren = Boolean(node.children && node.children.length > 0);
 
-    // 合并节点自带 score_mapping 与实时覆盖诊断返回的对应评分项名称
+    // 合并节点自带 score_mapping（兼容 string 与 C4 {sp_id, score} 对象）与实时覆盖诊断返回的对应评分项名称
     const coverageMatched = sectionScoreMap.get(node.title.trim().toLowerCase()) || [];
-    const mergedScores = Array.from(new Set([...(node.score_mapping || []), ...coverageMatched]));
+    const nodeScoreLabels = (node.score_mapping || [])
+      .map((item) =>
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object'
+            ? `${item.sp_id}${item.score !== undefined ? `(${item.score}分)` : ''}`
+            : '',
+      )
+      .filter(Boolean);
+    const mergedScores = Array.from(new Set([...nodeScoreLabels, ...coverageMatched]));
 
     return (
       <div key={node.id}>
@@ -1975,6 +2260,312 @@ export default function GeneratePage() {
   const scoringHintsCount = chapterHints?.scoring_points?.length || 0;
   const mandatoryHintsCount = chapterHints?.mandatory_params?.length || 0;
   const hasChapterHints = scoringHintsCount > 0 || mandatoryHintsCount > 0;
+  const inferPipelineStartStage = useCallback(
+    (gatesList: GateInfo[], resumeStage: string | null): string => {
+      if (resumeStage) return resumeStage;
+      const gateToNextStage: Array<[string, string]> = [
+        ['interpret_review', 'outline'],
+        ['outline_review', 'content'],
+        ['content_review', 'check'],
+        ['check_review', 'format'],
+        ['format_review', 'final_check'],
+        ['final_review', 'export'],
+      ];
+      let nextStage = 'interpret';
+      for (const [gateName, afterStage] of gateToNextStage) {
+        const g = gatesList.find((item) => item.stage === gateName);
+        if (g && g.status === 'confirmed') {
+          nextStage = afterStage;
+        } else {
+          break;
+        }
+      }
+      return nextStage;
+    },
+    [],
+  );
+
+  const nextPipelineStartStage = useMemo(
+    () => inferPipelineStartStage(pipelineGates.length > 0 ? pipelineGates : gates, pipelineResumeStage),
+    [inferPipelineStartStage, pipelineGates, gates, pipelineResumeStage],
+  );
+
+  const handleStartPipeline = async (startStage?: string) => {
+    if (!selectedProjectId || pipelineRunning) return;
+    const runToken = ++pipelineRunTokenRef.current;
+    const runProjectId = selectedProjectId;
+    const effectiveStartStage = startStage || nextPipelineStartStage || 'interpret';
+
+    setPipelineRunning(true);
+    setPipelineMsg(null);
+    setPipelineProgress({
+      progress: 5,
+      message: `正在从「${effectiveStartStage}」阶段启动智能流水线...`,
+      status: 'running',
+    });
+
+    const toPct = (raw: unknown): number => {
+      const n = Number(raw ?? 0);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+    };
+
+    try {
+      const startRes = await generateApi.startPipeline(runProjectId, {
+        start_stage: effectiveStartStage,
+        skip_gates: pipelineSkipGates,
+      });
+      if (pipelineRunTokenRef.current !== runToken) return;
+      const taskId = startRes.data?.task_id;
+      if (!taskId) {
+        setPipelineMsg({ type: 'success', text: '流水线已执行完成' });
+        await loadPipelineGates(runProjectId);
+        if (pipelineRunTokenRef.current !== runToken) return;
+        await loadOutline(runProjectId);
+        if (pipelineRunTokenRef.current !== runToken) return;
+        await loadChapters(runProjectId);
+        return;
+      }
+      for (let i = 0; i < 240; i++) {
+        if (pipelineRunTokenRef.current !== runToken) return;
+        await new Promise((r) => setTimeout(r, 2500));
+        if (pipelineRunTokenRef.current !== runToken) return;
+        try {
+          const stRes = await generateApi.getTaskStatus(taskId);
+          if (pipelineRunTokenRef.current !== runToken) return;
+          const t = stRes.data as {
+            status?: string;
+            progress?: number;
+            progress_message?: string;
+            error?: string;
+            result?: Record<string, unknown>;
+          };
+          setPipelineProgress({
+            progress: toPct(t.progress),
+            message: String(t.progress_message || '智能流水线推进中...'),
+            status: String(t.status || 'running'),
+          });
+          await loadPipelineGates(runProjectId);
+          if (pipelineRunTokenRef.current !== runToken) return;
+
+          if (t.status === 'completed') {
+            const r = (t.result || {}) as Record<string, unknown>;
+            const innerData = (r.data && typeof r.data === 'object' ? (r.data as Record<string, unknown>) : r);
+            const stageResults = (innerData.stage_results && typeof innerData.stage_results === 'object'
+              ? (innerData.stage_results as Record<string, Record<string, unknown>>)
+              : {});
+            const errorsArr = Array.isArray(innerData.errors)
+              ? (innerData.errors as Array<Record<string, unknown>>)
+              : [];
+
+            let blockedStage: string | null = null;
+            let blockedGateName = '';
+            let blockedReason = '';
+            for (const [stId, stResObj] of Object.entries(stageResults)) {
+              if (stResObj && stResObj.gate_blocked) {
+                blockedStage = stId;
+                blockedGateName = String(stResObj.gate_name || stId);
+                blockedReason = String(stResObj.error || stResObj.gate_reason || '');
+                break;
+              }
+            }
+
+            const firstErr = errorsArr[0];
+            const firstErrStage = firstErr && typeof firstErr.stage === 'string' ? firstErr.stage : null;
+            const firstErrMsg = firstErr && typeof firstErr.error === 'string' ? firstErr.error : '';
+            const failed = r.success === false || Boolean(blockedStage) || errorsArr.length > 0;
+
+            if (blockedStage) {
+              setPipelineResumeStage(blockedStage);
+              setPipelineMsg({
+                type: 'info',
+                text: blockedReason || `流水线已在「${blockedStage}」阶段暂停，等待人工审核闸门「${blockedGateName}」通过后点击「继续流水线」。`,
+              });
+            } else if (failed) {
+              setPipelineResumeStage(firstErrStage);
+              setPipelineMsg({
+                type: 'error',
+                text: firstErrMsg || String(r.error || '智能流水线未完全通过，请查看具体阶段报错后重试。'),
+              });
+            } else {
+              setPipelineResumeStage(null);
+              setPipelineMsg({
+                type: 'success',
+                text: '一键智能流水线执行完成！已同步刷新大纲、章节与闸门状态。',
+              });
+            }
+
+            await loadOutline(runProjectId);
+            if (pipelineRunTokenRef.current !== runToken) return;
+            await loadChapters(runProjectId);
+            if (pipelineRunTokenRef.current !== runToken) return;
+            await loadGates(runProjectId);
+            return;
+          }
+          if (t.status === 'failed' || t.status === 'cancelled') {
+            setPipelineMsg({ type: 'error', text: t.error || '智能流水线执行失败' });
+            return;
+          }
+        } catch {
+          // 轮询瞬时错误忽略继续
+        }
+      }
+      if (pipelineRunTokenRef.current === runToken) {
+        setPipelineMsg({ type: 'info', text: '流水线仍在后台运行，可稍后点击刷新查看最新进度' });
+      }
+    } catch (e: unknown) {
+      if (pipelineRunTokenRef.current === runToken) {
+        setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '启动智能流水线失败') });
+      }
+    } finally {
+      if (pipelineRunTokenRef.current === runToken) {
+        setPipelineRunning(false);
+      }
+    }
+  };
+
+  const handleApprovePipelineGate = async (stage: string) => {
+    if (!selectedProjectId) return;
+    setPipelineMsg(null);
+    try {
+      await generateApi.approvePipelineGate(selectedProjectId, stage, pipelineGateNotes[stage] || '');
+      await loadPipelineGates(selectedProjectId);
+      await loadGates(selectedProjectId);
+      setPipelineMsg({ type: 'success', text: `阶段闸门「${stage}」已批准通过，可点击「继续流水线」推进下一阶段` });
+    } catch (e: unknown) {
+      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '审批闸门失败') });
+    }
+  };
+
+  const handleResetPipelineGates = async (stage?: string) => {
+    if (!selectedProjectId) return;
+    setPipelineMsg(null);
+    try {
+      const stagesToReset = stage
+        ? [stage]
+        : (pipelineGates.length > 0 ? pipelineGates : gates)
+            .filter((g) => g.status === 'confirmed')
+            .map((g) => g.stage);
+      if (stagesToReset.length === 0) {
+        setPipelineMsg({ type: 'info', text: '当前所有闸门均处于待审核状态，无需重置' });
+        return;
+      }
+      for (const st of stagesToReset) {
+        await generateApi.resetPipelineGate(selectedProjectId, st);
+      }
+      setPipelineResumeStage(null);
+      await loadPipelineGates(selectedProjectId);
+      await loadGates(selectedProjectId);
+      setPipelineMsg({
+        type: 'info',
+        text: stage ? `已重置闸门「${stage}」为待审核` : `已重置 ${stagesToReset.length} 个流水线人工审核闸门`,
+      });
+    } catch (e: unknown) {
+      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置闸门失败') });
+    }
+  };
+
+  const handleRunChapterExpand = async (modeOverride?: 'expand' | 'polish' | 'condense' | 'quantify') => {
+    if (!selectedProjectId || !selectedChapterId || !streamContent.trim() || expandLoading) return;
+    const targetMode = modeOverride || expandMode;
+    setExpandMode(targetMode);
+    setExpandLoading(true);
+    setExpandPreview(null);
+    setExpandSelectionRange(null);
+    setError('');
+    try {
+      let selectionText = '';
+      let selRange: { start: number; end: number } | null = null;
+      if (manualEditMode && manualEditorRef.current) {
+        const el = manualEditorRef.current;
+        if (el.selectionStart !== el.selectionEnd) {
+          const rawSel = el.value.slice(el.selectionStart, el.selectionEnd);
+          if (rawSel.trim()) {
+            selectionText = rawSel;
+            selRange = { start: el.selectionStart, end: el.selectionEnd };
+          }
+        }
+      }
+      const targetNum = parseInt(expandTargetWords, 10);
+      const res = await generateApi.expandChapter(selectedProjectId, selectedChapterId, {
+        mode: targetMode,
+        ...(selectionText ? { selection: selectionText } : {}),
+        ...(expandInstruction.trim() ? { instruction: expandInstruction.trim() } : {}),
+        ...(Number.isFinite(targetNum) && targetNum > 0 ? { target_words: targetNum } : {}),
+      });
+      if (res.data?.success === false) {
+        setError(res.data.error || 'AI 章节精修失败');
+        return;
+      }
+      const unwrapped: ChapterExpandData | null =
+        res.data?.data && typeof res.data.data === 'object'
+          ? res.data.data
+          : typeof res.data?.revised === 'string'
+            ? {
+                original: String(res.data.original ?? selectionText ?? streamContent),
+                revised: res.data.revised,
+                word_count: Number(res.data.word_count ?? res.data.revised.length),
+                applied: res.data.applied,
+              }
+            : null;
+      if (!unwrapped || typeof unwrapped.revised !== 'string') {
+        setError('AI 精修返回结果为空，请重试');
+        return;
+      }
+      setExpandSelectionRange(selRange);
+      setExpandPreview({
+        ...unwrapped,
+        original: typeof unwrapped.original === 'string' ? unwrapped.original : (selectionText || streamContent),
+      });
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, 'AI 章节精修失败'));
+    } finally {
+      setExpandLoading(false);
+    }
+  };
+
+  const handleApplyExpandPreview = async () => {
+    if (!selectedProjectId || !selectedChapterId || !expandPreview?.revised) return;
+    setExpandApplying(true);
+    setError('');
+    try {
+      const nextContent =
+        expandSelectionRange &&
+        expandSelectionRange.start >= 0 &&
+        expandSelectionRange.end <= streamContent.length &&
+        expandSelectionRange.start < expandSelectionRange.end
+          ? streamContent.slice(0, expandSelectionRange.start) +
+            expandPreview.revised +
+            streamContent.slice(expandSelectionRange.end)
+          : expandPreview.revised;
+      setStreamContent(nextContent);
+      const res = await generateApi.saveChapterContent(selectedProjectId, selectedChapterId, {
+        content: nextContent,
+        supplement: chapterSupplement,
+      });
+      const savedCh = res.data?.chapter;
+      if (Array.isArray(savedCh?.versions)) {
+        setChapterVersions(savedCh.versions);
+      }
+      if (Array.isArray(savedCh?.revision_history)) {
+        setRevisionHistory(savedCh.revision_history);
+      }
+      setContentDirty(false);
+      setExpandPreview(null);
+      setExpandSelectionRange(null);
+      setChapterSaveMsg({
+        type: 'success',
+        text: `已应用 AI 精修结果并自动保存版本快照（当前 ${nextContent.trim().length} 字）`,
+      });
+      await loadChapters(selectedProjectId);
+      setTimeout(() => setChapterSaveMsg(null), 4500);
+    } catch (e: unknown) {
+      setError(getApiErrorMessage(e, '应用精修结果并保存失败'));
+    } finally {
+      setExpandApplying(false);
+    }
+  };
+
   const pendingChaptersCount = chapters.filter((c) => c.status !== 'generated').length;
   const confirmedGatesCount = gates.filter((g) => g.status === 'confirmed').length;
 
@@ -2043,29 +2634,212 @@ export default function GeneratePage() {
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setActiveSection('gate')}
-          className={`bm-btn bm-btn-sm ${
-            activeSection === 'gate' ? 'bm-btn-soft' : 'bm-btn-secondary'
-          }`}
-        >
-          <Shield size={13} />
-          <span>阶段闸门确认</span>
-          {gates.length > 0 && (
-            <span
-              className="bm-tab-count"
-              style={
-                activeSection === 'gate'
-                  ? { background: '#ffffff', color: 'var(--color-primary)' }
-                  : undefined
-              }
-            >
-              {confirmedGatesCount}/{gates.length}
-            </span>
-          )}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => {
+              setShowPipelinePanel((prev) => !prev);
+              if (selectedProjectId) void loadPipelineGates(selectedProjectId);
+            }}
+            disabled={!selectedProjectId}
+            className={`bm-btn bm-btn-sm ${showPipelinePanel ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+          >
+            <Workflow size={13} />
+            <span>一键智能流水线</span>
+            {pipelineRunning && <Loader2 size={12} className="animate-spin" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('gate')}
+            className={`bm-btn bm-btn-sm ${
+              activeSection === 'gate' ? 'bm-btn-soft' : 'bm-btn-secondary'
+            }`}
+          >
+            <Shield size={13} />
+            <span>阶段闸门确认</span>
+            {gates.length > 0 && (
+              <span
+                className="bm-tab-count"
+                style={
+                  activeSection === 'gate'
+                    ? { background: '#ffffff', color: 'var(--color-primary)' }
+                    : undefined
+                }
+              >
+                {confirmedGatesCount}/{gates.length}
+              </span>
+            )}
+          </button>
+        </div>
       </div>
+
+      {/* 一键智能流水线抽屉面板（解读→大纲→正文→审查 + 人工审核闸门） */}
+      {showPipelinePanel && selectedProjectId && (
+        <section
+          aria-label="一键智能流水线"
+          className="bm-card bm-card-pad"
+          style={{ border: '1.5px solid var(--color-primary-border)', background: '#fbfdff' }}
+        >
+          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">
+                <Workflow size={16} color="var(--color-primary)" />
+                <span>一键智能流水线（含人工审核闸门）</span>
+              </h3>
+              <span className="bm-badge bm-badge-primary">解读 → 大纲 → 正文 → 审查</span>
+            </div>
+            <div className="bm-filter-bar">
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={pipelineSkipGates}
+                  onChange={(e) => setPipelineSkipGates(e.target.checked)}
+                  style={{ accentColor: 'var(--color-primary)' }}
+                />
+                <span>跳过人工闸门全自动运行</span>
+              </label>
+              <button
+                type="button"
+                disabled={pipelineRunning}
+                onClick={() => void handleStartPipeline()}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                {pipelineRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+                <span>
+                  {pipelineRunning
+                    ? '流水线运行中...'
+                    : nextPipelineStartStage === 'interpret'
+                      ? '启动智能流水线'
+                      : `继续流水线（从 ${nextPipelineStartStage}）`}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={pipelineRunning}
+                onClick={() => void handleResetPipelineGates()}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                <RotateCcw size={12} />
+                <span>重置闸门</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowPipelinePanel(false)}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                title="收起流水线面板"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+
+          {pipelineProgress && (
+            <div style={{ marginBottom: '12px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px', marginBottom: '4px' }}>
+                <span style={{ color: 'var(--color-text-body)', fontWeight: 500 }}>{pipelineProgress.message}</span>
+                <span style={{ color: 'var(--color-primary)', fontWeight: 600 }}>{pipelineProgress.progress}%</span>
+              </div>
+              <div style={{ height: '6px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    width: `${Math.min(100, Math.max(4, pipelineProgress.progress))}%`,
+                    height: '100%',
+                    background: 'var(--color-primary)',
+                    transition: 'width 0.3s ease',
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {pipelineMsg && (
+            <div
+              className={`bm-callout ${
+                pipelineMsg.type === 'success'
+                  ? 'bm-callout-success'
+                  : pipelineMsg.type === 'error'
+                    ? 'bm-callout-danger'
+                    : 'bm-callout-info'
+              }`}
+              style={{ marginBottom: '12px', padding: '9px 12px' }}
+            >
+              <span>{pipelineMsg.text}</span>
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+            {(
+              pipelineGates.length > 0
+                ? pipelineGates
+                : [
+                    { stage: 'interpret', label: '1. 招标解读', status: 'pending' as const },
+                    { stage: 'outline', label: '2. 大纲编排', status: 'pending' as const },
+                    { stage: 'content', label: '3. 正文生成', status: 'pending' as const },
+                    { stage: 'check', label: '4. 合规审查', status: 'pending' as const },
+                  ]
+            ).map((g) => {
+              const isConfirmed = g.status === 'confirmed';
+              return (
+                <div
+                  key={g.stage}
+                  style={{
+                    padding: '11px 13px',
+                    borderRadius: '9px',
+                    border: `1px solid ${isConfirmed ? 'var(--color-success-border)' : 'var(--color-border)'}`,
+                    background: isConfirmed ? '#f7fdf9' : 'var(--color-surface)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                      {g.label || g.stage}
+                    </span>
+                    <span className={`bm-badge ${isConfirmed ? 'bm-badge-success' : 'bm-badge-warning'}`}>
+                      {isConfirmed ? '已通过' : '待审核'}
+                    </span>
+                  </div>
+                  {isConfirmed ? (
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        onClick={() => void handleResetPipelineGates(g.stage)}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ height: '24px', fontSize: '11.5px' }}
+                      >
+                        <RotateCcw size={11} />
+                        <span>重置</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <input
+                        type="text"
+                        value={pipelineGateNotes[g.stage] || ''}
+                        onChange={(e) => setPipelineGateNotes((prev) => ({ ...prev, [g.stage]: e.target.value }))}
+                        placeholder="审核意见（可选）"
+                        className="bm-input bm-input-sm"
+                        style={{ flex: 1, height: '28px', fontSize: '12px' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleApprovePipelineGate(g.stage)}
+                        className="bm-btn bm-btn-soft bm-btn-sm"
+                        style={{ height: '28px', flexShrink: 0 }}
+                      >
+                        <Check size={12} />
+                        <span>批准通过</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* ══════════════════════════════════════════════════════════════════
           Tab 1: ① 大纲编排与评分覆盖
@@ -2307,6 +3081,46 @@ export default function GeneratePage() {
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {/* 大纲 coverage 映射覆盖告警（未映射评分项 / ★条款 / 缺失格式锚点） */}
+            {outlineRootCoverage && (
+              <div
+                className="bm-callout bm-callout-warning"
+                style={{ marginBottom: '12px', flexDirection: 'column', gap: '6px' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, fontSize: '13px' }}>
+                  <AlertTriangle size={15} />
+                  <span>大纲映射覆盖提醒：存在尚未映射到章节的招标关键项</span>
+                </div>
+                {Array.isArray(outlineRootCoverage.unmapped_sp) && outlineRootCoverage.unmapped_sp.length > 0 && (
+                  <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                    <strong>未映射评分项（{outlineRootCoverage.unmapped_sp.length}）：</strong>
+                    {outlineRootCoverage.unmapped_sp
+                      .slice(0, 6)
+                      .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).item || (x as Record<string, unknown>).sp_id || JSON.stringify(x))))
+                      .join('、')}
+                  </div>
+                )}
+                {Array.isArray(outlineRootCoverage.unmapped_req) && outlineRootCoverage.unmapped_req.length > 0 && (
+                  <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                    <strong>未映射 ★/强制条款（{outlineRootCoverage.unmapped_req.length}）：</strong>
+                    {outlineRootCoverage.unmapped_req
+                      .slice(0, 6)
+                      .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).clause_no || (x as Record<string, unknown>).req_id || JSON.stringify(x))))
+                      .join('、')}
+                  </div>
+                )}
+                {Array.isArray(outlineRootCoverage.format_missing) && outlineRootCoverage.format_missing.length > 0 && (
+                  <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                    <strong>缺失投标文件组成锚点（{outlineRootCoverage.format_missing.length}）：</strong>
+                    {outlineRootCoverage.format_missing
+                      .slice(0, 6)
+                      .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
+                      .join('、')}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2851,19 +3665,40 @@ export default function GeneratePage() {
                                   ? `草稿 · ${(ch.word_count || 0).toLocaleString()} 字`
                                   : '待生成'}
                               </span>
-                              {showSupplementTag && (
-                                <span
-                                  style={{
-                                    fontSize: '11px',
-                                    color: 'var(--color-primary)',
-                                    background: 'var(--color-primary-light)',
-                                    padding: '1px 6px',
-                                    borderRadius: '999px',
-                                    fontWeight: 500,
-                                  }}
-                                >
-                                  含素材
-                                </span>
+                              {(showSupplementTag || (ch.revision_count || 0) > 0) && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                                  {showSupplementTag && (
+                                    <span
+                                      style={{
+                                        fontSize: '11px',
+                                        color: 'var(--color-primary)',
+                                        background: 'var(--color-primary-light)',
+                                        padding: '1px 6px',
+                                        borderRadius: '999px',
+                                        fontWeight: 500,
+                                      }}
+                                    >
+                                      含素材
+                                    </span>
+                                  )}
+                                  {(ch.revision_count || 0) > 0 && (
+                                    <span
+                                      title={`本章已记录 ${ch.revision_count} 条多轮修改建议约束`}
+                                      style={{
+                                        fontSize: '11px',
+                                        color: '#7c3aed',
+                                        background: '#f5f3ff',
+                                        border: '1px solid #ddd6fe',
+                                        padding: '0 6px',
+                                        borderRadius: '999px',
+                                        fontWeight: 500,
+                                        fontVariantNumeric: 'tabular-nums',
+                                      }}
+                                    >
+                                      已精修 {ch.revision_count} 轮
+                                    </span>
+                                  )}
+                                </div>
                               )}
                             </div>
                           </div>
@@ -3095,6 +3930,22 @@ export default function GeneratePage() {
                       >
                         <RefreshCw size={13} />
                         <span>按修改建议重写</span>
+                        {revisionHistory.length > 0 && (
+                          <span
+                            className="bm-tab-count"
+                            title={`本章已记入 ${revisionHistory.length} 条多轮建议上下文`}
+                            style={
+                              activeToolDrawer !== 'revision'
+                                ? {
+                                    background: '#f5f3ff',
+                                    color: '#7c3aed',
+                                  }
+                                : undefined
+                            }
+                          >
+                            {revisionHistory.length} 轮
+                          </span>
+                        )}
                         {revisionInstruction.trim() && (
                           <span
                             aria-hidden="true"
@@ -3105,6 +3956,30 @@ export default function GeneratePage() {
                               background: 'var(--color-primary)',
                             }}
                           />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveToolDrawer((prev) =>
+                            prev === 'expand' ? 'none' : 'expand',
+                          )
+                        }
+                        className={`bm-tab-underline ${
+                          activeToolDrawer === 'expand' ? 'is-active' : ''
+                        }`}
+                        style={{ padding: '10px 10px' }}
+                      >
+                        <Wand2 size={13} />
+                        <span>AI 精修（扩写/润色）</span>
+                        {expandPreview && (
+                          <span
+                            className="bm-tab-count"
+                            style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
+                          >
+                            待确认
+                          </span>
                         )}
                       </button>
 
@@ -3136,7 +4011,7 @@ export default function GeneratePage() {
                       </button>
                     </div>
 
-                    {!isStreaming && (streamContent || manualEditMode) && (
+                    {!isStreaming && (streamContent || manualEditMode || chapterVersions.length > 0) && (
                       <div
                         style={{
                           display: 'flex',
@@ -3146,37 +4021,57 @@ export default function GeneratePage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        <span
-                          style={{
-                            fontSize: '12px',
-                            color: 'var(--color-text-secondary)',
-                            fontVariantNumeric: 'tabular-nums',
-                          }}
-                        >
-                          {streamContent.trim().length.toLocaleString()} 字
-                        </span>
+                        {(streamContent || manualEditMode) && (
+                          <>
+                            <span
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-text-secondary)',
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              {streamContent.trim().length.toLocaleString()} 字
+                            </span>
 
-                        <div className="bm-segmented" style={{ padding: '2px' }}>
+                            <div className="bm-segmented" style={{ padding: '2px' }}>
+                              <button
+                                type="button"
+                                onClick={() => setManualEditMode(false)}
+                                className={`bm-segmented-item ${!manualEditMode ? 'is-active' : ''}`}
+                                style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                              >
+                                <Eye size={12} /> 预览
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setManualEditMode(true);
+                                  setTimeout(() => manualEditorRef.current?.focus(), 0);
+                                }}
+                                className={`bm-segmented-item ${manualEditMode ? 'is-active' : ''}`}
+                                style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                              >
+                                <Edit3 size={12} /> 编辑
+                              </button>
+                            </div>
+                          </>
+                        )}
+
+                        {chapterVersions.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => setManualEditMode(false)}
-                            className={`bm-segmented-item ${!manualEditMode ? 'is-active' : ''}`}
-                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                            onClick={() => setShowVersionDrawer((prev) => !prev)}
+                            title="查看本章最近 5 版历史版本快照，支持预览全文与一键回退"
+                            className={`bm-btn bm-btn-sm ${
+                              showVersionDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
+                            }`}
+                            style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
                           >
-                            <Eye size={12} /> 预览
+                            <History size={13} />
+                            <span>历史版本 ({chapterVersions.length})</span>
+                            {showVersionDrawer ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setManualEditMode(true);
-                              setTimeout(() => manualEditorRef.current?.focus(), 0);
-                            }}
-                            className={`bm-segmented-item ${manualEditMode ? 'is-active' : ''}`}
-                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                          >
-                            <Edit3 size={12} /> 编辑
-                          </button>
-                        </div>
+                        )}
 
                         {streamContent && (
                           <button
@@ -3545,6 +4440,207 @@ export default function GeneratePage() {
                         </div>
                       </div>
 
+                      {/* 多轮建议上下文记忆区 */}
+                      {revisionHistory.length > 0 ? (
+                        <div
+                          style={{
+                            padding: '10px 12px',
+                            background: 'var(--color-surface)',
+                            border: '1px solid var(--color-border)',
+                            borderRadius: '8px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '8px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: '10px',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <History size={13} color="#7c3aed" />
+                              <span
+                                style={{
+                                  fontSize: '12.5px',
+                                  fontWeight: 600,
+                                  color: 'var(--color-text)',
+                                }}
+                              >
+                                多轮建议上下文记忆（共 {revisionHistory.length} 条）
+                              </span>
+                              {!applyRevisionHistory && (
+                                <span
+                                  style={{
+                                    fontSize: '11.5px',
+                                    color: 'var(--color-warning-hover)',
+                                  }}
+                                >
+                                  已暂停携带
+                                </span>
+                              )}
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                              <label
+                                title="勾选后，AI 在落实本轮新建议时将持续遵守下方所有历史修改约束（仅与本轮直接冲突处以最新建议为准）"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  cursor: isStreaming ? 'not-allowed' : 'pointer',
+                                  fontSize: '12px',
+                                  color: 'var(--color-text-body)',
+                                  userSelect: 'none',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={applyRevisionHistory}
+                                  disabled={isStreaming}
+                                  onChange={(e) => setApplyRevisionHistory(e.target.checked)}
+                                  style={{ width: '14px', height: '14px', cursor: isStreaming ? 'not-allowed' : 'pointer' }}
+                                />
+                                携带历史建议约束
+                              </label>
+
+                              <button
+                                type="button"
+                                disabled={isStreaming || revisionBusy}
+                                onClick={() => void handleClearRevisions()}
+                                className="bm-btn bm-btn-ghost bm-btn-sm"
+                                style={{
+                                  height: '24px',
+                                  padding: '0 8px',
+                                  fontSize: '11.5px',
+                                  color: 'var(--color-danger)',
+                                }}
+                              >
+                                <Trash2 size={11} />
+                                清空全部
+                              </button>
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '5px',
+                              maxHeight: '156px',
+                              overflowY: 'auto',
+                              opacity: applyRevisionHistory ? 1 : 0.55,
+                              transition: 'opacity 0.15s ease',
+                            }}
+                          >
+                            {revisionHistory.map((rev, idx) => (
+                              <div
+                                key={rev.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'flex-start',
+                                  justifyContent: 'space-between',
+                                  gap: '8px',
+                                  padding: '6px 9px',
+                                  borderRadius: '6px',
+                                  background: 'var(--color-surface-subtle)',
+                                  border: '1px solid var(--color-border)',
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={isStreaming}
+                                  onClick={() => handleAppendRevisionChip(rev.instruction)}
+                                  title={`${rev.instruction}${
+                                    rev.created_at ? `\n记录时间：${formatSnapshotTime(rev.created_at)}` : ''
+                                  }\n（点击可填入下方输入框继续补充）`}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    textAlign: 'left',
+                                    background: 'transparent',
+                                    border: 'none',
+                                    padding: 0,
+                                    cursor: isStreaming ? 'not-allowed' : 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'flex-start',
+                                    gap: '6px',
+                                    fontSize: '12px',
+                                    lineHeight: 1.5,
+                                    color: 'var(--color-text-body)',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      flexShrink: 0,
+                                      fontSize: '11px',
+                                      fontWeight: 600,
+                                      color: '#7c3aed',
+                                      background: '#f5f3ff',
+                                      border: '1px solid #ddd6fe',
+                                      borderRadius: '4px',
+                                      padding: '0 5px',
+                                      fontVariantNumeric: 'tabular-nums',
+                                      marginTop: '1px',
+                                    }}
+                                  >
+                                    #{idx + 1}
+                                  </span>
+                                  <span style={{ wordBreak: 'break-word', flex: 1 }}>
+                                    {rev.instruction}
+                                  </span>
+                                  {rev.created_at && (
+                                    <span
+                                      style={{
+                                        flexShrink: 0,
+                                        fontSize: '11px',
+                                        color: 'var(--color-text-muted)',
+                                        fontVariantNumeric: 'tabular-nums',
+                                        marginLeft: '4px',
+                                      }}
+                                    >
+                                      {formatSnapshotTime(rev.created_at)}
+                                    </span>
+                                  )}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={isStreaming || revisionBusy}
+                                  onClick={() => void handleDeleteRevision(rev.id)}
+                                  title="移除此条历史约束（若已过时或与新要求冲突）"
+                                  aria-label={`删除第 ${idx + 1} 条历史修改建议`}
+                                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon bm-outline-delete-btn"
+                                  style={{ width: '22px', height: '22px', flexShrink: 0 }}
+                                >
+                                  <X size={12} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            color: 'var(--color-text-secondary)',
+                            lineHeight: 1.5,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                          }}
+                        >
+                          <Info size={13} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+                          <span>
+                            支持多轮连续精修：每次重写生效的建议会自动记入本章上下文，后续继续提新建议不会冲掉旧约束。
+                          </span>
+                        </div>
+                      )}
+
                       {/* 快捷修改建议胶囊 */}
                       <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                         {QUICK_REVISION_CHIPS.map((chip) => (
@@ -3571,6 +4667,199 @@ export default function GeneratePage() {
                         className="bm-textarea"
                         style={{ minHeight: '68px' }}
                       />
+
+                      {contentDirty && streamContent.trim() && (
+                        <div
+                          style={{
+                            fontSize: '11.5px',
+                            color: 'var(--color-warning-hover)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          <Info size={12} style={{ flexShrink: 0 }} />
+                          <span>
+                            检测到有未保存的手动编辑：点击「按建议重新生成」时将自动备份原稿并基于最新编辑内容重写。
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {activeToolDrawer === 'expand' && (
+                    <div
+                      style={{
+                        padding: '16px 20px',
+                        background: 'var(--color-surface-subtle)',
+                        borderBottom: '1px solid var(--color-border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '12px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <Wand2 size={15} color="var(--color-primary)" />
+                          <span style={{ fontSize: '13.5px', fontWeight: 600 }}>AI 章节精修（预览对比后确认应用，自动记入版本快照）</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setActiveToolDrawer('none')}
+                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                          title="收起"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                        {([
+                          { key: 'expand' as const, label: '扩写充实', desc: '补充技术细节与实施步骤' },
+                          { key: 'polish' as const, label: '专业润色', desc: '提升标书规范表达与可读性' },
+                          { key: 'condense' as const, label: '精简去水', desc: '去除冗余套话，保留干货' },
+                          { key: 'quantify' as const, label: '量化指标', desc: '补充 SLA/数字/标准号承诺' },
+                        ]).map((m) => (
+                          <button
+                            key={m.key}
+                            type="button"
+                            disabled={expandLoading || !streamContent.trim()}
+                            onClick={() => void handleRunChapterExpand(m.key)}
+                            className={`bm-btn bm-btn-sm ${expandMode === m.key ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
+                            title={m.desc}
+                          >
+                            {expandLoading && expandMode === m.key ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <Sparkles size={12} />
+                            )}
+                            <span>{m.label}</span>
+                          </button>
+                        ))}
+                        <input
+                          type="number"
+                          min={200}
+                          max={20000}
+                          value={expandTargetWords}
+                          onChange={(e) => setExpandTargetWords(e.target.value)}
+                          placeholder="目标字数（可选）"
+                          className="bm-input bm-input-sm"
+                          style={{ width: '138px' }}
+                        />
+                        <input
+                          type="text"
+                          value={expandInstruction}
+                          onChange={(e) => setExpandInstruction(e.target.value)}
+                          placeholder="附加精修要求（如：补充等保三级具体指标）"
+                          className="bm-input bm-input-sm"
+                          style={{ flex: '1 1 220px' }}
+                        />
+                      </div>
+
+                      {!streamContent.trim() && (
+                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+                          当前章节尚无正文，请先生成正文后再使用 AI 扩写 / 润色 / 精简 / 量化功能。
+                        </div>
+                      )}
+
+                      {expandPreview && (
+                        <div
+                          style={{
+                            border: '1px solid var(--color-primary-border)',
+                            borderRadius: '10px',
+                            background: 'var(--color-surface)',
+                            padding: '12px 14px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '10px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px' }}>
+                              <span className="bm-badge bm-badge-primary">
+                                {expandSelectionRange ? '局部选区精修预览' : '精修对比预览'}
+                              </span>
+                              <span style={{ color: 'var(--color-text-secondary)' }}>
+                                原文 {(expandPreview.original || '').length.toLocaleString()} 字 → 精修后{' '}
+                                <strong>{(expandPreview.word_count || (expandPreview.revised || '').length).toLocaleString()} 字</strong>
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setExpandPreview(null);
+                                  setExpandSelectionRange(null);
+                                }}
+                                disabled={expandApplying}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                放弃
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleApplyExpandPreview()}
+                                disabled={expandApplying}
+                                className="bm-btn bm-btn-primary bm-btn-sm"
+                              >
+                                <Check size={13} />
+                                <span>
+                                  {expandApplying
+                                    ? '应用中...'
+                                    : expandSelectionRange
+                                      ? '确认替换选区并保存版本'
+                                      : '确认应用并保存版本'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' }}>
+                            <div>
+                              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '4px' }}>
+                                原文片段
+                              </div>
+                              <pre
+                                style={{
+                                  margin: 0,
+                                  padding: '10px',
+                                  maxHeight: '240px',
+                                  overflowY: 'auto',
+                                  whiteSpace: 'pre-wrap',
+                                  fontSize: '12px',
+                                  lineHeight: 1.6,
+                                  background: 'var(--color-surface-subtle)',
+                                  borderRadius: '7px',
+                                  border: '1px solid var(--color-border)',
+                                }}
+                              >
+                                {expandPreview.original}
+                              </pre>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-primary)', marginBottom: '4px' }}>
+                                精修后预览（尚未覆盖正文）
+                              </div>
+                              <pre
+                                style={{
+                                  margin: 0,
+                                  padding: '10px',
+                                  maxHeight: '240px',
+                                  overflowY: 'auto',
+                                  whiteSpace: 'pre-wrap',
+                                  fontSize: '12px',
+                                  lineHeight: 1.6,
+                                  background: '#f8fbff',
+                                  borderRadius: '7px',
+                                  border: '1px solid var(--color-primary-border)',
+                                }}
+                              >
+                                {expandPreview.revised}
+                              </pre>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -3841,7 +5130,89 @@ export default function GeneratePage() {
                     </div>
                   )}
 
-                  {/* 4. 保存/重写即时提示 */}
+                  {/* 4. 保存/重写即时提示与流式生成质检（lint）温和提示 */}
+                  {chapterLint && !isStreaming && (() => {
+                    const bannedHitsRaw = Array.isArray(chapterLint.banned_hits)
+                      ? chapterLint.banned_hits
+                      : [];
+                    const bannedFromHits = bannedHitsRaw
+                      .map((h) => {
+                        if (typeof h === 'string') return h;
+                        if (h && typeof h === 'object') {
+                          const obj = h as { phrase?: unknown; count?: unknown };
+                          const phrase = String(obj.phrase || '').trim();
+                          const count = Number(obj.count ?? 0);
+                          return phrase ? (count > 1 ? `${phrase}(×${count})` : phrase) : '';
+                        }
+                        return '';
+                      })
+                      .filter(Boolean);
+                    const banned =
+                      bannedFromHits.length > 0
+                        ? bannedFromHits
+                        : Array.isArray(chapterLint.banned_phrases)
+                          ? chapterLint.banned_phrases.map(String).filter(Boolean)
+                          : Array.isArray(chapterLint.generic_phrases)
+                            ? chapterLint.generic_phrases.map(String).filter(Boolean)
+                            : [];
+                    const placeholders = Number(chapterLint.placeholder_count ?? chapterLint.todo_count ?? 0);
+                    const lintWarnings = Array.isArray(chapterLint.warnings)
+                      ? chapterLint.warnings.map(String).filter(Boolean)
+                      : [];
+                    if (banned.length === 0 && placeholders === 0 && lintWarnings.length === 0) return null;
+                    return (
+                      <div style={{ padding: '12px 20px 0' }}>
+                        <div
+                          className="bm-callout bm-callout-info"
+                          style={{
+                            padding: '10px 14px',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: '10px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', flex: '1 1 320px', fontSize: '12.5px' }}>
+                            <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <Info size={14} />
+                              <span>标书正文质量提示（温和建议）</span>
+                            </div>
+                            {banned.length > 0 && (
+                              <div>检出可替换套话：{banned.slice(0, 6).join('、')}</div>
+                            )}
+                            {placeholders > 0 && (
+                              <div>正文含 {placeholders} 处「【待补】」占位信息，建议结合企业真实数据进行补充。</div>
+                            )}
+                            {lintWarnings.length > 0 && (
+                              <div>{lintWarnings.slice(0, 3).join('；')}</div>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveToolDrawer('expand');
+                                setExpandMode('quantify');
+                              }}
+                              className="bm-btn bm-btn-soft bm-btn-sm"
+                            >
+                              <Wand2 size={12} />
+                              <span>一键量化精修</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setChapterLint(null)}
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              title="忽略提示"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {chapterSaveMsg && (
                     <div style={{ padding: '12px 20px 0' }}>
                       <div
@@ -3858,6 +5229,202 @@ export default function GeneratePage() {
                           <AlertTriangle size={14} style={{ flexShrink: 0 }} />
                         )}
                         <span>{chapterSaveMsg.text}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 4.5 可折叠历史版本快照与一键回退面板 */}
+                  {showVersionDrawer && chapterVersions.length > 0 && !isStreaming && (
+                    <div
+                      style={{
+                        padding: '14px 20px',
+                        background: 'var(--color-surface-subtle)',
+                        borderBottom: '1px solid var(--color-border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '10px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <History size={15} color="var(--color-primary)" />
+                          <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                            本章历史版本快照（最近 5 版，支持一键回退）
+                          </span>
+                          <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                            共 {chapterVersions.length} 版
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowVersionDrawer(false);
+                            setPreviewVersionId(null);
+                          }}
+                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                          title="收起历史版本面板"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        {chapterVersions.map((ver, idx) => {
+                          const sourceMeta = getVersionSourceMeta(ver.source);
+                          const isPreviewing = previewVersionId === ver.id;
+                          const isRestoring = restoringVersionId === ver.id;
+                          const previewText =
+                            ver.preview?.trim() ||
+                            (ver.content || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+
+                          return (
+                            <div
+                              key={ver.id}
+                              style={{
+                                padding: '11px 13px',
+                                background: 'var(--color-surface)',
+                                border: '1px solid var(--color-border)',
+                                borderRadius: '8px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '7px',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: '10px',
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+                                  <span
+                                    style={{
+                                      fontSize: '12px',
+                                      fontWeight: 700,
+                                      color: idx === 0 ? 'var(--color-primary)' : 'var(--color-text)',
+                                      fontVariantNumeric: 'tabular-nums',
+                                    }}
+                                  >
+                                    #{idx + 1}
+                                    {idx === 0 ? ' 最新备份' : ''}
+                                  </span>
+                                  <span className={`bm-badge ${sourceMeta.badgeClass}`}>
+                                    {sourceMeta.label}
+                                  </span>
+                                  {ver.note && ver.note !== sourceMeta.label && (
+                                    <span
+                                      style={{
+                                        fontSize: '12px',
+                                        color: 'var(--color-text-body)',
+                                        fontWeight: 500,
+                                      }}
+                                    >
+                                      {ver.note}
+                                    </span>
+                                  )}
+                                  {ver.created_at && (
+                                    <span
+                                      title={ver.created_at}
+                                      style={{
+                                        fontSize: '11.5px',
+                                        color: 'var(--color-text-muted)',
+                                        fontVariantNumeric: 'tabular-nums',
+                                      }}
+                                    >
+                                      {formatSnapshotTime(ver.created_at)}
+                                    </span>
+                                  )}
+                                  <span
+                                    className="bm-badge bm-badge-neutral"
+                                    style={{ fontVariantNumeric: 'tabular-nums' }}
+                                  >
+                                    {(ver.word_count || 0).toLocaleString()} 字
+                                  </span>
+                                </div>
+
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPreviewVersionId((prev) => (prev === ver.id ? null : ver.id))
+                                    }
+                                    className={`bm-btn bm-btn-sm ${
+                                      isPreviewing ? 'bm-btn-soft' : 'bm-btn-secondary'
+                                    }`}
+                                    style={{ height: '26px', padding: '0 9px', fontSize: '12px' }}
+                                  >
+                                    <Eye size={12} />
+                                    {isPreviewing ? '收起全文' : '查看全文'}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={isStreaming || batchRunning || restoringVersionId !== null}
+                                    onClick={() => void handleRestoreVersion(ver.id)}
+                                    className="bm-btn bm-btn-primary bm-btn-sm"
+                                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                                  >
+                                    {isRestoring ? (
+                                      <Loader2 size={12} className="animate-spin" />
+                                    ) : (
+                                      <RotateCcw size={12} />
+                                    )}
+                                    {isRestoring ? '回退中...' : '回退到此版本'}
+                                  </button>
+                                </div>
+                              </div>
+
+                              {previewText && (
+                                <div
+                                  style={{
+                                    fontSize: '12px',
+                                    color: 'var(--color-text-secondary)',
+                                    lineHeight: 1.55,
+                                    display: '-webkit-box',
+                                    WebkitLineClamp: 2,
+                                    WebkitBoxOrient: 'vertical',
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  {previewText}
+                                </div>
+                              )}
+
+                              {isPreviewing && (
+                                <pre
+                                  style={{
+                                    margin: '2px 0 0 0',
+                                    padding: '12px 14px',
+                                    background: 'var(--color-surface-subtle)',
+                                    border: '1px solid var(--color-border)',
+                                    borderRadius: '7px',
+                                    fontSize: '12.5px',
+                                    lineHeight: 1.65,
+                                    fontFamily: 'inherit',
+                                    color: 'var(--color-text-body)',
+                                    whiteSpace: 'pre-wrap',
+                                    wordBreak: 'break-word',
+                                    maxHeight: '280px',
+                                    overflowY: 'auto',
+                                  }}
+                                >
+                                  {ver.content}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}

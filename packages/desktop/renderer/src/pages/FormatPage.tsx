@@ -19,12 +19,13 @@ import {
   Copy,
   ArrowRight,
   Info,
+  GitCompareArrows,
 } from 'lucide-react';
-import { formatApi } from '../services/api';
+import { formatApi, getApiErrorMessage } from '../services/api';
 
 type FormatMode = 'format' | 'pdf' | 'check' | 'diff' | 'beautify';
 type FormatSubMode = 'format' | 'pdf' | 'beautify';
-type PageTab = 'format' | 'check' | 'diff' | 'config';
+type PageTab = 'format' | 'check' | 'diff' | 'revision' | 'config';
 
 interface FormatIssue {
   type: string;
@@ -73,7 +74,7 @@ const FONT_OPTIONS = [
   'Times New Roman', 'Arial', 'Calibri', 'Cambria',
 ];
 
-const ALIGN_OPTIONS = ['居中', '左对齐', '右对齐'];
+const ALIGN_OPTIONS = ['居中', '左对齐', '右对齐', '纯数字居中', '无页码'];
 const LINE_SPACING_MODE_OPTIONS = ['固定值(磅)', '最小值', '多倍行距'];
 const HEADING_NUMBER_FORMAT_OPTIONS = [
   'decimal',
@@ -96,11 +97,13 @@ const HEADING_NUMBER_FORMAT_LABELS: Record<string, string> = {
 };
 
 const DEFAULT_TEMPLATE_NAME = '通用标准标书';
-const BUILTIN_TEMPLATES = ['通用标准标书', '政府采购标书', '工程建设标书'];
+const BUILTIN_TEMPLATES = ['通用标准标书', '政府采购标书', '工程建设标书', '技术标暗标', '信息化现代标书'];
 const FALLBACK_TEMPLATES: Array<{ name: string; description: string }> = [
   { name: '通用标准标书', description: '仿宋小四正文+黑体标题+五号表格，通用商务与技术标规范' },
   { name: '政府采购标书', description: 'GB/T 9704公文版心+黑楷仿宋分级+五号页码表格，政采与公文规范' },
   { name: '工程建设标书', description: '宋体紧凑正文(23磅)+黑体标题+五号宽表小五页码，施工组织与工程规范' },
+  { name: '技术标暗标', description: '全篇黑体+宋体+固定28磅+无页码+自动脱敏去封面去页眉，盲评防废标专用' },
+  { name: '信息化现代标书', description: '全套微软雅黑+Arial+11pt正文22磅行距+10pt紧凑表，软件/算力电子标规范' },
 ];
 
 const CONFIG_GROUPS: ConfigGroup[] = [
@@ -224,6 +227,7 @@ const CONFIG_GROUPS: ConfigGroup[] = [
           { key: 'page_number_font', label: '页码字体', type: 'select', options: FONT_OPTIONS },
           { key: 'page_number_size', label: '页码字号 (磅)', type: 'number', step: 0.5, min: 5, max: 36 },
           { key: 'footer_distance', label: '页脚距离 (cm)', type: 'number', step: 0.1, min: 0, max: 5 },
+          { key: 'strip_metadata', label: '暗标脱敏（清空页眉与文档作者属性）', type: 'checkbox' },
         ],
       },
       {
@@ -264,7 +268,7 @@ function countGroupFields(group: ConfigGroup): number {
 }
 
 function parseInitialTab(rawTab: string | null): PageTab {
-  if (rawTab === 'config' || rawTab === 'check' || rawTab === 'diff') return rawTab;
+  if (rawTab === 'config' || rawTab === 'check' || rawTab === 'diff' || rawTab === 'revision') return rawTab;
   return 'format';
 }
 
@@ -290,6 +294,16 @@ export default function FormatPage() {
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>(FALLBACK_TEMPLATES);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // 双版本标书修订对比（Track Changes）
+  const [revOrigFile, setRevOrigFile] = useState<File | null>(null);
+  const [revNewFile, setRevNewFile] = useState<File | null>(null);
+  const [revAuthor, setRevAuthor] = useState<string>('BidMaster-Pro');
+  const [revLoading, setRevLoading] = useState<boolean>(false);
+  const [revError, setRevError] = useState<string>('');
+  const [revResult, setRevResult] = useState<Record<string, unknown> | null>(null);
+  const revOrigInputRef = useRef<HTMLInputElement>(null);
+  const revNewInputRef = useRef<HTMLInputElement>(null);
+
   const [configTemplate, setConfigTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
   const [configData, setConfigData] = useState<Record<string, unknown>>({});
   const [configOriginal, setConfigOriginal] = useState<Record<string, unknown>>({});
@@ -306,7 +320,7 @@ export default function FormatPage() {
 
   useEffect(() => {
     const urlTab = searchParams.get('tab');
-    if (urlTab === 'config' || urlTab === 'format' || urlTab === 'check' || urlTab === 'diff') {
+    if (urlTab === 'config' || urlTab === 'format' || urlTab === 'check' || urlTab === 'diff' || urlTab === 'revision') {
       setPageTab(urlTab);
       if (urlTab === 'check') setMode('check');
       else if (urlTab === 'diff') setMode('diff');
@@ -1518,10 +1532,236 @@ export default function FormatPage() {
     </div>
   );
 
+  const handleCompareRevisions = async () => {
+    if (!revOrigFile || !revNewFile) {
+      setRevError('请同时上传原版与修改版两个 .docx 文件');
+      return;
+    }
+    setRevLoading(true);
+    setRevError('');
+    setRevResult(null);
+    try {
+      const res = await formatApi.compareRevisions(revOrigFile, revNewFile, revAuthor.trim() || 'BidMaster-Pro');
+      if (res.data?.success === false) {
+        setRevError(String(res.data.error || '生成修订对比文档失败'));
+      } else {
+        setRevResult((res.data?.data || res.data || {}) as Record<string, unknown>);
+      }
+    } catch (e: unknown) {
+      setRevError(getApiErrorMessage(e, '生成修订对比文档失败'));
+    } finally {
+      setRevLoading(false);
+    }
+  };
+
+  const renderRevisionTab = () => (
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(320px, 430px) minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
+      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <div className="bm-card-header" style={{ marginBottom: 0 }}>
+          <h3 className="bm-section-title">
+            <GitCompareArrows size={16} color="var(--color-primary)" />
+            <span>双版本标书修订对比（Track Changes）</span>
+          </h3>
+        </div>
+        <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
+          上传原版与修改版两份 .docx 标书，自动按段落位置生成带标准 Word 修订标记（插入 <code>w:ins</code> / 删除 <code>w:del</code>）的对比文档。
+        </p>
+
+        <div>
+          <label className="bm-label">原版标书（Original .docx）</label>
+          <div
+            onClick={() => revOrigInputRef.current?.click()}
+            style={{
+              border: revOrigFile ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
+              borderRadius: '10px',
+              padding: '16px 14px',
+              textAlign: 'center',
+              cursor: 'pointer',
+              background: revOrigFile ? '#f7fdf9' : 'var(--color-surface-subtle)',
+            }}
+          >
+            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+              {revOrigFile ? revOrigFile.name : '点击选择原版 .docx'}
+            </div>
+            <div style={{ fontSize: '12px', color: revOrigFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
+              {revOrigFile ? `${(revOrigFile.size / 1024).toFixed(1)} KB` : '修改前的基准版本'}
+            </div>
+          </div>
+          <input
+            ref={revOrigInputRef}
+            type="file"
+            accept=".docx"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                setRevOrigFile(f);
+                setRevError('');
+              }
+            }}
+          />
+        </div>
+
+        <div>
+          <label className="bm-label">修改版标书（Revised .docx）</label>
+          <div
+            onClick={() => revNewInputRef.current?.click()}
+            style={{
+              border: revNewFile ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
+              borderRadius: '10px',
+              padding: '16px 14px',
+              textAlign: 'center',
+              cursor: 'pointer',
+              background: revNewFile ? '#f7fdf9' : 'var(--color-surface-subtle)',
+            }}
+          >
+            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+              {revNewFile ? revNewFile.name : '点击选择修改版 .docx'}
+            </div>
+            <div style={{ fontSize: '12px', color: revNewFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
+              {revNewFile ? `${(revNewFile.size / 1024).toFixed(1)} KB` : '修订后的最新稿件'}
+            </div>
+          </div>
+          <input
+            ref={revNewInputRef}
+            type="file"
+            accept=".docx"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                setRevNewFile(f);
+                setRevError('');
+              }
+            }}
+          />
+        </div>
+
+        <div>
+          <label className="bm-label">修订作者标识</label>
+          <input
+            type="text"
+            value={revAuthor}
+            onChange={(e) => setRevAuthor(e.target.value)}
+            placeholder="BidMaster-Pro"
+            className="bm-input bm-input-sm"
+          />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleCompareRevisions()}
+          disabled={revLoading || !revOrigFile || !revNewFile}
+          className="bm-btn bm-btn-primary bm-btn-lg"
+          style={{ width: '100%' }}
+        >
+          <GitCompareArrows size={15} />
+          <span>{revLoading ? '正在生成修订痕迹文档...' : '生成 Word 修订对比文档'}</span>
+        </button>
+      </section>
+
+      <section className="bm-card bm-card-pad" style={{ minHeight: '360px' }}>
+        <div className="bm-card-header">
+          <h3 className="bm-section-title">
+            <FileText size={16} color="var(--color-primary)" />
+            <span>修订对比结果</span>
+          </h3>
+        </div>
+
+        {revError && (
+          <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{revError}</span>
+          </div>
+        )}
+
+        {!revResult && !revError && (
+          <div className="bm-empty" style={{ padding: '56px 24px' }}>
+            <GitCompareArrows size={36} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
+            <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-body)', marginBottom: '6px' }}>
+              等待上传双版本标书
+            </div>
+            <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '380px', lineHeight: 1.6 }}>
+              在左侧分别上传原版与修改版 .docx 文档，系统将精准定位新增、删除与字符级修改段落并生成可直接用 Word 审阅接受/拒绝的修订痕迹文件。
+            </div>
+          </div>
+        )}
+
+        {revResult && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
+                <CheckCircle size={17} />
+                <span>修订对比文档已生成，可在 Microsoft Word / WPS「审阅」面板逐条接受或拒绝</span>
+              </div>
+              {revResult.output_path ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await formatApi.downloadFile(String(revResult.output_path));
+                      const blob = new Blob([res.data as unknown as BlobPart], {
+                        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const link = document.createElement('a');
+                      link.href = url;
+                      link.download = String(revResult.file_name || 'revision_compare.docx');
+                      link.click();
+                      setTimeout(() => URL.revokeObjectURL(url), 3000);
+                    } catch {
+                      setRevError('下载失败：文件不存在或已过期');
+                    }
+                  }}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <Download size={14} />
+                  <span>下载修订痕迹文档 (.docx)</span>
+                </button>
+              ) : null}
+            </div>
+
+            <div className="bm-kpi-grid">
+              <div className="bm-kpi-card bm-kpi-accent-success">
+                <span className="bm-kpi-label">新增段落</span>
+                <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>
+                  {Number(revResult.added_count || 0)}
+                </div>
+                <span className="bm-kpi-meta">已标记 w:ins</span>
+              </div>
+              <div className="bm-kpi-card bm-kpi-accent-danger">
+                <span className="bm-kpi-label">删除段落</span>
+                <div className="bm-kpi-value" style={{ color: 'var(--color-danger)' }}>
+                  {Number(revResult.deleted_count || 0)}
+                </div>
+                <span className="bm-kpi-meta">已按原位标记 w:del</span>
+              </div>
+              <div className="bm-kpi-card bm-kpi-accent-warning">
+                <span className="bm-kpi-label">修改段落</span>
+                <div className="bm-kpi-value" style={{ color: 'var(--color-warning)' }}>
+                  {Number(revResult.modified_count || 0)}
+                </div>
+                <span className="bm-kpi-meta">字符级增删对比</span>
+              </div>
+              <div className="bm-kpi-card bm-kpi-accent-primary">
+                <span className="bm-kpi-label">总变更处</span>
+                <div className="bm-kpi-value">{Number(revResult.total_changes || 0)}</div>
+                <span className="bm-kpi-meta">
+                  原 {Number(revResult.original_paragraphs || 0)} 段 → 新 {Number(revResult.revised_paragraphs || 0)} 段
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+
   const topTabs: Array<{ key: PageTab; label: string; icon: React.ReactNode }> = [
     { key: 'format', label: '一键排版', icon: <Wand2 size={14} /> },
     { key: 'check', label: '格式检查', icon: <CheckCircle size={14} /> },
     { key: 'diff', label: '前后对比', icon: <Eye size={14} /> },
+    { key: 'revision', label: '双版本修订对比', icon: <GitCompareArrows size={14} /> },
     { key: 'config', label: '样式模板配置', icon: <Settings size={14} /> },
   ];
 
@@ -1569,7 +1809,11 @@ export default function FormatPage() {
         </div>
       </div>
 
-      {pageTab === 'config' ? renderConfigTab() : renderDocumentWorkspace()}
+      {pageTab === 'config'
+        ? renderConfigTab()
+        : pageTab === 'revision'
+          ? renderRevisionTab()
+          : renderDocumentWorkspace()}
     </div>
   );
 }

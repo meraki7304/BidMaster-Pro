@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Notification } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { BackendManager, isLocalUrl, normalizeApiBase } = require('./backendManager');
@@ -201,6 +201,36 @@ function registerIpcHandlers() {
     }
     await shell.openExternal(url);
     return { success: true };
+  });
+
+  ipcMain.handle('notification:show', async (_event, payload) => {
+    try {
+      const data = payload && typeof payload === 'object' ? payload : {};
+      const title =
+        typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'BidMaster Pro';
+      const body = typeof data.body === 'string' ? data.body.trim() : '';
+      if (!Notification.isSupported()) {
+        return { success: false, error: '当前系统不支持原生桌面通知' };
+      }
+      const notification = new Notification({
+        title: title.slice(0, 120),
+        body: body.slice(0, 300),
+        silent: Boolean(data.silent),
+      });
+      notification.on('click', () => {
+        if (mainWindow) {
+          if (mainWindow.isMinimized()) {
+            mainWindow.restore();
+          }
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      });
+      notification.show();
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 }
 

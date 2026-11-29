@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   restartBackend: () => ipcRenderer.invoke('backend:restart'),
   selectFile: (options) => ipcRenderer.invoke('file:select', options),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  showDesktopNotification: (payload) => ipcRenderer.invoke('notification:show', payload),
   onMenuAction: (callback) => {
     const handler = (_, data) => callback(data);
     ipcRenderer.on('menu:action', handler);

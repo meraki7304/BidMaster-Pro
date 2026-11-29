@@ -1,33 +1,94 @@
-# 工程标书排版模板：宋体正文 + 黑体标题，行距较默认模板更紧凑。
+# 工程建设标书排版模板（依据建设工程施工组织设计 / 技术标排版规范）
+# 左侧预留装订余量（2.8cm）并扩大右侧版心至 16.0cm，适配多列工程量/设备/进度宽表。
+
+# 页面与页码
+force_a4: true
 margin_top: 2.5
-margin_bottom: 2.5
+margin_bottom: 2.2
 margin_left: 2.8
-margin_right: 2.6
-line_spacing: 24
+margin_right: 2.2
+page_number_align: 居中
+footer_distance: 1.5
+page_number_font: 宋体
+page_number_size: 9
+
+# 大标题与副题
 title_font: 黑体
 title_size: 22
+title_line_spacing: 32
+subtitle_font: 宋体
+subtitle_size: 16
+subtitle_line_spacing: 26
+heading_number_format: decimal
+set_outline: true
+
+# 一至八级标题（紧凑多级黑体体系；四级小四黑体不加粗，与小四宋体正文清晰区分）
 h1_font: 黑体
 h1_size: 16
+h1_bold: true
+h1_space_before: 8
+h1_space_after: 6
 h2_font: 黑体
 h2_size: 15
+h2_bold: true
+h2_space_before: 6
+h2_space_after: 4
 h3_font: 黑体
 h3_size: 14
-h4_font: 宋体
+h3_bold: true
+h3_space_before: 4
+h3_space_after: 3
+h4_font: 黑体
 h4_size: 12
-h4_bold: true
+h4_bold: false
+h4_space_before: 2
+h4_space_after: 2
 h5_font: 宋体
 h5_size: 12
 h5_bold: true
+h5_space_before: 1
+h5_space_after: 1
 h6_font: 宋体
+h6_size: 10.5
+h6_bold: true
 h7_font: 宋体
+h7_size: 10.5
+h7_bold: false
 h8_font: 宋体
+h8_size: 10.5
+h8_bold: false
+indent_h4: 360
+indent_h5: 480
+
+# 正文与段落
 body_font: 宋体
 body_size: 12
-page_number_font: 宋体
-page_number_size: 14
-table_caption_font: 宋体
-figure_caption_font: 宋体
-attachment_font: 黑体
-table_font: 宋体
-table_header_font: 宋体
+line_spacing: 23
+line_spacing_mode: 固定值(磅)
+left_indent_cm: 0.0
+right_indent_cm: 0.0
 english_font: Times New Roman
+use_custom_english_font: true
+normalize_punctuation: true
+bold_before_colon: false
+
+# 表格与图表附件（工程宽表专项优化）
+enable_table_formatting: true
+table_header_font: 黑体
+table_header_bold: true
+table_font: 宋体
+table_size: 10.5
+table_line_spacing: 18
+table_row_height_cm: 0.6
+table_width_percent: 100
+table_border_size_pt: 0.5
+table_unified_borders: true
+table_smart_align: true
+table_auto_col_width: true
+table_caption_font: 黑体
+table_caption_size: 10.5
+figure_caption_font: 黑体
+figure_caption_size: 10.5
+attachment_font: 黑体
+attachment_size: 15
+enable_attachment_formatting: true

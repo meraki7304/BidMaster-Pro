@@ -64,7 +64,7 @@ DEFAULT_INDENT_H5 = 480
 DEFAULT_FORMAT_CONFIG = {
     'page_number_align': '居中',
     'footer_distance': 1.5,
-    'line_spacing': 28,
+    'line_spacing': 25,
     'line_spacing_mode': '固定值(磅)',
     'left_indent_cm': 0.0,
     'right_indent_cm': 0.0,
@@ -85,11 +85,11 @@ DEFAULT_FORMAT_CONFIG = {
     'h8_font': '宋体',
     'body_font': '仿宋',
     'page_number_font': '宋体',
-    'table_caption_font': '宋体',
-    'figure_caption_font': '宋体',
+    'table_caption_font': '黑体',
+    'figure_caption_font': '黑体',
     'attachment_font': '黑体',
     'table_font': '仿宋',
-    'table_header_font': '仿宋',
+    'table_header_font': '黑体',
     'english_font': 'Times New Roman',
     'title_size': 22,
     'subtitle_size': 16,
@@ -102,11 +102,11 @@ DEFAULT_FORMAT_CONFIG = {
     'h7_size': 10.5,
     'h8_size': 10.5,
     'body_size': 12,
-    'page_number_size': 14,
+    'page_number_size': 10.5,
     'table_caption_size': 10.5,
     'figure_caption_size': 10.5,
-    'attachment_size': 16,
-    'table_size': 12,
+    'attachment_size': 15,
+    'table_size': 10.5,
     'title_line_spacing': 33,
     'subtitle_line_spacing': 28,
     'h1_bold': True,
@@ -117,16 +117,16 @@ DEFAULT_FORMAT_CONFIG = {
     'h6_bold': True,
     'h7_bold': False,
     'h8_bold': False,
-    'h1_space_before': 12,
-    'h1_space_after': 12,
+    'h1_space_before': 10,
+    'h1_space_after': 8,
     'h2_space_before': 6,
     'h2_space_after': 6,
     'h3_space_before': 6,
-    'h3_space_after': 6,
-    'h4_space_before': 2.4,
-    'h4_space_after': 2.4,
-    'h5_space_before': 1.2,
-    'h5_space_after': 1.2,
+    'h3_space_after': 4,
+    'h4_space_before': 3,
+    'h4_space_after': 2,
+    'h5_space_before': 2,
+    'h5_space_after': 1,
     'set_outline': True,
     'force_a4': True,
     'use_custom_english_font': True,
@@ -137,11 +137,11 @@ DEFAULT_FORMAT_CONFIG = {
     'table_smart_align': True,
     'table_unified_borders': True,
     'table_border_size_pt': 0.5,
-    'table_row_height_cm': 0.7,
-    'table_line_spacing': 22,
+    'table_row_height_cm': 0.65,
+    'table_line_spacing': 19,
     'heading_number_format': 'decimal',
     'enable_attachment_formatting': True,
-    'normalize_punctuation': False,
+    'normalize_punctuation': True,
     'bold_before_colon': False,
     'indent_h4': DEFAULT_INDENT_H4,
     'indent_h5': DEFAULT_INDENT_H5,
@@ -675,7 +675,7 @@ class DocxFormatSkill(Skill):
 
         has_cn = bool(cfg.get("_has_chinese_headings", False))
 
-        if heading_format == 'decimal':
+        if heading_format in ('decimal', 'chinese'):
             if RE_HEADING_H1.match(text):
                 return "h1"
             if RE_HEADING_H2.match(text):
@@ -773,13 +773,14 @@ class DocxFormatSkill(Skill):
                 "bold": config.get(f"h{level}_bold", True),
                 "space_before": config.get(f"h{level}_space_before", 0),
                 "space_after": config.get(f"h{level}_space_after", 0),
+                "line_spacing": max(float(config.get("line_spacing", 24)), round(float(config.get(f"h{level}_size", 12)) * 1.5, 1)),
                 "alignment": "left",
                 "first_line_indent": 0,
             }
         if label == "attachment":
             return {
                 "font_name": config.get("attachment_font", "黑体"),
-                "font_size": config.get("attachment_size", 16),
+                "font_size": config.get("attachment_size", 15),
                 "bold": True,
                 "alignment": "left",
                 "first_line_indent": 0,
@@ -791,14 +792,14 @@ class DocxFormatSkill(Skill):
             }
         if label == "fig_caption":
             return {
-                "font_name": config.get("figure_caption_font", "宋体"),
+                "font_name": config.get("figure_caption_font", "黑体"),
                 "font_size": config.get("figure_caption_size", 10.5),
                 "alignment": "center",
                 "first_line_indent": 0,
             }
         if label == "tbl_caption":
             return {
-                "font_name": config.get("table_caption_font", "宋体"),
+                "font_name": config.get("table_caption_font", "黑体"),
                 "font_size": config.get("table_caption_size", 10.5),
                 "alignment": "center",
                 "first_line_indent": 0,
@@ -809,14 +810,14 @@ class DocxFormatSkill(Skill):
                 "font_size": config.get("body_size", 12),
                 "alignment": "justify",
                 "first_line_indent": 0,
-                "line_spacing": config.get("line_spacing", 28),
+                "line_spacing": config.get("line_spacing", 25),
             }
         return {
             "font_name": config.get("body_font", "仿宋"),
             "font_size": config.get("body_size", 12),
             "alignment": "justify",
             "first_line_indent": 2,
-            "line_spacing": config.get("line_spacing", 28),
+            "line_spacing": config.get("line_spacing", 25),
         }
 
     @staticmethod
@@ -964,7 +965,7 @@ class DocxFormatSkill(Skill):
 
         font_name = config.get('page_number_font', '宋体')
         en_font = config.get('english_font', 'Times New Roman') if config.get('use_custom_english_font', True) else font_name
-        font_size = config.get('page_number_size', 14)
+        font_size = config.get('page_number_size', 10.5)
 
         def _fmt_pn_run(r):
             r.font.size = Pt(font_size)
@@ -1001,11 +1002,11 @@ class DocxFormatSkill(Skill):
         from docx.oxml.ns import qn
         from docx.oxml import OxmlElement
 
-        table_font = config.get('table_font', '仿宋_GB2312')
-        table_header_font = config.get('table_header_font', table_font)
-        table_size = config.get('table_size', 12)
-        table_line_spacing = config.get('table_line_spacing', 22)
-        row_height_cm = config.get('table_row_height_cm', 0.7)
+        table_font = config.get('table_font', '仿宋')
+        table_header_font = config.get('table_header_font', '黑体')
+        table_size = config.get('table_size', 10.5)
+        table_line_spacing = config.get('table_line_spacing', 19)
+        row_height_cm = config.get('table_row_height_cm', 0.65)
         border_size_pt = config.get('table_border_size_pt', 0.5)
         header_bold = config.get('table_header_bold', True)
         smart_align = config.get('table_smart_align', False)

@@ -308,9 +308,9 @@ async def list_templates():
     )
 
     templates = [
-        {"name": "通用标准标书", "description": "仿宋正文+黑体标题，通用商务与技术标规范"},
-        {"name": "政府采购标书", "description": "宋体大标题+黑体/楷体标题+仿宋正文，政府采购与公文规范"},
-        {"name": "工程建设标书", "description": "宋体紧凑正文+黑体标题，工程施工与技术方案规范"},
+        {"name": "通用标准标书", "description": "仿宋小四正文+黑体标题+五号表格，通用商务与技术标规范"},
+        {"name": "政府采购标书", "description": "GB/T 9704公文版心+黑楷仿宋分级+五号页码表格，政采与公文规范"},
+        {"name": "工程建设标书", "description": "宋体紧凑正文(23磅)+黑体标题+五号宽表小五页码，施工组织与工程规范"},
     ]
     skip_names = set(BUILTIN_TEMPLATE_NAMES) | set(LEGACY_TEMPLATE_ALIASES.keys())
 

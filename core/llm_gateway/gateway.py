@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import time
 from typing import Any, AsyncGenerator, Callable
@@ -19,7 +18,7 @@ from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI
 from core.agent_framework.types import ToolCallItem, ToolCallResponse
 from core.exceptions import LLMGatewayError
 from core.llm_gateway.json_repair import JsonRepairEngine
-from core.settings import normalize_llm_protocol
+from core.settings import merge_http_headers, normalize_custom_headers, normalize_llm_protocol
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +37,6 @@ _HOST_LEGACY_PREFIXES: tuple[tuple[tuple[str, ...], frozenset[str]], ...] = (
     (("api.anthropic.com",), frozenset({"anthropic"})),
     (("api.siliconflow.cn",), frozenset({"siliconflow"})),
     (("dashscope.aliyuncs.com",), frozenset({"dashscope"})),
-    (("localhost", "127.0.0.1", "::1"), frozenset({"ollama"})),
     (("open.bigmodel.cn",), frozenset({"zhipu"})),
     (("qianfan.baidubce.com",), frozenset({"qianfan"})),
     (("ark.cn-beijing.volces.com",), frozenset({"volcengine"})),
@@ -49,7 +47,6 @@ _HOST_LEGACY_PREFIXES: tuple[tuple[tuple[str, ...], frozenset[str]], ...] = (
 _STATIC_LEGACY_PREFIXES: frozenset[str] = frozenset({
     "siliconflow",
     "dashscope",
-    "ollama",
     "zhipu",
     "qianfan",
     "volcengine",
@@ -126,12 +123,6 @@ def _safe_json_loads_dict(raw: Any) -> dict[str, Any]:
 
 
 class LLMGateway:
-    # 常见本地/免费 provider 的默认端点：降级模型切换时同步切换客户端，
-    # 否则 fallback 只换模型名会把请求打到主 provider 的 endpoint 上必然失败
-    _KNOWN_PROVIDER_BASES = {
-        "ollama": "http://localhost:11434/v1",
-    }
-
     def __init__(self, config: dict):
         self.providers = config.get("providers", [])
         provider0 = self.providers[0] if self.providers else {}
@@ -141,6 +132,9 @@ class LLMGateway:
 
         self._api_key = (provider0.get("api_key") or "").strip()
         self._api_base = (provider0.get("api_base") or "").strip() or _DEFAULT_PROTOCOL_BASES[self.protocol]
+        self._custom_headers = normalize_custom_headers(
+            provider0.get("custom_headers") or config.get("custom_headers")
+        )
 
         self.default_model = config.get("default_model", "deepseek/deepseek-chat")
         self.fallback_models = config.get("fallback_models", [])
@@ -155,10 +149,6 @@ class LLMGateway:
 
         # 构建 OpenAI 客户端（openai 协议使用）
         self._client = self._build_client() if self.protocol == "openai" else None
-        self._fallback_clients: dict[str, AsyncOpenAI] = {}
-        self._ollama_base = os.environ.get(
-            "BMP_OLLAMA_BASE_URL", self._KNOWN_PROVIDER_BASES["ollama"]
-        )
 
     @staticmethod
     def _strip_provider_prefix(model: str, api_base: str | None = None) -> str:
@@ -201,6 +191,7 @@ class LLMGateway:
             base_url=api_base,
             timeout=300.0,  # 5分钟总超时，与 OpenBidKit 一致
             max_retries=0,  # 我们自己控制重试
+            default_headers=self._custom_headers or None,
         )
 
     @staticmethod
@@ -716,10 +707,13 @@ class LLMGateway:
         t0: float,
     ) -> str | AsyncGenerator[str, None]:
         url = self._build_responses_url(api_base)
-        headers = {
-            "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
-            "Content-Type": "application/json",
-        }
+        headers = merge_http_headers(
+            {
+                "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+                "Content-Type": "application/json",
+            },
+            self._custom_headers,
+        )
         instructions, input_items = self._convert_messages_for_responses(messages)
 
         payload: dict[str, Any] = {
@@ -860,10 +854,13 @@ class LLMGateway:
         max_tokens: int | None = None,
     ) -> ToolCallResponse:
         url = self._build_responses_url(api_base)
-        headers = {
-            "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
-            "Content-Type": "application/json",
-        }
+        headers = merge_http_headers(
+            {
+                "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+                "Content-Type": "application/json",
+            },
+            self._custom_headers,
+        )
         instructions, input_items = self._convert_messages_for_responses(messages)
         payload: dict[str, Any] = {
             "model": model,
@@ -1041,11 +1038,14 @@ class LLMGateway:
         t0: float,
     ) -> str | AsyncGenerator[str, None]:
         url = self._build_anthropic_url(api_base)
-        headers = {
-            "x-api-key": api_key or "sk-placeholder",
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        }
+        headers = merge_http_headers(
+            {
+                "x-api-key": api_key or "sk-placeholder",
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            self._custom_headers,
+        )
         system_prompt, anthropic_messages = self._convert_messages_for_anthropic(messages)
         if response_format and response_format.get("type") == "json_object":
             if "json" not in system_prompt.lower():
@@ -1174,11 +1174,14 @@ class LLMGateway:
         max_tokens: int | None = None,
     ) -> ToolCallResponse:
         url = self._build_anthropic_url(api_base)
-        headers = {
-            "x-api-key": api_key or "sk-placeholder",
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        }
+        headers = merge_http_headers(
+            {
+                "x-api-key": api_key or "sk-placeholder",
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            self._custom_headers,
+        )
         system_prompt, anthropic_messages = self._convert_messages_for_anthropic(messages)
         payload: dict[str, Any] = {
             "model": model,
@@ -1238,7 +1241,7 @@ class LLMGateway:
         """返回 litellm 风格的 provider 前缀（无前缀时为空串）。"""
         if "/" in model:
             prefix = model.split("/", 1)[0].lower()
-            if prefix in LLMGateway._KNOWN_PROVIDER_BASES or prefix in _KNOWN_PROVIDER_PREFIXES:
+            if prefix in _KNOWN_PROVIDER_PREFIXES:
                 return prefix
         return ""
 
@@ -1254,31 +1257,7 @@ class LLMGateway:
         if attempt == 0 or not self.fallback_models:
             return original_model
         fallback = self._get_fallback_model_for_attempt(attempt) or original_model
-        prefix = self._provider_prefix(fallback)
-        target_base = self._ollama_base if prefix == "ollama" else self._api_base
-        return self._strip_provider_prefix(fallback, api_base=target_base)
-
-    def _get_client_for_attempt(self, attempt: int) -> AsyncOpenAI:
-        """降级到不同 provider 时同步切换客户端（base_url/api_key）。"""
-        fallback = self._get_fallback_model_for_attempt(attempt)
-        if fallback is None:
-            return self._ensure_openai_client()
-
-        prefix = self._provider_prefix(fallback)
-        if not prefix or prefix == self._primary_prefix:
-            return self._ensure_openai_client()
-
-        if prefix not in self._fallback_clients:
-            if prefix == "ollama":
-                self._fallback_clients[prefix] = AsyncOpenAI(
-                    api_key="ollama",
-                    base_url=self._ollama_base,
-                    timeout=300.0,
-                    max_retries=0,
-                )
-            else:
-                return self._ensure_openai_client()
-        return self._fallback_clients[prefix]
+        return self._strip_provider_prefix(fallback, api_base=self._api_base)
 
     def _get_attempt_route(
         self, attempt: int, requested_model: str | None
@@ -1286,11 +1265,6 @@ class LLMGateway:
         """解析第 attempt 次尝试的 (protocol, model, openai_client, api_base, api_key)。"""
         fallback = self._get_fallback_model_for_attempt(attempt)
         if fallback is not None:
-            prefix = self._provider_prefix(fallback)
-            if prefix == "ollama" and prefix != self._primary_prefix:
-                ollama_client = self._get_client_for_attempt(attempt)
-                resolved_fb = self._strip_provider_prefix(fallback, api_base=self._ollama_base)
-                return ("openai", resolved_fb, ollama_client, self._ollama_base, "ollama")
             resolved_fb = self._strip_provider_prefix(fallback, api_base=self._api_base)
             return (self.protocol, resolved_fb, self._client, self._api_base, self._api_key)
 

@@ -1233,8 +1233,6 @@ export type ImageProtocol =
   | 'siliconflow_image'
   | 'volcengine_ark'
   | 'dashscope_image'
-  | 'google_imagen'
-  | 'builtin_free'
   | '';
 
 export interface LlmProtocolInfo {
@@ -1270,6 +1268,7 @@ export interface ModelProviderItem {
   enabled: boolean;
   configured: boolean;
   sort_order: number;
+  custom_headers?: Record<string, string>;
   extra?: Record<string, unknown>;
 }
 
@@ -1300,6 +1299,7 @@ export interface ModelHubResponse {
 }
 
 export interface CreateModelProviderRequest {
+  id?: string;
   name: string;
   api_base: string;
   api_key?: string;
@@ -1308,6 +1308,7 @@ export interface CreateModelProviderRequest {
   capabilities: ModelCapability[];
   models?: Partial<ModelProviderModels>;
   enabled?: boolean;
+  custom_headers?: Record<string, string>;
   extra?: Record<string, unknown>;
 }
 
@@ -1321,6 +1322,7 @@ export interface UpdateModelProviderRequest {
   capabilities?: ModelCapability[];
   models?: Partial<ModelProviderModels>;
   enabled?: boolean;
+  custom_headers?: Record<string, string>;
   extra?: Record<string, unknown>;
 }
 
@@ -1331,16 +1333,38 @@ export interface ModelProviderMutationResponse {
 }
 
 export interface FetchProviderModelsRequest {
+  provider_id?: string;
   api_base?: string;
   api_key?: string;
   llm_protocol?: LlmProtocol;
   kind?: 'all' | 'llm' | 'embedding' | 'image';
+  custom_headers?: Record<string, string>;
 }
 
 export interface FetchProviderModelsResponse {
   success: boolean;
   models: ModelProviderModels;
   raw_total: number;
+  latency_ms?: number;
+  error?: string;
+}
+
+export interface TestModelProviderRequest {
+  provider_id?: string;
+  api_base?: string;
+  api_key?: string;
+  llm_protocol?: LlmProtocol;
+  model?: string;
+  custom_headers?: Record<string, string>;
+}
+
+export interface TestModelProviderResponse {
+  success: boolean;
+  latency_ms?: number;
+  models_count?: number;
+  protocol?: LlmProtocol;
+  endpoint?: string;
+  message?: string;
   error?: string;
 }
 
@@ -1364,6 +1388,7 @@ export interface TestModelBindingRequest {
   api_key?: string;
   llm_protocol?: LlmProtocol;
   image_protocol?: string;
+  custom_headers?: Record<string, string>;
 }
 
 export interface TestModelBindingResponse {
@@ -1373,6 +1398,7 @@ export interface TestModelBindingResponse {
   dimension?: number;
   image_url?: string;
   base64?: string;
+  latency_ms?: number;
   error?: string;
 }
 
@@ -1444,14 +1470,12 @@ export interface SetDefaultModelRequest {
 export interface EmbeddingPresetInfo {
   id: string;
   name: string;
-  mode: 'api';
   protocol: EmbeddingProtocol;
   api_base: string;
   models: string[];
 }
 
 export interface EmbeddingConfigResponse {
-  mode: 'api';
   protocol: EmbeddingProtocol;
   model: string;
   api_base: string;
@@ -1461,7 +1485,6 @@ export interface EmbeddingConfigResponse {
 }
 
 export interface SaveEmbeddingConfigRequest {
-  mode: 'api';
   protocol: EmbeddingProtocol;
   model: string;
   api_base?: string;
@@ -1471,7 +1494,6 @@ export interface SaveEmbeddingConfigRequest {
 
 export interface SaveEmbeddingConfigResponse {
   success: boolean;
-  mode: 'api';
   protocol?: EmbeddingProtocol;
   model: string;
   api_base: string;
@@ -1481,7 +1503,6 @@ export interface SaveEmbeddingConfigResponse {
 }
 
 export interface TestEmbeddingRequest {
-  mode?: 'api';
   protocol?: EmbeddingProtocol;
   model?: string;
   api_base?: string;
@@ -1538,6 +1559,14 @@ export const llmApi = {
       payload,
       { timeout: 30000 },
     ),
+  fetchDraftProviderModels: (payload: FetchProviderModelsRequest) =>
+    api.post<FetchProviderModelsResponse>('/llm/model-providers/fetch-models', payload, {
+      timeout: 30000,
+    }),
+  testModelProvider: (payload: TestModelProviderRequest) =>
+    api.post<TestModelProviderResponse>('/llm/model-providers/test', payload, {
+      timeout: 30000,
+    }),
   updateModelBinding: (capability: ModelCapability, payload: UpdateModelBindingRequest) =>
     api.put<UpdateModelBindingResponse>(`/llm/model-bindings/${capability}`, payload),
   testModelBinding: (payload: TestModelBindingRequest) =>

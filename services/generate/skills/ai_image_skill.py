@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from core.settings import merge_http_headers, normalize_custom_headers, redact_custom_header_secrets
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
 try:
@@ -53,17 +54,13 @@ SUPPORTED_IMAGE_PROTOCOLS: frozenset[str] = frozenset({
     "siliconflow_image",
     "volcengine_ark",
     "dashscope_image",
-    "google_imagen",
-    "builtin_free",
 })
 
 _BUILTIN_DEFAULT_PROTOCOLS: dict[str, str] = {
     "siliconflow": "siliconflow_image",
     "volcengine": "volcengine_ark",
     "dashscope": "dashscope_image",
-    "google": "google_imagen",
     "openai": "openai_image",
-    "builtin_free": "builtin_free",
 }
 
 _BUILTIN_DEFAULT_BASES: dict[str, str] = {
@@ -71,8 +68,6 @@ _BUILTIN_DEFAULT_BASES: dict[str, str] = {
     "siliconflow_image": "https://api.siliconflow.cn/v1",
     "volcengine_ark": "https://ark.cn-beijing.volces.com/api/v3",
     "dashscope_image": "https://dashscope.aliyuncs.com/api/v1",
-    "google_imagen": "https://generativelanguage.googleapis.com/v1beta",
-    "builtin_free": "",
 }
 
 _BUILTIN_DEFAULT_MODELS: dict[str, str] = {
@@ -80,8 +75,6 @@ _BUILTIN_DEFAULT_MODELS: dict[str, str] = {
     "siliconflow_image": "Kwai-Kolors/Kolors",
     "volcengine_ark": "doubao-seedream-3-0-t2i-250415",
     "dashscope_image": "wanx2.1-t2i-turbo",
-    "google_imagen": "imagen-3.0-generate-002",
-    "builtin_free": "",
 }
 
 _WXH_PATTERN = re.compile(r"^(\d{2,5})\s*[xX*×]\s*(\d{2,5})$")
@@ -97,12 +90,12 @@ WATERMARK_PATTERNS = [
 
 @dataclass
 class _FallbackResolvedConfig:
-    provider_id: str = "builtin_free"
-    provider_name: str = "内置免费配图"
+    provider_id: str = ""
+    provider_name: str = ""
     api_base: str = ""
     api_key: str = ""
     llm_protocol: str = "openai"
-    image_protocol: str = "builtin_free"
+    image_protocol: str = ""
     model: str = ""
     capabilities: list[str] = field(default_factory=lambda: ["image"])
     extra: dict[str, Any] = field(default_factory=dict)
@@ -116,8 +109,6 @@ def _normalize_provider_alias(raw: str | None) -> str | None:
     lowered = cleaned.lower()
     if not cleaned or lowered in ("default", "auto"):
         return None
-    if lowered == "fallback":
-        return "builtin_free"
     return cleaned
 
 
@@ -127,10 +118,6 @@ def _extract_host(url: str) -> str:
         return ""
     parsed = urlparse(raw if "://" in raw else f"https://{raw}")
     return (parsed.hostname or "").lower()
-
-
-def _is_local_url(url: str) -> bool:
-    return _extract_host(url) in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
 
 
 def _is_official_dashscope_host(url: str) -> bool:
@@ -222,17 +209,6 @@ def _build_images_generations_url(api_base: str, default_base: str) -> str:
     return f"{base}/images/generations"
 
 
-def _normalize_google_base(api_base: str) -> str:
-    base = (api_base or "").strip().rstrip("/")
-    if not base:
-        return _BUILTIN_DEFAULT_BASES["google_imagen"]
-    if base.endswith("/openai"):
-        base = base[: -len("/openai")].rstrip("/")
-    if base.endswith("/models"):
-        base = base[: -len("/models")].rstrip("/")
-    return base
-
-
 def _split_data_uri(url: str) -> tuple[str, str]:
     raw = (url or "").strip()
     if raw.startswith("data:image/") and "," in raw:
@@ -315,18 +291,27 @@ def _extract_http_error_detail(resp: httpx.Response) -> str:
     return (resp.text or "").strip()[:240]
 
 
-def _redact_sensitive_text(text: str, api_key: str = "") -> str:
-    """脱敏异常或响应文本中的查询参数 key=... 与明文 API Key。"""
+def _redact_sensitive_text(
+    text: str,
+    api_key: str = "",
+    custom_headers: dict[str, str] | None = None,
+) -> str:
+    """脱敏异常或响应文本中的查询参数 key=...、明文 API Key 与敏感请求头值。"""
     sanitized = _QUERY_KEY_RE.sub(r"\1***", str(text or ""))
     cleaned_key = (api_key or "").strip()
     if cleaned_key and len(cleaned_key) >= 4:
         sanitized = sanitized.replace(cleaned_key, "***")
-    return sanitized
+    return redact_custom_header_secrets(sanitized, custom_headers)
 
 
-def _format_http_error(provider_name: str, resp: httpx.Response, api_key: str = "") -> str:
+def _format_http_error(
+    provider_name: str,
+    resp: httpx.Response,
+    api_key: str = "",
+    custom_headers: dict[str, str] | None = None,
+) -> str:
     status = resp.status_code
-    detail = _redact_sensitive_text(_extract_http_error_detail(resp), api_key)
+    detail = _redact_sensitive_text(_extract_http_error_detail(resp), api_key, custom_headers)
     hint = ""
     if status in (401, 403):
         hint = "（鉴权失败，请检查 API Key 权限或有效性）"
@@ -341,7 +326,7 @@ def _format_http_error(provider_name: str, resp: httpx.Response, api_key: str = 
 
 class AiImageSkill(Skill):
     name = "ai_image"
-    description = "AI配图多协议引擎，支持 OpenAI / 硅基流动 / 火山方舟 / 阿里百炼 / Google Imagen / 内置免费服务，支持自动去水印"
+    description = "AI配图多协议引擎，支持 OpenAI / 硅基流动 / 火山方舟 / 阿里百炼，支持自动去水印"
     category = "generate"
     version = "3.0.0"
     triggers = ["配图", "生成图片", "AI配图", "插图"]
@@ -361,8 +346,10 @@ class AiImageSkill(Skill):
                 provider_id=requested_provider,
                 model=explicit_model or None,
             )
-        pid = requested_provider or "builtin_free"
-        proto = _BUILTIN_DEFAULT_PROTOCOLS.get(pid, "openai_image" if pid != "builtin_free" else "builtin_free")
+        pid = (requested_provider or "").strip()
+        if not pid:
+            return _FallbackResolvedConfig()
+        proto = _BUILTIN_DEFAULT_PROTOCOLS.get(pid, "openai_image")
         return _FallbackResolvedConfig(
             provider_id=pid,
             provider_name=pid,
@@ -388,21 +375,20 @@ class AiImageSkill(Skill):
         explicit_protocol = str(ctx.parameters.get("image_protocol") or "").strip()
         explicit_api_base = str(ctx.parameters.get("api_base") or "").strip()
         explicit_api_key = str(ctx.parameters.get("api_key") or "").strip()
+        explicit_headers = normalize_custom_headers(ctx.parameters.get("custom_headers"))
         volc_key = str(ctx.parameters.get("volcengine_api_key") or "").strip()
-        google_key = str(ctx.parameters.get("google_api_key") or "").strip()
         chapter_title = str(ctx.parameters.get("chapter_title") or "").strip()
         style_hint = str(ctx.parameters.get("style_hint", "professional,business,clean") or "").strip()
-        allow_fallback = bool(ctx.parameters.get("allow_fallback", False))
 
         cfg = self._resolve_provider_config(requested_provider, explicit_model)
 
-        provider_id = (getattr(cfg, "provider_id", "") or requested_provider or "builtin_free").strip()
+        provider_id = (getattr(cfg, "provider_id", "") or requested_provider or "").strip()
         provider_name = (getattr(cfg, "provider_name", "") or provider_id).strip()
         stored_api_base = str(getattr(cfg, "api_base", "") or "").strip()
         api_base = explicit_api_base or stored_api_base
         image_protocol = explicit_protocol or str(getattr(cfg, "image_protocol", "") or "").strip()
         capabilities = list(getattr(cfg, "capabilities", []) or [])
-        if not image_protocol:
+        if not image_protocol and provider_id:
             image_protocol = _BUILTIN_DEFAULT_PROTOCOLS.get(provider_id, "")
         if not image_protocol and "image" in capabilities and api_base:
             image_protocol = "openai_image"
@@ -411,7 +397,7 @@ class AiImageSkill(Skill):
         if not model:
             model = _BUILTIN_DEFAULT_MODELS.get(image_protocol, "")
 
-        # 严禁将已保存的供应商密钥发送给不同 host 的显式自定义 api_base（防 SSRF/密钥外泄）
+        # 严禁将已保存的供应商密钥或自定义请求头发送给不同 host 的显式自定义 api_base（防 SSRF/密钥外泄）
         stored_host = _extract_host(stored_api_base)
         explicit_host = _extract_host(explicit_api_base)
         same_host = (not explicit_api_base) or (bool(stored_host) and explicit_host == stored_host)
@@ -420,12 +406,20 @@ class AiImageSkill(Skill):
             api_key = explicit_api_key
         elif volc_key and (provider_id == "volcengine" or image_protocol == "volcengine_ark"):
             api_key = volc_key
-        elif google_key and (provider_id == "google" or image_protocol == "google_imagen"):
-            api_key = google_key
         elif same_host:
             api_key = str(getattr(cfg, "api_key", "") or "").strip()
         else:
             api_key = ""
+
+        stored_headers = normalize_custom_headers(
+            getattr(cfg, "custom_headers", None) or (getattr(cfg, "extra", None) or {}).get("custom_headers")
+        )
+        if explicit_headers:
+            custom_headers = explicit_headers
+        elif same_host:
+            custom_headers = stored_headers
+        else:
+            custom_headers = {}
 
         binding_cfg = getattr(cfg, "binding_config", None)
         if not isinstance(binding_cfg, dict):
@@ -444,10 +438,15 @@ class AiImageSkill(Skill):
         else:
             remove_watermark = True
 
+        if not provider_id and not image_protocol:
+            return SkillResult(
+                success=False,
+                error="尚未配置 AI 配图供应商，请先在平台设置 → 模型配置中选择并配置配图模型",
+            )
         if not image_protocol:
             return SkillResult(
                 success=False,
-                error=f"供应商「{provider_name}」未配置可用的 AI 配图协议",
+                error=f"供应商「{provider_name or provider_id}」未配置可用的 AI 配图协议",
             )
         if image_protocol not in SUPPORTED_IMAGE_PROTOCOLS:
             return SkillResult(
@@ -461,63 +460,34 @@ class AiImageSkill(Skill):
             result = await self._dispatch_protocol(
                 image_protocol=image_protocol,
                 provider_id=provider_id,
-                provider_name=provider_name,
+                provider_name=provider_name or provider_id,
                 api_base=api_base,
                 api_key=api_key,
                 model=model,
                 prompt=enhanced_prompt,
                 image_size=image_size,
+                custom_headers=custom_headers,
             )
         except httpx.HTTPStatusError as e:
             result = SkillResult(
                 success=False,
-                error=_format_http_error(provider_name, e.response, api_key),
+                error=_format_http_error(provider_name or provider_id, e.response, api_key, custom_headers),
             )
         except httpx.TimeoutException:
             result = SkillResult(
                 success=False,
-                error=f"{provider_name} 生图请求超时，请检查网络或稍后重试",
+                error=f"{provider_name or provider_id} 生图请求超时，请检查网络或稍后重试",
             )
         except httpx.RequestError as e:
             result = SkillResult(
                 success=False,
-                error=f"{provider_name} 生图网络请求失败: {_redact_sensitive_text(str(e), api_key)}",
+                error=f"{provider_name or provider_id} 生图网络请求失败: {_redact_sensitive_text(str(e), api_key, custom_headers)}",
             )
         except Exception as e:
             result = SkillResult(
                 success=False,
-                error=f"{provider_name} 生图调用异常: {_redact_sensitive_text(str(e), api_key)}",
+                error=f"{provider_name or provider_id} 生图调用异常: {_redact_sensitive_text(str(e), api_key, custom_headers)}",
             )
-
-        if not result.success and image_protocol != "builtin_free" and allow_fallback:
-            primary_error = result.error or f"{provider_name} 生图失败"
-            logger.warning(
-                "AI image provider %s (%s) failed, allow_fallback=True -> builtin_free: %s",
-                provider_id,
-                image_protocol,
-                primary_error,
-            )
-            try:
-                fallback_res = await self._generate_builtin_free(
-                    provider_id="builtin_free",
-                    provider_name="内置免费配图",
-                    prompt=enhanced_prompt,
-                    image_size=image_size,
-                )
-            except Exception as fb_err:
-                fallback_res = SkillResult(
-                    success=False,
-                    error=_redact_sensitive_text(str(fb_err), api_key),
-                )
-
-            if fallback_res.success:
-                fallback_res.data["fallback_from"] = provider_id
-                result = fallback_res
-            else:
-                return SkillResult(
-                    success=False,
-                    error=f"{primary_error}；内置免费服务回退也失败: {fallback_res.error}",
-                )
 
         if result.success and remove_watermark:
             result = await self._apply_watermark_removal(result)
@@ -535,15 +505,8 @@ class AiImageSkill(Skill):
         model: str,
         prompt: str,
         image_size: str,
+        custom_headers: dict[str, str] | None = None,
     ) -> SkillResult:
-        if image_protocol == "builtin_free":
-            return await self._generate_builtin_free(
-                provider_id=provider_id or "builtin_free",
-                provider_name=provider_name or "内置免费配图",
-                prompt=prompt,
-                image_size=image_size,
-            )
-
         if image_protocol == "openai_image":
             return await self._generate_openai_image(
                 provider_id=provider_id,
@@ -554,6 +517,7 @@ class AiImageSkill(Skill):
                 prompt=prompt,
                 image_size=image_size,
                 reported_protocol="openai_image",
+                custom_headers=custom_headers,
             )
 
         if image_protocol == "siliconflow_image":
@@ -565,6 +529,7 @@ class AiImageSkill(Skill):
                 model=model,
                 prompt=prompt,
                 image_size=image_size,
+                custom_headers=custom_headers,
             )
 
         if image_protocol == "volcengine_ark":
@@ -576,6 +541,7 @@ class AiImageSkill(Skill):
                 model=model,
                 prompt=prompt,
                 image_size=image_size,
+                custom_headers=custom_headers,
             )
 
         if image_protocol == "dashscope_image":
@@ -587,17 +553,7 @@ class AiImageSkill(Skill):
                 model=model,
                 prompt=prompt,
                 image_size=image_size,
-            )
-
-        if image_protocol == "google_imagen":
-            return await self._generate_google_imagen(
-                provider_id=provider_id,
-                provider_name=provider_name,
-                api_base=api_base,
-                api_key=api_key,
-                model=model,
-                prompt=prompt,
-                image_size=image_size,
+                custom_headers=custom_headers,
             )
 
         return SkillResult(success=False, error=f"不支持的 AI 配图协议: {image_protocol}")
@@ -635,10 +591,16 @@ class AiImageSkill(Skill):
         )
 
     @staticmethod
-    def _require_api_key(provider_name: str, api_key: str, api_base: str) -> str | None:
+    def _require_api_key(
+        provider_name: str,
+        api_key: str,
+        api_base: str,
+        custom_headers: dict[str, str] | None = None,
+    ) -> str | None:
         if api_key:
             return None
-        if api_base and _is_local_url(api_base):
+        headers = normalize_custom_headers(custom_headers)
+        if any(k.lower() in ("authorization", "x-api-key", "api-key") for k in headers):
             return None
         return f"未配置「{provider_name}」的 API Key，请先在平台设置 → 模型配置中填写"
 
@@ -796,8 +758,9 @@ class AiImageSkill(Skill):
         prompt: str,
         image_size: str,
         reported_protocol: str = "openai_image",
+        custom_headers: dict[str, str] | None = None,
     ) -> SkillResult:
-        key_err = self._require_api_key(provider_name, api_key, api_base)
+        key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
             return SkillResult(success=False, error=key_err)
 
@@ -805,9 +768,10 @@ class AiImageSkill(Skill):
         url = _build_images_generations_url(api_base, _BUILTIN_DEFAULT_BASES["openai_image"])
         size_str = _resolve_openai_size(image_size, effective_model)
 
-        headers = {"Content-Type": "application/json"}
+        base_headers = {"Content-Type": "application/json"}
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            base_headers["Authorization"] = f"Bearer {api_key}"
+        headers = merge_http_headers(base_headers, custom_headers)
 
         payload = {
             "model": effective_model,
@@ -843,8 +807,9 @@ class AiImageSkill(Skill):
         model: str,
         prompt: str,
         image_size: str,
+        custom_headers: dict[str, str] | None = None,
     ) -> SkillResult:
-        key_err = self._require_api_key(provider_name, api_key, api_base)
+        key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
             return SkillResult(success=False, error=key_err)
 
@@ -852,9 +817,10 @@ class AiImageSkill(Skill):
         url = _build_images_generations_url(api_base, _BUILTIN_DEFAULT_BASES["siliconflow_image"])
         sf_size = _resolve_siliconflow_size(image_size)
 
-        headers = {"Content-Type": "application/json"}
+        base_headers = {"Content-Type": "application/json"}
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            base_headers["Authorization"] = f"Bearer {api_key}"
+        headers = merge_http_headers(base_headers, custom_headers)
         payload = {
             "model": effective_model,
             "prompt": prompt,
@@ -889,13 +855,18 @@ class AiImageSkill(Skill):
         model: str,
         prompt: str,
         image_size: str,
+        custom_headers: dict[str, str] | None = None,
     ) -> SkillResult:
-        key_err = self._require_api_key(provider_name, api_key, api_base)
+        key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
             return SkillResult(success=False, error=key_err)
 
         raw_base = (api_base or "").strip()
         w, h = _parse_dimensions(image_size)
+        base_headers = {"Content-Type": "application/json"}
+        if api_key:
+            base_headers["Authorization"] = f"Bearer {api_key}"
+        headers = merge_http_headers(base_headers, custom_headers)
 
         # 兼容旧版 visual.volcengineapi.com 接口
         if "visual.volcengineapi.com" in raw_base.lower():
@@ -904,10 +875,7 @@ class AiImageSkill(Skill):
             async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
                 resp = await client.post(
                     legacy_url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json={
                         "req_key": effective_model,
                         "prompt": prompt,
@@ -942,10 +910,7 @@ class AiImageSkill(Skill):
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(
                 url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=headers,
                 json=payload,
             )
             resp.raise_for_status()
@@ -973,6 +938,7 @@ class AiImageSkill(Skill):
         model: str,
         prompt: str,
         image_size: str,
+        custom_headers: dict[str, str] | None = None,
     ) -> SkillResult:
         # 自定义中转域名直接走 OpenAI 兼容 /images/generations
         if api_base and not _is_official_dashscope_host(api_base):
@@ -985,9 +951,10 @@ class AiImageSkill(Skill):
                 prompt=prompt,
                 image_size=image_size,
                 reported_protocol="dashscope_image",
+                custom_headers=custom_headers,
             )
 
-        key_err = self._require_api_key(provider_name, api_key, api_base)
+        key_err = self._require_api_key(provider_name, api_key, api_base, custom_headers)
         if key_err:
             return SkillResult(success=False, error=key_err)
 
@@ -1004,11 +971,14 @@ class AiImageSkill(Skill):
                 "n": 1,
             },
         }
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "X-DashScope-Async": "enable",
-        }
+        headers = merge_http_headers(
+            {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "X-DashScope-Async": "enable",
+            },
+            custom_headers,
+        )
 
         async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
             submit_resp = await client.post(submit_url, headers=headers, json=payload)
@@ -1040,7 +1010,7 @@ class AiImageSkill(Skill):
                 return SkillResult(success=False, error=f"{provider_name} 创建文生图任务失败: {err_msg}")
 
             task_url = f"{origin}/api/v1/tasks/{task_id}"
-            poll_headers = {"Authorization": f"Bearer {api_key}"}
+            poll_headers = merge_http_headers({"Authorization": f"Bearer {api_key}"}, custom_headers)
             deadline = time.monotonic() + self.DASHSCOPE_POLL_TIMEOUT
 
             for attempt in range(self.DASHSCOPE_MAX_POLLS):
@@ -1085,169 +1055,3 @@ class AiImageSkill(Skill):
             success=False,
             error=f"{provider_name} 文生图异步任务超时（超过最大轮询次数或时长），请稍后重试",
         )
-
-    async def _generate_google_imagen(
-        self,
-        *,
-        provider_id: str,
-        provider_name: str,
-        api_base: str,
-        api_key: str,
-        model: str,
-        prompt: str,
-        image_size: str,
-    ) -> SkillResult:
-        key_err = self._require_api_key(provider_name, api_key, api_base)
-        if key_err:
-            return SkillResult(success=False, error=key_err)
-
-        base = _normalize_google_base(api_base)
-        effective_model = (model or _BUILTIN_DEFAULT_MODELS["google_imagen"]).strip()
-        if effective_model.startswith("models/"):
-            effective_model = effective_model[len("models/") :]
-
-        image_url = ""
-        base64_data = ""
-
-        if "gemini" in effective_model.lower():
-            url = f"{base}/models/{effective_model}:generateContent?key={api_key}"
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["IMAGE"]},
-            }
-            async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
-                resp = await client.post(
-                    url,
-                    headers={"Content-Type": "application/json"},
-                    json=payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-
-            if isinstance(data, dict):
-                for candidate in data.get("candidates") or []:
-                    if not isinstance(candidate, dict):
-                        continue
-                    content = candidate.get("content") or {}
-                    for part in content.get("parts") or []:
-                        if not isinstance(part, dict):
-                            continue
-                        inline = part.get("inlineData") or part.get("inline_data")
-                        if isinstance(inline, dict) and inline.get("data"):
-                            base64_data = str(inline["data"]).strip()
-                            break
-                    if base64_data:
-                        break
-        else:
-            url = f"{base}/models/{effective_model}:predict?key={api_key}"
-            payload = {
-                "instances": [{"prompt": prompt}],
-                "parameters": {
-                    "sampleCount": 1,
-                    "aspectRatio": self._get_aspect_ratio(image_size),
-                },
-            }
-            async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
-                resp = await client.post(
-                    url,
-                    headers={"Content-Type": "application/json"},
-                    json=payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-
-            if isinstance(data, dict):
-                predictions = data.get("predictions")
-                if isinstance(predictions, list) and predictions:
-                    first = predictions[0]
-                    if isinstance(first, dict):
-                        base64_data = str(
-                            first.get("bytesBase64Encoded")
-                            or first.get("b64_json")
-                            or first.get("base64")
-                            or ""
-                        ).strip()
-                        image_url = str(first.get("url") or first.get("image_url") or "").strip()
-
-        return self._build_success_result(
-            image_url=image_url,
-            base64_data=base64_data,
-            provider_id=provider_id,
-            provider_name=provider_name,
-            model=effective_model,
-            image_protocol="google_imagen",
-            prompt=prompt,
-            image_size=image_size,
-        )
-
-    async def _generate_builtin_free(
-        self,
-        *,
-        provider_id: str,
-        provider_name: str,
-        prompt: str,
-        image_size: str,
-    ) -> SkillResult:
-        encoded_prompt = base64.urlsafe_b64encode(prompt.encode("utf-8")).decode("ascii")
-        size_param = image_size if image_size in IMAGE_SIZES else self._size_to_preset(image_size)
-        url = (
-            "https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image"
-            f"?prompt={encoded_prompt}&image_size={size_param}"
-        )
-
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            data = resp.json()
-
-        image_url, base64_data = _extract_image_from_payload(data)
-        return self._build_success_result(
-            image_url=image_url,
-            base64_data=base64_data,
-            provider_id=provider_id,
-            provider_name=provider_name,
-            model="",
-            image_protocol="builtin_free",
-            prompt=prompt,
-            image_size=image_size,
-        )
-
-    @staticmethod
-    def _size_to_preset(image_size: str) -> str:
-        if image_size in IMAGE_SIZES:
-            return image_size
-        w, h = _parse_dimensions(image_size)
-        if w == h:
-            return "square_hd" if w >= 768 else "square"
-        ratio = w / max(h, 1)
-        if ratio >= 1.5:
-            return "landscape_16_9"
-        if ratio > 1.0:
-            return "landscape_4_3"
-        if ratio <= 0.67:
-            return "portrait_16_9"
-        return "portrait_4_3"
-
-    @staticmethod
-    def _get_aspect_ratio(image_size: str) -> str:
-        mapping = {
-            "landscape_16_9": "16:9",
-            "landscape_4_3": "4:3",
-            "portrait_16_9": "9:16",
-            "portrait_4_3": "3:4",
-            "square_hd": "1:1",
-            "square": "1:1",
-        }
-        if image_size in mapping:
-            return mapping[image_size]
-        w, h = _parse_dimensions(image_size)
-        if w == h:
-            return "1:1"
-        ratio = w / max(h, 1)
-        if ratio >= 1.5:
-            return "16:9"
-        if ratio > 1.0:
-            return "4:3"
-        if ratio <= 0.67:
-            return "9:16"
-        return "3:4"

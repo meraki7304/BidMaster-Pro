@@ -23,12 +23,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import services.database as database_module
-from core.settings import get_settings, normalize_llm_protocol
-from services.models import ModelBinding, ModelProvider
+from core.settings import get_settings, normalize_custom_headers, normalize_llm_protocol
+from services.models import AgentConfig, ModelBinding, ModelProvider
 
 logger = logging.getLogger(__name__)
 
 CAPABILITIES: tuple[str, ...] = ("llm", "embedding", "image")
+
+RETIRED_BUILTIN_PROVIDER_IDS: frozenset[str] = frozenset({
+    "google",
+    "ollama",
+    "builtin_free",
+})
 
 IMAGE_PROTOCOLS: list[dict[str, str]] = [
     {
@@ -51,16 +57,6 @@ IMAGE_PROTOCOLS: list[dict[str, str]] = [
         "name": "阿里百炼通义万相",
         "endpoint_hint": "/api/v1/services/aigc/text2image/image-synthesis",
     },
-    {
-        "id": "google_imagen",
-        "name": "Google Imagen",
-        "endpoint_hint": "/v1beta/models/{model}:predict",
-    },
-    {
-        "id": "builtin_free",
-        "name": "内置免费体验服务",
-        "endpoint_hint": "builtin",
-    },
 ]
 
 _VALID_IMAGE_PROTOCOLS: frozenset[str] = frozenset(p["id"] for p in IMAGE_PROTOCOLS)
@@ -76,11 +72,6 @@ _IMAGE_PROTOCOL_ALIASES: dict[str, str] = {
     "dashscope": "dashscope_image",
     "dashscope_image": "dashscope_image",
     "wanx": "dashscope_image",
-    "google": "google_imagen",
-    "google_imagen": "google_imagen",
-    "imagen": "google_imagen",
-    "builtin_free": "builtin_free",
-    "fallback": "builtin_free",
 }
 
 DEFAULT_IMAGE_BINDING_CONFIG: dict[str, Any] = {
@@ -139,36 +130,6 @@ BUILTIN_PROVIDERS: list[dict[str, Any]] = [
         "sort_order": 50,
         "extra": {"description": "OpenAI 官方接口（Responses / Embedding / GPT Image）"},
     },
-    {
-        "id": "google",
-        "name": "Google AI Studio",
-        "api_base": "https://generativelanguage.googleapis.com/v1beta",
-        "llm_protocol": "openai",
-        "image_protocol": "google_imagen",
-        "capabilities": ["image"],
-        "sort_order": 60,
-        "extra": {"description": "Google Imagen / Gemini 文生图服务"},
-    },
-    {
-        "id": "ollama",
-        "name": "Ollama (本地)",
-        "api_base": "http://localhost:11434/v1",
-        "llm_protocol": "openai",
-        "image_protocol": "",
-        "capabilities": ["llm", "embedding"],
-        "sort_order": 70,
-        "extra": {"description": "本机 Ollama 推理与向量服务，无需 API Key"},
-    },
-    {
-        "id": "builtin_free",
-        "name": "内置免费配图",
-        "api_base": "",
-        "llm_protocol": "openai",
-        "image_protocol": "builtin_free",
-        "capabilities": ["image"],
-        "sort_order": 80,
-        "extra": {"description": "内置免费体验配图服务，开箱即用无需 API Key"},
-    },
 ]
 
 _BUILTIN_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in BUILTIN_PROVIDERS}
@@ -194,9 +155,17 @@ class ResolvedProviderConfig:
     sort_order: int = 100
 
     @property
+    def custom_headers(self) -> dict[str, str]:
+        return normalize_custom_headers((self.extra or {}).get("custom_headers"))
+
+    @property
     def configured(self) -> bool:
         return is_provider_configured(
-            self.provider_id, self.api_base, self.api_key, self.image_protocol
+            self.provider_id,
+            self.api_base,
+            self.api_key,
+            self.image_protocol,
+            custom_headers=self.custom_headers,
         )
 
 
@@ -252,29 +221,24 @@ def _extract_host_port(url: str | None) -> tuple[str, int | None]:
     return (parsed.hostname or "").lower(), parsed.port
 
 
-def is_local_host(url: str | None) -> bool:
-    return extract_host(url) in {"localhost", "127.0.0.1", "::1"}
-
-
 def is_provider_configured(
     provider_id: str,
     api_base: str | None,
     api_key: str | None,
     image_protocol: str | None = "",
+    custom_headers: dict[str, str] | None = None,
 ) -> bool:
-    pid = (provider_id or "").strip().lower()
-    if pid == "builtin_free" or normalize_image_protocol(image_protocol) == "builtin_free":
+    if (api_key or "").strip():
         return True
-    if is_local_host(api_base):
-        return True
-    return bool((api_key or "").strip())
+    headers = normalize_custom_headers(custom_headers)
+    return any(k.lower() in ("authorization", "x-api-key", "api-key") for k in headers)
 
 
 def match_host_to_provider_id(
     api_base: str | None,
     candidates: list[dict[str, Any]] | list[ModelProvider] | None = None,
 ) -> str | None:
-    """按 host 匹配已有供应商（优先内置供应商）；本机地址仅当端口一致或为 Ollama 默认端口时匹配 ollama。"""
+    """按 host 匹配已有供应商（优先内置供应商）。"""
     host, port = _extract_host_port(api_base)
     if not host:
         return None
@@ -290,11 +254,7 @@ def match_host_to_provider_id(
         c_host, c_port = _extract_host_port(base)
         if not c_host:
             continue
-        if is_local_host(base) and is_local_host(api_base):
-            if c_port is None or port is None or c_port == port:
-                return pid
-            continue
-        if host == c_host:
+        if host == c_host and (c_port is None or port is None or c_port == port):
             return pid
     return None
 
@@ -550,23 +510,15 @@ def _build_fallback_provider_records() -> tuple[dict[str, _ProviderRecord], dict
 
     # Image
     volc_key = _read_bare_env_value("VOLCENGINE_API_KEY")
-    google_key = _read_bare_env_value("GOOGLE_API_KEY")
     if volc_key and not providers["volcengine"].api_key:
         providers["volcengine"].api_key = volc_key
-    if google_key and not providers["google"].api_key:
-        providers["google"].api_key = google_key
 
-    if volc_key:
-        img_pid = "volcengine"
-    elif google_key:
-        img_pid = "google"
-    else:
-        img_pid = "builtin_free"
+    img_pid = "volcengine" if volc_key else ""
 
     bindings = {
         "llm": _BindingRecord("llm", llm_pid, llm_model, {}),
         "embedding": _BindingRecord(
-            "embedding", emb_pid, emb_model, {"mode": "api", "protocol": "openai"}
+            "embedding", emb_pid, emb_model, {"protocol": "openai"}
         ),
         "image": _BindingRecord("image", img_pid, "", dict(DEFAULT_IMAGE_BINDING_CONFIG)),
     }
@@ -589,8 +541,6 @@ def _resolve_from_maps(
     req_pid = (provider_id or "").strip()
     if req_pid.lower() == "default":
         req_pid = ""
-    elif req_pid.lower() == "fallback":
-        req_pid = "builtin_free"
 
     binding = bindings.get(cap)
     if req_pid:
@@ -598,13 +548,13 @@ def _resolve_from_maps(
     elif binding and binding.provider_id:
         target_pid = binding.provider_id
     else:
-        target_pid = {"llm": "deepseek", "embedding": "dashscope", "image": "builtin_free"}[cap]
+        target_pid = {"llm": "deepseek", "embedding": "dashscope", "image": ""}[cap]
 
-    rec = providers.get(target_pid)
+    rec = providers.get(target_pid) if target_pid else None
     b_cfg = _merge_binding_config(cap, binding.config if binding else None)
 
     if rec is None:
-        preset = _BUILTIN_MAP.get(target_pid)
+        preset = _BUILTIN_MAP.get(target_pid) if target_pid else None
         if preset:
             return ResolvedProviderConfig(
                 provider_id=preset["id"],
@@ -626,7 +576,7 @@ def _resolve_from_maps(
             api_base="",
             api_key="",
             llm_protocol="openai",
-            image_protocol="builtin_free" if target_pid == "builtin_free" else "",
+            image_protocol="",
             model=(model or "").strip(),
             capabilities=[cap],
             extra={},
@@ -656,7 +606,6 @@ def resolve_capability(
 
     约定：
     - ``provider_id`` 为 ``None`` / ``""`` / ``"default"`` 时使用当前绑定；
-    - ``provider_id == "fallback"`` 自动映射到 ``"builtin_free"``；
     - 传入具体 ``provider_id`` 时使用该供应商，``model`` 省略则回退到绑定模型或该供应商该能力的首个模型。
     """
     with _lock:
@@ -671,8 +620,6 @@ def resolve_capability(
 def get_provider_snapshot(provider_id: str) -> ResolvedProviderConfig | None:
     """获取单个供应商的内存快照；若不存在返回 None。"""
     pid = (provider_id or "").strip()
-    if pid.lower() == "fallback":
-        pid = "builtin_free"
     if not pid:
         return None
 
@@ -756,6 +703,37 @@ def list_provider_snapshots(
 async def _seed_builtin_providers(db: AsyncSession) -> dict[str, ModelProvider]:
     existing_rows = (await db.execute(select(ModelProvider))).scalars().all()
     provider_map: dict[str, ModelProvider] = {row.id: row for row in existing_rows}
+
+    # 清理已下线的内置供应商（google / ollama / builtin_free）及其悬空引用
+    removed_ids: set[str] = set()
+    for retired_id in list(RETIRED_BUILTIN_PROVIDER_IDS):
+        retired_row = provider_map.get(retired_id)
+        if retired_row is not None and bool(retired_row.is_builtin):
+            await db.delete(retired_row)
+            provider_map.pop(retired_id, None)
+            removed_ids.add(retired_id)
+
+    bindings = (await db.execute(select(ModelBinding))).scalars().all()
+    for b in bindings:
+        if b.provider_id in RETIRED_BUILTIN_PROVIDER_IDS and b.provider_id not in provider_map:
+            b.provider_id = ""
+            b.model = ""
+            b.updated_at = datetime.now()
+        if b.capability == "embedding" and isinstance(b.config, dict) and "mode" in b.config:
+            cleaned_cfg = {k: v for k, v in b.config.items() if k != "mode"}
+            b.config = cleaned_cfg
+            b.updated_at = datetime.now()
+
+    agent_rows = (await db.execute(select(AgentConfig))).scalars().all()
+    for agent in agent_rows:
+        if not isinstance(agent.config, dict):
+            continue
+        ref_pid = str(agent.config.get("provider_id") or "").strip()
+        if ref_pid in RETIRED_BUILTIN_PROVIDER_IDS and ref_pid not in provider_map:
+            next_cfg = dict(agent.config)
+            next_cfg["provider_id"] = ""
+            next_cfg["model"] = ""
+            agent.config = next_cfg
 
     for preset in BUILTIN_PROVIDERS:
         if preset["id"] not in provider_map:
@@ -930,31 +908,20 @@ async def _migrate_env_to_model_hub(
                 capability="embedding",
                 provider_id=emb_provider.id,
                 model=emb_model,
-                config={"mode": "api", "protocol": "openai"},
+                config={"protocol": "openai"},
             )
         )
 
-    # 3. 迁移 AI 配图绑定（读取 VOLCENGINE_API_KEY / GOOGLE_API_KEY，否则默认 builtin_free）
+    # 3. 迁移 AI 配图绑定（读取 VOLCENGINE_API_KEY，否则留空待用户配置）
     if "image" not in existing_bindings:
         volc_key = _read_bare_env_value("VOLCENGINE_API_KEY")
-        google_key = _read_bare_env_value("GOOGLE_API_KEY")
 
         if volc_key and "volcengine" in provider_map:
             if not (provider_map["volcengine"].api_key or "").strip():
                 provider_map["volcengine"].api_key = volc_key
                 provider_map["volcengine"].updated_at = datetime.now()
 
-        if google_key and "google" in provider_map:
-            if not (provider_map["google"].api_key or "").strip():
-                provider_map["google"].api_key = google_key
-                provider_map["google"].updated_at = datetime.now()
-
-        if volc_key and "volcengine" in provider_map:
-            image_pid = "volcengine"
-        elif google_key and "google" in provider_map:
-            image_pid = "google"
-        else:
-            image_pid = "builtin_free"
+        image_pid = "volcengine" if (volc_key and "volcengine" in provider_map) else ""
 
         db.add(
             ModelBinding(
@@ -1022,8 +989,6 @@ async def init_model_hub(db: AsyncSession | None = None) -> None:
 async def upsert_provider_api_key(provider_id: str, api_key: str) -> None:
     """更新指定供应商的 API Key 并刷新快照（供 /api/ai-image/config 等兼容路由调用）。"""
     pid = (provider_id or "").strip()
-    if pid.lower() == "fallback":
-        pid = "builtin_free"
     if not pid:
         return
     cleaned_key = (api_key or "").strip()

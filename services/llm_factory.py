@@ -286,7 +286,11 @@ def _build_gateway_for_resolved(
     api_base = cfg.api_base or settings.llm_api_base
     default_model = cfg.model or settings.llm_default_model
     fallback_models = (
-        [m.strip() for m in settings.llm_fallback_modes.split(",") if m.strip()]
+        [
+            m.strip()
+            for m in settings.llm_fallback_modes.split(",")
+            if m.strip() and not m.strip().lower().startswith("ollama/")
+        ]
         if include_fallbacks
         else []
     )
@@ -297,6 +301,7 @@ def _build_gateway_for_resolved(
                 "protocol": protocol,
                 "api_key": cfg.api_key,
                 "api_base": api_base,
+                "custom_headers": cfg.custom_headers,
             }
         ],
         "default_model": default_model,

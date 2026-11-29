@@ -3,13 +3,12 @@ from __future__ import annotations
 import re
 from typing import List
 
-from core.settings import normalize_embedding_mode, normalize_embedding_protocol
+from core.settings import normalize_custom_headers, normalize_embedding_protocol
 
 
 class Embedder:
     def __init__(self, config: dict | None = None):
         config = config or {}
-        self.mode = normalize_embedding_mode(config.get("mode"))
 
         raw_protocol = config.get("protocol")
         if raw_protocol is None or not str(raw_protocol).strip():
@@ -27,13 +26,11 @@ class Embedder:
         )
         self.api_key = config.get("api_key", "")
         self.api_base = config.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.custom_headers = normalize_custom_headers(config.get("custom_headers"))
 
     async def embed(self, texts: List[str]) -> List[List[float]]:
         if not texts:
             return []
-        return await self._api_embed(texts)
-
-    async def _api_embed(self, texts: List[str]) -> List[List[float]]:
         return await self._openai_embed(texts)
 
     async def _openai_embed(self, texts: List[str]) -> List[List[float]]:
@@ -44,9 +41,12 @@ class Embedder:
         if api_base and not re.search(r"/v\d+$", api_base):
             api_base = f"{api_base}/v1"
 
-        client = AsyncOpenAI(
-            api_key=(self.api_key or "").strip() or "sk-placeholder",
-            base_url=api_base or None,
-        )
+        client_kwargs: dict = {
+            "api_key": (self.api_key or "").strip() or "sk-placeholder",
+            "base_url": api_base or None,
+        }
+        if self.custom_headers:
+            client_kwargs["default_headers"] = self.custom_headers
+        client = AsyncOpenAI(**client_kwargs)
         response = await client.embeddings.create(model=self.model_name, input=texts)
         return [item.embedding for item in response.data]

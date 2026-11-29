@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 from typing import Any
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -26,9 +25,7 @@ _PROTOCOL_DESCRIPTIONS: dict[str, str] = {
     "siliconflow_image": "硅基流动文生图（/v1/images/generations）",
     "volcengine_ark": "火山方舟 Ark 图像生成接口",
     "dashscope_image": "阿里百炼通义万相异步文生图",
-    "google_imagen": "Google Imagen / Gemini 图像生成",
     "openai_image": "OpenAI 兼容 /images/generations 接口",
-    "builtin_free": "内置免费体验配图服务（无需 API Key）",
 }
 
 
@@ -40,36 +37,19 @@ class ImageGenerateRequest(BaseModel):
     image_size: str = "landscape_16_9"
     remove_watermark: bool | None = None
     volcengine_api_key: str | None = None
-    google_api_key: str | None = None
 
 
 class ProviderConfig(BaseModel):
     volcengine_api_key: str | None = None
-    google_api_key: str | None = None
     provider: str | None = None
     api_key: str | None = None
-
-
-def _is_local_base(api_base: str) -> bool:
-    raw = (api_base or "").strip()
-    if not raw:
-        return False
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-    return (parsed.hostname or "").lower() in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
 
 
 def _is_snapshot_configured(snap: Any) -> bool:
     explicit = getattr(snap, "configured", None)
     if isinstance(explicit, bool):
         return explicit
-    pid = str(getattr(snap, "provider_id", "") or "")
-    proto = str(getattr(snap, "image_protocol", "") or "")
-    api_base = str(getattr(snap, "api_base", "") or "")
     api_key = str(getattr(snap, "api_key", "") or "").strip()
-    if pid == "builtin_free" or proto == "builtin_free":
-        return True
-    if _is_local_base(api_base):
-        return True
     return bool(api_key)
 
 
@@ -134,8 +114,6 @@ async def generate_image(req: ImageGenerateRequest):
         parameters["model"] = req.model.strip()
     if req.volcengine_api_key:
         parameters["volcengine_api_key"] = req.volcengine_api_key
-    if req.google_api_key:
-        parameters["google_api_key"] = req.google_api_key
 
     ctx = SkillContext(
         project_id="",
@@ -156,23 +134,13 @@ async def generate_image(req: ImageGenerateRequest):
 async def list_providers():
     if model_hub is None:
         return {
-            "providers": [
-                {
-                    "id": "builtin_free",
-                    "name": "builtin_free",
-                    "display_name": "内置免费配图",
-                    "configured": True,
-                    "image_protocol": "builtin_free",
-                    "models": [],
-                    "description": _PROTOCOL_DESCRIPTIONS["builtin_free"],
-                }
-            ],
+            "providers": [],
             "active_binding": {
-                "provider_id": "builtin_free",
-                "provider_name": "内置免费配图",
+                "provider_id": "",
+                "provider_name": "",
                 "model": "",
-                "image_protocol": "builtin_free",
-                "configured": True,
+                "image_protocol": "",
+                "configured": False,
                 "default_size": "landscape_16_9",
                 "remove_watermark": True,
             },
@@ -223,13 +191,10 @@ async def save_provider_config(config: ProviderConfig):
             lines = f.readlines()
 
     volcengine_val = config.volcengine_api_key
-    google_val = config.google_api_key
     other_provider_key: tuple[str, str] | None = None
 
     if config.provider == "volcengine" and config.api_key is not None:
         volcengine_val = config.api_key
-    elif config.provider == "google" and config.api_key is not None:
-        google_val = config.api_key
     elif config.provider and config.api_key is not None:
         other_provider_key = (config.provider.strip(), config.api_key)
 
@@ -237,8 +202,6 @@ async def save_provider_config(config: ProviderConfig):
     keys_to_set: dict[str, str] = {}
     if volcengine_val is not None:
         keys_to_set["VOLCENGINE_API_KEY"] = volcengine_val
-    if google_val is not None:
-        keys_to_set["GOOGLE_API_KEY"] = google_val
 
     updated_keys: set[str] = set()
 
@@ -261,15 +224,11 @@ async def save_provider_config(config: ProviderConfig):
 
     if volcengine_val is not None:
         os.environ["VOLCENGINE_API_KEY"] = volcengine_val
-    if google_val is not None:
-        os.environ["GOOGLE_API_KEY"] = google_val
 
     if model_hub is not None:
         sync_targets: list[tuple[str, str]] = []
         if volcengine_val is not None:
             sync_targets.append(("volcengine", volcengine_val))
-        if google_val is not None:
-            sync_targets.append(("google", google_val))
         if other_provider_key is not None:
             sync_targets.append(other_provider_key)
 
@@ -277,11 +236,9 @@ async def save_provider_config(config: ProviderConfig):
             await model_hub.upsert_provider_api_key(provider_id, api_key)
 
     volc_snap = model_hub.get_provider_snapshot("volcengine") if model_hub is not None else None
-    google_snap = model_hub.get_provider_snapshot("google") if model_hub is not None else None
 
     return {
         "success": True,
         "message": "API配置已保存",
         "volcengine_configured": bool(os.getenv("VOLCENGINE_API_KEY", "")) or bool(volc_snap and volc_snap.api_key),
-        "google_configured": bool(os.getenv("GOOGLE_API_KEY", "")) or bool(google_snap and google_snap.api_key),
     }

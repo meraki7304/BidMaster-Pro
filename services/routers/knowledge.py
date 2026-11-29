@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from pydantic import BaseModel
@@ -29,14 +28,6 @@ _vector_store_instance: VectorStore | None = None
 _vector_store_dir: str | None = None
 
 
-def _is_local_url(url: str | None) -> bool:
-    raw = (url or "").strip()
-    if not raw:
-        return False
-    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
-    return (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
-
-
 def _normalize_api_base(api_base: str | None) -> str:
     base = (api_base or "").strip().rstrip("/")
     if not base:
@@ -48,10 +39,7 @@ def _normalize_api_base(api_base: str | None) -> str:
 
 def _ensure_embedding_configured() -> None:
     cfg = resolve_capability("embedding")
-    if (
-        not _is_local_url(cfg.api_base)
-        and not (cfg.api_key or "").strip()
-    ):
+    if not cfg.configured:
         raise HTTPException(
             status_code=400,
             detail="尚未配置 Embedding 向量模型 API Key，请先前往「平台设置 → 模型配置」完成配置后再使用知识库",
@@ -78,16 +66,14 @@ def _get_embedder() -> Embedder:
             cfg.binding_config.get("protocol") if isinstance(cfg.binding_config, dict) else settings.embedding_protocol
         )
         api_base = _normalize_api_base(cfg.api_base) if cfg.api_base else ""
-        api_key = cfg.api_key
-        if not (api_key or "").strip() and _is_local_url(api_base):
-            api_key = "ollama"
+        api_key = (cfg.api_key or "").strip()
         model = (cfg.model or "").strip() or settings.embedding_model or "text-embedding-v3"
         _embedder_instance = Embedder({
-            "mode": "api",
             "protocol": protocol,
             "model": model,
             "api_key": api_key,
             "api_base": api_base,
+            "custom_headers": cfg.custom_headers,
         })
     return _embedder_instance
 

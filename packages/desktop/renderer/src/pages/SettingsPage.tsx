@@ -33,6 +33,8 @@ import {
   Eye,
   EyeOff,
   Check,
+  Zap,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   llmApi,
@@ -57,6 +59,7 @@ import {
   type ModelBindingItem,
   type ModelCapability,
   type ModelProviderItem,
+  type ModelProviderModels,
   type UpdateModelProviderRequest,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
@@ -91,8 +94,6 @@ const DEFAULT_IMAGE_PROTOCOLS: ImageProtocolInfo[] = [
   { id: 'siliconflow_image', name: '硅基流动 (/v1/images/generations)', endpoint_hint: '/v1/images/generations' },
   { id: 'volcengine_ark', name: '火山方舟 Ark (/images/generations)', endpoint_hint: '/images/generations' },
   { id: 'dashscope_image', name: '阿里百炼通义万相', endpoint_hint: '/api/v1/services/aigc/text2image/image-synthesis' },
-  { id: 'google_imagen', name: 'Google Imagen', endpoint_hint: '/models/{model}:predict' },
-  { id: 'builtin_free', name: '内置免费体验服务' },
 ];
 
 const IMAGE_SIZE_OPTIONS = [
@@ -143,7 +144,7 @@ const EMPTY_BINDINGS: {
   embedding: { capability: 'embedding', provider_id: '', model: '', config: {} },
   image: {
     capability: 'image',
-    provider_id: 'builtin_free',
+    provider_id: '',
     model: '',
     config: { default_size: 'landscape_16_9', remove_watermark: true },
   },
@@ -154,25 +155,6 @@ function normalizeLlmProtocol(raw?: string | null): LlmProtocol {
     return raw;
   }
   return 'openai';
-}
-
-function getHostnameSafe(url: string): string {
-  if (!url) return '';
-  try {
-    const normalized = /^https?:\/\//i.test(url) ? url : `http://${url}`;
-    return new URL(normalized).hostname.toLowerCase();
-  } catch {
-    return '';
-  }
-}
-
-function isLocalHostUrl(url: string): boolean {
-  const host = getHostnameSafe(url);
-  return ['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'].includes(host);
-}
-
-function isBuiltinFreeProvider(provider?: Pick<ModelProviderItem, 'id' | 'image_protocol'> | null): boolean {
-  return Boolean(provider && (provider.id === 'builtin_free' || provider.image_protocol === 'builtin_free'));
 }
 
 function encodeBindingValue(providerId: string, model: string): string {
@@ -283,48 +265,6 @@ function ProviderIcon({
     );
   }
 
-  if (id === 'google') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #eff6ff 0%, #ede9fe 100%)', '#bfdbfe')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M12 3C12.9 8.1 15.9 11.1 21 12C15.9 12.9 12.9 15.9 12 21C11.1 15.9 8.1 12.9 3 12C8.1 11.1 11.1 8.1 12 3Z"
-            fill="#2563eb"
-          />
-          <circle cx="18.2" cy="5.8" r="1.4" fill="#7c3aed" />
-        </svg>
-      </span>
-    );
-  }
-
-  if (id === 'ollama') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #f8fafc 0%, #e2e8f0 100%)', '#cbd5e1')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M8 6.5C8 4.8 9.2 4 9.8 5.4L10.6 7.5H13.4L14.2 5.4C14.8 4 16 4.8 16 6.5V10C17.4 10.9 18 12.4 18 14.2C18 17.5 15.5 19.5 12 19.5C8.5 19.5 6 17.5 6 14.2C6 12.4 6.6 10.9 8 10V6.5Z"
-            fill="#1e293b"
-          />
-          <circle cx="9.8" cy="13.2" r="1.1" fill="white" />
-          <circle cx="14.2" cy="13.2" r="1.1" fill="white" />
-          <path d="M10.7 16C11.4 16.6 12.6 16.6 13.3 16" stroke="white" strokeWidth="1.4" strokeLinecap="round" />
-        </svg>
-      </span>
-    );
-  }
-
-  if (id === 'builtin_free') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #f5f3ff 0%, #ede9fe 100%)', '#c4b5fd')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="3.5" y="5" width="17" height="14" rx="3" stroke="#7c3aed" strokeWidth="2" />
-          <circle cx="9" cy="10" r="1.6" fill="#8b5cf6" />
-          <path d="M5.5 16.5L10.5 12L13.8 15L16.2 12.8L19 16.5" stroke="#6d28d9" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </span>
-    );
-  }
-
   // 自定义供应商 / 通用网关图标
   return (
     <span
@@ -345,11 +285,126 @@ function ProviderIcon({
   );
 }
 
+const EMPTY_MODELS: ModelProviderModels = { llm: [], embedding: [], image: [] };
+
+const RESERVED_PROVIDER_IDS = new Set(['default', 'auto', 'test', 'fetch-models']);
+const PROVIDER_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+interface CustomHeaderEntry {
+  id: string;
+  key: string;
+  value: string;
+}
+
+function headersRecordToEntries(raw?: Record<string, string> | null): CustomHeaderEntry[] {
+  if (!raw || typeof raw !== 'object') return [];
+  return Object.entries(raw)
+    .filter(([k, v]) => k.trim() && typeof v === 'string')
+    .map(([key, value], idx) => ({
+      id: `hdr-${idx}-${key}`,
+      key,
+      value,
+    }));
+}
+
+function entriesToHeadersRecord(entries: CustomHeaderEntry[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const item of entries) {
+    const k = item.key.trim();
+    const v = item.value.trim();
+    if (k && v) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function validateCustomProviderId(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (!PROVIDER_ID_REGEX.test(trimmed)) {
+    return '仅支持小写字母、数字、连字符(-)与下划线(_)，且须以字母或数字开头';
+  }
+  if (RESERVED_PROVIDER_IDS.has(trimmed)) {
+    return `「${trimmed}」为系统保留标识，请更换其他标识`;
+  }
+  return null;
+}
+
+function getProtocolUrlGuide(
+  protocol: LlmProtocol,
+  rawBase: string,
+): {
+  placeholder: string;
+  hint: string;
+  warning?: string;
+  suggestedFix?: string;
+} {
+  const trimmed = rawBase.trim().replace(/\/+$/, '');
+  if (protocol === 'anthropic') {
+    let warning: string | undefined;
+    let suggestedFix: string | undefined;
+    if (/\/v1\/messages$/i.test(trimmed)) {
+      warning = 'Anthropic 协议无需包含 /v1/messages，请保留域名根路径';
+      suggestedFix = trimmed.replace(/\/v1\/messages$/i, '');
+    } else if (/\/messages$/i.test(trimmed)) {
+      warning = 'Anthropic 协议无需包含 /messages，请保留域名根路径';
+      suggestedFix = trimmed.replace(/\/messages$/i, '');
+    } else if (/\/v1$/i.test(trimmed)) {
+      warning = 'Anthropic 协议建议不带 /v1 后缀（系统会自动拼接 /v1/messages）';
+      suggestedFix = trimmed.replace(/\/v1$/i, '');
+    }
+    return {
+      placeholder: 'https://api.anthropic.com',
+      hint: 'Anthropic 格式：填写根路径（不带 /v1），系统自动拼接 /v1/messages',
+      warning,
+      suggestedFix,
+    };
+  }
+
+  if (protocol === 'openai_responses') {
+    let warning: string | undefined;
+    let suggestedFix: string | undefined;
+    if (/\/responses$/i.test(trimmed)) {
+      warning = '无需附加 /responses 路径后缀，填写至 /v1 即可';
+      suggestedFix = trimmed.replace(/\/responses$/i, '');
+    }
+    return {
+      placeholder: 'https://api.openai.com/v1',
+      hint: 'OpenAI Responses 格式：建议填写至 /v1，无需包含 /responses',
+      warning,
+      suggestedFix,
+    };
+  }
+
+  let warning: string | undefined;
+  let suggestedFix: string | undefined;
+  if (/\/chat\/completions$/i.test(trimmed)) {
+    warning = '无需附加 /chat/completions 后缀，填写至 /v1 即可';
+    suggestedFix = trimmed.replace(/\/chat\/completions$/i, '');
+  } else if (/\/completions$/i.test(trimmed)) {
+    warning = '无需附加 /completions 后缀，填写至 /v1 即可';
+    suggestedFix = trimmed.replace(/\/completions$/i, '');
+  }
+  return {
+    placeholder: 'https://api.example.com/v1',
+    hint: 'OpenAI 兼容格式：建议填写至 /v1，无需包含 /chat/completions',
+    warning,
+    suggestedFix,
+  };
+}
+
 function normalizeProviderItem(raw: ModelProviderItem): ModelProviderItem {
   const caps = Array.isArray(raw.capabilities)
     ? raw.capabilities.filter((c): c is ModelCapability => c === 'llm' || c === 'embedding' || c === 'image')
     : [];
   const rawModels = raw.models || { llm: [], embedding: [], image: [] };
+  const extraHeaders =
+    raw.custom_headers && typeof raw.custom_headers === 'object'
+      ? raw.custom_headers
+      : raw.extra && typeof raw.extra.custom_headers === 'object' && raw.extra.custom_headers !== null
+      ? (raw.extra.custom_headers as Record<string, string>)
+      : {};
   return {
     ...raw,
     api_base: raw.api_base || '',
@@ -366,10 +421,12 @@ function normalizeProviderItem(raw: ModelProviderItem): ModelProviderItem {
     enabled: raw.enabled !== false,
     configured: Boolean(raw.configured),
     sort_order: typeof raw.sort_order === 'number' ? raw.sort_order : 100,
+    custom_headers: extraHeaders,
   };
 }
 
 interface ProviderEditorDraft {
+  id: string;
   name: string;
   api_base: string;
   api_key: string;
@@ -378,10 +435,12 @@ interface ProviderEditorDraft {
   image_protocol: string;
   capabilities: ModelCapability[];
   enabled: boolean;
+  custom_headers: CustomHeaderEntry[];
 }
 
 function createDraftFromProvider(p: ModelProviderItem): ProviderEditorDraft {
   return {
+    id: p.id,
     name: p.name,
     api_base: p.api_base || '',
     api_key: '',
@@ -390,6 +449,7 @@ function createDraftFromProvider(p: ModelProviderItem): ProviderEditorDraft {
     image_protocol: p.image_protocol || '',
     capabilities: [...p.capabilities],
     enabled: p.enabled,
+    custom_headers: headersRecordToEntries(p.custom_headers),
   };
 }
 
@@ -497,7 +557,7 @@ export default function SettingsPage() {
   const [llmBindDraft, setLlmBindDraft] = useState({ provider_id: '', model: '' });
   const [embBindDraft, setEmbBindDraft] = useState({ provider_id: '', model: '' });
   const [imgBindDraft, setImgBindDraft] = useState({
-    provider_id: 'builtin_free',
+    provider_id: '',
     model: '',
     default_size: 'landscape_16_9',
     remove_watermark: true,
@@ -529,6 +589,7 @@ export default function SettingsPage() {
   const [selectedProviderId, setSelectedProviderId] = useState('');
   const [isCreatingProvider, setIsCreatingProvider] = useState(false);
   const [providerDraft, setProviderDraft] = useState<ProviderEditorDraft>({
+    id: '',
     name: '',
     api_base: '',
     api_key: '',
@@ -537,9 +598,18 @@ export default function SettingsPage() {
     image_protocol: '',
     capabilities: ['llm'],
     enabled: true,
+    custom_headers: [],
   });
+  const [draftModels, setDraftModels] = useState<ModelProviderModels>(EMPTY_MODELS);
   const [showProviderApiKey, setShowProviderApiKey] = useState(false);
+  const [customHeadersExpanded, setCustomHeadersExpanded] = useState(false);
   const [providerSaving, setProviderSaving] = useState(false);
+  const [providerTesting, setProviderTesting] = useState(false);
+  const [providerTestFeedback, setProviderTestFeedback] = useState<{
+    success: boolean;
+    message: string;
+    latencyMs?: number;
+  } | null>(null);
   const [providerTogglingEnabled, setProviderTogglingEnabled] = useState(false);
   const [providerDeleting, setProviderDeleting] = useState(false);
   const [confirmDeleteProviderId, setConfirmDeleteProviderId] = useState('');
@@ -772,7 +842,7 @@ export default function SettingsPage() {
             model: nextBindings.embedding.model || '',
           });
           setImgBindDraft({
-            provider_id: nextBindings.image.provider_id || 'builtin_free',
+            provider_id: nextBindings.image.provider_id || '',
             model: nextBindings.image.model || '',
             default_size: String(nextBindings.image.config?.default_size || 'landscape_16_9'),
             remove_watermark:
@@ -807,6 +877,7 @@ export default function SettingsPage() {
             (options?.syncEditorDraft !== false && Boolean(options?.selectProviderId)))
         ) {
           setProviderDraft(createDraftFromProvider(nextSelectedProvider));
+          setCustomHeadersExpanded(Object.keys(nextSelectedProvider.custom_headers || {}).length > 0);
           setProviderModelTab((curTab) =>
             nextSelectedProvider!.capabilities.includes(curTab)
               ? curTab
@@ -1177,8 +1248,10 @@ export default function SettingsPage() {
     setSelectedProviderId(target.id);
     setProviderDraft(createDraftFromProvider(target));
     setShowProviderApiKey(false);
+    setCustomHeadersExpanded(Object.keys(target.custom_headers || {}).length > 0);
     setConfirmDeleteProviderId('');
     setProviderFeedback(null);
+    setProviderTestFeedback(null);
     setProviderFetchFeedback(null);
     setProviderModelFilter('');
     setNewCustomModelInput('');
@@ -1189,9 +1262,16 @@ export default function SettingsPage() {
     setIsCreatingProvider(true);
     setConfirmDeleteProviderId('');
     setProviderFeedback(null);
+    setProviderTestFeedback(null);
     setProviderFetchFeedback(null);
     setShowProviderApiKey(false);
+    setCustomHeadersExpanded(false);
+    setProviderModelTab('llm');
+    setProviderModelFilter('');
+    setNewCustomModelInput('');
+    setDraftModels(EMPTY_MODELS);
     setProviderDraft({
+      id: '',
       name: '',
       api_base: '',
       api_key: '',
@@ -1200,6 +1280,7 @@ export default function SettingsPage() {
       image_protocol: '',
       capabilities: ['llm'],
       enabled: true,
+      custom_headers: [],
     });
   };
 
@@ -1220,8 +1301,6 @@ export default function SettingsPage() {
       cap === 'llm' ? llmBindDraft.provider_id : cap === 'embedding' ? embBindDraft.provider_id : imgBindDraft.provider_id;
     const rawModel =
       cap === 'llm' ? llmBindDraft.model : cap === 'embedding' ? embBindDraft.model : imgBindDraft.model;
-    const provider = hubProviders.find((p) => p.id === providerId);
-    const isFree = cap === 'image' && isBuiltinFreeProvider(provider);
 
     if (!providerId) {
       setBindFeedback((prev) => ({ ...prev, [cap]: { success: false, message: '请先选择可用模型' } }));
@@ -1241,7 +1320,7 @@ export default function SettingsPage() {
       const res = await llmApi.testModelBinding({
         capability: cap,
         provider_id: providerId,
-        model: isFree ? '' : rawModel.trim(),
+        model: rawModel.trim(),
       });
       const data = res.data;
       if (data.success) {
@@ -1287,8 +1366,6 @@ export default function SettingsPage() {
       cap === 'llm' ? llmBindDraft.provider_id : cap === 'embedding' ? embBindDraft.provider_id : imgBindDraft.provider_id;
     const rawModel =
       cap === 'llm' ? llmBindDraft.model : cap === 'embedding' ? embBindDraft.model : imgBindDraft.model;
-    const provider = hubProviders.find((p) => p.id === providerId);
-    const isFree = cap === 'image' && isBuiltinFreeProvider(provider);
 
     if (!providerId) {
       setBindFeedback((prev) => ({ ...prev, [cap]: { success: false, message: '请先选择可用模型' } }));
@@ -1309,7 +1386,7 @@ export default function SettingsPage() {
         cap === 'image'
           ? {
               provider_id: providerId,
-              model: isFree ? '' : rawModel.trim(),
+              model: rawModel.trim(),
               config: {
                 default_size: imgBindDraft.default_size,
                 remove_watermark: imgBindDraft.remove_watermark,
@@ -1397,6 +1474,80 @@ export default function SettingsPage() {
     });
   };
 
+  const handleAddCustomHeaderRow = () => {
+    setCustomHeadersExpanded(true);
+    setProviderDraft((prev) => ({
+      ...prev,
+      custom_headers: [
+        ...prev.custom_headers,
+        { id: `hdr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, key: '', value: '' },
+      ],
+    }));
+  };
+
+  const handleUpdateCustomHeaderRow = (rowId: string, field: 'key' | 'value', val: string) => {
+    setProviderDraft((prev) => ({
+      ...prev,
+      custom_headers: prev.custom_headers.map((item) =>
+        item.id === rowId ? { ...item, [field]: val } : item,
+      ),
+    }));
+  };
+
+  const handleRemoveCustomHeaderRow = (rowId: string) => {
+    setProviderDraft((prev) => ({
+      ...prev,
+      custom_headers: prev.custom_headers.filter((item) => item.id !== rowId),
+    }));
+  };
+
+  const handleTestProviderConnection = async () => {
+    setProviderTestFeedback(null);
+    const activeProvider = !isCreatingProvider
+      ? hubProviders.find((p) => p.id === selectedProviderId) || null
+      : null;
+    const rawBase = providerDraft.api_base.trim();
+    if (!rawBase) {
+      setProviderTestFeedback({ success: false, message: '请先填写 API Base URL' });
+      return;
+    }
+
+    setProviderTesting(true);
+    try {
+      const customHeaders = entriesToHeadersRecord(providerDraft.custom_headers);
+      const currentModels = isCreatingProvider ? draftModels : (activeProvider?.models || EMPTY_MODELS);
+      const res = await llmApi.testModelProvider({
+        provider_id: activeProvider?.id,
+        api_base: rawBase,
+        api_key: providerDraft.api_key.trim() || undefined,
+        llm_protocol: providerDraft.llm_protocol,
+        model: currentModels.llm[0] || undefined,
+        custom_headers: customHeaders,
+      });
+      const data = res.data;
+      if (data.success) {
+        setProviderTestFeedback({
+          success: true,
+          message: data.message || '连接成功',
+          latencyMs: data.latency_ms,
+        });
+      } else {
+        setProviderTestFeedback({
+          success: false,
+          message: data.error || data.message || '连接测试失败',
+          latencyMs: data.latency_ms,
+        });
+      }
+    } catch (e: unknown) {
+      setProviderTestFeedback({
+        success: false,
+        message: getApiErrorMessage(e, '连接测试失败'),
+      });
+    } finally {
+      setProviderTesting(false);
+    }
+  };
+
   const handleSaveProvider = async () => {
     setProviderFeedback(null);
     const activeProvider = hubProviders.find((p) => p.id === selectedProviderId) || null;
@@ -1408,22 +1559,34 @@ export default function SettingsPage() {
       setProviderFeedback({ type: 'error', text: '请填写供应商名称' });
       return;
     }
+    if (isCreatingProvider) {
+      const idErr = validateCustomProviderId(providerDraft.id);
+      if (idErr) {
+        setProviderFeedback({ type: 'error', text: `供应商标识格式有误：${idErr}` });
+        return;
+      }
+    }
 
     const resolvedImageProtocol = providerDraft.capabilities.includes('image')
       ? providerDraft.image_protocol || 'openai_image'
       : '';
+    const customHeaders = entriesToHeadersRecord(providerDraft.custom_headers);
 
     setProviderSaving(true);
     try {
       if (isCreatingProvider) {
+        const cleanedId = providerDraft.id.trim().toLowerCase();
         const res = await llmApi.createModelProvider({
+          ...(cleanedId ? { id: cleanedId } : {}),
           name: providerDraft.name.trim(),
           api_base: providerDraft.api_base.trim(),
           api_key: providerDraft.api_key.trim(),
           llm_protocol: providerDraft.llm_protocol,
           image_protocol: resolvedImageProtocol,
           capabilities: providerDraft.capabilities,
+          models: draftModels,
           enabled: providerDraft.enabled,
+          custom_headers: customHeaders,
         });
         if (res.data?.success === false) {
           setProviderFeedback({ type: 'error', text: res.data.error || '创建供应商失败' });
@@ -1431,10 +1594,18 @@ export default function SettingsPage() {
         }
         const createdId = res.data.provider?.id;
         setIsCreatingProvider(false);
+        setDraftModels(EMPTY_MODELS);
         await loadModelHub({ selectProviderId: createdId, syncEditorDraft: true });
+        const savedCount =
+          (res.data.provider?.models?.llm?.length || 0) +
+          (res.data.provider?.models?.embedding?.length || 0) +
+          (res.data.provider?.models?.image?.length || 0);
         setProviderFeedback({
           type: 'success',
-          text: '自定义供应商已创建！可点击下方「拉取并分类模型」同步可用模型。',
+          text:
+            savedCount > 0
+              ? `自定义供应商已创建并保存 ${savedCount} 个模型，可在上方「默认能力模型分配」中直接选用。`
+              : '自定义供应商已创建！可点击下方「拉取并分类模型」或手动添加模型。',
         });
       } else if (activeProvider) {
         const payload: UpdateModelProviderRequest = {
@@ -1444,6 +1615,7 @@ export default function SettingsPage() {
           image_protocol: resolvedImageProtocol,
           capabilities: providerDraft.capabilities,
           enabled: providerDraft.enabled,
+          custom_headers: customHeaders,
           ...(providerDraft.clear_api_key
             ? { clear_api_key: true, api_key: '' }
             : { api_key: providerDraft.api_key.trim() }),
@@ -1486,17 +1658,30 @@ export default function SettingsPage() {
   };
 
   const handleFetchProviderModels = async () => {
-    const activeProvider = hubProviders.find((p) => p.id === selectedProviderId);
-    if (!activeProvider) return;
+    const activeProvider = !isCreatingProvider
+      ? hubProviders.find((p) => p.id === selectedProviderId) || null
+      : null;
+    if (!isCreatingProvider && !activeProvider) return;
+
+    const customHeaders = entriesToHeadersRecord(providerDraft.custom_headers);
     setFetchingProviderModels(true);
     setProviderFetchFeedback(null);
     try {
-      const res = await llmApi.fetchProviderModels(activeProvider.id, {
-        api_base: providerDraft.api_base.trim() || undefined,
-        api_key: providerDraft.api_key.trim() || undefined,
-        llm_protocol: providerDraft.llm_protocol,
-        kind: 'all',
-      });
+      const res = isCreatingProvider
+        ? await llmApi.fetchDraftProviderModels({
+            api_base: providerDraft.api_base.trim() || undefined,
+            api_key: providerDraft.api_key.trim() || undefined,
+            llm_protocol: providerDraft.llm_protocol,
+            kind: 'all',
+            custom_headers: customHeaders,
+          })
+        : await llmApi.fetchProviderModels(activeProvider!.id, {
+            api_base: providerDraft.api_base.trim() || undefined,
+            api_key: providerDraft.api_key.trim() || undefined,
+            llm_protocol: providerDraft.llm_protocol,
+            kind: 'all',
+            custom_headers: customHeaders,
+          });
       if (!res.data.success) {
         setProviderFetchFeedback({
           type: 'error',
@@ -1504,12 +1689,25 @@ export default function SettingsPage() {
         });
         return;
       }
-      const models = res.data.models || { llm: [], embedding: [], image: [] };
-      await loadModelHub({ selectProviderId: activeProvider.id, syncEditorDraft: false });
-      setProviderFetchFeedback({
-        type: 'success',
-        text: `已拉取 ${res.data.raw_total ?? (models.llm.length + models.embedding.length + models.image.length)} 个模型：对话 ${models.llm.length} · 向量 ${models.embedding.length} · 配图 ${models.image.length}`,
-      });
+      const models = res.data.models || EMPTY_MODELS;
+      const latencyText = typeof res.data.latency_ms === 'number' ? `（${res.data.latency_ms} ms）` : '';
+      if (isCreatingProvider) {
+        setDraftModels({
+          llm: Array.isArray(models.llm) ? models.llm : [],
+          embedding: Array.isArray(models.embedding) ? models.embedding : [],
+          image: Array.isArray(models.image) ? models.image : [],
+        });
+        setProviderFetchFeedback({
+          type: 'success',
+          text: `已拉取 ${res.data.raw_total ?? (models.llm.length + models.embedding.length + models.image.length)} 个模型${latencyText}：对话 ${models.llm.length} · 向量 ${models.embedding.length} · 配图 ${models.image.length}（点击「创建自定义供应商」一并保存）`,
+        });
+      } else {
+        await loadModelHub({ selectProviderId: activeProvider!.id, syncEditorDraft: false });
+        setProviderFetchFeedback({
+          type: 'success',
+          text: `已拉取 ${res.data.raw_total ?? (models.llm.length + models.embedding.length + models.image.length)} 个模型${latencyText}：对话 ${models.llm.length} · 向量 ${models.embedding.length} · 配图 ${models.image.length}`,
+        });
+      }
     } catch (e: unknown) {
       setProviderFetchFeedback({
         type: 'error',
@@ -1521,9 +1719,28 @@ export default function SettingsPage() {
   };
 
   const handleAddManualModelToProvider = async () => {
-    const activeProvider = hubProviders.find((p) => p.id === selectedProviderId);
     const trimmed = newCustomModelInput.trim();
-    if (!activeProvider || !trimmed) return;
+    if (!trimmed) return;
+    if (isCreatingProvider) {
+      const currentList = draftModels[providerModelTab] || [];
+      if (currentList.includes(trimmed)) {
+        setProviderFetchFeedback({ type: 'error', text: `「${trimmed}」已在当前分类列表中` });
+        return;
+      }
+      setDraftModels((prev) => ({
+        ...prev,
+        [providerModelTab]: [trimmed, ...(prev[providerModelTab] || [])],
+      }));
+      setNewCustomModelInput('');
+      setProviderFetchFeedback({
+        type: 'success',
+        text: `已添加模型「${trimmed}」到${CAPABILITY_META[providerModelTab].shortLabel}分类（创建供应商时一并保存）`,
+      });
+      return;
+    }
+
+    const activeProvider = hubProviders.find((p) => p.id === selectedProviderId);
+    if (!activeProvider) return;
     const currentList = activeProvider.models[providerModelTab] || [];
     if (currentList.includes(trimmed)) {
       setProviderFetchFeedback({ type: 'error', text: `「${trimmed}」已在当前分类列表中` });
@@ -1551,6 +1768,13 @@ export default function SettingsPage() {
   };
 
   const handleRemoveModelFromProvider = async (cap: ModelCapability, modelId: string) => {
+    if (isCreatingProvider) {
+      setDraftModels((prev) => ({
+        ...prev,
+        [cap]: (prev[cap] || []).filter((m) => m !== modelId),
+      }));
+      return;
+    }
     const activeProvider = hubProviders.find((p) => p.id === selectedProviderId);
     if (!activeProvider) return;
     setMutatingModelList(true);
@@ -1820,13 +2044,6 @@ export default function SettingsPage() {
       }> = [];
       for (const p of hubProviders) {
         if (!p.enabled || !p.capabilities.includes(cap)) continue;
-        if (cap === 'image' && isBuiltinFreeProvider(p)) {
-          groups.push({
-            provider: p,
-            items: [{ value: encodeBindingValue(p.id, ''), label: '内置免费体验服务（免 Key）', model: '' }],
-          });
-          continue;
-        }
         if (!p.configured) continue;
         const modelList = Array.from(new Set((p.models?.[cap] || []).filter(Boolean)));
         if (modelList.length === 0) continue;
@@ -1872,13 +2089,12 @@ export default function SettingsPage() {
       const filteredItemCount = filteredGroups.reduce((acc, g) => acc + g.items.length, 0);
 
       const activeProvider = hubProviders.find((p) => p.id === opts.providerId) || null;
-      const isFreeImg = cap === 'image' && isBuiltinFreeProvider(activeProvider);
       const hasMeaningfulSelection = Boolean(
         opts.providerId &&
-          (isFreeImg || Boolean(opts.modelValue) || (cap === 'image' && Boolean(activeProvider?.configured))),
+          (Boolean(opts.modelValue) || (cap === 'image' && Boolean(activeProvider?.configured))),
       );
       const selectedValue = hasMeaningfulSelection
-        ? encodeBindingValue(opts.providerId, isFreeImg ? '' : opts.modelValue)
+        ? encodeBindingValue(opts.providerId, opts.modelValue)
         : '';
       const currentInFiltered =
         Boolean(selectedValue) &&
@@ -1890,16 +2106,12 @@ export default function SettingsPage() {
       const currentFallbackLabel = (() => {
         if (!hasMeaningfulSelection) return '';
         const pName = activeProvider?.name || opts.providerId;
-        if (isFreeImg) return `${pName} · 内置免费体验服务（当前）`;
         return opts.modelValue ? `${pName} · ${opts.modelValue}（当前）` : `${pName}（当前）`;
       })();
 
       const statusBadge = (() => {
         if (!activeProvider || (cap !== 'image' && !opts.modelValue)) {
           return { text: '未配置', cls: 'bm-badge bm-badge-neutral' };
-        }
-        if (isFreeImg && activeProvider.enabled) {
-          return { text: '免 Key 体验', cls: 'bm-badge bm-badge-primary' };
         }
         if (activeProvider.enabled && activeProvider.configured) {
           return { text: '已配置', cls: 'bm-badge bm-badge-success' };
@@ -2127,18 +2339,18 @@ export default function SettingsPage() {
     const selectedProvider = !isCreatingProvider
       ? hubProviders.find((p) => p.id === selectedProviderId) || null
       : null;
-    const isEditingBuiltinFree =
-      !isCreatingProvider &&
-      Boolean(selectedProvider) &&
-      isBuiltinFreeProvider(selectedProvider) &&
-      providerDraft.capabilities.length === 1 &&
-      providerDraft.capabilities[0] === 'image';
-    const isEditingLocal =
-      isLocalHostUrl(providerDraft.api_base) || (!isCreatingProvider && selectedProvider?.id === 'ollama');
     const activeLlmProtoInfo =
       llmProtocols.find((p) => p.id === providerDraft.llm_protocol) || DEFAULT_LLM_PROTOCOLS[0];
+    const urlGuide = getProtocolUrlGuide(providerDraft.llm_protocol, providerDraft.api_base);
+    const customIdError = isCreatingProvider ? validateCustomProviderId(providerDraft.id) : null;
+    const activeHeaderCount = providerDraft.custom_headers.filter(
+      (h) => h.key.trim() && h.value.trim(),
+    ).length;
 
-    const providerCategoryModels = selectedProvider?.models?.[providerModelTab] || [];
+    const currentProviderModels = isCreatingProvider
+      ? draftModels
+      : (selectedProvider?.models || EMPTY_MODELS);
+    const providerCategoryModels = currentProviderModels[providerModelTab] || [];
     const providerModelKeyword = providerModelFilter.trim().toLowerCase();
     const filteredProviderCategoryModels = providerModelKeyword
       ? providerCategoryModels.filter((m) => m.toLowerCase().includes(providerModelKeyword))
@@ -2417,9 +2629,73 @@ export default function SettingsPage() {
                 })}
                 {hubProviders.length === 0 && !hubLoading && (
                   <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12px' }}>
-                    暂无供应商数据，请刷新或新增自定义供应商
+                    暂无供应商数据，请刷新或添加自定义供应商
                   </div>
                 )}
+
+                {/* 显眼入口：Magpie 风格添加自定义供应商卡片 */}
+                <button
+                  type="button"
+                  onClick={handleStartCreateProvider}
+                  style={{
+                    width: '100%',
+                    textAlign: 'left',
+                    marginTop: '4px',
+                    padding: '11px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    cursor: 'pointer',
+                    border: `1.5px dashed ${
+                      isCreatingProvider ? 'var(--color-primary)' : 'var(--color-border-strong)'
+                    }`,
+                    background: isCreatingProvider ? '#f0f7ff' : 'var(--color-surface-subtle)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '26px',
+                      height: '26px',
+                      borderRadius: '8px',
+                      background: isCreatingProvider ? 'var(--color-primary)' : 'var(--color-surface)',
+                      color: isCreatingProvider ? '#ffffff' : 'var(--color-primary)',
+                      border: `1px solid ${
+                        isCreatingProvider ? 'var(--color-primary)' : 'var(--color-primary-border)'
+                      }`,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Plus size={14} />
+                  </span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: isCreatingProvider ? 'var(--color-primary-hover)' : 'var(--color-text)',
+                      }}
+                    >
+                      添加自定义供应商
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '11.5px',
+                        color: 'var(--color-text-secondary)',
+                        marginTop: '1px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      OpenAI / Anthropic 兼容中转与自建网关
+                    </div>
+                  </div>
+                </button>
               </div>
             </div>
 
@@ -2444,14 +2720,75 @@ export default function SettingsPage() {
                     }}
                   >
                     <div style={{ flex: 1, minWidth: '220px' }}>
-                      {isCreatingProvider || !selectedProvider?.is_builtin ? (
+                      {isCreatingProvider ? (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '12px', alignItems: 'start' }}>
+                          <div>
+                            <label className="bm-label" style={{ fontSize: '12px' }}>
+                              自定义供应商名称
+                            </label>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                              <ProviderIcon providerId="custom" isBuiltin={false} size={28} />
+                              <input
+                                type="text"
+                                value={providerDraft.name}
+                                onChange={(e) => setProviderDraft((prev) => ({ ...prev, name: e.target.value }))}
+                                placeholder="例如：OpenRouter / NewAPI / 公司中转站"
+                                className="bm-input"
+                                style={{ fontWeight: 600 }}
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <label className="bm-label" style={{ fontSize: '12px' }}>
+                              供应商标识 ID（可选）
+                            </label>
+                            <input
+                              type="text"
+                              value={providerDraft.id}
+                              onChange={(e) =>
+                                setProviderDraft((prev) => ({
+                                  ...prev,
+                                  id: e.target.value.toLowerCase().replace(/\s+/g, '-'),
+                                }))
+                              }
+                              placeholder="留空自动生成，如 openrouter / corp-gw"
+                              className="bm-input"
+                              style={{ fontFamily: 'var(--font-mono)', fontSize: '12.5px' }}
+                            />
+                            {customIdError ? (
+                              <div style={{ fontSize: '11.5px', color: 'var(--color-danger)', marginTop: '4px' }}>
+                                {customIdError}
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '4px' }}>
+                                仅支持小写字母、数字、- 与 _，创建后不可修改
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ) : !selectedProvider?.is_builtin ? (
                         <div>
-                          <label className="bm-label" style={{ fontSize: '12px' }}>
-                            {isCreatingProvider ? '新建自定义供应商名称' : '供应商名称'}
-                          </label>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+                            <label className="bm-label" style={{ fontSize: '12px', marginBottom: 0 }}>
+                              供应商名称
+                            </label>
+                            <span className="bm-badge bm-badge-neutral">自定义</span>
+                            <code
+                              style={{
+                                fontSize: '11.5px',
+                                color: 'var(--color-text-secondary)',
+                                background: 'var(--color-surface-subtle)',
+                                padding: '1px 6px',
+                                borderRadius: '4px',
+                                fontFamily: 'var(--font-mono)',
+                              }}
+                            >
+                              {selectedProvider?.id}
+                            </code>
+                          </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', maxWidth: '420px' }}>
                             <ProviderIcon
-                              providerId={isCreatingProvider ? 'custom' : (selectedProvider?.id || 'custom')}
+                              providerId={selectedProvider?.id || 'custom'}
                               isBuiltin={false}
                               size={28}
                             />
@@ -2536,10 +2873,15 @@ export default function SettingsPage() {
                           type="button"
                           onClick={() => {
                             setIsCreatingProvider(false);
+                            setDraftModels(EMPTY_MODELS);
+                            setProviderTestFeedback(null);
+                            setProviderFetchFeedback(null);
+                            setProviderFeedback(null);
                             if (selectedProviderId) {
                               const existing = hubProviders.find((p) => p.id === selectedProviderId);
                               if (existing) {
                                 setProviderDraft(createDraftFromProvider(existing));
+                                setCustomHeadersExpanded(Object.keys(existing.custom_headers || {}).length > 0);
                                 setProviderModelTab((cur) =>
                                   existing.capabilities.includes(cur) ? cur : (existing.capabilities[0] || 'llm'),
                                 );
@@ -2691,181 +3033,370 @@ export default function SettingsPage() {
                   </div>
 
                   {/* 统一连接凭据：API Base URL + API Key */}
-                  {isEditingBuiltinFree ? (
-                    <div className="bm-callout bm-callout-info">
-                      <span>
-                        内置免费配图服务无需填写 API Base URL 与 API Key，可直接在上方「AI 配图」卡片中选用并测试生图。
-                      </span>
-                    </div>
-                  ) : (
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', alignItems: 'start' }}>
-                      <div>
-                        <label className="bm-label" style={{ fontSize: '12px' }}>
-                          API Base URL
-                        </label>
-                        <input
-                          type="text"
-                          value={providerDraft.api_base}
-                          onChange={(e) => setProviderDraft((prev) => ({ ...prev, api_base: e.target.value }))}
-                          placeholder={activeLlmProtoInfo.default_base || 'https://api.openai.com/v1'}
-                          className="bm-input"
-                        />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', alignItems: 'start' }}>
+                    <div>
+                      <label className="bm-label" style={{ fontSize: '12px' }}>
+                        API Base URL
+                      </label>
+                      <input
+                        type="text"
+                        value={providerDraft.api_base}
+                        onChange={(e) => setProviderDraft((prev) => ({ ...prev, api_base: e.target.value }))}
+                        placeholder={urlGuide.placeholder || activeLlmProtoInfo.default_base}
+                        className="bm-input"
+                      />
+                      <div
+                        style={{
+                          fontSize: '11.5px',
+                          color: 'var(--color-text-muted)',
+                          marginTop: '5px',
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {urlGuide.hint}
                       </div>
-
-                      <div>
-                        <label className="bm-label" style={{ fontSize: '12px' }}>
-                          API Key
-                        </label>
-                        <div style={{ position: 'relative' }}>
-                          <input
-                            type={showProviderApiKey ? 'text' : 'password'}
-                            value={providerDraft.api_key}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setProviderDraft((prev) => ({
-                                ...prev,
-                                api_key: val,
-                                clear_api_key: val ? false : prev.clear_api_key,
-                              }));
-                            }}
-                            placeholder={
-                              isEditingLocal
-                                ? '本机 Ollama 服务通常无需填写 API Key'
-                                : !isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key
-                                ? `已保存 (${selectedProvider.api_key_masked || '******'})，留空则保留已有密钥`
-                                : providerDraft.llm_protocol === 'anthropic'
-                                ? 'sk-ant-...'
-                                : 'sk-...'
-                            }
-                            className="bm-input"
-                            style={{ paddingRight: '36px' }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowProviderApiKey((prev) => !prev)}
-                            title={showProviderApiKey ? '隐藏密钥' : '显示输入'}
-                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                            style={{
-                              position: 'absolute',
-                              right: '4px',
-                              top: '50%',
-                              transform: 'translateY(-50%)',
-                              width: '28px',
-                              height: '28px',
-                            }}
-                          >
-                            {showProviderApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
-                          </button>
-                        </div>
-
-                        {/* API Key 下方单行状态与操作栏 */}
+                      {urlGuide.warning && (
                         <div
                           style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
                             marginTop: '6px',
-                            minHeight: '22px',
+                            padding: '6px 9px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--color-warning-light)',
+                            border: '1px solid var(--color-warning-border)',
+                            color: 'var(--color-warning-hover)',
+                            fontSize: '11.5px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
                             gap: '8px',
                           }}
                         >
-                          {!isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key ? (
-                            <>
-                              <span className="bm-badge bm-badge-success">
-                                已配置 {selectedProvider.api_key_masked ? `(${selectedProvider.api_key_masked})` : ''}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setProviderDraft((prev) => ({ ...prev, api_key: '', clear_api_key: true }))
-                                }
-                                style={{
-                                  fontSize: '12px',
-                                  color: 'var(--color-danger)',
-                                  background: 'none',
-                                  border: 'none',
-                                  cursor: 'pointer',
-                                  padding: 0,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                清空密钥
-                              </button>
-                            </>
-                          ) : providerDraft.clear_api_key ? (
-                            <>
-                              <span className="bm-badge bm-badge-warning">保存后将清空已保存密钥</span>
-                              <button
-                                type="button"
-                                onClick={() => setProviderDraft((prev) => ({ ...prev, clear_api_key: false }))}
-                                style={{
-                                  fontSize: '12px',
-                                  color: 'var(--color-primary)',
-                                  background: 'none',
-                                  border: 'none',
-                                  cursor: 'pointer',
-                                  padding: 0,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                撤销
-                              </button>
-                            </>
-                          ) : isEditingLocal ? (
-                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                              本机服务通常无需密钥
-                            </span>
-                          ) : (
-                            <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                              填写一次即可复用于该供应商勾选的全部能力
-                            </span>
+                          <span>{urlGuide.warning}</span>
+                          {urlGuide.suggestedFix && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProviderDraft((prev) => ({ ...prev, api_base: urlGuide.suggestedFix || prev.api_base }))
+                              }
+                              style={{
+                                fontSize: '11.5px',
+                                fontWeight: 600,
+                                color: 'var(--color-primary)',
+                                background: 'none',
+                                border: 'none',
+                                cursor: 'pointer',
+                                padding: 0,
+                                whiteSpace: 'nowrap',
+                                flexShrink: 0,
+                              }}
+                            >
+                              自动修正
+                            </button>
                           )}
                         </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="bm-label" style={{ fontSize: '12px' }}>
+                        API Key
+                      </label>
+                      <div style={{ position: 'relative' }}>
+                        <input
+                          type={showProviderApiKey ? 'text' : 'password'}
+                          value={providerDraft.api_key}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setProviderDraft((prev) => ({
+                              ...prev,
+                              api_key: val,
+                              clear_api_key: val ? false : prev.clear_api_key,
+                            }));
+                          }}
+                          placeholder={
+                            !isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key
+                              ? `已保存 (${selectedProvider.api_key_masked || '******'})，留空则保留已有密钥`
+                              : providerDraft.llm_protocol === 'anthropic'
+                              ? 'sk-ant-...'
+                              : 'sk-...'
+                          }
+                          className="bm-input"
+                          style={{ paddingRight: '36px' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowProviderApiKey((prev) => !prev)}
+                          title={showProviderApiKey ? '隐藏密钥' : '显示输入'}
+                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                          style={{
+                            position: 'absolute',
+                            right: '4px',
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            width: '28px',
+                            height: '28px',
+                          }}
+                        >
+                          {showProviderApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+
+                      {/* API Key 下方单行状态与操作栏 */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginTop: '6px',
+                          minHeight: '22px',
+                          gap: '8px',
+                        }}
+                      >
+                        {!isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key ? (
+                          <>
+                            <span className="bm-badge bm-badge-success">
+                              已配置 {selectedProvider.api_key_masked ? `(${selectedProvider.api_key_masked})` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProviderDraft((prev) => ({ ...prev, api_key: '', clear_api_key: true }))
+                              }
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-danger)',
+                                background: 'none',
+                                border: 'none',
+                                cursor: 'pointer',
+                                padding: 0,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              清空密钥
+                            </button>
+                          </>
+                        ) : providerDraft.clear_api_key ? (
+                          <>
+                            <span className="bm-badge bm-badge-warning">保存后将清空已保存密钥</span>
+                            <button
+                              type="button"
+                              onClick={() => setProviderDraft((prev) => ({ ...prev, clear_api_key: false }))}
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-primary)',
+                                background: 'none',
+                                border: 'none',
+                                cursor: 'pointer',
+                                padding: 0,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              撤销
+                            </button>
+                          </>
+                        ) : (
+                          <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                            填写一次即可复用于该供应商勾选的全部能力
+                          </span>
+                        )}
                       </div>
                     </div>
-                  )}
+                  </div>
 
-                  {/* 保存供应商按钮 + 状态反馈（面板唯一主按钮） */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveProvider()}
-                      disabled={providerSaving}
-                      className="bm-btn bm-btn-primary"
+                  {/* 自定义请求头（可选，透传至对话/向量/配图/拉取模型/连接测试全链路） */}
+                  <div
+                    style={{
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--color-surface-subtle)',
+                      padding: '10px 12px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '8px',
+                      }}
                     >
-                      {providerSaving ? (
-                        <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                      ) : (
-                        <Save size={14} />
-                      )}
-                      <span>
-                        {providerSaving
-                          ? '保存中...'
-                          : isCreatingProvider
-                          ? '创建自定义供应商'
-                          : '保存配置'}
-                      </span>
-                    </button>
-
-                    {providerFeedback && (
-                      <div
-                        className={`bm-callout ${
-                          providerFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
-                        }`}
-                        style={{ flex: 1, minWidth: '220px', padding: '7px 12px', fontSize: '12px', alignItems: 'center' }}
+                      <button
+                        type="button"
+                        onClick={() => setCustomHeadersExpanded((prev) => !prev)}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          background: 'none',
+                          border: 'none',
+                          padding: 0,
+                          cursor: 'pointer',
+                          fontSize: '12.5px',
+                          fontWeight: 600,
+                          color: 'var(--color-text)',
+                        }}
                       >
-                        {providerFeedback.type === 'success' ? (
-                          <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
-                        ) : (
-                          <XCircle size={14} style={{ flexShrink: 0 }} />
+                        {customHeadersExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        <SlidersHorizontal size={13} color="var(--color-primary)" />
+                        <span>自定义请求头（可选）</span>
+                        {activeHeaderCount > 0 && (
+                          <span className="bm-badge bm-badge-primary" style={{ height: '19px', fontSize: '11px' }}>
+                            {activeHeaderCount} 项
+                          </span>
                         )}
-                        <span>{providerFeedback.text}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleAddCustomHeaderRow}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', color: 'var(--color-primary)' }}
+                      >
+                        <Plus size={12} />
+                        <span>添加请求头</span>
+                      </button>
+                    </div>
+
+                    {customHeadersExpanded && (
+                      <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        {providerDraft.custom_headers.length === 0 ? (
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                            暂未添加自定义 Header。适用于代理鉴权头、OpenRouter 来源标识（如 HTTP-Referer / X-Title）等场景。
+                          </div>
+                        ) : (
+                          providerDraft.custom_headers.map((entry) => (
+                            <div
+                              key={entry.id}
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: '1fr 1.4fr auto',
+                                gap: '8px',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <input
+                                type="text"
+                                value={entry.key}
+                                onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'key', e.target.value)}
+                                placeholder="Header 名称，如 X-Title"
+                                className="bm-input bm-input-sm"
+                                style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+                              />
+                              <input
+                                type="text"
+                                value={entry.value}
+                                onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'value', e.target.value)}
+                                placeholder="Header 值"
+                                className="bm-input bm-input-sm"
+                                style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveCustomHeaderRow(entry.id)}
+                                title="移除该请求头"
+                                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                                style={{ width: '28px', height: '28px', color: 'var(--color-danger)' }}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          ))
+                        )}
                       </div>
                     )}
                   </div>
 
-                  {/* 模型拉取与分类展示区（仅编辑已有非内置免费供应商时显示） */}
-                  {!isCreatingProvider && selectedProvider && !isEditingBuiltinFree && (
+                  {/* 保存供应商 + 测试连接按钮 + 状态反馈 */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveProvider()}
+                        disabled={providerSaving || Boolean(customIdError)}
+                        className="bm-btn bm-btn-primary"
+                      >
+                        {providerSaving ? (
+                          <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                        ) : (
+                          <Save size={14} />
+                        )}
+                        <span>
+                          {providerSaving
+                            ? '保存中...'
+                            : isCreatingProvider
+                            ? '创建自定义供应商'
+                            : '保存配置'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleTestProviderConnection()}
+                        disabled={providerTesting || providerSaving}
+                        className="bm-btn bm-btn-secondary"
+                      >
+                        {providerTesting ? (
+                          <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                        ) : (
+                          <Zap size={14} />
+                        )}
+                        <span>{providerTesting ? '测试中...' : '测试连接'}</span>
+                      </button>
+
+                      {providerFeedback && (
+                        <div
+                          className={`bm-callout ${
+                            providerFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
+                          }`}
+                          style={{ flex: 1, minWidth: '220px', padding: '7px 12px', fontSize: '12px', alignItems: 'center' }}
+                        >
+                          {providerFeedback.type === 'success' ? (
+                            <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+                          ) : (
+                            <XCircle size={14} style={{ flexShrink: 0 }} />
+                          )}
+                          <span>{providerFeedback.text}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {providerTestFeedback && (
+                      <div
+                        className={`bm-callout ${
+                          providerTestFeedback.success ? 'bm-callout-success' : 'bm-callout-danger'
+                        }`}
+                        style={{
+                          padding: '8px 12px',
+                          fontSize: '12px',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                          {providerTestFeedback.success ? (
+                            <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+                          ) : (
+                            <XCircle size={14} style={{ flexShrink: 0 }} />
+                          )}
+                          <span style={{ wordBreak: 'break-word' }}>{providerTestFeedback.message}</span>
+                        </div>
+                        {typeof providerTestFeedback.latencyMs === 'number' && (
+                          <span
+                            className={`bm-badge ${
+                              providerTestFeedback.success ? 'bm-badge-success' : 'bm-badge-danger'
+                            }`}
+                            style={{ fontFamily: 'var(--font-mono)', flexShrink: 0 }}
+                          >
+                            {providerTestFeedback.latencyMs} ms
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 模型拉取与分类展示区（新建态与编辑态均可直接使用） */}
+                  {(isCreatingProvider || selectedProvider) && (
                     <div
                       style={{
                         borderTop: '1px solid var(--color-border)',
@@ -2881,7 +3412,9 @@ export default function SettingsPage() {
                             模型清单（按能力分类管理）
                           </div>
                           <div className="bm-section-meta" style={{ marginTop: '2px' }}>
-                            拉取远端 /models 自动归类至对话 / 向量 / 配图，也可手动添加并设为默认
+                            {isCreatingProvider
+                              ? '可先拉取远端 /models 或手动添加模型，创建供应商时将一并保存'
+                              : '拉取远端 /models 自动归类至对话 / 向量 / 配图，也可手动添加并设为默认'}
                           </div>
                         </div>
                         <button
@@ -2915,7 +3448,7 @@ export default function SettingsPage() {
                           {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
                             const active = providerModelTab === cap;
                             const meta = CAPABILITY_META[cap];
-                            const count = (selectedProvider.models[cap] || []).length;
+                            const count = (currentProviderModels[cap] || []).length;
                             return (
                               <button
                                 key={cap}
@@ -2994,7 +3527,10 @@ export default function SettingsPage() {
                           {filteredProviderCategoryModels.map((modelId) => {
                             const currentBinding = hubBindings[providerModelTab];
                             const isCurrentDefault =
-                              currentBinding.provider_id === selectedProvider.id && currentBinding.model === modelId;
+                              !isCreatingProvider &&
+                              Boolean(selectedProvider) &&
+                              currentBinding.provider_id === selectedProvider?.id &&
+                              currentBinding.model === modelId;
                             const isBindingThis = quickBindingKey === `${providerModelTab}:${modelId}`;
 
                             return (
@@ -3029,21 +3565,23 @@ export default function SettingsPage() {
                                   {modelId}
                                 </code>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                                  {isCurrentDefault ? (
-                                    <span className="bm-badge bm-badge-primary">
-                                      <Check size={11} /> 当前默认
-                                    </span>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleQuickBindModel(providerModelTab, modelId)}
-                                      disabled={Boolean(quickBindingKey)}
-                                      className="bm-btn bm-btn-secondary bm-btn-sm"
-                                      style={{ height: '26px', padding: '0 8px' }}
-                                    >
-                                      <Star size={11} />
-                                      <span>{isBindingThis ? '设置中...' : '设为默认'}</span>
-                                    </button>
+                                  {!isCreatingProvider && (
+                                    isCurrentDefault ? (
+                                      <span className="bm-badge bm-badge-primary">
+                                        <Check size={11} /> 当前默认
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleQuickBindModel(providerModelTab, modelId)}
+                                        disabled={Boolean(quickBindingKey)}
+                                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                                        style={{ height: '26px', padding: '0 8px' }}
+                                      >
+                                        <Star size={11} />
+                                        <span>{isBindingThis ? '设置中...' : '设为默认'}</span>
+                                      </button>
+                                    )
                                   )}
                                   <button
                                     type="button"

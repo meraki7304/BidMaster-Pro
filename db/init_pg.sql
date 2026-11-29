@@ -312,12 +312,12 @@ COMMENT ON COLUMN notifications.created_at IS '通知创建时间';
 
 -- 6.4 模型供应商池表 - 统一管理大模型/向量/AI配图供应商凭证与协议
 CREATE TABLE IF NOT EXISTS model_providers (
-    id VARCHAR(64) PRIMARY KEY,                        -- 供应商唯一标识（如 siliconflow/deepseek/dashscope/volcengine/openai/google/ollama/builtin_free/custom-xxxx）
+    id VARCHAR(64) PRIMARY KEY,                        -- 供应商唯一标识（如 siliconflow/deepseek/dashscope/volcengine/openai/custom-xxxx）
     name VARCHAR(120) NOT NULL,                        -- 供应商显示名称
     api_base VARCHAR(500) DEFAULT '',                  -- API 基础地址
     api_key TEXT DEFAULT '',                           -- API 密钥（服务端存储，对外接口脱敏返回）
     llm_protocol VARCHAR(40) DEFAULT 'openai',         -- 对话协议：openai / openai_responses / anthropic
-    image_protocol VARCHAR(40) DEFAULT '',             -- 配图协议：openai_image / siliconflow_image / dashscope_image / google_imagen / volcengine_ark / builtin_free / ''
+    image_protocol VARCHAR(40) DEFAULT '',             -- 配图协议：openai_image / siliconflow_image / dashscope_image / volcengine_ark / ''
     capabilities JSON DEFAULT '[]',                    -- 支持的能力列表：["llm", "embedding", "image"] 的子集
     models JSON DEFAULT '{}',                          -- 已拉取/配置的模型分类：{"llm": [], "embedding": [], "image": []}
     is_builtin BOOLEAN DEFAULT FALSE,                  -- 是否为内置预设供应商

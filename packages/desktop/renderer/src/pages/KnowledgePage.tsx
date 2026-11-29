@@ -45,17 +45,6 @@ interface UploadQueueItem {
   error?: string;
 }
 
-function isLocalEndpoint(apiBase: string): boolean {
-  if (!apiBase) return false;
-  try {
-    const normalized = /^https?:\/\//i.test(apiBase) ? apiBase : `http://${apiBase}`;
-    const host = new URL(normalized).hostname.toLowerCase();
-    return ['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'].includes(host);
-  } catch {
-    return false;
-  }
-}
-
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -121,10 +110,7 @@ export default function KnowledgePage() {
     return knowledgeBases.filter((kb) => kb.name.toLowerCase().includes(keyword));
   }, [knowledgeBases, kbFilter]);
 
-  const needsEmbeddingKey =
-    embeddingConfig !== null &&
-    !isLocalEndpoint(embeddingConfig.api_base) &&
-    !embeddingConfig.has_api_key;
+  const needsEmbeddingKey = embeddingConfig !== null && !embeddingConfig.has_api_key;
 
   const loadKnowledgeBases = useCallback(async (preferredId?: string) => {
     setListLoading(true);
@@ -348,8 +334,7 @@ export default function KnowledgePage() {
             >
               <Database size={13} />
               <span>
-                {isLocalEndpoint(embeddingConfig.api_base) ? 'Ollama 本地' : '在线 API'} ·{' '}
-                <strong>{embeddingConfig.model || '未设置'}</strong>
+                在线 API · <strong>{embeddingConfig.model || '未设置'}</strong>
               </span>
             </span>
           )}
@@ -487,7 +472,7 @@ export default function KnowledgePage() {
                   ）
                 </>
               ) : null}
-              ，文档切片向量化与语义检索需要先前往设置填写 OpenAI 兼容接口的 API Key 并获取模型列表，或切换为本机 Ollama 服务。
+              ，文档切片向量化与语义检索需要先前往设置填写 OpenAI 兼容接口的 API Key 并获取模型列表。
             </div>
           </div>
           <button
@@ -559,9 +544,7 @@ export default function KnowledgePage() {
             title={embeddingConfig?.model || '未检测'}
           >
             {embeddingConfig
-              ? isLocalEndpoint(embeddingConfig.api_base)
-                ? 'Ollama 本地'
-                : needsEmbeddingKey
+              ? needsEmbeddingKey
                 ? '待配置 Key'
                 : '在线 API 就绪'
               : '未检测到配置'}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -17,9 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.rag_engine import Embedder
 from core.settings import (
     get_settings,
-    normalize_embedding_mode,
+    merge_http_headers,
+    normalize_custom_headers,
     normalize_embedding_protocol,
     normalize_llm_protocol,
+    redact_custom_header_secrets,
     reset_settings,
 )
 from services.database import get_db, is_db_ready
@@ -34,6 +37,7 @@ from services.model_hub import (
     CAPABILITIES,
     DEFAULT_IMAGE_BINDING_CONFIG,
     IMAGE_PROTOCOLS,
+    RETIRED_BUILTIN_PROVIDER_IDS,
     init_model_hub,
     is_provider_configured,
     match_host_to_provider_id,
@@ -226,13 +230,6 @@ LLM_PROVIDERS: list[dict[str, Any]] = [
         "models": [],
     },
     {
-        "id": "ollama",
-        "name": "Ollama (本地)",
-        "protocol": "openai",
-        "api_base": "http://localhost:11434/v1",
-        "models": [],
-    },
-    {
         "id": "custom",
         "name": "自定义中转 / 兼容接口",
         "protocol": "openai",
@@ -245,7 +242,6 @@ EMBEDDING_PRESETS: list[dict[str, Any]] = [
     {
         "id": "siliconflow",
         "name": "硅基流动",
-        "mode": "api",
         "protocol": "openai",
         "api_base": "https://api.siliconflow.cn/v1",
         "models": [],
@@ -253,7 +249,6 @@ EMBEDDING_PRESETS: list[dict[str, Any]] = [
     {
         "id": "dashscope",
         "name": "阿里百炼",
-        "mode": "api",
         "protocol": "openai",
         "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "models": [],
@@ -261,23 +256,13 @@ EMBEDDING_PRESETS: list[dict[str, Any]] = [
     {
         "id": "openai",
         "name": "OpenAI",
-        "mode": "api",
         "protocol": "openai",
         "api_base": "https://api.openai.com/v1",
         "models": [],
     },
     {
-        "id": "ollama",
-        "name": "Ollama (本地)",
-        "mode": "api",
-        "protocol": "openai",
-        "api_base": "http://localhost:11434/v1",
-        "models": [],
-    },
-    {
         "id": "custom",
         "name": "自定义接口",
-        "mode": "api",
         "protocol": "openai",
         "api_base": "",
         "models": [],
@@ -333,7 +318,6 @@ class FetchModelsRequest(BaseModel):
 
 
 class EmbeddingConfigUpdate(BaseModel):
-    mode: str = "api"
     protocol: str = ""
     model: str = ""
     api_base: str = ""
@@ -342,7 +326,6 @@ class EmbeddingConfigUpdate(BaseModel):
 
 
 class EmbeddingTestRequest(BaseModel):
-    mode: str | None = None
     protocol: str | None = None
     model: str | None = None
     api_base: str | None = None
@@ -360,6 +343,7 @@ class ModelProviderCreate(BaseModel):
     models: dict[str, list[str]] | None = None
     enabled: bool = True
     sort_order: int | None = None
+    custom_headers: dict[str, str] | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -374,14 +358,26 @@ class ModelProviderUpdate(BaseModel):
     models: dict[str, list[str]] | None = None
     enabled: bool | None = None
     sort_order: int | None = None
+    custom_headers: dict[str, str] | None = None
     extra: dict[str, Any] | None = None
 
 
 class ProviderFetchModelsRequest(BaseModel):
+    provider_id: str = ""
     api_base: str = ""
     api_key: str = ""
     llm_protocol: str = ""
     kind: str = "all"
+    custom_headers: dict[str, str] | None = None
+
+
+class ProviderTestRequest(BaseModel):
+    provider_id: str = ""
+    api_base: str = ""
+    api_key: str = ""
+    llm_protocol: str = ""
+    model: str = ""
+    custom_headers: dict[str, str] | None = None
 
 
 class ModelBindingUpdate(BaseModel):
@@ -398,6 +394,7 @@ class ModelBindingTestRequest(BaseModel):
     api_key: str | None = None
     llm_protocol: str | None = None
     image_protocol: str | None = None
+    custom_headers: dict[str, str] | None = None
 
 
 # ==================== 公共工具函数 ====================
@@ -417,10 +414,6 @@ def _extract_host(url: str | None) -> str:
         return ""
     parsed = urlparse(raw if "://" in raw else f"http://{raw}")
     return (parsed.hostname or "").lower()
-
-
-def _is_local_host(url: str | None) -> bool:
-    return _extract_host(url) in {"localhost", "127.0.0.1", "::1"}
 
 
 def _is_same_host(candidate_base: str | None, saved_base: str | None) -> bool:
@@ -507,7 +500,6 @@ def _extract_model_ids(payload: Any) -> list[str]:
             raw = raw_id or raw_name or raw_model or ""
             if isinstance(raw, str):
                 model_id = raw.strip()
-                # Google AI Studio /v1beta/models 返回 "models/imagen-3.0-generate-002"
                 if not raw_id and model_id.startswith("models/"):
                     model_id = model_id[len("models/"):]
         if model_id:
@@ -593,8 +585,59 @@ def _http_error_message(resp: httpx.Response) -> str:
     )
 
 
+_PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_RESERVED_PROVIDER_IDS: frozenset[str] = frozenset({"default", "auto", "test", "fetch-models"})
+
+
+def _has_auth_credential(api_key: str, custom_headers: dict[str, str] | None) -> bool:
+    if (api_key or "").strip():
+        return True
+    headers = normalize_custom_headers(custom_headers)
+    return any(k.lower() in ("authorization", "x-api-key", "api-key") for k in headers)
+
+
+def _merge_provider_extra(
+    existing_extra: dict[str, Any] | None,
+    incoming_extra: dict[str, Any] | None,
+    incoming_headers: dict[str, str] | None,
+) -> dict[str, Any]:
+    merged = dict(incoming_extra) if incoming_extra is not None else dict(existing_extra or {})
+    if incoming_headers is not None:
+        cleaned = normalize_custom_headers(incoming_headers)
+        if cleaned:
+            merged["custom_headers"] = cleaned
+        else:
+            merged.pop("custom_headers", None)
+    elif "custom_headers" in merged:
+        cleaned = normalize_custom_headers(merged.get("custom_headers"))
+        if cleaned:
+            merged["custom_headers"] = cleaned
+        else:
+            merged.pop("custom_headers", None)
+    return merged
+
+
+def _resolve_effective_custom_headers(
+    req_headers: dict[str, str] | None,
+    stored_headers: dict[str, str] | None,
+    req_base: str | None,
+    stored_base: str | None,
+) -> dict[str, str]:
+    if req_headers is not None:
+        return normalize_custom_headers(req_headers)
+    if _is_same_host(req_base, stored_base):
+        return normalize_custom_headers(stored_headers)
+    return {}
+
+
 def _serialize_provider(p: ModelProvider) -> dict[str, Any]:
     raw_key = (p.api_key or "").strip()
+    extra = dict(p.extra or {})
+    custom_headers = normalize_custom_headers(extra.get("custom_headers"))
+    if custom_headers:
+        extra["custom_headers"] = custom_headers
+    else:
+        extra.pop("custom_headers", None)
     return {
         "id": p.id,
         "name": p.name,
@@ -607,9 +650,12 @@ def _serialize_provider(p: ModelProvider) -> dict[str, Any]:
         "models": normalize_models_dict(p.models),
         "is_builtin": bool(p.is_builtin),
         "enabled": bool(p.enabled),
-        "configured": is_provider_configured(p.id, p.api_base, raw_key, p.image_protocol),
+        "configured": is_provider_configured(
+            p.id, p.api_base, raw_key, p.image_protocol, custom_headers=custom_headers
+        ),
         "sort_order": int(p.sort_order if p.sort_order is not None else 100),
-        "extra": dict(p.extra or {}),
+        "custom_headers": custom_headers,
+        "extra": extra,
     }
 
 
@@ -618,7 +664,7 @@ def _serialize_binding(cap: str, row: ModelBinding | None) -> dict[str, Any]:
     if row is None:
         return {
             "capability": cap,
-            "provider_id": "builtin_free" if cap == "image" else "",
+            "provider_id": "",
             "model": "",
             "config": default_cfg,
         }
@@ -633,9 +679,95 @@ def _serialize_binding(cap: str, row: ModelBinding | None) -> dict[str, Any]:
     }
 
 
-def _sanitize_error_text(text: str) -> str:
-    """脱敏异常文本中可能携带的查询参数密钥（如 ?key=... 或 &key=...）。"""
-    return re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", text or "", flags=re.IGNORECASE)
+def _sanitize_error_text(
+    text: str,
+    api_key: str = "",
+    custom_headers: dict[str, str] | None = None,
+) -> str:
+    """脱敏异常文本中可能携带的查询参数密钥、明文 API Key 与敏感请求头值。"""
+    sanitized = re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", text or "", flags=re.IGNORECASE)
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key and len(cleaned_key) >= 4:
+        sanitized = sanitized.replace(cleaned_key, "***")
+    return redact_custom_header_secrets(sanitized, custom_headers)
+
+
+async def _probe_remote_models(
+    raw_base: str,
+    api_key: str,
+    protocol: str,
+    custom_headers: dict[str, str] | None = None,
+) -> tuple[list[str] | None, str, int | None, str, int]:
+    """探测远端 /models 接口并返回 (models, error, http_status, endpoint_url, latency_ms)。"""
+    t0 = time.perf_counter()
+    primary_error = ""
+    http_status: int | None = None
+    models_url = ""
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            if protocol == "anthropic":
+                anthropic_base = _normalize_anthropic_base(raw_base)
+                models_url = f"{anthropic_base}/v1/models"
+                base_headers: dict[str, str] = {"anthropic-version": "2023-06-01"}
+                if api_key:
+                    base_headers["x-api-key"] = api_key
+                headers = merge_http_headers(base_headers, custom_headers)
+                try:
+                    resp = await client.get(models_url, headers=headers)
+                    # 部分兼容中转站要求 Authorization: Bearer，返回 401 时自动兜底重试一次
+                    if resp.status_code == 401 and api_key:
+                        bearer_headers = merge_http_headers(
+                            {
+                                "Authorization": f"Bearer {api_key}",
+                                "anthropic-version": "2023-06-01",
+                            },
+                            custom_headers,
+                        )
+                        resp = await client.get(models_url, headers=bearer_headers)
+                    http_status = resp.status_code
+                    latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                    if resp.status_code == 200:
+                        return _extract_model_ids(resp.json()), "", http_status, models_url, latency_ms
+                    primary_error = _http_error_message(resp)
+                except httpx.TimeoutException:
+                    primary_error = "请求超时，请检查 API Base 地址与网络连接"
+                except httpx.ConnectError:
+                    primary_error = "无法连接到模型服务，请检查 API Base 地址或网络连接"
+                except Exception as e:
+                    primary_error = f"获取模型列表失败: {_sanitize_error_text(str(e), api_key, custom_headers)}"
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                return None, primary_error or "获取模型列表失败", http_status, models_url, latency_ms
+
+            # openai / openai_responses
+            normalized_base = _normalize_openai_base(raw_base)
+            models_url = f"{normalized_base}/models"
+            base_headers = {}
+            if api_key:
+                base_headers["Authorization"] = f"Bearer {api_key}"
+            headers = merge_http_headers(base_headers, custom_headers)
+
+            raw_models: list[str] | None = None
+            try:
+                resp = await client.get(models_url, headers=headers)
+                http_status = resp.status_code
+                if resp.status_code == 200:
+                    raw_models = _extract_model_ids(resp.json())
+                else:
+                    primary_error = _http_error_message(resp)
+            except httpx.TimeoutException:
+                primary_error = "请求超时，请检查 API Base 地址与网络连接"
+            except httpx.ConnectError:
+                primary_error = "无法连接到模型服务，请检查 API Base 地址或网络连接"
+            except Exception as e:
+                primary_error = f"获取模型列表失败: {_sanitize_error_text(str(e), api_key, custom_headers)}"
+
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            if raw_models is None:
+                return None, primary_error or "获取模型列表失败", http_status, models_url, latency_ms
+            return raw_models, "", http_status, models_url, latency_ms
+    except Exception as e:
+        latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return None, f"获取模型列表失败: {_sanitize_error_text(str(e), api_key, custom_headers)}", http_status, models_url, latency_ms
 
 
 async def _fetch_remote_model_ids(
@@ -643,101 +775,16 @@ async def _fetch_remote_model_ids(
     api_key: str,
     protocol: str,
     provider_id: str = "",
+    custom_headers: dict[str, str] | None = None,
 ) -> tuple[list[str] | None, str]:
-    """统一拉取远端模型列表（支持 OpenAI / Anthropic / Google / 本机 Ollama）。"""
-    primary_error = ""
-    try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            if protocol == "anthropic":
-                anthropic_base = _normalize_anthropic_base(raw_base)
-                models_url = f"{anthropic_base}/v1/models"
-                headers: dict[str, str] = {"anthropic-version": "2023-06-01"}
-                if api_key:
-                    headers["x-api-key"] = api_key
-                try:
-                    resp = await client.get(models_url, headers=headers)
-                    # 部分兼容中转站要求 Authorization: Bearer，返回 401 时自动兜底重试一次
-                    if resp.status_code == 401 and api_key:
-                        bearer_headers = {
-                            "Authorization": f"Bearer {api_key}",
-                            "anthropic-version": "2023-06-01",
-                        }
-                        resp = await client.get(models_url, headers=bearer_headers)
-                    if resp.status_code == 200:
-                        return _extract_model_ids(resp.json()), ""
-                    primary_error = _http_error_message(resp)
-                except httpx.TimeoutException:
-                    primary_error = "请求超时，请检查 API Base 地址与网络连接"
-                except httpx.ConnectError:
-                    primary_error = "无法连接到模型服务，请检查 API Base 地址或网络连接"
-                except Exception as e:
-                    primary_error = f"获取模型列表失败: {e}"
-                return None, primary_error or "获取模型列表失败"
-
-            # Google AI Studio 原生模型列表端点（通过 x-goog-api-key 请求头传参，避免 URL 泄露密钥）
-            if _extract_host(raw_base) == "generativelanguage.googleapis.com":
-                base_clean = raw_base.rstrip("/")
-                models_url = f"{base_clean}/models"
-                google_headers: dict[str, str] = {}
-                if api_key:
-                    google_headers["x-goog-api-key"] = api_key
-                try:
-                    resp = await client.get(models_url, headers=google_headers)
-                    if resp.status_code == 200:
-                        return _extract_model_ids(resp.json()), ""
-                    primary_error = _http_error_message(resp)
-                except httpx.TimeoutException:
-                    primary_error = "请求超时，请检查 API Base 地址与网络连接"
-                except httpx.ConnectError:
-                    primary_error = "无法连接到 Google AI Studio 服务，请检查网络连接"
-                except Exception as e:
-                    primary_error = f"获取模型列表失败: {_sanitize_error_text(str(e))}"
-                return None, primary_error or "获取模型列表失败"
-
-            # openai / openai_responses
-            normalized_base = _normalize_openai_base(raw_base)
-            models_url = f"{normalized_base}/models"
-            headers = {}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-
-            parsed = urlparse(normalized_base)
-            is_local_ollama = _is_local_host(normalized_base) and (
-                parsed.port == 11434 or (provider_id or "").strip().lower() == "ollama"
-            )
-            ollama_tags_url = f"{parsed.scheme}://{parsed.netloc}/api/tags" if is_local_ollama else ""
-
-            raw_models: list[str] | None = None
-            try:
-                resp = await client.get(models_url, headers=headers)
-                if resp.status_code == 200:
-                    extracted = _extract_model_ids(resp.json())
-                    if extracted or not ollama_tags_url:
-                        raw_models = extracted
-                    else:
-                        primary_error = "OpenAI 兼容接口返回空模型列表"
-                else:
-                    primary_error = _http_error_message(resp)
-            except httpx.TimeoutException:
-                primary_error = "请求超时，请检查 API Base 地址与网络连接"
-            except httpx.ConnectError:
-                primary_error = "无法连接到模型服务，请检查 API Base 地址或本地服务是否已启动"
-            except Exception as e:
-                primary_error = f"获取模型列表失败: {e}"
-
-            if raw_models is None and ollama_tags_url:
-                try:
-                    tags_resp = await client.get(ollama_tags_url)
-                    if tags_resp.status_code == 200:
-                        raw_models = _extract_model_ids(tags_resp.json())
-                except Exception:
-                    pass
-
-            if raw_models is None:
-                return None, primary_error or "获取模型列表失败"
-            return raw_models, ""
-    except Exception as e:
-        return None, f"获取模型列表失败: {_sanitize_error_text(str(e))}"
+    """统一拉取远端模型列表（支持 OpenAI / Anthropic 兼容协议）。"""
+    raw_models, err, _, _, _ = await _probe_remote_models(
+        raw_base=raw_base,
+        api_key=api_key,
+        protocol=protocol,
+        custom_headers=custom_headers,
+    )
+    return raw_models, err
 
 
 def _sync_env_for_llm_binding(provider: ModelProvider, model: str) -> None:
@@ -756,7 +803,6 @@ def _sync_env_for_llm_binding(provider: ModelProvider, model: str) -> None:
 def _sync_env_for_embedding_binding(provider: ModelProvider, model: str) -> None:
     env_path = get_settings().get_env_file_path()
     updates: dict[str, str] = {
-        "BMP_EMBEDDING_MODE": "api",
         "BMP_EMBEDDING_PROTOCOL": "openai",
         "BMP_EMBEDDING_API_BASE": (provider.api_base or "").strip(),
         "BMP_EMBEDDING_API_KEY": (provider.api_key or "").strip(),
@@ -773,13 +819,24 @@ def _sync_env_for_image_provider(provider: ModelProvider) -> None:
     key = (provider.api_key or "").strip()
     if provider.id == "volcengine":
         _write_env_updates(env_path, {"VOLCENGINE_API_KEY": key})
-    elif provider.id == "google":
-        _write_env_updates(env_path, {"GOOGLE_API_KEY": key})
 
 
 async def _ensure_hub_seeded(db: AsyncSession) -> None:
     first = (await db.execute(select(ModelProvider.id).limit(1))).scalar_one_or_none()
     if first is None:
+        await init_model_hub(db=db)
+        return
+    retired = (
+        await db.execute(
+            select(ModelProvider.id)
+            .where(
+                ModelProvider.id.in_(list(RETIRED_BUILTIN_PROVIDER_IDS)),
+                ModelProvider.is_builtin.is_(True),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if retired is not None:
         await init_model_hub(db=db)
 
 
@@ -817,10 +874,15 @@ async def create_model_provider(
     if not name:
         raise HTTPException(status_code=400, detail="供应商名称不能为空")
 
-    if req.id and req.id.strip():
-        pid = re.sub(r"[^a-z0-9_-]+", "-", req.id.strip().lower()).strip("-")
-        if not pid:
-            raise HTTPException(status_code=400, detail="供应商 ID 格式无效")
+    if req.id is not None and req.id.strip():
+        pid = req.id.strip().lower()
+        if not _PROVIDER_ID_RE.match(pid):
+            raise HTTPException(
+                status_code=400,
+                detail="供应商标识仅支持小写字母、数字、连字符(-)与下划线(_)，且须以字母或数字开头",
+            )
+        if pid in _RESERVED_PROVIDER_IDS:
+            raise HTTPException(status_code=400, detail=f"供应商标识「{pid}」为系统保留字，请更换其他标识")
     else:
         pid = f"custom-{uuid.uuid4().hex[:8]}"
 
@@ -828,13 +890,15 @@ async def create_model_provider(
         await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
     ).scalar_one_or_none()
     if exists is not None:
-        raise HTTPException(status_code=400, detail=f"供应商 ID「{pid}」已存在")
+        raise HTTPException(status_code=400, detail=f"供应商标识「{pid}」已存在，请更换其他标识")
 
     caps = normalize_capabilities(req.capabilities) or ["llm"]
     llm_proto = normalize_llm_protocol(req.llm_protocol)
     image_proto = normalize_image_protocol(req.image_protocol)
     if "image" in caps and not image_proto:
         image_proto = "openai_image"
+
+    merged_extra = _merge_provider_extra(None, req.extra, req.custom_headers)
 
     provider = ModelProvider(
         id=pid,
@@ -848,12 +912,200 @@ async def create_model_provider(
         is_builtin=False,
         enabled=bool(req.enabled),
         sort_order=req.sort_order if req.sort_order is not None else 100,
-        extra=dict(req.extra or {}),
+        extra=merged_extra,
     )
     db.add(provider)
     await db.flush()
     await reload_model_hub(db=db)
     return {"success": True, "provider": _serialize_provider(provider)}
+
+
+@router.post("/model-providers/test")
+async def test_model_provider(
+    req: ProviderTestRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """供应商级连接测试（支持新建草稿与已保存供应商），返回状态与延迟（ms）。"""
+    await _ensure_hub_seeded(db)
+    provider: ModelProvider | None = None
+    pid = (req.provider_id or "").strip()
+    if pid:
+        provider = (
+            await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
+        ).scalar_one_or_none()
+
+    req_base = (req.api_base or "").strip()
+    stored_base = (provider.api_base or "").strip() if provider else ""
+    raw_base = req_base or stored_base
+    if not raw_base:
+        return {"success": False, "error": "请先填写 API Base URL"}
+    if not raw_base.startswith(("http://", "https://")):
+        return {"success": False, "error": "API Base 地址无效，请以 http:// 或 https:// 开头"}
+
+    protocol = (
+        normalize_llm_protocol(req.llm_protocol)
+        if (req.llm_protocol or "").strip()
+        else normalize_llm_protocol(provider.llm_protocol if provider else "openai")
+    )
+
+    api_key = (req.api_key or "").strip()
+    if not api_key and provider and (provider.api_key or "").strip() and _is_same_host(raw_base, stored_base):
+        api_key = provider.api_key.strip()
+
+    stored_headers = (provider.extra or {}).get("custom_headers") if provider else None
+    custom_headers = _resolve_effective_custom_headers(
+        req.custom_headers, stored_headers, req_base, stored_base
+    )
+
+    if not _has_auth_credential(api_key, custom_headers):
+        return {"success": False, "error": "请先填写 API Key（或在自定义请求头中配置鉴权头）"}
+
+    raw_models, err, http_status, endpoint_url, latency_ms = await _probe_remote_models(
+        raw_base=raw_base,
+        api_key=api_key,
+        protocol=protocol,
+        custom_headers=custom_headers,
+    )
+    if raw_models is not None:
+        return {
+            "success": True,
+            "latency_ms": latency_ms,
+            "models_count": len(raw_models),
+            "protocol": protocol,
+            "endpoint": endpoint_url,
+            "message": f"连接成功（发现 {len(raw_models)} 个模型）",
+        }
+
+    # 若网关未实现 /models (HTTP 404)，且存在可用模型，则回退发一次轻量对话探测
+    fallback_model = (req.model or "").strip()
+    if not fallback_model and provider is not None:
+        provider_models = normalize_models_dict(provider.models)
+        if provider_models.get("llm"):
+            fallback_model = provider_models["llm"][0]
+
+    if http_status == 404 and fallback_model:
+        from core.llm_gateway import LLMGateway
+
+        t_chat = time.perf_counter()
+        try:
+            gateway = LLMGateway({
+                "protocol": protocol,
+                "providers": [{
+                    "protocol": protocol,
+                    "api_key": api_key,
+                    "api_base": raw_base,
+                    "custom_headers": custom_headers,
+                }],
+                "default_model": fallback_model,
+                "fallback_models": [],
+                "max_retries": 1,
+            })
+            await gateway.chat(
+                messages=[{"role": "user", "content": "ping"}],
+                temperature=0.0,
+                max_tokens=16,
+            )
+            chat_latency_ms = max(1, int((time.perf_counter() - t_chat) * 1000))
+            return {
+                "success": True,
+                "latency_ms": chat_latency_ms,
+                "protocol": protocol,
+                "message": f"接口连通成功（该网关未开放 /models，已通过模型 {fallback_model} 实测）",
+            }
+        except Exception as e:
+            chat_latency_ms = max(1, int((time.perf_counter() - t_chat) * 1000))
+            return {
+                "success": False,
+                "latency_ms": chat_latency_ms,
+                "protocol": protocol,
+                "error": _sanitize_error_text(str(e), api_key, custom_headers),
+            }
+
+    return {
+        "success": False,
+        "latency_ms": latency_ms,
+        "protocol": protocol,
+        "endpoint": endpoint_url,
+        "error": _sanitize_error_text(err or "连接测试失败", api_key, custom_headers),
+    }
+
+
+@router.post("/model-providers/fetch-models")
+async def fetch_draft_provider_models(
+    req: ProviderFetchModelsRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """草稿态/新建态拉取并自动分类模型列表（无需先保存供应商）。"""
+    await _ensure_hub_seeded(db)
+    provider: ModelProvider | None = None
+    pid = (req.provider_id or "").strip()
+    if pid:
+        provider = (
+            await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
+        ).scalar_one_or_none()
+
+    empty_models = {"llm": [], "embedding": [], "image": []}
+    req_base = (req.api_base or "").strip()
+    stored_base = (provider.api_base or "").strip() if provider else ""
+    raw_base = req_base or stored_base
+    if not raw_base:
+        return {
+            "success": False,
+            "models": empty_models,
+            "raw_total": 0,
+            "error": "请先填写 API Base 地址后再拉取模型列表",
+        }
+    if not raw_base.startswith(("http://", "https://")):
+        return {
+            "success": False,
+            "models": empty_models,
+            "raw_total": 0,
+            "error": "API Base 地址无效，请以 http:// 或 https:// 开头",
+        }
+
+    protocol = (
+        normalize_llm_protocol(req.llm_protocol)
+        if (req.llm_protocol or "").strip()
+        else normalize_llm_protocol(provider.llm_protocol if provider else "openai")
+    )
+    api_key = (req.api_key or "").strip()
+    if not api_key and provider and (provider.api_key or "").strip() and _is_same_host(raw_base, stored_base):
+        api_key = provider.api_key.strip()
+
+    stored_headers = (provider.extra or {}).get("custom_headers") if provider else None
+    custom_headers = _resolve_effective_custom_headers(
+        req.custom_headers, stored_headers, req_base, stored_base
+    )
+
+    raw_models, err, _, _, latency_ms = await _probe_remote_models(
+        raw_base=raw_base,
+        api_key=api_key,
+        protocol=protocol,
+        custom_headers=custom_headers,
+    )
+    if raw_models is None:
+        return {
+            "success": False,
+            "models": empty_models,
+            "raw_total": 0,
+            "latency_ms": latency_ms,
+            "error": _sanitize_error_text(err or "获取模型列表失败", api_key, custom_headers),
+        }
+
+    kind = (req.kind or "all").strip().lower()
+    if kind in CAPABILITIES:
+        filtered, _ = _filter_models_by_kind(raw_models, kind)
+        classified = dict(empty_models)
+        classified[kind] = filtered
+    else:
+        classified = classify_models(raw_models)
+
+    return {
+        "success": True,
+        "models": classified,
+        "raw_total": len(raw_models),
+        "latency_ms": latency_ms,
+    }
 
 
 @router.put("/model-providers/{provider_id}")
@@ -912,8 +1164,8 @@ async def update_model_provider(
     if req.sort_order is not None:
         provider.sort_order = int(req.sort_order)
 
-    if req.extra is not None:
-        provider.extra = dict(req.extra)
+    if req.extra is not None or req.custom_headers is not None:
+        provider.extra = _merge_provider_extra(provider.extra, req.extra, req.custom_headers)
 
     provider.updated_at = datetime.now()
     await db.flush()
@@ -936,7 +1188,7 @@ async def update_model_provider(
     if "embedding" not in bound_caps:
         reset_embedder()
 
-    if key_changed and provider.id in ("volcengine", "google"):
+    if key_changed and provider.id == "volcengine":
         _sync_env_for_image_provider(provider)
 
     return {"success": True, "provider": _serialize_provider(provider)}
@@ -1004,13 +1256,15 @@ async def fetch_provider_models(
         raise HTTPException(status_code=404, detail="供应商不存在")
 
     current_models = normalize_models_dict(provider.models)
-    raw_base = (req.api_base or "").strip() or (provider.api_base or "").strip()
-    if provider.id == "builtin_free" or not raw_base:
+    req_base = (req.api_base or "").strip()
+    stored_base = (provider.api_base or "").strip()
+    raw_base = req_base or stored_base
+    if not raw_base:
         return {
             "success": False,
             "models": current_models,
             "raw_total": 0,
-            "error": "该供应商无需或未填写 API Base 地址，无法拉取远端模型列表",
+            "error": "该供应商未填写 API Base 地址，无法拉取远端模型列表",
         }
 
     if not raw_base.startswith(("http://", "https://")):
@@ -1027,21 +1281,27 @@ async def fetch_provider_models(
         else normalize_llm_protocol(provider.llm_protocol)
     )
     api_key = (req.api_key or "").strip()
-    if not api_key and (provider.api_key or "").strip() and _is_same_host(raw_base, provider.api_base):
+    if not api_key and (provider.api_key or "").strip() and _is_same_host(raw_base, stored_base):
         api_key = provider.api_key.strip()
 
-    raw_models, err = await _fetch_remote_model_ids(
+    stored_headers = (provider.extra or {}).get("custom_headers")
+    custom_headers = _resolve_effective_custom_headers(
+        req.custom_headers, stored_headers, req_base, stored_base
+    )
+
+    raw_models, err, _, _, latency_ms = await _probe_remote_models(
         raw_base=raw_base,
         api_key=api_key,
         protocol=protocol,
-        provider_id=provider_id,
+        custom_headers=custom_headers,
     )
     if raw_models is None:
         return {
             "success": False,
             "models": current_models,
             "raw_total": 0,
-            "error": err or "获取模型列表失败",
+            "latency_ms": latency_ms,
+            "error": _sanitize_error_text(err or "获取模型列表失败", api_key, custom_headers),
         }
 
     kind = (req.kind or "all").strip().lower()
@@ -1061,6 +1321,7 @@ async def fetch_provider_models(
         "success": True,
         "models": updated_models,
         "raw_total": len(raw_models),
+        "latency_ms": latency_ms,
     }
 
 
@@ -1076,8 +1337,6 @@ async def update_model_binding(
 
     await _ensure_hub_seeded(db)
     pid = (req.provider_id or "").strip()
-    if pid.lower() == "fallback":
-        pid = "builtin_free"
     if not pid:
         raise HTTPException(status_code=400, detail="请选择模型供应商")
 
@@ -1131,7 +1390,7 @@ async def update_model_binding(
         _sync_env_for_llm_binding(provider, model)
     elif cap == "embedding":
         _sync_env_for_embedding_binding(provider, model)
-    elif cap == "image" and provider.id in ("volcengine", "google") and (provider.api_key or "").strip():
+    elif cap == "image" and provider.id == "volcengine" and (provider.api_key or "").strip():
         _sync_env_for_image_provider(provider)
 
     return {
@@ -1156,6 +1415,9 @@ async def test_model_binding(req: ModelBindingTestRequest):
     effective_key = (req.api_key or "").strip()
     if not effective_key and resolved.api_key and (not req_base or _is_same_host(req_base, resolved.api_base)):
         effective_key = resolved.api_key
+    effective_headers = _resolve_effective_custom_headers(
+        req.custom_headers, resolved.custom_headers, req_base, resolved.api_base
+    )
     effective_model = (req.model or "").strip() or resolved.model
     effective_llm_proto = (
         normalize_llm_protocol(req.llm_protocol)
@@ -1168,6 +1430,7 @@ async def test_model_binding(req: ModelBindingTestRequest):
         else resolved.image_protocol
     )
 
+    t0 = time.perf_counter()
     try:
         if cap == "llm":
             from core.llm_gateway import LLMGateway
@@ -1176,7 +1439,7 @@ async def test_model_binding(req: ModelBindingTestRequest):
                 return {"success": False, "error": "请先选择或填写对话模型名称"}
             if not effective_base:
                 return {"success": False, "error": "请先填写 API Base 地址"}
-            if not _is_local_host(effective_base) and not effective_key:
+            if not _has_auth_credential(effective_key, effective_headers):
                 return {"success": False, "error": "请先为该供应商配置 API Key"}
 
             gateway = LLMGateway({
@@ -1185,6 +1448,7 @@ async def test_model_binding(req: ModelBindingTestRequest):
                     "protocol": effective_llm_proto,
                     "api_key": effective_key,
                     "api_base": effective_base,
+                    "custom_headers": effective_headers,
                 }],
                 "default_model": effective_model,
                 "fallback_models": [],
@@ -1199,6 +1463,7 @@ async def test_model_binding(req: ModelBindingTestRequest):
                 "message": "对话模型连通性测试成功",
                 "response": result,
                 "protocol": effective_llm_proto,
+                "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
             }
 
         if cap == "embedding":
@@ -1206,15 +1471,15 @@ async def test_model_binding(req: ModelBindingTestRequest):
                 return {"success": False, "error": "请先选择或填写 Embedding 模型名称"}
             if not effective_base:
                 return {"success": False, "error": "请先填写 Embedding API Base 地址"}
-            if not _is_local_host(effective_base) and not effective_key:
+            if not _has_auth_credential(effective_key, effective_headers):
                 return {"success": False, "error": "请先为该供应商配置 API Key"}
 
             embedder = Embedder({
-                "mode": "api",
                 "protocol": "openai",
                 "model": effective_model,
                 "api_base": _normalize_openai_base(effective_base),
-                "api_key": effective_key or "ollama",
+                "api_key": effective_key,
+                "custom_headers": effective_headers,
             })
             vectors = await embedder.embed(["招投标知识库向量连通性测试"])
             if not vectors or not vectors[0]:
@@ -1225,12 +1490,16 @@ async def test_model_binding(req: ModelBindingTestRequest):
                 "dimension": dim,
                 "model": effective_model,
                 "protocol": "openai",
+                "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
                 "message": f"向量化成功（维度: {dim}）",
             }
 
         # cap == "image"
         from core.skill_engine.base import SkillContext
         from services.generate.skills.ai_image_skill import AiImageSkill
+
+        if not resolved.provider_id and not effective_img_proto:
+            return {"success": False, "error": "请先选择已配置的 AI 配图供应商"}
 
         params: dict[str, Any] = {
             "prompt": "Simple clean geometric blue and white icon, minimal flat style",
@@ -1242,8 +1511,9 @@ async def test_model_binding(req: ModelBindingTestRequest):
             "image_protocol": effective_img_proto,
             "image_size": "square",
             "remove_watermark": False,
-            "allow_fallback": False,
         }
+        if effective_headers:
+            params["custom_headers"] = effective_headers
         ctx = SkillContext(project_id="", db=None, llm=None, parameters=params)
         skill_res = await AiImageSkill().safe_execute(ctx)
         if not skill_res.success:
@@ -1254,9 +1524,10 @@ async def test_model_binding(req: ModelBindingTestRequest):
             "message": "AI 配图测试生成成功",
             "image_url": data.get("image_url", ""),
             "base64": data.get("base64", ""),
+            "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
         }
     except Exception as e:
-        return {"success": False, "error": _sanitize_error_text(str(e))}
+        return {"success": False, "error": _sanitize_error_text(str(e), effective_key, effective_headers)}
 
 
 # ==================== 历史兼容路由（同步更新 model_hub） ====================
@@ -1391,13 +1662,13 @@ async def _sync_legacy_embedding_to_hub(
                 capability="embedding",
                 provider_id=provider.id,
                 model=model,
-                config={"mode": "api", "protocol": "openai"},
+                config={"protocol": "openai"},
             )
         )
     else:
         binding.provider_id = provider.id
         binding.model = model
-        binding.config = {"mode": "api", "protocol": "openai"}
+        binding.config = {"protocol": "openai"}
         binding.updated_at = datetime.now()
 
     await db.flush()
@@ -1617,7 +1888,6 @@ async def get_embedding_config():
     resolved = resolve_capability("embedding")
     api_key = resolved.api_key
     return {
-        "mode": settings.embedding_mode,
         "protocol": settings.embedding_protocol,
         "model": resolved.model or settings.embedding_model,
         "api_base": resolved.api_base or settings.embedding_api_base,
@@ -1632,8 +1902,6 @@ async def update_embedding_config(
     req: EmbeddingConfigUpdate,
     db: AsyncSession = Depends(get_db),
 ):
-    mode = normalize_embedding_mode(req.mode)
-
     model = (req.model or "").strip()
     if not model:
         return {"success": False, "error": "Embedding 模型不能为空"}
@@ -1644,7 +1912,6 @@ async def update_embedding_config(
 
     env_path = get_settings().get_env_file_path()
     updates: dict[str, str] = {
-        "BMP_EMBEDDING_MODE": mode,
         "BMP_EMBEDDING_MODEL": model,
     }
     if raw_protocol:
@@ -1674,7 +1941,6 @@ async def update_embedding_config(
     effective_key = resolved.api_key if (db is not None and is_db_ready()) else new_settings.embedding_api_key
     return {
         "success": True,
-        "mode": new_settings.embedding_mode,
         "protocol": new_settings.embedding_protocol,
         "model": resolved.model or new_settings.embedding_model,
         "api_base": resolved.api_base or new_settings.embedding_api_base,
@@ -1690,8 +1956,6 @@ async def test_embedding(req: EmbeddingTestRequest):
         resolved = resolve_capability("embedding")
         saved_base = resolved.api_base
         saved_key = resolved.api_key
-
-        mode = normalize_embedding_mode(req.mode or settings.embedding_mode)
 
         model = (req.model or resolved.model or settings.embedding_model or "text-embedding-v3").strip()
         raw_api_base = (req.api_base or "").strip()
@@ -1711,17 +1975,15 @@ async def test_embedding(req: EmbeddingTestRequest):
 
         if not api_base:
             return {"success": False, "error": "请先填写 Embedding API Base 地址"}
-        if not _is_local_host(api_base) and not api_key:
+        if not api_key:
             return {"success": False, "error": "请先填写 Embedding API Key"}
         effective_base = _normalize_openai_base(api_base)
-        effective_key = api_key or "ollama"
 
         embedder = Embedder({
-            "mode": mode,
             "protocol": protocol,
             "model": model,
             "api_base": effective_base,
-            "api_key": effective_key,
+            "api_key": api_key,
         })
         vectors = await embedder.embed(["招投标知识库向量连通性测试"])
         if not vectors or not vectors[0]:

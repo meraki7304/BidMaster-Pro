@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Any
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings
@@ -11,6 +13,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 LLM_PROTOCOLS: tuple[str, ...] = ("openai", "openai_responses", "anthropic")
 EMBEDDING_PROTOCOLS: tuple[str, ...] = ("openai",)
+
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+_FORBIDDEN_CUSTOM_HEADERS: frozenset[str] = frozenset({
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+})
+_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "key",
+    "token",
+    "secret",
+    "cookie",
+    "pass",
+)
 
 _LLM_PROTOCOL_ALIASES: dict[str, str] = {
     "openai": "openai",
@@ -38,9 +56,65 @@ def normalize_embedding_protocol(value: str | None) -> str:
     return _EMBEDDING_PROTOCOL_ALIASES.get(raw, "openai")
 
 
-def normalize_embedding_mode(value: str | None) -> str:
-    """Embedding 统一走 OpenAI 兼容 API（含云端 API 与本机 Ollama），历史 local 值安全归一为 api。"""
-    return "api"
+def normalize_custom_headers(raw: Any) -> dict[str, str]:
+    """清洗并校验自定义 HTTP 请求头，防 CRLF 注入与传输层保留头覆盖。"""
+    pairs: list[tuple[str, str]] = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            pairs.append((str(k or ""), "" if v is None else str(v)))
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                pairs.append((str(item.get("key") or item.get("name") or ""), str(item.get("value") or "")))
+
+    cleaned: dict[str, str] = {}
+    seen_lower: dict[str, str] = {}
+    for raw_k, raw_v in pairs:
+        key = raw_k.strip()
+        val = raw_v.strip()
+        if not key or not val:
+            continue
+        if "\r" in key or "\n" in key or "\r" in val or "\n" in val:
+            continue
+        if not _HEADER_NAME_RE.match(key):
+            continue
+        low = key.lower()
+        if low in _FORBIDDEN_CUSTOM_HEADERS:
+            continue
+        prev_key = seen_lower.get(low)
+        if prev_key and prev_key != key:
+            cleaned.pop(prev_key, None)
+        seen_lower[low] = key
+        cleaned[key] = val
+    return cleaned
+
+
+def merge_http_headers(
+    base: dict[str, str],
+    custom_headers: dict[str, str] | None,
+) -> dict[str, str]:
+    """大小写不敏感合并自定义请求头到基础请求头中。"""
+    merged = dict(base)
+    normalized = normalize_custom_headers(custom_headers)
+    if not normalized:
+        return merged
+    lower_to_existing = {k.lower(): k for k in merged}
+    for key, val in normalized.items():
+        existing = lower_to_existing.get(key.lower())
+        if existing and existing != key:
+            merged.pop(existing, None)
+        merged[key] = val
+        lower_to_existing[key.lower()] = key
+    return merged
+
+
+def redact_custom_header_secrets(text: str, custom_headers: dict[str, str] | None) -> str:
+    """脱敏异常文本中可能出现的敏感自定义请求头值。"""
+    sanitized = str(text or "")
+    for key, val in normalize_custom_headers(custom_headers).items():
+        if len(val) >= 4 and any(kw in key.lower() for kw in _SENSITIVE_HEADER_KEYWORDS):
+            sanitized = sanitized.replace(val, "***")
+    return sanitized
 
 
 def get_bundle_root() -> Path:
@@ -80,10 +154,9 @@ class Settings(BaseSettings):
     llm_default_model: str = "deepseek/deepseek-chat"
     llm_api_key: str = ""
     llm_api_base: str = "https://api.deepseek.com"
-    llm_fallback_modes: str = "ollama/qwen2.5"
+    llm_fallback_modes: str = ""
     llm_max_retries: int = 3
 
-    embedding_mode: str = "api"
     embedding_protocol: str = "openai"
     embedding_model: str = "text-embedding-v3"
     embedding_api_key: str = ""
@@ -93,11 +166,6 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_llm_protocol(cls, v: object) -> str:
         return normalize_llm_protocol(None if v is None else str(v))
-
-    @field_validator("embedding_mode", mode="before")
-    @classmethod
-    def _validate_embedding_mode(cls, v: object) -> str:
-        return normalize_embedding_mode(None if v is None else str(v))
 
     @field_validator("embedding_protocol", mode="before")
     @classmethod

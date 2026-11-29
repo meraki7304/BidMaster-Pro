@@ -4872,19 +4872,18 @@ export default function GeneratePage() {
                       }}
                     >
                       {(() => {
-                        const activeSummary = aiImageActiveBinding
-                          ? `${aiImageActiveBinding.provider_name || aiImageActiveBinding.provider_id}${
-                              aiImageActiveBinding.model ? ` · ${aiImageActiveBinding.model}` : ''
-                            }`
-                          : '内置免费配图';
+                        const activeSummary =
+                          aiImageActiveBinding && aiImageActiveBinding.provider_id
+                            ? `${aiImageActiveBinding.provider_name || aiImageActiveBinding.provider_id}${
+                                aiImageActiveBinding.model ? ` · ${aiImageActiveBinding.model}` : ''
+                              }`
+                            : '未配置配图模型';
                         const selectedProviderInfo = aiImageProvider
                           ? aiImageProviders.find((p) => p.id === aiImageProvider) || null
                           : null;
                         const effectiveConfigured = aiImageProvider
                           ? Boolean(selectedProviderInfo?.configured)
-                          : aiImageActiveBinding
-                          ? Boolean(aiImageActiveBinding.configured)
-                          : true;
+                          : Boolean(aiImageActiveBinding?.provider_id && aiImageActiveBinding?.configured);
 
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>

@@ -19,14 +19,16 @@ async def search_all_knowledge(query: str, top_k: int = 5) -> list[dict]:
         from core.rag_engine.retriever import HybridRetriever
 
         from core.settings import get_settings
+        from services.model_hub import resolve_capability
 
         settings = get_settings()
+        emb_cfg = resolve_capability("embedding")
         vector_store = VectorStore(persist_dir=str(settings.get_chroma_dir()))
         embedder = Embedder({
-            "mode": settings.embedding_mode,
-            "model": settings.embedding_model,
-            "api_key": settings.embedding_api_key,
-            "api_base": settings.embedding_api_base,
+            "model": (emb_cfg.model or "").strip() or settings.embedding_model,
+            "api_key": (emb_cfg.api_key or "").strip() or settings.embedding_api_key,
+            "api_base": (emb_cfg.api_base or "").strip() or settings.embedding_api_base,
+            "custom_headers": emb_cfg.custom_headers,
         })
         retriever = HybridRetriever(vector_store=vector_store, embedder=embedder)
         results: list[dict] = []

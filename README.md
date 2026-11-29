@@ -23,7 +23,7 @@ BidMaster Pro 是基于 AI Agent 架构的全流程智能招投标平台。通�
 - **智能标书生成**: 自动理解招标文件，一键生成高质量投标书
 - **投标流程自动化**: 大纲生成、内容填充、格式排版一键完成
 - **21 项合规检查**: 保证金 / 签字盖章 / 有效期 / 一致性 / 重复率 / 价格合理性等全方位审核
-- **多 LLM 灵活切换**: DeepSeek / 硅基流动 / OpenAI / 通义千问 / Ollama 本地模型，可热切换
+- **多 LLM 灵活切换**: DeepSeek / 硅基流动 / 阿里百炼 / 火山方舟 / OpenAI，可热切换
 - **RAG 知识库**: 企业资料 / 历史标书向量化存储 + 语义重排 + 公司画像过滤
 - **商机监控**: 招投标公告自动抓取 + 今日热点聚合 + 关键词精准匹配
 - **权限与安全**: 登录认证 + RBAC 角色权限，4 阶段业务路由统一鉴权，全新环境自动初始化默认管理员
@@ -366,31 +366,21 @@ npm run electron:build
 | `BMP_LLM_DEFAULT_MODEL` | 默认 LLM 模型 | `deepseek/deepseek-chat` |
 | `BMP_LLM_API_KEY` | LLM API Key | - |
 | `BMP_LLM_API_BASE` | LLM API 地址 | `https://api.deepseek.com` |
-| `BMP_LLM_FALLBACK_MODES` | 降级模型列表 | `ollama/qwen2.5` |
-| `BMP_EMBEDDING_MODE` | 嵌入模式（固定 `api`，支持云端 OpenAI 兼容 API 与本机 Ollama） | `api` |
-| `BMP_EMBEDDING_MODEL` | 嵌入模型 | `text-embedding-v3` |
-
-### 本地 Ollama 降级
-
-主模型连续失败时自动降级到本地 Ollama（默认模型 `ollama/qwen2.5`），降级时会同步切换到 Ollama 端点：
-
-| 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `BMP_LLM_FALLBACK_MODES` | 降级模型列表（逗号分隔） | `ollama/qwen2.5` |
-| `BMP_OLLAMA_BASE_URL` | 本地 Ollama 服务地址 | `http://localhost:11434/v1` |
+| `BMP_LLM_FALLBACK_MODES` | 降级模型列表（逗号分隔，可选） | - |
+| `BMP_EMBEDDING_MODEL` | 嵌入模型（在线 OpenAI 兼容 API） | `text-embedding-v3` |
 | `BMP_ADMIN_PASSWORD` | 首次启动自动创建的管理员密码（账号 `admin@bidmaster.pro`） | `admin123` |
 
 > MinerU OCR 集成（`BMP_MINERU_*` 配置）为规划功能，当前版本未实现。
 
 ### LLM 提供商支持
 
-通过 LiteLLM 支持多种 LLM 提供商，可在平台设置中灵活切换：
+支持多协议在线模型提供商，可在平台设置中统一管理与切换：
 
-- **DeepSeek**: `deepseek/deepseek-chat`
-- **硅基流动**: `siliconflow/*`
-- **OpenAI**: `gpt-4`, `gpt-3.5-turbo`
-- **阿里云通义千问**: `qwen-max`, `qwen-plus`
-- **Ollama (本地)**: `ollama/qwen2.5`, `ollama/llama3`
+- **硅基流动**: OpenAI 兼容接口（对话 / 向量 / 配图）
+- **DeepSeek**: `deepseek-chat`, `deepseek-reasoner`
+- **阿里百炼**: 通义千问 / 文本向量 / 通义万相
+- **火山方舟**: 豆包大模型 / 向量 / Ark 视觉生成
+- **OpenAI**: OpenAI Responses / Embedding / GPT Image
 
 ---
 

@@ -1,163 +1,470 @@
+"""检查报告导出 Skill（支持 Markdown / HTML / 真实 PyMuPDF PDF / JSON）。"""
+
 from __future__ import annotations
 
+import base64
+import html as html_lib
 import io
 import json
 import logging
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
 logger = logging.getLogger(__name__)
 
+# 常见中文字体候选（Windows / Linux / macOS）
+_CJK_FONT_CANDIDATES: tuple[str, ...] = (
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simsun.ttc",
+    "C:/Windows/Fonts/simfang.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+
+_RISK_LABELS = {
+    "high": "高风险",
+    "critical": "极高风险",
+    "medium": "中风险",
+    "low": "低风险",
+}
+
+_STATUS_LABELS = {
+    "pass": "通过",
+    "compliant": "符合",
+    "consistent": "一致",
+    "fail": "不通过",
+    "non_compliant": "不符合",
+    "inconsistent": "不一致",
+    "warning": "警告",
+    "pending": "待检查",
+    "manual": "待人工确认",
+}
+
+
+def _find_cjk_font() -> tuple[str, str] | None:
+    """返回首个可用的本地中文字体 (目录路径, 文件名)。"""
+    for candidate in _CJK_FONT_CANDIDATES:
+        if os.path.exists(candidate):
+            p = Path(candidate)
+            return str(p.parent), p.name
+    return None
+
+
+def _render_html_to_pdf_bytes(html_content: str) -> bytes:
+    """使用 PyMuPDF Story 将 HTML 渲染为带中文字体与表格的真实 PDF 字节流。"""
+    import pymupdf
+
+    font_info = _find_cjk_font()
+    archive = None
+    font_css = "body { font-family: sans-serif; font-size: 10pt; line-height: 1.5; color: #1f2937; }"
+    if font_info:
+        font_dir, font_file = font_info
+        archive = pymupdf.Archive(font_dir)
+        font_css = (
+            f"@font-face {{ font-family: BidCJK; src: url({font_file}); }}\n"
+            "body, table, th, td, h1, h2, h3, p, li { font-family: BidCJK, sans-serif; }\n"
+            "body { font-size: 10pt; line-height: 1.5; color: #1f2937; }"
+        )
+
+    user_css = (
+        font_css
+        + "\n"
+        + "h1 { font-size: 16pt; color: #1d4ed8; border-bottom: 1.5pt solid #1d4ed8; padding-bottom: 4pt; margin-bottom: 10pt; }\n"
+        + "h2 { font-size: 12.5pt; color: #111827; margin-top: 14pt; margin-bottom: 6pt; }\n"
+        + "h3 { font-size: 10.5pt; color: #374151; margin-top: 8pt; margin-bottom: 4pt; }\n"
+        + "p, li { font-size: 9.5pt; margin: 3pt 0; }\n"
+        + "table { width: 100%; border-collapse: collapse; margin: 8pt 0; font-size: 8.5pt; }\n"
+        + "th, td { border: 0.6pt solid #cbd5e1; padding: 5pt 6pt; text-align: left; vertical-align: top; }\n"
+        + "th { background-color: #f1f5f9; font-weight: bold; color: #0f172a; }\n"
+        + ".badge-high { color: #dc2626; font-weight: bold; }\n"
+        + ".badge-medium { color: #d97706; font-weight: bold; }\n"
+        + ".badge-low { color: #059669; font-weight: bold; }\n"
+        + ".meta { color: #4b5563; font-size: 9pt; }\n"
+        + ".footer { color: #6b7280; font-size: 8pt; margin-top: 16pt; border-top: 0.5pt solid #e5e7eb; padding-top: 6pt; }\n"
+    )
+
+    story = pymupdf.Story(html=html_content, user_css=user_css, archive=archive)
+    buf = io.BytesIO()
+    writer = pymupdf.DocumentWriter(buf)
+    mediabox = pymupdf.paper_rect("a4")
+    where = mediabox + (36, 40, -36, -40)
+
+    more = 1
+    page_guard = 0
+    while more and page_guard < 100:
+        dev = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+        page_guard += 1
+    writer.close()
+
+    raw_bytes = buf.getvalue()
+    # 子集化嵌入字体并压缩，大幅减小 PDF 体积（避免嵌入整颗 10MB 字体）
+    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+    try:
+        try:
+            doc.subset_fonts()
+        except Exception:
+            pass
+        return doc.tobytes(garbage=4, deflate=True)
+    finally:
+        doc.close()
+
 
 class CheckReportExportSkill(Skill):
     name = "check_report_export"
-    description = "检查报告导出(Markdown/PDF/HTML)"
+    description = "检查报告导出(Markdown/PDF/HTML/JSON)"
     category = "check"
-    version = "1.0.0"
+    version = "2.0.0"
     triggers = ["导出报告", "报告导出", "检查报告"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         report_data = ctx.parameters.get("report_data", {})
-        format_type = ctx.parameters.get("format", "markdown")
-        project_name = ctx.parameters.get("project_name", "未命名项目")
+        format_type = str(ctx.parameters.get("format", "markdown") or "markdown").strip().lower()
+        project_name = str(ctx.parameters.get("project_name", "未命名项目") or "未命名项目")
 
-        if not report_data:
+        if not isinstance(report_data, dict) or not report_data:
             return SkillResult(success=False, error="无报告数据")
 
-        if format_type == "markdown":
+        if format_type in ("md", "markdown"):
             content = self._to_markdown(report_data, project_name)
-        elif format_type == "html":
+            return SkillResult(
+                success=True,
+                data={
+                    "content": content,
+                    "format": "markdown",
+                    "media_type": "text/markdown; charset=utf-8",
+                    "filename_ext": ".md",
+                    "size": len(content.encode("utf-8")),
+                    "generated_at": datetime.now().isoformat(),
+                },
+            )
+
+        if format_type == "html":
             content = self._to_html(report_data, project_name)
-        elif format_type == "json":
+            return SkillResult(
+                success=True,
+                data={
+                    "content": content,
+                    "format": "html",
+                    "media_type": "text/html; charset=utf-8",
+                    "filename_ext": ".html",
+                    "size": len(content.encode("utf-8")),
+                    "generated_at": datetime.now().isoformat(),
+                },
+            )
+
+        if format_type == "json":
             content = json.dumps(report_data, ensure_ascii=False, indent=2)
-        else:
-            content = self._to_markdown(report_data, project_name)
+            return SkillResult(
+                success=True,
+                data={
+                    "content": content,
+                    "format": "json",
+                    "media_type": "application/json; charset=utf-8",
+                    "filename_ext": ".json",
+                    "size": len(content.encode("utf-8")),
+                    "generated_at": datetime.now().isoformat(),
+                },
+            )
 
-        return SkillResult(
-            success=True,
-            data={
-                "content": content,
-                "format": format_type,
-                "size": len(content.encode("utf-8")),
+        if format_type == "pdf":
+            return_bytes = bool(ctx.parameters.get("return_bytes", False))
+            html_content = self._to_html(report_data, project_name, for_pdf=True)
+            try:
+                pdf_bytes = _render_html_to_pdf_bytes(html_content)
+            except Exception as exc:
+                logger.exception("检查报告 PDF 导出失败: %s", exc)
+                return SkillResult(success=False, error=f"PDF 报告生成失败: {exc}")
+            result_data: dict[str, Any] = {
+                "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+                "content": "",
+                "format": "pdf",
+                "media_type": "application/pdf",
+                "filename_ext": ".pdf",
+                "size": len(pdf_bytes),
                 "generated_at": datetime.now().isoformat(),
-            },
-        )
+            }
+            if return_bytes:
+                result_data["pdf_bytes"] = pdf_bytes
+            return SkillResult(success=True, data=result_data)
 
-    def _to_markdown(self, data: dict, project_name: str) -> str:
-        lines = []
-        lines.append(f"# 投标文件检查报告")
-        lines.append(f"")
+        return SkillResult(success=False, error=f"不支持的导出格式: {format_type}（仅支持 markdown/html/pdf/json）")
+
+    def _collect_table_rows(self, data: dict[str, Any]) -> list[dict[str, str]]:
+        """从多种检查报告 schema 中提取统一表格行（checks / items / issues / categories / dimensions）。"""
+        rows: list[dict[str, str]] = []
+
+        checks = data.get("checks")
+        if isinstance(checks, list) and checks:
+            for item in checks:
+                if not isinstance(item, dict):
+                    continue
+                rows.append({
+                    "name": str(item.get("check_name") or item.get("check_type") or ""),
+                    "required": str(item.get("required") or item.get("tender_requirement") or item.get("required_by_tender") or item.get("required_period") or ""),
+                    "actual": str(item.get("actual") or item.get("bid_content") or item.get("found") or item.get("found_in_bid") or item.get("actual_period") or ""),
+                    "status": str(item.get("status") or "unknown"),
+                    "detail": str(item.get("detail") or item.get("suggestion") or ""),
+                })
+            return rows
+
+        items = data.get("items")
+        if isinstance(items, list) and items:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                rows.append({
+                    "name": str(item.get("param_id") or item.get("clause_no") or item.get("requirement") or "")[:40],
+                    "required": str(item.get("requirement") or item.get("clause") or ""),
+                    "actual": str(item.get("response_content") or item.get("response") or ("已响应" if item.get("response_found") else "未找到响应")),
+                    "status": str(item.get("status") or item.get("risk_level") or "unknown"),
+                    "detail": str(item.get("detail") or item.get("suggestion") or ""),
+                })
+            return rows
+
+        categories = data.get("categories")
+        if isinstance(categories, list) and categories:
+            for cat in categories:
+                if not isinstance(cat, dict):
+                    continue
+                cat_name = str(cat.get("category") or "")
+                for item in cat.get("items", []):
+                    if not isinstance(item, dict):
+                        continue
+                    rows.append({
+                        "name": f"{item.get('id', '')} ({cat_name})",
+                        "required": str(item.get("content") or ""),
+                        "actual": str(item.get("check_type") or item.get("check_skill") or ""),
+                        "status": str(item.get("status") or "pending"),
+                        "detail": str(item.get("evidence") or ""),
+                    })
+            return rows
+
+        dimensions = data.get("dimensions")
+        if isinstance(dimensions, dict) and dimensions:
+            for dim_id, info in dimensions.items():
+                if not isinstance(info, dict):
+                    continue
+                score_val = info.get("score")
+                score_str = f"{score_val}" if score_val is not None else "未评估"
+                rows.append({
+                    "name": str(info.get("label") or dim_id),
+                    "required": f"权重 {int(round(float(info.get('weight', 0)) * 100))}%",
+                    "actual": f"风险分 {score_str}",
+                    "status": str(info.get("risk_level") or info.get("status") or ""),
+                    "detail": str(info.get("detail") or ""),
+                })
+            return rows
+
+        issues = data.get("issues")
+        if isinstance(issues, list) and issues:
+            for item in issues:
+                if not isinstance(item, dict):
+                    continue
+                rows.append({
+                    "name": str(item.get("type") or "问题"),
+                    "required": str(item.get("location") or ""),
+                    "actual": str(item.get("original") or ""),
+                    "status": str(item.get("severity") or "medium"),
+                    "detail": str(item.get("description") or item.get("suggestion") or ""),
+                })
+            return rows
+
+        return rows
+
+    def _to_markdown(self, data: dict[str, Any], project_name: str) -> str:
+        lines: list[str] = []
+        lines.append("# 投标文件检查报告")
+        lines.append("")
         lines.append(f"**项目名称**: {project_name}")
         lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        lines.append(f"")
+        lines.append("")
 
-        checks = data.get("checks", [])
-        if isinstance(checks, list):
-            summary = data.get("summary", {})
-            risk_level = data.get("risk_level", "unknown")
+        risk_level = str(data.get("risk_level") or data.get("overall_risk") or "low").lower()
+        risk_emoji = {"high": "🔴", "critical": "🔴", "medium": "🟡", "low": "🟢"}.get(risk_level, "⚪")
+        lines.append("## 检查概要")
+        lines.append("")
+        lines.append(f"- 风险等级: {risk_emoji} {_RISK_LABELS.get(risk_level, risk_level)}")
+        if "composite_score" in data:
+            lines.append(f"- 综合风险评分: {data.get('composite_score')} / 100")
+        if data.get("veto"):
+            lines.append(f"- 一票否决: 是（{'；'.join(data.get('veto_reasons') or [])}）")
+        if "can_submit" in data:
+            lines.append(f"- 提交就绪结论: {'可提交' if data.get('can_submit') else '存在阻断项，暂不建议提交'}")
 
-            risk_emoji = {"high": "🔴", "medium": "🟡", "low": "🟢"}.get(risk_level, "⚪")
-            lines.append(f"## 检查概要")
-            lines.append(f"")
-            lines.append(f"- 风险等级: {risk_emoji} {risk_level}")
-            if summary:
-                lines.append(f"- 总检查项: {summary.get('total', len(checks))}")
-                lines.append(f"- 通过: {summary.get('passed', 0)}")
-                lines.append(f"- 不通过: {summary.get('failed', 0)}")
-                lines.append(f"- 警告: {summary.get('warning', 0)}")
-            lines.append(f"")
+        summary = data.get("summary")
+        if isinstance(summary, dict) and summary:
+            for k, v in summary.items():
+                if k in ("total", "passed", "failed", "warning", "compliant", "non_compliant"):
+                    lines.append(f"- {k}: {v}")
+        lines.append("")
 
-            lines.append(f"## 详细检查结果")
-            lines.append(f"")
-            lines.append(f"| 检查项 | 要求 | 实际 | 状态 | 说明 |")
-            lines.append(f"|--------|------|------|------|------|")
-            for check in checks:
-                if isinstance(check, dict):
-                    name = check.get("check_name", check.get("check_type", ""))
-                    required = str(check.get("required", ""))[:30]
-                    actual = str(check.get("actual", ""))[:30]
-                    status = check.get("status", "unknown")
-                    detail = str(check.get("detail", check.get("suggestion", "")))[:40]
-                    status_icon = {"pass": "✅", "fail": "❌", "warning": "⚠️"}.get(status, status)
-                    lines.append(f"| {name} | {required} | {actual} | {status_icon} {status} | {detail} |")
-            lines.append(f"")
+        rows = self._collect_table_rows(data)
+        if rows:
+            lines.append("## 详细检查结果")
+            lines.append("")
+            lines.append("| 检查项 | 要求/基准 | 实际情况 | 状态 | 说明 |")
+            lines.append("|--------|-----------|----------|------|------|")
+            for row in rows:
+                st = row["status"]
+                st_label = _STATUS_LABELS.get(st.lower(), st)
+                lines.append(
+                    f"| {row['name'][:40]} | {row['required'][:50]} | {row['actual'][:50]} | {st_label} | {row['detail'][:60]} |"
+                )
+            lines.append("")
 
-            failed = [c for c in checks if isinstance(c, dict) and c.get("status") == "fail"]
+            failed = [
+                r for r in rows
+                if r["status"].lower() in ("fail", "non_compliant", "inconsistent", "high", "critical")
+            ]
             if failed:
-                lines.append(f"## ❌ 不通过项详情")
-                lines.append(f"")
-                for i, check in enumerate(failed, 1):
-                    if isinstance(check, dict):
-                        lines.append(f"### {i}. {check.get('check_name', check.get('check_type', ''))}")
-                        lines.append(f"")
-                        lines.append(f"- **招标要求**: {check.get('required', '')}")
-                        lines.append(f"- **投标文件**: {check.get('actual', '')}")
-                        lines.append(f"- **详细说明**: {check.get('detail', '')}")
-                        suggestion = check.get("suggestion", "")
-                        if suggestion:
-                            lines.append(f"- **修改建议**: {suggestion}")
-                        lines.append(f"")
-
-        elif isinstance(data, dict):
+                lines.append("## 不通过/高风险项详情")
+                lines.append("")
+                for i, row in enumerate(failed, 1):
+                    lines.append(f"### {i}. {row['name']}")
+                    lines.append("")
+                    if row["required"]:
+                        lines.append(f"- **招标要求**: {row['required']}")
+                    if row["actual"]:
+                        lines.append(f"- **实际情况**: {row['actual']}")
+                    if row["detail"]:
+                        lines.append(f"- **详细说明**: {row['detail']}")
+                    lines.append("")
+        else:
             for key, value in data.items():
                 if key in ("checks", "summary", "risk_level", "has_critical_issues"):
                     continue
                 lines.append(f"## {key}")
-                lines.append(f"")
+                lines.append("")
                 if isinstance(value, (list, dict)):
-                    lines.append(f"```json")
+                    lines.append("```json")
                     lines.append(json.dumps(value, ensure_ascii=False, indent=2)[:2000])
-                    lines.append(f"```")
+                    lines.append("```")
                 else:
                     lines.append(f"{value}")
-                lines.append(f"")
+                lines.append("")
 
-        lines.append(f"---")
-        lines.append(f"*报告由 BidMaster Pro 自动生成*")
+        recommendations = data.get("recommendations") or data.get("blocking_reasons")
+        if isinstance(recommendations, list) and recommendations:
+            lines.append("## 整改建议与阻断说明")
+            lines.append("")
+            for rec in recommendations:
+                lines.append(f"- {rec}")
+            lines.append("")
 
+        lines.append("---")
+        lines.append("*报告由 BidMaster Pro 自动生成*")
         return "\n".join(lines)
 
-    def _to_html(self, data: dict, project_name: str) -> str:
-        md_content = self._to_markdown(data, project_name)
+    def _to_html(
+        self,
+        data: dict[str, Any],
+        project_name: str,
+        *,
+        for_pdf: bool = False,
+    ) -> str:
+        esc = html_lib.escape
+        risk_level = str(data.get("risk_level") or data.get("overall_risk") or "low").lower()
+        risk_cn = _RISK_LABELS.get(risk_level, risk_level)
+        badge_cls = (
+            "badge-high"
+            if risk_level in ("high", "critical")
+            else ("badge-medium" if risk_level == "medium" else "badge-low")
+        )
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        html_parts = [
+        parts: list[str] = [
             "<!DOCTYPE html>",
-            "<html><head><meta charset='utf-8'>",
-            f"<title>检查报告 - {project_name}</title>",
-            "<style>",
-            "body { font-family: 'Microsoft YaHei', sans-serif; max-width: 900px; margin: 0 auto; padding: 20px; }",
-            "h1 { color: #1a56db; border-bottom: 2px solid #1a56db; padding-bottom: 8px; }",
-            "h2 { color: #374151; margin-top: 24px; }",
-            "table { border-collapse: collapse; width: 100%; margin: 12px 0; }",
-            "th, td { border: 1px solid #d1d5db; padding: 8px 12px; text-align: left; }",
-            "th { background: #f3f4f6; font-weight: 600; }",
-            ".risk-high { color: #dc2626; font-weight: 700; }",
-            ".risk-medium { color: #d97706; font-weight: 700; }",
-            ".risk-low { color: #059669; font-weight: 700; }",
-            ".pass { color: #059669; } .fail { color: #dc2626; } .warning { color: #d97706; }",
-            "hr { border: none; border-top: 1px solid #e5e7eb; margin: 24px 0; }",
-            "</style></head><body>",
+            "<html lang='zh-CN'><head><meta charset='utf-8'>",
+            f"<title>投标文件检查报告 - {esc(project_name)}</title>",
         ]
+        if not for_pdf:
+            parts.extend([
+                "<style>",
+                "body { font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif; max-width: 960px; margin: 0 auto; padding: 24px; color: #1f2937; }",
+                "h1 { color: #1d4ed8; border-bottom: 2px solid #1d4ed8; padding-bottom: 8px; }",
+                "h2 { color: #111827; margin-top: 24px; }",
+                "table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }",
+                "th, td { border: 1px solid #d1d5db; padding: 8px 10px; text-align: left; vertical-align: top; }",
+                "th { background: #f3f4f6; font-weight: 600; }",
+                ".badge-high { color: #dc2626; font-weight: 700; }",
+                ".badge-medium { color: #d97706; font-weight: 700; }",
+                ".badge-low { color: #059669; font-weight: 700; }",
+                ".meta { color: #4b5563; font-size: 14px; }",
+                ".footer { color: #6b7280; font-size: 12px; margin-top: 24px; border-top: 1px solid #e5e7eb; padding-top: 10px; }",
+                "</style>",
+            ])
+        parts.append("</head><body>")
+        parts.append("<h1>投标文件检查报告</h1>")
+        parts.append(f"<p class='meta'><strong>项目名称：</strong>{esc(project_name)} &nbsp;|&nbsp; <strong>生成时间：</strong>{esc(now_str)}</p>")
 
-        for line in md_content.split("\n"):
-            if line.startswith("# "):
-                html_parts.append(f"<h1>{line[2:]}</h1>")
-            elif line.startswith("## "):
-                html_parts.append(f"<h2>{line[3:]}</h2>")
-            elif line.startswith("### "):
-                html_parts.append(f"<h3>{line[4:]}</h3>")
-            elif line.startswith("- "):
-                html_parts.append(f"<li>{line[2:]}</li>")
-            elif line.startswith("| ") and "|" in line[1:]:
-                cells = [c.strip() for c in line.split("|")[1:-1]]
-                row = "".join(f"<td>{c}</td>" for c in cells)
-                html_parts.append(f"<tr>{row}</tr>")
-            elif line.startswith("---"):
-                html_parts.append("<hr>")
-            elif line.strip():
-                html_parts.append(f"<p>{line}</p>")
+        parts.append("<h2>检查概要</h2><ul>")
+        parts.append(f"<li><strong>综合风险等级：</strong><span class='{badge_cls}'>{esc(risk_cn)}</span></li>")
+        if "composite_score" in data:
+            parts.append(f"<li><strong>综合风险评分：</strong>{esc(str(data.get('composite_score')))} / 100</li>")
+        if data.get("veto"):
+            reasons = "；".join(str(r) for r in (data.get("veto_reasons") or []))
+            parts.append(f"<li><strong>一票否决触发：</strong><span class='badge-high'>{esc(reasons or '触发废标红线')}</span></li>")
+        if "can_submit" in data:
+            verdict = "可提交" if data.get("can_submit") else "存在阻断项，暂不建议提交"
+            cls = "badge-low" if data.get("can_submit") else "badge-high"
+            parts.append(f"<li><strong>提交就绪结论：</strong><span class='{cls}'>{verdict}</span></li>")
+        summary = data.get("summary")
+        if isinstance(summary, dict):
+            stat_items = [
+                f"{k}: {v}"
+                for k, v in summary.items()
+                if k in ("total", "passed", "failed", "warning", "compliant", "non_compliant")
+            ]
+            if stat_items:
+                parts.append(f"<li><strong>统计摘要：</strong>{esc(' / '.join(stat_items))}</li>")
+        parts.append("</ul>")
 
-        html_parts.append("</body></html>")
-        return "\n".join(html_parts)
+        rows = self._collect_table_rows(data)
+        if rows:
+            parts.append("<h2>详细检查结果</h2>")
+            parts.append("<table><thead><tr>")
+            parts.append("<th>检查项</th><th>招标要求/基准</th><th>实际情况</th><th>状态</th><th>说明</th>")
+            parts.append("</tr></thead><tbody>")
+            for row in rows:
+                st = row["status"]
+                st_low = st.lower()
+                st_cn = _STATUS_LABELS.get(st_low, st)
+                st_cls = (
+                    "badge-high"
+                    if st_low in ("fail", "non_compliant", "inconsistent", "high", "critical")
+                    else ("badge-medium" if st_low in ("warning", "medium", "pending", "manual") else "badge-low")
+                )
+                parts.append(
+                    "<tr>"
+                    f"<td>{esc(row['name'])}</td>"
+                    f"<td>{esc(row['required'])}</td>"
+                    f"<td>{esc(row['actual'])}</td>"
+                    f"<td class='{st_cls}'>{esc(st_cn)}</td>"
+                    f"<td>{esc(row['detail'])}</td>"
+                    "</tr>"
+                )
+            parts.append("</tbody></table>")
+        else:
+            parts.append("<h2>原始检查详情</h2>")
+            parts.append(f"<pre>{esc(json.dumps(data, ensure_ascii=False, indent=2)[:4000])}</pre>")
+
+        recommendations = data.get("recommendations") or data.get("blocking_reasons")
+        if isinstance(recommendations, list) and recommendations:
+            parts.append("<h2>整改建议与阻断说明</h2><ul>")
+            for rec in recommendations:
+                parts.append(f"<li>{esc(str(rec))}</li>")
+            parts.append("</ul>")
+
+        parts.append("<p class='footer'>报告由 BidMaster Pro 智能标书审查引擎自动生成</p>")
+        parts.append("</body></html>")
+        return "\n".join(parts)

@@ -1,19 +1,31 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.skills._text_window import (
+    extract_keyword_windows,
+    validate_non_empty_texts,
+)
+
+_AI_TEXT_KEYWORDS = (
+    "项目名称", "项目编号", "有限公司", "投标总价", "承诺", "日期",
+    "法定代表人", "技术方案", "售后服务", "XX", "待补", "详见",
+)
 
 
 class AITextCheckSkill(Skill):
     name = "ai_text_check"
     description = "AI文本检查(C-07): 拼写/标点/实体识别"
     category = "check"
-    version = "1.0.0"
+    version = "1.1.0"
     triggers = ["文本检查", "拼写检查", "标点检查", "错别字"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         bid_text = ctx.parameters.get("bid_text", "")
-        if not bid_text:
-            return SkillResult(success=False, error="投标文件内容为空")
+        err = validate_non_empty_texts(bid_text=bid_text, require_tender=False, require_bid=True)
+        if err:
+            return SkillResult(success=False, error=err)
+
+        bid_excerpt = extract_keyword_windows(bid_text, _AI_TEXT_KEYWORDS, max_chars=10000)
 
         messages = [
             {
@@ -52,15 +64,19 @@ class AITextCheckSkill(Skill):
             },
             {
                 "role": "user",
-                "content": f"请检查以下投标文件文本：\n\n{bid_text[:8000]}",
+                "content": f"请检查以下投标文件文本：\n\n{bid_excerpt}",
             },
         ]
 
         result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
 
         issues = result.get("issues", [])
-        high_severity = [i for i in issues if i.get("severity") == "high"]
+        high_severity = [i for i in issues if isinstance(i, dict) and i.get("severity") == "high"]
         if high_severity:
             result["has_critical_issues"] = True
+            result["risk_level"] = "high"
+        else:
+            result.setdefault("has_critical_issues", False)
+            result.setdefault("risk_level", "low")
 
         return SkillResult(success=True, data=result)

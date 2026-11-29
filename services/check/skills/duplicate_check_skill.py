@@ -249,9 +249,11 @@ class DuplicateCheckSkill(Skill):
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         bid_text = ctx.parameters.get("bid_text", "")
+        tender_text = ctx.parameters.get("tender_text", "")
         reference_texts = ctx.parameters.get("reference_texts", [])
+        enable_whitelist = bool(ctx.parameters.get("enable_whitelist", True))
 
-        if not bid_text:
+        if not isinstance(bid_text, str) or not bid_text.strip():
             return SkillResult(success=False, error="投标文件内容为空")
 
         internal_dup = self._check_internal_duplicate(bid_text)
@@ -276,13 +278,61 @@ class DuplicateCheckSkill(Skill):
             "internal_duplicate": internal_dup,
             "external_similarity": external_sim,
             "overall_risk": overall_risk,
+            "risk_level": overall_risk,
             "duplicate_score": duplicate_score,
             "has_critical_issues": overall_risk == "high",
             "method": "algorithm",
         }
 
+        # 默认串联白名单过滤，过滤法定格式套话与招标原文引用，避免误报围串标
+        whitelist_summary = {
+            "enabled": enable_whitelist,
+            "original_count": 0,
+            "removed_count": 0,
+            "filtered_count": 0,
+            "removed": [],
+        }
+        if enable_whitelist and (
+            internal_dup.get("sections") or external_sim.get("similar_sections")
+        ):
+            from services.check.skills.whitelist_filter_skill import WhitelistFilterSkill
+
+            wf_skill = WhitelistFilterSkill()
+            wf_ctx = SkillContext(
+                project_id=ctx.project_id,
+                db=ctx.db,
+                llm=ctx.llm,
+                parameters={
+                    "duplicate_results": algo_result,
+                    "tender_text": tender_text,
+                    "use_vector_filter": True,
+                    "use_llm_filter": False,
+                },
+            )
+            wf_res = await wf_skill.safe_execute(wf_ctx)
+            if wf_res.success and isinstance(wf_res.data, dict):
+                filtered_dup = wf_res.data.get("filtered_duplicate_results")
+                if isinstance(filtered_dup, dict) and filtered_dup:
+                    algo_result = filtered_dup
+                    internal_dup = algo_result.get("internal_duplicate", internal_dup)
+                    external_sim = algo_result.get("external_similarity", external_sim)
+                    overall_risk = algo_result.get("overall_risk", overall_risk)
+                    duplicate_score = algo_result.get("duplicate_score", duplicate_score)
+                whitelist_summary = {
+                    "enabled": True,
+                    "original_count": wf_res.data.get("original_count", 0),
+                    "removed_count": wf_res.data.get("removed_count", 0),
+                    "filtered_count": wf_res.data.get("filtered_count", 0),
+                    "layer1_regex_removed": wf_res.data.get("layer1_regex_removed", 0),
+                    "layer2_vector_removed": wf_res.data.get("layer2_vector_removed", 0),
+                    "removed": wf_res.data.get("removed", [])[:20],
+                }
+
         llm_analysis = None
-        if overall_risk in ("medium", "high") or ctx.parameters.get("enable_llm_analysis", False):
+        if (
+            (overall_risk in ("medium", "high") or ctx.parameters.get("enable_llm_analysis", False))
+            and ctx.llm is not None
+        ):
             ref_content = ""
             if reference_texts:
                 ref_content = "\n\n---\n\n".join(
@@ -313,11 +363,17 @@ class DuplicateCheckSkill(Skill):
                 "paraphrase_detected": llm_analysis.get("paraphrase_detected", {"found": False, "items": []}),
                 "algorithm_scores": external_sim.get("algorithm_scores", {}),
                 "overall_risk": overall_risk,
+                "risk_level": overall_risk,
                 "duplicate_score": duplicate_score,
                 "has_critical_issues": has_critical,
+                "whitelist_summary": whitelist_summary,
                 "method": "algorithm+llm",
             }
         else:
-            combined = algo_result
+            combined = {
+                **algo_result,
+                "risk_level": algo_result.get("overall_risk", overall_risk),
+                "whitelist_summary": whitelist_summary,
+            }
 
         return SkillResult(success=True, data=combined)

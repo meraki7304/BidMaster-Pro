@@ -1,18 +1,38 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.skills._text_window import (
+    extract_keyword_windows,
+    validate_non_empty_texts,
+)
+
+_DOC_INTEGRITY_KEYWORDS = (
+    "正本", "副本", "份数", "密封", "骑缝章", "页码", "目录",
+    "附件", "装订", "投标文件组成", "格式", "编制", "包封", "电子版", "U盘",
+)
 
 
 class DocIntegrityCheckSkill(Skill):
     name = "doc_integrity"
     description = "文件完整性核查(废标预防7)"
     category = "check"
-    version = "1.0.0"
+    version = "1.1.0"
     triggers = ["完整性", "文件完整性", "正副本"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         tender_text = ctx.parameters.get("tender_text", "")
         bid_text = ctx.parameters.get("bid_text", "")
+
+        err = validate_non_empty_texts(tender_text, bid_text)
+        if err:
+            return SkillResult(success=False, error=err)
+
+        tender_excerpt = extract_keyword_windows(
+            tender_text, _DOC_INTEGRITY_KEYWORDS, max_chars=8000
+        )
+        bid_excerpt = extract_keyword_windows(
+            bid_text, _DOC_INTEGRITY_KEYWORDS, max_chars=8000
+        )
 
         messages = [
             {
@@ -46,15 +66,21 @@ class DocIntegrityCheckSkill(Skill):
             },
             {
                 "role": "user",
-                "content": f"招标文件：\n{tender_text[:3000]}\n\n投标文件：\n{bid_text[:3000]}",
+                "content": f"招标文件：\n{tender_excerpt}\n\n投标文件：\n{bid_excerpt}",
             },
         ]
 
         result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        checks = result.get("checks", []) if isinstance(result, dict) else []
-        failed = [c for c in checks if c.get("status") == "fail"]
-        result.setdefault("has_critical_issues", len(failed) > 0)
-        result.setdefault("risk_level", "high" if failed else "low")
+        if not isinstance(result, dict):
+            result = {}
+        checks = result.get("checks", []) if isinstance(result.get("checks"), list) else []
+        failed = [c for c in checks if isinstance(c, dict) and c.get("status") == "fail"]
+        if failed:
+            result["has_critical_issues"] = True
+            result["risk_level"] = "high"
+        else:
+            result.setdefault("has_critical_issues", False)
+            result.setdefault("risk_level", "low")
 
         return SkillResult(
             success=True,

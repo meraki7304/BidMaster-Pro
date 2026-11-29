@@ -125,6 +125,20 @@ def coerce_score(value: Any) -> float:
     return 0.0
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "y", "是"):
+            return True
+        if low in ("false", "0", "no", "n", "否"):
+            return False
+    return default
+
+
 def _is_heading_line(line: str) -> bool:
     s = line.strip()
     if not s or len(s) > 80:
@@ -671,19 +685,30 @@ def build_matrix_from_scoring_points(scoring_points: list[dict[str, Any]]) -> di
         if not item_name:
             continue
         score = coerce_score(sp.get("score", sp.get("weight", 0)))
-        rows.append({
+        max_score = coerce_score(sp.get("max_score", score)) or score
+        row_obj: dict[str, Any] = {
             "seq": idx,
             "id": str(sp.get("id") or f"SP-{idx:03d}"),
             "clause_no": str(sp.get("clause_no") or ""),
             "category": str(sp.get("category") or "未分类"),
             "item": item_name,
             "score": score,
+            "max_score": max_score,
             "criteria": str(sp.get("full_score_criteria") or sp.get("criteria") or sp.get("description") or ""),
             "evidence_or_focus": str(sp.get("evidence_or_focus") or ""),
             "response_section": str(sp.get("suggested_section") or sp.get("response_section") or ""),
             "suggested_section": str(sp.get("suggested_section") or sp.get("response_section") or ""),
             "status": "pending",
-        })
+        }
+        if isinstance(sp.get("score_tiers"), list):
+            row_obj["score_tiers"] = list(sp["score_tiers"])
+        if sp.get("price_formula") is not None:
+            row_obj["price_formula"] = str(sp.get("price_formula") or "")
+        if "is_subjective" in sp:
+            row_obj["is_subjective"] = _coerce_bool(sp["is_subjective"])
+        if isinstance(sp.get("source"), dict):
+            row_obj["source"] = dict(sp["source"])
+        rows.append(row_obj)
 
     if not rows:
         return {}
@@ -729,6 +754,7 @@ def _normalize_dq_clauses(
         evidence_required: str = "",
         consequence: str = "废标/无效标",
         severity: str = "critical",
+        source: dict[str, Any] | None = None,
     ) -> None:
         text = str(content or "").strip()
         if not text:
@@ -737,7 +763,7 @@ def _normalize_dq_clauses(
         if norm_key in seen_texts:
             return
         seen_texts.add(norm_key)
-        merged.append({
+        entry: dict[str, Any] = {
             "id": clause_id or f"DQ-{len(merged) + 1:03d}",
             "clause_no": str(clause_no or "").strip(),
             "category": str(category or "废标红线").strip(),
@@ -745,7 +771,10 @@ def _normalize_dq_clauses(
             "evidence_required": str(evidence_required or "").strip(),
             "consequence": str(consequence or "").strip(),
             "severity": severity if severity in ("critical", "warning") else "critical",
-        })
+        }
+        if isinstance(source, dict):
+            entry["source"] = dict(source)
+        merged.append(entry)
 
     # 1) 优先从 _key_points['qualification_redlines'] 提取废标红线
     if isinstance(key_points, dict):
@@ -769,6 +798,7 @@ def _normalize_dq_clauses(
                         evidence_required=str(item.get("evidence_required") or ""),
                         consequence=conseq or "废标/无效标",
                         severity="critical",
+                        source=item.get("source") if isinstance(item.get("source"), dict) else None,
                     )
 
     # 2) 兼容 15 维度 clean_dims['disqualification']（中英文键名、字符串列表、对象列表）
@@ -839,16 +869,20 @@ def _normalize_mandatory_technical(
                 continue
             marker = str(mt.get("marker") or "").strip()
             level = str(mt.get("level") or ("star" if "★" in (marker + req) else "triangle" if "▲" in (marker + req) else "normal"))
-            _add({
+            mt_entry: dict[str, Any] = {
                 "id": str(mt.get("id") or f"TP-{idx:03d}"),
                 "clause_no": str(mt.get("clause_no") or ""),
                 "module": str(mt.get("module") or ""),
                 "requirement": req,
                 "level": level,
                 "marker": marker or ("★" if level == "star" else "▲" if level == "triangle" else ""),
+                "scope": str(mt.get("scope") or "technical"),
                 "evidence_required": str(mt.get("evidence_required") or ""),
                 "source_quote": str(mt.get("source_quote") or ""),
-            })
+            }
+            if isinstance(mt.get("source"), dict):
+                mt_entry["source"] = dict(mt["source"])
+            _add(mt_entry)
 
     tech_dim = clean_dims.get("technical")
     if isinstance(tech_dim, dict) and not tech_dim.get("error"):
@@ -915,16 +949,28 @@ def _normalize_scoring_points(
             item = str(sp.get("item") or sp.get("name") or "").strip()
             if not item:
                 continue
-            out.append({
+            score_v = coerce_score(sp.get("score", sp.get("weight", 0)))
+            max_score_v = coerce_score(sp.get("max_score", score_v)) or score_v
+            sp_entry: dict[str, Any] = {
                 "id": str(sp.get("id") or f"SP-{idx:03d}"),
                 "clause_no": str(sp.get("clause_no") or ""),
                 "category": str(sp.get("category") or "未分类"),
                 "item": item,
-                "score": coerce_score(sp.get("score", sp.get("weight", 0))),
+                "score": score_v,
+                "max_score": max_score_v,
                 "full_score_criteria": str(sp.get("full_score_criteria") or sp.get("criteria") or sp.get("description") or ""),
                 "evidence_or_focus": str(sp.get("evidence_or_focus") or ""),
                 "suggested_section": str(sp.get("suggested_section") or sp.get("response_section") or ""),
-            })
+            }
+            if isinstance(sp.get("score_tiers"), list):
+                sp_entry["score_tiers"] = list(sp["score_tiers"])
+            if sp.get("price_formula") is not None:
+                sp_entry["price_formula"] = str(sp.get("price_formula") or "")
+            if "is_subjective" in sp:
+                sp_entry["is_subjective"] = _coerce_bool(sp["is_subjective"])
+            if isinstance(sp.get("source"), dict):
+                sp_entry["source"] = dict(sp["source"])
+            out.append(sp_entry)
         if out:
             return out
 
@@ -938,16 +984,28 @@ def _normalize_scoring_points(
                 item = str(r.get("item") or r.get("name") or "").strip()
                 if not item:
                     continue
-                out.append({
+                score_v = coerce_score(r.get("score", r.get("weight", 0)))
+                max_score_v = coerce_score(r.get("max_score", score_v)) or score_v
+                row_entry: dict[str, Any] = {
                     "id": str(r.get("id") or f"SP-{idx:03d}"),
                     "clause_no": str(r.get("clause_no") or ""),
                     "category": str(r.get("category") or "未分类"),
                     "item": item,
-                    "score": coerce_score(r.get("score", r.get("weight", 0))),
+                    "score": score_v,
+                    "max_score": max_score_v,
                     "full_score_criteria": str(r.get("criteria") or r.get("full_score_criteria") or r.get("description") or ""),
                     "evidence_or_focus": str(r.get("evidence_or_focus") or ""),
                     "suggested_section": str(r.get("suggested_section") or r.get("response_section") or ""),
-                })
+                }
+                if isinstance(r.get("score_tiers"), list):
+                    row_entry["score_tiers"] = list(r["score_tiers"])
+                if r.get("price_formula") is not None:
+                    row_entry["price_formula"] = str(r.get("price_formula") or "")
+                if "is_subjective" in r:
+                    row_entry["is_subjective"] = _coerce_bool(r["is_subjective"])
+                if isinstance(r.get("source"), dict):
+                    row_entry["source"] = dict(r["source"])
+                out.append(row_entry)
             if out:
                 return out
 
@@ -1035,6 +1093,7 @@ def extract_analysis_context(analysis: Any) -> dict[str, Any]:
     project_info = {
         "project_name": str(_first_non_empty(proj_dim, "project_name", "项目名称") or ""),
         "project_code": str(_first_non_empty(proj_dim, "project_code", "项目编号", "招标编号") or ""),
+        "lot_no": str(_first_non_empty(proj_dim, "lot_no", "标段", "标段号", "包号", "分包号") or ""),
         "procurement_method": str(_first_non_empty(proj_dim, "procurement_method", "采购方式") or ""),
         "procurement_unit": str(_first_non_empty(proj_dim, "procurement_unit", "采购人", "招标人") or ""),
         "project_overview": str(_first_non_empty(proj_dim, "project_overview", "项目概况") or ""),

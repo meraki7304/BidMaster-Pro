@@ -1,21 +1,34 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.skills._text_window import (
+    extract_keyword_windows,
+    validate_non_empty_texts,
+)
+
+_PRICING_LOGIC_KEYWORDS = (
+    "报价", "总价", "分项", "单价", "合价", "人天", "人月",
+    "税率", "增值税", "管理费", "利润", "汇总", "明细表", "最高限价", "合计",
+)
 
 
 class PricingLogicCheckSkill(Skill):
     name = "pricing_logic_check"
     description = "报价逻辑闭环检查(C-23): 报价逻辑完整性、人天核验、费用分摊检查"
     category = "check"
-    version = "1.0.0"
+    version = "1.1.0"
     triggers = ["报价逻辑", "人天核验", "费用分摊", "报价闭环"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         tender_text = ctx.parameters.get("tender_text", "")
         bid_text = ctx.parameters.get("bid_text", "")
 
-        if not tender_text or not bid_text:
-            return SkillResult(success=False, error="招标文件和投标文件内容不能为空")
+        err = validate_non_empty_texts(tender_text, bid_text)
+        if err:
+            return SkillResult(success=False, error=err)
+
+        tender_excerpt = extract_keyword_windows(tender_text, _PRICING_LOGIC_KEYWORDS, max_chars=8000)
+        bid_excerpt = extract_keyword_windows(bid_text, _PRICING_LOGIC_KEYWORDS, max_chars=8000)
 
         messages = [
             {
@@ -74,14 +87,18 @@ class PricingLogicCheckSkill(Skill):
             },
             {
                 "role": "user",
-                "content": f"招标文件：\n{tender_text[:6000]}\n\n投标文件：\n{bid_text[:6000]}",
+                "content": f"招标文件：\n{tender_excerpt}\n\n投标文件：\n{bid_excerpt}",
             },
         ]
 
         result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
 
-        failed = [c for c in result.get("checks", []) if c.get("status") == "fail"]
+        failed = [c for c in result.get("checks", []) if isinstance(c, dict) and c.get("status") == "fail"]
         if failed:
             result["has_critical_issues"] = True
+            result["risk_level"] = "high"
+        else:
+            result.setdefault("has_critical_issues", False)
+            result.setdefault("risk_level", "low")
 
         return SkillResult(success=True, data=result)

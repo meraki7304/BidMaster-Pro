@@ -1,6 +1,15 @@
 @echo off
 setlocal
-chcp 65001 >nul
+if defined _BIDMASTER_UTF8 goto :utf8_ready
+"%SystemRoot%\System32\chcp.com" | "%SystemRoot%\System32\find.exe" "65001" >nul 2>&1
+if not errorlevel 1 goto :utf8_ready
+"%SystemRoot%\System32\chcp.com" 65001 >nul 2>&1
+set "_BIDMASTER_UTF8=1"
+"%ComSpec%" /d /c ""%~f0" %*"
+exit /b %errorlevel%
+
+:utf8_ready
+set "_BIDMASTER_UTF8="
 cd /d "%~dp0"
 
 set "NO_PAUSE=0"

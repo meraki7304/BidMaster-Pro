@@ -33,7 +33,7 @@ from services.database import init_db, close_db, get_db, is_db_ready
 from services.llm_factory import AgentDisabledError
 from services.middleware.rbac_middleware import get_current_user
 from services.models import User
-from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime
+from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime, company
 
 
 @asynccontextmanager
@@ -52,6 +52,7 @@ async def lifespan(app: FastAPI):
         settings.get_uploads_dir(),
         settings.get_exports_dir(),
         settings.get_checkpoints_dir(),
+        settings.get_company_assets_dir(),
     ):
         data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -64,11 +65,6 @@ async def lifespan(app: FastAPI):
             startup_logger.warning(
                 "已设置 BMP_FEISHU_ENABLED=true，但未完整配置 BMP_FEISHU_APP_ID / "
                 "BMP_FEISHU_APP_SECRET / 合法的 BMP_FEISHU_REDIRECT_URI，飞书登录暂未启用"
-            )
-        elif not settings.get_feishu_allowed_tenant_keys():
-            startup_logger.warning(
-                "飞书登录已启用，但未配置 BMP_FEISHU_ALLOWED_TENANT_KEY；"
-                "外网部署强烈建议配置本企业 tenant_key 限制登录来源"
             )
 
     from services.skill_bootstrap import register_builtin_skills
@@ -217,6 +213,7 @@ app.include_router(skills.router, prefix="/api/skills", tags=["Skill管理"])
 app.include_router(llm_config.router, prefix="/api/llm", tags=["LLM配置"])
 app.include_router(news.router, prefix="/api/news", tags=["资讯中心"])
 app.include_router(knowledge.router, prefix="/api/knowledge", tags=["知识库"])
+app.include_router(company.router, prefix="/api/company", tags=["企业档案与证照"])
 app.include_router(rbac.router, prefix="/api/rbac", tags=["权限管理"])
 app.include_router(ai_image.router, prefix="/api/ai-image", tags=["AI配图"])
 app.include_router(agent_runtime.router, prefix="/api/agent", tags=["多Agent编排"])

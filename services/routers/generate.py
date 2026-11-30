@@ -1936,6 +1936,37 @@ async def _build_chapter_tender_context(
     return bundle["text"]
 
 
+async def _resolve_generation_company_context(
+    db: AsyncSession,
+    project: Project,
+) -> tuple[str, bool]:
+    """为章节正文生成解析安全的企业公开上下文与暗标标识。
+
+    - 若项目已选技术标暗标模板（strip_metadata=True 或 template == '技术标暗标'），
+      返回 ("", True)，确保绝不向 LLM 注入任何企业信息。
+    - 否则仅按白名单构建不含身份证号/股东/银行账号的公开企业概要与可用证照槽位。
+    """
+    from services.company_vault import (
+        build_llm_safe_company_context,
+        load_profile_assets,
+        resolve_company_profile_for_project,
+    )
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+
+    raw_tpl = (project.config or {}).get("export_template") if isinstance(project.config, dict) else None
+    template = normalize_template_name(raw_tpl) if raw_tpl != "none" else "none"
+    tpl_cfg = DocxFormatSkill._load_template_config(template) if template != "none" else {}
+    is_dark_bid = bool(tpl_cfg.get("strip_metadata", False)) or template == "技术标暗标"
+    if is_dark_bid:
+        return ("", True)
+
+    profile = await resolve_company_profile_for_project(db, project)
+    if profile is None:
+        return ("", False)
+    assets = await load_profile_assets(db, profile.id)
+    return (build_llm_safe_company_context(profile, assets), False)
+
+
 @router.post("/{project_id}/content/{chapter_id}")
 async def generate_chapter(
     project_id: str,
@@ -1996,6 +2027,7 @@ async def generate_chapter(
         outline=outline,
         budget=10000,
     )
+    company_context, is_dark_bid = await _resolve_generation_company_context(db, project)
 
     from services.generate.skills.content_gen_skill import ContentGenSkill
 
@@ -2022,6 +2054,8 @@ async def generate_chapter(
             "revision_instruction": rev_text,
             "existing_content": existing_text,
             "revision_history": prior_instructions,
+            "company_context": company_context,
+            "is_dark_bid": is_dark_bid,
             "enable_illustration": enable_illustration,
             "illustration_provider": normalized_illustration_provider,
             "illustration_model": (illustration_model or "").strip(),
@@ -2233,6 +2267,7 @@ async def _stream_generate_chapter_impl(
     star_items = ctx_bundle["star_items"]
     chapter_type = ctx_bundle["chapter_type"]
     target_words = ctx_bundle["target_words"]
+    company_context, is_dark_bid = await _resolve_generation_company_context(db, project)
 
     # 按 UI 四模式语义构建 prompt（A=知识库+大纲/B=纯知识库/C=纯大纲/D=自由生成），
     # 与非流式端点共用 ContentGenSkill.build_messages，保证两条生成路径行为一致
@@ -2279,6 +2314,8 @@ async def _stream_generate_chapter_impl(
                 score_items=score_items,
                 star_items=star_items,
                 include_selfcheck=True,
+                company_context=company_context,
+                is_dark_bid=is_dark_bid,
             )
     except ValueError as e:
         precheck_error = str(e)
@@ -2886,6 +2923,7 @@ async def _do_batch_chapters(
                         outline=outline,
                         budget=10000,
                     )
+                    company_context, is_dark_bid = await _resolve_generation_company_context(read_db, project)
                     gateway = await get_agent_llm("content", read_db, fallback_gateway=get_llm_gateway())
                 # read_db 上下文已退出，连接已归还
 
@@ -2937,6 +2975,8 @@ async def _do_batch_chapters(
                     score_items=ctx_bundle["score_items"],
                     star_items=ctx_bundle["star_items"],
                     include_selfcheck=True,
+                    company_context=company_context,
+                    is_dark_bid=is_dark_bid,
                 )
                 stream_temp, stream_max_tokens = resolve_content_llm_params(
                     gateway, norm_mode, target_words
@@ -2998,6 +3038,8 @@ async def _do_batch_chapters(
                                         "word_count": target_words,
                                         "user_supplement": effective_supplement,
                                         "revision_history": prior_instructions,
+                                        "company_context": company_context,
+                                        "is_dark_bid": is_dark_bid,
                                     },
                                 )
                             )
@@ -3996,6 +4038,10 @@ async def export_bid_docx(
     project_id: str,
     template: str | None = Query(None, description="排版模板：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none(不排版)"),
     copy_type: str = Query("正本", description="正本/副本标识"),
+    company_profile_id: str | None = Query(None, description="可选指定企业档案ID"),
+    enable_watermark: bool | None = Query(None, description="是否对嵌入证照叠加动态水印"),
+    watermark_text: str | None = Query(None, description="自定义证照动态水印文案"),
+    allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -4013,23 +4059,32 @@ async def export_bid_docx(
     project = await load_project_with_access(db, project_id, current_user)
     effective_template = _resolve_export_template(project, template)
 
+    export_params: dict[str, Any] = {
+        "project_id": project_id,
+        "template": effective_template,
+        "copy_type": copy_type,
+        "allow_expired_certs": allow_expired_certs,
+    }
+    if company_profile_id is not None:
+        export_params["company_profile_id"] = company_profile_id
+    if enable_watermark is not None:
+        export_params["enable_watermark"] = enable_watermark
+    if watermark_text is not None:
+        export_params["watermark_text"] = watermark_text
+
     result = await BidDocxExportSkill().safe_execute(
         SkillContext(
             project_id=project_id,
             db=db,
             llm=get_llm_gateway(),
-            parameters={
-                "project_id": project_id,
-                "template": effective_template,
-                "copy_type": copy_type,
-            },
+            parameters=export_params,
         )
     )
     if not result.success:
         error = result.error or "导出失败"
         if "项目不存在" in error:
             raise HTTPException(status_code=404, detail=error)
-        if "没有已生成正文" in error:
+        if "没有已生成正文" in error or "导出已拦截" in error:
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
 
@@ -4053,6 +4108,10 @@ async def export_bid_pdf(
     project_id: str,
     template: str | None = Query(None, description="排版模板：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none(不排版)"),
     copy_type: str = Query("正本", description="正本/副本标识"),
+    company_profile_id: str | None = Query(None, description="可选指定企业档案ID"),
+    enable_watermark: bool | None = Query(None, description="是否对嵌入证照叠加动态水印"),
+    watermark_text: str | None = Query(None, description="自定义证照动态水印文案"),
+    allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -4067,23 +4126,32 @@ async def export_bid_pdf(
     project = await load_project_with_access(db, project_id, current_user)
     effective_template = _resolve_export_template(project, template)
 
+    export_params: dict[str, Any] = {
+        "project_id": project_id,
+        "template": effective_template,
+        "copy_type": copy_type,
+        "allow_expired_certs": allow_expired_certs,
+    }
+    if company_profile_id is not None:
+        export_params["company_profile_id"] = company_profile_id
+    if enable_watermark is not None:
+        export_params["enable_watermark"] = enable_watermark
+    if watermark_text is not None:
+        export_params["watermark_text"] = watermark_text
+
     docx_res = await BidDocxExportSkill().safe_execute(
         SkillContext(
             project_id=project_id,
             db=db,
             llm=get_llm_gateway(),
-            parameters={
-                "project_id": project_id,
-                "template": effective_template,
-                "copy_type": copy_type,
-            },
+            parameters=export_params,
         )
     )
     if not docx_res.success:
         error = docx_res.error or "生成Word前置文档失败"
         if "项目不存在" in error:
             raise HTTPException(status_code=404, detail=error)
-        if "没有已生成正文" in error:
+        if "没有已生成正文" in error or "导出已拦截" in error:
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
 
@@ -4134,6 +4202,10 @@ async def export_bid_package(
     template: str | None = Query(None, description="排版模板：通用标准标书/政府采购标书/工程建设标书/自定义模板名/none"),
     include_pdf: bool = Query(True, description="是否同时转换并打包PDF"),
     copy_type: str = Query("正本", description="正本/副本标识"),
+    company_profile_id: str | None = Query(None, description="可选指定企业档案ID"),
+    enable_watermark: bool | None = Query(None, description="是否对嵌入证照叠加动态水印"),
+    watermark_text: str | None = Query(None, description="自定义证照动态水印文案"),
+    allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -4147,25 +4219,34 @@ async def export_bid_package(
     project = await load_project_with_access(db, project_id, current_user)
     effective_template = _resolve_export_template(project, template)
 
+    pkg_params: dict[str, Any] = {
+        "project_id": project_id,
+        "template": effective_template,
+        "copy_type": copy_type,
+        "include_pdf": include_pdf,
+        "fresh_export": True,
+        "allow_expired_certs": allow_expired_certs,
+    }
+    if company_profile_id is not None:
+        pkg_params["company_profile_id"] = company_profile_id
+    if enable_watermark is not None:
+        pkg_params["enable_watermark"] = enable_watermark
+    if watermark_text is not None:
+        pkg_params["watermark_text"] = watermark_text
+
     pkg_res = await BidPackageSkill().safe_execute(
         SkillContext(
             project_id=project_id,
             db=db,
             llm=get_llm_gateway(),
-            parameters={
-                "project_id": project_id,
-                "template": effective_template,
-                "copy_type": copy_type,
-                "include_pdf": include_pdf,
-                "fresh_export": True,
-            },
+            parameters=pkg_params,
         )
     )
     if not pkg_res.success:
         error = pkg_res.error or "打包导出失败"
         if "项目不存在" in error:
             raise HTTPException(status_code=404, detail=error)
-        if "没有已生成正文" in error:
+        if "没有已生成正文" in error or "导出已拦截" in error:
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
 
@@ -4201,6 +4282,10 @@ async def _do_export_project_task(
     template: str,
     copy_type: str = "正本",
     include_pdf: bool = True,
+    company_profile_id: str | None = None,
+    enable_watermark: bool | None = None,
+    watermark_text: str | None = None,
+    allow_expired_certs: bool = False,
 ) -> dict:
     """后台异步导出 Word / PDF / 完整投标包，分阶段回写进度并保留落盘文件供下载。"""
     from services.database import async_session
@@ -4237,6 +4322,16 @@ async def _do_export_project_task(
             if task is not None and task.cancel_event.is_set():
                 return {"success": False, "error": "导出任务已取消"}
 
+            common_company_params: dict[str, Any] = {
+                "allow_expired_certs": allow_expired_certs,
+            }
+            if company_profile_id is not None:
+                common_company_params["company_profile_id"] = company_profile_id
+            if enable_watermark is not None:
+                common_company_params["enable_watermark"] = enable_watermark
+            if watermark_text is not None:
+                common_company_params["watermark_text"] = watermark_text
+
             warnings: list[str] = []
             out_path: Path
             filename: str
@@ -4247,7 +4342,7 @@ async def _do_export_project_task(
             if export_type == "docx":
                 if task is not None:
                     task.progress = 0.45
-                    task.progress_message = "正在组装全部章节正文与 AI 配图..."
+                    task.progress_message = "正在组装全部章节正文与企业证照/AI 配图..."
 
                 res = await BidDocxExportSkill().safe_execute(
                     SkillContext(
@@ -4258,6 +4353,7 @@ async def _do_export_project_task(
                             "project_id": project_id,
                             "template": template,
                             "copy_type": copy_type,
+                            **common_company_params,
                         },
                     )
                 )
@@ -4279,7 +4375,7 @@ async def _do_export_project_task(
             elif export_type == "pdf":
                 if task is not None:
                     task.progress = 0.45
-                    task.progress_message = "正在组装全部章节正文、AI 配图与 Word 版式..."
+                    task.progress_message = "正在组装全部章节正文、企业证照与 Word 版式..."
 
                 docx_res = await BidDocxExportSkill().safe_execute(
                     SkillContext(
@@ -4290,6 +4386,7 @@ async def _do_export_project_task(
                             "project_id": project_id,
                             "template": template,
                             "copy_type": copy_type,
+                            **common_company_params,
                         },
                     )
                 )
@@ -4337,7 +4434,7 @@ async def _do_export_project_task(
             else:  # package
                 if task is not None:
                     task.progress = 0.45
-                    task.progress_message = "正在组装全部章节正文、AI 配图并生成投标文件包..."
+                    task.progress_message = "正在组装全部章节正文、企业证照并生成投标文件包..."
 
                 pkg_res = await BidPackageSkill().safe_execute(
                     SkillContext(
@@ -4350,6 +4447,7 @@ async def _do_export_project_task(
                             "copy_type": copy_type,
                             "include_pdf": include_pdf,
                             "fresh_export": True,
+                            **common_company_params,
                         },
                     )
                 )
@@ -4430,6 +4528,60 @@ async def start_project_export_task(
     )
     copy_type = str(payload.get("copy_type") or "正本").strip() or "正本"
     include_pdf = bool(payload.get("include_pdf", True))
+    company_profile_id = (
+        str(payload["company_profile_id"]).strip()
+        if ("company_profile_id" in payload and payload["company_profile_id"] is not None)
+        else None
+    )
+    enable_watermark = (
+        bool(payload["enable_watermark"])
+        if ("enable_watermark" in payload and payload["enable_watermark"] is not None)
+        else None
+    )
+    watermark_text = (
+        str(payload["watermark_text"])
+        if ("watermark_text" in payload and payload["watermark_text"] is not None)
+        else None
+    )
+    allow_expired_certs = bool(payload.get("allow_expired_certs", False))
+
+    # 非暗标且未显式允许草稿导出时，提交任务前即快速拦截过期引用证照，直接返回 HTTP 400
+    if not allow_expired_certs:
+        from services.company_vault import (
+            find_referenced_expired_assets,
+            load_profile_assets,
+            resolve_company_profile_for_project,
+        )
+        from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+
+        norm_tpl = normalize_template_name(effective_template) if effective_template != "none" else "none"
+        tpl_cfg = DocxFormatSkill._load_template_config(norm_tpl) if norm_tpl != "none" else {}
+        is_dark_bid = bool(tpl_cfg.get("strip_metadata", False)) or norm_tpl == "技术标暗标"
+        if not is_dark_bid:
+            prof = await resolve_company_profile_for_project(
+                db, project, explicit_profile_id=company_profile_id
+            )
+            if prof is not None:
+                prof_assets = await load_profile_assets(db, prof.id)
+                if prof_assets:
+                    ch_rows = (
+                        await db.execute(
+                            select(Chapter)
+                            .where(Chapter.project_id == project.id)
+                            .order_by(Chapter.sort_order)
+                        )
+                    ).scalars().all()
+                    ch_pairs = [(c.title or "", c.content or "") for c in ch_rows if c.content and c.content.strip()]
+                    expired_refs = find_referenced_expired_assets(ch_pairs, prof_assets)
+                    if expired_refs:
+                        desc = "、".join(
+                            f"{item['title']}(到期日:{item['expires_at']})"
+                            for item in expired_refs[:5]
+                        )
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿",
+                        )
 
     tm = TaskManager.instance()
     active_exports = tm.list_tasks(
@@ -4458,6 +4610,10 @@ async def start_project_export_task(
         effective_template,
         copy_type,
         include_pdf,
+        company_profile_id,
+        enable_watermark,
+        watermark_text,
+        allow_expired_certs,
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=str(project.id),

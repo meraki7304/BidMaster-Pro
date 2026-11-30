@@ -3482,7 +3482,7 @@ export default function CheckPage() {
           {file ? file.name : '点击上传文件'}
         </div>
         <div style={{ fontSize: '12px', color: file ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '4px' }}>
-          {file ? `${(file.size / 1024).toFixed(1)} KB · 点击可替换` : '支持 .docx .pdf .txt .md 格式'}
+          {file ? `${(file.size / 1024).toFixed(1)} KB · 点击可替换` : '支持 .docx .doc .wps .pdf .txt .md 格式'}
         </div>
       </div>
       <input
@@ -4015,8 +4015,8 @@ export default function CheckPage() {
             </span>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
-            {renderUploadZone('投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.pdf,.txt,.md', true)}
-            {renderUploadZone('招标文件（可选）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.pdf,.txt,.md', false)}
+            {renderUploadZone('投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', true)}
+            {renderUploadZone('招标文件（可选）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', false)}
           </div>
         </section>
       )}
@@ -4050,7 +4050,7 @@ export default function CheckPage() {
                 <input
                   ref={projectBidFileRef}
                   type="file"
-                  accept=".docx,.pdf,.txt,.md"
+                  accept=".docx,.doc,.wps,.pdf,.txt,.md"
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     if (e.target.files && e.target.files[0]) setProjectBidFile(e.target.files[0]);

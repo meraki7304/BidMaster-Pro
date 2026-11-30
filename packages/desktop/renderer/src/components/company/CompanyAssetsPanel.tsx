@@ -1,0 +1,1823 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FileImage,
+  Upload,
+  ShieldAlert,
+  ShieldCheck,
+  Lock,
+  Copy,
+  Check,
+  Trash2,
+  Edit3,
+  ChevronLeft,
+  ChevronRight,
+  ZoomIn,
+  X,
+  Plus,
+  Loader2,
+  AlertTriangle,
+  Clock,
+  CheckCircle2,
+  Search,
+  Building2,
+  HelpCircle,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  buildCertTag,
+  companyApi,
+  FALLBACK_STANDARD_ASSET_SLOTS,
+  formatBytes,
+  formatExpiryMeta,
+  getApiErrorMessage,
+  hasCompanyPermission,
+  validateCustomSlotKey,
+  type AssetSlotMeta,
+  type CompanyAsset,
+  type CompanyAssetUpdate,
+  type CompanyProfile,
+} from '../../services/companyApi';
+import { useAppStore } from '../../stores/appStore';
+
+interface CompanyAssetsPanelProps {
+  profiles: CompanyProfile[];
+  selectedProfileId: string;
+  slots: AssetSlotMeta[];
+  initialSlotKey?: string;
+  onSelectProfile: (profileId: string) => void;
+  onProfilesChanged: (preferredId?: string) => Promise<void> | void;
+  onSwitchToProfile?: () => void;
+  onOpenAdvisor?: () => void;
+}
+
+type AssetFilterMode = 'all' | 'uploaded' | 'missing' | 'expiring_soon' | 'expired' | 'sensitive';
+
+const ALLOWED_ASSET_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.pdf'];
+const MAX_ASSET_BYTES = 30 * 1024 * 1024;
+const CUSTOM_SLOT_OPTION = '__custom__';
+
+const CATEGORY_ORDER = [
+  '基础核心证照',
+  '身份敏感原件',
+  '体系与行业资质',
+  '信用财务与完税',
+  '其他证照',
+  '自定义证照槽位',
+];
+
+function getExtLower(filename: string): string {
+  const idx = filename.lastIndexOf('.');
+  return idx >= 0 ? filename.slice(idx).toLowerCase() : '';
+}
+
+function getCompositeIdTag(slotKey: string): string | null {
+  if (slotKey === 'legal_rep_id_front' || slotKey === 'legal_rep_id_back') {
+    return '[[证照:legal_rep_id_card]]';
+  }
+  if (slotKey === 'authorized_rep_id_front' || slotKey === 'authorized_rep_id_back') {
+    return '[[证照:authorized_rep_id_card]]';
+  }
+  return null;
+}
+
+export default function CompanyAssetsPanel({
+  profiles,
+  selectedProfileId,
+  slots,
+  initialSlotKey,
+  onSelectProfile,
+  onProfilesChanged,
+  onSwitchToProfile,
+  onOpenAdvisor,
+}: CompanyAssetsPanelProps) {
+  const user = useAppStore((s) => s.user);
+  const authRequired = useAppStore((s) => s.authRequired);
+
+  const canWrite = hasCompanyPermission(user, authRequired, 'company.write');
+  const canSensitive = hasCompanyPermission(user, authRequired, 'company.sensitive');
+
+  const standardSlots = useMemo(
+    () => (slots.length > 0 ? slots : FALLBACK_STANDARD_ASSET_SLOTS),
+    [slots],
+  );
+
+  const [assets, setAssets] = useState<CompanyAsset[]>([]);
+  const [loadingAssets, setLoadingAssets] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [filterMode, setFilterMode] = useState<AssetFilterMode>('all');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedSlotKey, setSelectedSlotKey] = useState<string>(
+    initialSlotKey?.trim() || 'business_license',
+  );
+  const [copiedText, setCopiedText] = useState('');
+
+  // 上传表单状态
+  const [showUploadBox, setShowUploadBox] = useState<boolean>(Boolean(initialSlotKey?.trim()));
+  const [uploadSlotSelect, setUploadSlotSelect] = useState<string>(
+    initialSlotKey?.trim() || 'business_license',
+  );
+  const [customSlotKey, setCustomSlotKey] = useState('');
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadCertNo, setUploadCertNo] = useState('');
+  const [uploadIssuedBy, setUploadIssuedBy] = useState('');
+  const [uploadIssueDate, setUploadIssueDate] = useState('');
+  const [uploadExpiresAt, setUploadExpiresAt] = useState('');
+  const [uploadPermanent, setUploadPermanent] = useState(false);
+  const [uploadSensitive, setUploadSensitive] = useState(false);
+  const [uploadNotes, setUploadNotes] = useState('');
+  const [uploadReplaceExisting, setUploadReplaceExisting] = useState(true);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+
+  // 单证照多页翻页与灯箱
+  const [pageByAssetId, setPageByAssetId] = useState<Record<string, number>>({});
+  const [lightbox, setLightbox] = useState<{ asset: CompanyAsset; pageNo: number } | null>(null);
+
+  // 编辑与删除状态
+  const [editingAssetId, setEditingAssetId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<CompanyAssetUpdate>({});
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const detailPanelRef = useRef<HTMLDivElement | null>(null);
+
+  const loadAssets = useCallback(async (profileId: string) => {
+    if (!profileId) {
+      setAssets([]);
+      return;
+    }
+    setLoadingAssets(true);
+    setLoadError(null);
+    try {
+      const res = await companyApi.listAssets(profileId);
+      setAssets(Array.isArray(res.data?.assets) ? res.data.assets : []);
+    } catch (err: unknown) {
+      setLoadError(getApiErrorMessage(err, '加载企业证照库失败'));
+    } finally {
+      setLoadingAssets(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAssets(selectedProfileId);
+  }, [selectedProfileId, loadAssets]);
+
+  // 将标准槽位与已上传的自定义槽位合并
+  const allSlots = useMemo<AssetSlotMeta[]>(() => {
+    const known = new Set(standardSlots.map((s) => s.slot_key));
+    const extras: AssetSlotMeta[] = [];
+    for (const asset of assets) {
+      if (!known.has(asset.slot_key)) {
+        known.add(asset.slot_key);
+        extras.push({
+          slot_key: asset.slot_key,
+          label: asset.title || asset.slot_key,
+          category: '自定义证照槽位',
+          sensitive: Boolean(asset.is_sensitive),
+          multi_allowed: true,
+          description: '用户自定义证照槽位',
+        });
+      }
+    }
+    return [...standardSlots, ...extras];
+  }, [standardSlots, assets]);
+
+  const slotMap = useMemo(() => {
+    const map = new Map<string, AssetSlotMeta>();
+    for (const s of allSlots) {
+      map.set(s.slot_key, s);
+    }
+    return map;
+  }, [allSlots]);
+
+  const assetsBySlot = useMemo(() => {
+    const grouped = new Map<string, CompanyAsset[]>();
+    for (const asset of assets) {
+      const list = grouped.get(asset.slot_key) || [];
+      list.push(asset);
+      grouped.set(asset.slot_key, list);
+    }
+    return grouped;
+  }, [assets]);
+
+  const applyUploadDefaultsForSlot = useCallback(
+    (slotKey: string) => {
+      const meta = slotMap.get(slotKey);
+      if (meta) {
+        setUploadSlotSelect(slotKey);
+        setCustomSlotKey('');
+        setUploadSensitive(meta.sensitive);
+        setUploadReplaceExisting(!meta.multi_allowed);
+        setUploadTitle((prev) => prev || meta.label);
+      } else if (slotKey) {
+        setUploadSlotSelect(CUSTOM_SLOT_OPTION);
+        setCustomSlotKey(slotKey);
+        setUploadSensitive(false);
+        setUploadReplaceExisting(false);
+      }
+    },
+    [slotMap],
+  );
+
+  // 响应 URL 参数 &slot=<slot_key> 自动选中并展开上传面板
+  useEffect(() => {
+    const target = (initialSlotKey || '').trim();
+    if (!target) return;
+    setSelectedSlotKey(target);
+    setFilterMode('all');
+    setSearchTerm('');
+    setShowUploadBox(true);
+    setUploadError(null);
+    setUploadSuccess(null);
+    applyUploadDefaultsForSlot(target);
+    const meta = slotMap.get(target);
+    if (meta) {
+      setUploadTitle(meta.label);
+    }
+    const timer = window.setTimeout(() => {
+      detailPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [initialSlotKey, applyUploadDefaultsForSlot, slotMap]);
+
+  const kpiStats = useMemo(() => {
+    let validCount = 0;
+    let expiringSoonCount = 0;
+    let expiredCount = 0;
+    let sensitiveCount = 0;
+    for (const asset of assets) {
+      const meta = formatExpiryMeta(asset.expiry_status, asset.expires_at, asset.days_remaining);
+      if (meta.status === 'expired') expiredCount += 1;
+      else if (meta.status === 'expiring_soon') expiringSoonCount += 1;
+      else validCount += 1;
+      if (asset.is_sensitive) sensitiveCount += 1;
+    }
+    return {
+      total: assets.length,
+      validCount,
+      expiringSoonCount,
+      expiredCount,
+      sensitiveCount,
+    };
+  }, [assets]);
+
+  const filteredSlots = useMemo(() => {
+    const kw = searchTerm.trim().toLowerCase();
+    return allSlots.filter((slot) => {
+      const list = assetsBySlot.get(slot.slot_key) || [];
+      if (kw) {
+        const hitSlot =
+          slot.label.toLowerCase().includes(kw) ||
+          slot.slot_key.toLowerCase().includes(kw) ||
+          slot.description.toLowerCase().includes(kw);
+        const hitAsset = list.some(
+          (a) =>
+            (a.title || '').toLowerCase().includes(kw) ||
+            (a.cert_no || '').toLowerCase().includes(kw) ||
+            (a.issued_by || '').toLowerCase().includes(kw),
+        );
+        if (!hitSlot && !hitAsset) return false;
+      }
+
+      if (filterMode === 'uploaded') return list.length > 0;
+      if (filterMode === 'missing') return list.length === 0;
+      if (filterMode === 'sensitive') return slot.sensitive || list.some((a) => a.is_sensitive);
+      if (filterMode === 'expired') {
+        return list.some(
+          (a) => formatExpiryMeta(a.expiry_status, a.expires_at, a.days_remaining).status === 'expired',
+        );
+      }
+      if (filterMode === 'expiring_soon') {
+        return list.some(
+          (a) =>
+            formatExpiryMeta(a.expiry_status, a.expires_at, a.days_remaining).status ===
+            'expiring_soon',
+        );
+      }
+      return true;
+    });
+  }, [allSlots, assetsBySlot, filterMode, searchTerm]);
+
+  const groupedSlots = useMemo(() => {
+    const groups = new Map<string, AssetSlotMeta[]>();
+    for (const slot of filteredSlots) {
+      const cat = slot.category || '其他证照';
+      const arr = groups.get(cat) || [];
+      arr.push(slot);
+      groups.set(cat, arr);
+    }
+    return Array.from(groups.entries()).sort(([a], [b]) => {
+      const idxA = CATEGORY_ORDER.indexOf(a);
+      const idxB = CATEGORY_ORDER.indexOf(b);
+      return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
+    });
+  }, [filteredSlots]);
+
+  const selectedSlotMeta = useMemo<AssetSlotMeta>(() => {
+    const found = slotMap.get(selectedSlotKey);
+    if (found) return found;
+    return {
+      slot_key: selectedSlotKey || 'other_cert',
+      label: selectedSlotKey || '自定义证照',
+      category: '自定义证照槽位',
+      sensitive: false,
+      multi_allowed: true,
+      description: '自定义槽位证照原件',
+    };
+  }, [slotMap, selectedSlotKey]);
+
+  const selectedSlotAssets = useMemo(
+    () => assetsBySlot.get(selectedSlotKey) || [],
+    [assetsBySlot, selectedSlotKey],
+  );
+
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // ignore clipboard denial in headless contexts
+    }
+    setCopiedText(text);
+    window.setTimeout(() => {
+      setCopiedText((prev) => (prev === text ? '' : prev));
+    }, 1600);
+  };
+
+  const handleSelectSlot = (slot: AssetSlotMeta, openUpload: boolean = false) => {
+    setSelectedSlotKey(slot.slot_key);
+    setEditingAssetId(null);
+    setDeleteConfirmId(null);
+    setUploadError(null);
+    setUploadSuccess(null);
+    setUploadSlotSelect(slot.slot_key);
+    setCustomSlotKey('');
+    setUploadTitle(slot.label);
+    setUploadSensitive(slot.sensitive);
+    setUploadReplaceExisting(!slot.multi_allowed);
+    if (openUpload) {
+      setShowUploadBox(true);
+    }
+  };
+
+  const handlePickFile = (file: File | null) => {
+    setUploadError(null);
+    setUploadSuccess(null);
+    if (!file) {
+      setUploadFile(null);
+      return;
+    }
+    const ext = getExtLower(file.name);
+    if (!ALLOWED_ASSET_EXTS.includes(ext)) {
+      setUploadError(
+        `不支持 ${ext || '该格式'}。证照库仅支持 PNG / JPG / JPEG / WEBP / PDF 扫描原件；若是 Word/TXT 历史标书或产品手册，请放入「企业文档知识库」。`,
+      );
+      return;
+    }
+    if (file.size > MAX_ASSET_BYTES) {
+      setUploadError(`文件大小 ${formatBytes(file.size)} 超过 30MB 上限，请适当压缩后上传。`);
+      return;
+    }
+    setUploadFile(file);
+    if (!uploadTitle.trim()) {
+      const slotMeta = slotMap.get(uploadSlotSelect);
+      const baseName = file.name.replace(/\.[^.]+$/, '');
+      setUploadTitle(slotMeta?.multi_allowed ? baseName : slotMeta?.label || baseName);
+    }
+  };
+
+  const handleUploadSubmit = async () => {
+    if (!canWrite || !selectedProfileId) return;
+    if (!uploadFile) {
+      setUploadError('请先选择证照图片或 PDF 扫描件');
+      return;
+    }
+
+    let finalSlotKey = uploadSlotSelect;
+    if (uploadSlotSelect === CUSTOM_SLOT_OPTION) {
+      const check = validateCustomSlotKey(customSlotKey);
+      if (!check.valid) {
+        setUploadError(check.error || '自定义槽位标识格式不正确');
+        return;
+      }
+      finalSlotKey = check.normalized;
+    }
+
+    setUploading(true);
+    setUploadError(null);
+    setUploadSuccess(null);
+
+    try {
+      const slotMeta = slotMap.get(finalSlotKey);
+      const effectiveTitle =
+        uploadTitle.trim() || slotMeta?.label || uploadFile.name.replace(/\.[^.]+$/, '');
+
+      const res = await companyApi.uploadAsset(selectedProfileId, {
+        file: uploadFile,
+        slot_key: finalSlotKey,
+        title: effectiveTitle,
+        cert_no: uploadCertNo.trim(),
+        issued_by: uploadIssuedBy.trim(),
+        issue_date: uploadIssueDate.trim(),
+        expires_at: uploadPermanent ? '长期' : uploadExpiresAt.trim(),
+        is_sensitive: uploadSensitive,
+        notes: uploadNotes.trim(),
+        replace_existing: uploadReplaceExisting,
+      });
+
+      const uploaded = res.data?.asset;
+      setUploadFile(null);
+      setUploadCertNo('');
+      setUploadIssuedBy('');
+      setUploadIssueDate('');
+      setUploadExpiresAt('');
+      setUploadPermanent(false);
+      setUploadNotes('');
+      setSelectedSlotKey(finalSlotKey);
+      setUploadSuccess(
+        `已上传「${uploaded?.title || effectiveTitle}」（共 ${uploaded?.page_count || 1} 页高清原件，仅存本机不入向量库）`,
+      );
+      await loadAssets(selectedProfileId);
+      await onProfilesChanged(selectedProfileId);
+    } catch (err: unknown) {
+      setUploadError(getApiErrorMessage(err, '上传证照原件失败'));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleStartEditAsset = (asset: CompanyAsset) => {
+    setEditingAssetId(asset.id);
+    setDeleteConfirmId(null);
+    setEditDraft({
+      title: asset.title || '',
+      cert_no: asset.cert_no || '',
+      issued_by: asset.issued_by || '',
+      issue_date: asset.issue_date || '',
+      expires_at: asset.expires_at || '',
+      is_sensitive: Boolean(asset.is_sensitive),
+      notes: asset.notes || '',
+    });
+  };
+
+  const handleSaveEditAsset = async (assetId: string) => {
+    if (!canWrite) return;
+    setSavingEdit(true);
+    setLoadError(null);
+    try {
+      await companyApi.updateAsset(assetId, editDraft);
+      setEditingAssetId(null);
+      await loadAssets(selectedProfileId);
+      await onProfilesChanged(selectedProfileId);
+    } catch (err: unknown) {
+      setLoadError(getApiErrorMessage(err, '更新证照信息失败'));
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleDeleteAsset = async (assetId: string) => {
+    if (!canWrite) return;
+    setDeletingId(assetId);
+    setLoadError(null);
+    try {
+      await companyApi.deleteAsset(assetId);
+      setDeleteConfirmId(null);
+      await loadAssets(selectedProfileId);
+      await onProfilesChanged(selectedProfileId);
+    } catch (err: unknown) {
+      setLoadError(getApiErrorMessage(err, '删除证照失败'));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  if (profiles.length === 0) {
+    return (
+      <section className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
+        <FileImage size={42} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
+        <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+          请先创建企业基础档案，再上传证照原件
+        </div>
+        <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '18px' }}>
+          每份营业执照、身份证正反面、ISO 资质证书均归属于具体的投标主体企业档案。
+        </div>
+        {onSwitchToProfile && (
+          <button type="button" onClick={onSwitchToProfile} className="bm-btn bm-btn-primary">
+            <Building2 size={14} />
+            <span>前往创建企业档案</span>
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      {/* 顶部主体选择器 + 隐私说明 */}
+      <section className="bm-card bm-card-pad-sm">
+        <div className="bm-toolbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <FileImage size={16} color="var(--color-primary)" />
+            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+              当前企业证照库
+            </span>
+            <select
+              aria-label="切换企业证照库所属企业"
+              value={selectedProfileId}
+              onChange={(e) => onSelectProfile(e.target.value)}
+              className="bm-select bm-select-sm"
+              style={{ width: 'auto', minWidth: '220px', maxWidth: '340px', fontWeight: 600 }}
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                  {p.is_default ? '（默认主体）' : ''}
+                </option>
+              ))}
+            </select>
+            <span className="bm-badge bm-badge-success">
+              <ShieldCheck size={11} />
+              仅存本机原件 · 导出自动贴图与加水印
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => void loadAssets(selectedProfileId)}
+              disabled={loadingAssets}
+              title="刷新证照列表"
+              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+            >
+              <RefreshCw size={13} style={loadingAssets ? { animation: 'spin 1s linear infinite' } : undefined} />
+            </button>
+            {onOpenAdvisor && (
+              <button
+                type="button"
+                onClick={onOpenAdvisor}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+              >
+                <HelpCircle size={13} />
+                <span>文件放哪儿？</span>
+              </button>
+            )}
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUploadBox((v) => !v);
+                  setUploadError(null);
+                  setUploadSuccess(null);
+                }}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Upload size={13} />
+                <span>{showUploadBox ? '收起上传区' : '上传证照原件'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* KPI 状态概览卡片（可点击筛选） */}
+      <div className="bm-kpi-grid">
+        <button
+          type="button"
+          onClick={() => setFilterMode(filterMode === 'uploaded' ? 'all' : 'uploaded')}
+          className={`bm-kpi-card bm-kpi-accent-primary is-interactive${filterMode === 'uploaded' ? ' is-active' : ''}`}
+        >
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">已入库证照原件</span>
+            <span className="bm-kpi-icon" style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}>
+              <FileImage size={15} />
+            </span>
+          </div>
+          <div className="bm-kpi-value">{kpiStats.total}</div>
+          <div className="bm-kpi-meta">
+            覆盖 {assetsBySlot.size} / {standardSlots.length} 个标准槽位
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFilterMode(filterMode === 'all' ? 'uploaded' : 'all')}
+          className="bm-kpi-card bm-kpi-accent-success is-interactive"
+        >
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">有效 / 长期证照</span>
+            <span className="bm-kpi-icon" style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}>
+              <CheckCircle2 size={15} />
+            </span>
+          </div>
+          <div className="bm-kpi-value">{kpiStats.validCount}</div>
+          <div className="bm-kpi-meta">可直接用于导出贴图与项目水印</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFilterMode(filterMode === 'expiring_soon' ? 'all' : 'expiring_soon')}
+          className={`bm-kpi-card bm-kpi-accent-warning is-interactive${filterMode === 'expiring_soon' ? ' is-active' : ''}`}
+        >
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">30 天内即将到期</span>
+            <span className="bm-kpi-icon" style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}>
+              <Clock size={15} />
+            </span>
+          </div>
+          <div className="bm-kpi-value">{kpiStats.expiringSoonCount}</div>
+          <div className="bm-kpi-meta">建议提前续期避免投标前失效</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFilterMode(filterMode === 'expired' ? 'all' : 'expired')}
+          className={`bm-kpi-card bm-kpi-accent-danger is-interactive${filterMode === 'expired' ? ' is-active' : ''}`}
+        >
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">已过期（导出将拦截）</span>
+            <span className="bm-kpi-icon" style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}>
+              <AlertTriangle size={15} />
+            </span>
+          </div>
+          <div className="bm-kpi-value">{kpiStats.expiredCount}</div>
+          <div className="bm-kpi-meta">标书引用已过期证照时默认拦截导出</div>
+        </button>
+      </div>
+
+      {loadError && (
+        <div className="bm-callout bm-callout-danger">
+          <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span>{loadError}</span>
+        </div>
+      )}
+
+      {/* 筛选与搜索条 */}
+      <div className="bm-toolbar">
+        <div className="bm-segmented" role="tablist" aria-label="证照状态筛选">
+          {[
+            { id: 'all' as const, label: '全部槽位' },
+            { id: 'uploaded' as const, label: '已上传' },
+            { id: 'missing' as const, label: '待补传' },
+            { id: 'sensitive' as const, label: '敏感身份原件' },
+            { id: 'expiring_soon' as const, label: '即将到期' },
+            { id: 'expired' as const, label: '已过期' },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setFilterMode(item.id)}
+              className={`bm-segmented-item${filterMode === item.id ? ' is-active' : ''}`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="bm-search-box" style={{ width: '240px' }}>
+          <span className="bm-search-icon">
+            <Search size={13} />
+          </span>
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            placeholder="搜索槽位、证书名或编号..."
+            className="bm-input bm-input-sm"
+          />
+        </div>
+      </div>
+
+      {/* 主体两栏：左侧标准槽位状态网格 + 右侧所选槽位详情/上传/预览 */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'minmax(0, 1.35fr) minmax(340px, 1fr)',
+          gap: '18px',
+          alignItems: 'start',
+        }}
+      >
+        {/* 左栏：分组证照槽位卡片 */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
+          {loadingAssets && assets.length === 0 ? (
+            <section className="bm-card bm-empty" style={{ padding: '44px 16px' }}>
+              <Loader2 size={22} style={{ marginBottom: '8px', animation: 'spin 1s linear infinite' }} />
+              <span style={{ fontSize: '13px' }}>正在加载企业证照原件...</span>
+            </section>
+          ) : groupedSlots.length === 0 ? (
+            <section className="bm-card bm-empty" style={{ padding: '44px 16px', fontSize: '13px' }}>
+              当前筛选条件下暂无匹配槽位
+            </section>
+          ) : (
+            groupedSlots.map(([category, categorySlots]) => (
+              <section key={category} className="bm-card bm-card-pad-sm">
+                <div className="bm-card-header" style={{ marginBottom: '10px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
+                      {category === '身份敏感原件' && (
+                        <Lock size={14} color="var(--color-warning-hover)" />
+                      )}
+                      <span>{category}</span>
+                    </h3>
+                    <span className="bm-tab-count">{categorySlots.length}</span>
+                  </div>
+                  {category === '身份敏感原件' && (
+                    <span className="bm-badge bm-badge-warning">本地加密隔离 · 暗标自动禁贴</span>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(225px, 1fr))',
+                    gap: '10px',
+                  }}
+                >
+                  {categorySlots.map((slot) => {
+                    const slotList = assetsBySlot.get(slot.slot_key) || [];
+                    const isSelected = slot.slot_key === selectedSlotKey;
+                    const firstAsset = slotList[0] || null;
+                    const hasExpired = slotList.some(
+                      (a) =>
+                        formatExpiryMeta(a.expiry_status, a.expires_at, a.days_remaining).status ===
+                        'expired',
+                    );
+                    const hasSoon = slotList.some(
+                      (a) =>
+                        formatExpiryMeta(a.expiry_status, a.expires_at, a.days_remaining).status ===
+                        'expiring_soon',
+                    );
+                    const certTag = buildCertTag(slot.slot_key);
+                    const isCopied = copiedText === certTag;
+                    const canPreviewThumb =
+                      firstAsset && !(authRequired && !canSensitive && firstAsset.is_sensitive);
+
+                    return (
+                      <div
+                        key={slot.slot_key}
+                        onClick={() => handleSelectSlot(slot, false)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectSlot(slot, false);
+                          }
+                        }}
+                        style={{
+                          padding: '11px 12px',
+                          borderRadius: 'var(--radius-md)',
+                          border: `1px solid ${
+                            isSelected
+                              ? 'var(--color-primary)'
+                              : hasExpired
+                                ? 'var(--color-danger-border)'
+                                : slotList.length > 0
+                                  ? 'var(--color-border-strong)'
+                                  : 'var(--color-border)'
+                          }`,
+                          background: isSelected ? '#f8fbff' : 'var(--color-surface)',
+                          boxShadow: isSelected ? '0 0 0 2px rgba(37, 99, 235, 0.12)' : 'none',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                          transition: 'all var(--transition-fast)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '6px' }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: '13px',
+                                fontWeight: 600,
+                                color: 'var(--color-text)',
+                                lineHeight: 1.35,
+                              }}
+                            >
+                              {slot.label}
+                            </div>
+                            <code
+                              style={{
+                                fontSize: '11px',
+                                color: 'var(--color-text-muted)',
+                                fontFamily: 'var(--font-mono)',
+                              }}
+                            >
+                              {slot.slot_key}
+                            </code>
+                          </div>
+
+                          {slotList.length === 0 ? (
+                            <span className="bm-badge bm-badge-neutral">未上传</span>
+                          ) : hasExpired ? (
+                            <span className="bm-badge bm-badge-danger">已过期</span>
+                          ) : hasSoon ? (
+                            <span className="bm-badge bm-badge-warning">即将到期</span>
+                          ) : (
+                            <span className="bm-badge bm-badge-success">
+                              已传{slotList.length > 1 ? ` ${slotList.length} 份` : ''}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 缩略图预览区 */}
+                        {firstAsset ? (
+                          canPreviewThumb ? (
+                            <div
+                              style={{
+                                height: '82px',
+                                borderRadius: 'var(--radius-sm)',
+                                border: '1px solid var(--color-border)',
+                                background: 'var(--color-surface-subtle)',
+                                overflow: 'hidden',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                position: 'relative',
+                              }}
+                            >
+                              <img
+                                src={companyApi.getAssetPageUrl(
+                                  firstAsset.id,
+                                  1,
+                                  firstAsset.updated_at || firstAsset.created_at || undefined,
+                                )}
+                                alt={firstAsset.title}
+                                style={{
+                                  maxWidth: '100%',
+                                  maxHeight: '100%',
+                                  objectFit: 'contain',
+                                }}
+                                loading="lazy"
+                              />
+                              {firstAsset.page_count > 1 && (
+                                <span
+                                  style={{
+                                    position: 'absolute',
+                                    right: '5px',
+                                    bottom: '5px',
+                                    fontSize: '10.5px',
+                                    padding: '1px 6px',
+                                    borderRadius: '999px',
+                                    background: 'rgba(15, 23, 42, 0.72)',
+                                    color: '#ffffff',
+                                  }}
+                                >
+                                  共 {firstAsset.page_count} 页
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <div
+                              style={{
+                                height: '82px',
+                                borderRadius: 'var(--radius-sm)',
+                                border: '1px dashed var(--color-warning-border)',
+                                background: 'var(--color-warning-light)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '4px',
+                                fontSize: '11.5px',
+                                color: 'var(--color-warning-hover)',
+                              }}
+                            >
+                              <Lock size={15} />
+                              <span>敏感原件已脱敏保护</span>
+                            </div>
+                          )
+                        ) : (
+                          <div
+                            style={{
+                              fontSize: '11.5px',
+                              color: 'var(--color-text-secondary)',
+                              lineHeight: 1.45,
+                              minHeight: '34px',
+                            }}
+                          >
+                            {slot.description}
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '6px',
+                            marginTop: 'auto',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                            {slot.sensitive && (
+                              <span
+                                style={{
+                                  fontSize: '10.5px',
+                                  padding: '1px 5px',
+                                  borderRadius: '4px',
+                                  background: 'var(--color-warning-light)',
+                                  color: 'var(--color-warning-hover)',
+                                  border: '1px solid var(--color-warning-border)',
+                                }}
+                              >
+                                敏感
+                              </span>
+                            )}
+                            {slot.multi_allowed && (
+                              <span
+                                style={{
+                                  fontSize: '10.5px',
+                                  padding: '1px 5px',
+                                  borderRadius: '4px',
+                                  background: 'var(--color-surface-muted)',
+                                  color: 'var(--color-text-secondary)',
+                                }}
+                              >
+                                可多份
+                              </span>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCopy(certTag);
+                              }}
+                              title={`复制 ${certTag}`}
+                              className="bm-btn bm-btn-ghost bm-btn-sm"
+                              style={{ height: '24px', padding: '0 6px', fontSize: '11px' }}
+                            >
+                              {isCopied ? <Check size={11} color="var(--color-success)" /> : <Copy size={11} />}
+                              <span>{isCopied ? '已复制' : '标签'}</span>
+                            </button>
+                            {canWrite && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSelectSlot(slot, true);
+                                }}
+                                className="bm-btn bm-btn-soft bm-btn-sm"
+                                style={{ height: '24px', padding: '0 7px', fontSize: '11px' }}
+                              >
+                                {slotList.length > 0 ? (slot.multi_allowed ? '新增' : '替换') : '上传'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))
+          )}
+        </div>
+
+        {/* 右栏：当前槽位详情、上传表单与多页预览 */}
+        <div
+          ref={detailPanelRef}
+          style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0, position: 'sticky', top: '12px' }}
+        >
+          {/* 所选槽位标题卡 + 一键复制证照标签 */}
+          <section className="bm-card bm-card-pad-sm">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <h3 style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+                    {selectedSlotMeta.label}
+                  </h3>
+                  {selectedSlotMeta.sensitive && (
+                    <span className="bm-badge bm-badge-warning">
+                      <Lock size={11} />
+                      敏感隔离
+                    </span>
+                  )}
+                  {selectedSlotMeta.multi_allowed && (
+                    <span className="bm-badge bm-badge-neutral">支持多份</span>
+                  )}
+                </div>
+                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
+                  {selectedSlotMeta.description}
+                </p>
+              </div>
+              {canWrite && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowUploadBox((v) => !v);
+                    setUploadError(null);
+                    setUploadSuccess(null);
+                  }}
+                  className={`bm-btn bm-btn-sm ${showUploadBox ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
+                >
+                  <Plus size={13} />
+                  <span>{showUploadBox ? '收起上传' : '上传原件'}</span>
+                </button>
+              )}
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                flexWrap: 'wrap',
+                marginTop: '10px',
+                paddingTop: '10px',
+                borderTop: '1px solid var(--color-surface-muted)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => void handleCopy(buildCertTag(selectedSlotMeta.slot_key))}
+                className="bm-quick-chip"
+                style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px' }}
+              >
+                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)' }}>
+                  {buildCertTag(selectedSlotMeta.slot_key)}
+                </code>
+                {copiedText === buildCertTag(selectedSlotMeta.slot_key) ? (
+                  <Check size={12} color="var(--color-success)" />
+                ) : (
+                  <Copy size={12} color="var(--color-text-muted)" />
+                )}
+              </button>
+
+              {getCompositeIdTag(selectedSlotMeta.slot_key) && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(getCompositeIdTag(selectedSlotMeta.slot_key)!)}
+                  className="bm-quick-chip"
+                  style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px' }}
+                  title="正反面自动同页成对贴图快捷标签"
+                >
+                  <span>正反面成对：</span>
+                  <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)' }}>
+                    {getCompositeIdTag(selectedSlotMeta.slot_key)}
+                  </code>
+                  {copiedText === getCompositeIdTag(selectedSlotMeta.slot_key) ? (
+                    <Check size={12} color="var(--color-success)" />
+                  ) : (
+                    <Copy size={12} color="var(--color-text-muted)" />
+                  )}
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* 上传证照原件表单 */}
+          {showUploadBox && canWrite && (
+            <section className="bm-card bm-card-pad-sm" style={{ borderColor: 'var(--color-primary-border)' }}>
+              <div className="bm-card-header" style={{ marginBottom: '10px' }}>
+                <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
+                  <Upload size={14} color="var(--color-primary)" />
+                  <span>上传证照扫描件 / 照片</span>
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setShowUploadBox(false)}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  style={{ width: '24px', height: '24px' }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={ALLOWED_ASSET_EXTS.join(',')}
+                onChange={(e) => {
+                  handlePickFile(e.target.files?.[0] || null);
+                  e.target.value = '';
+                }}
+                style={{ display: 'none' }}
+              />
+
+              <div
+                onClick={() => !uploading && fileInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!uploading) setIsDragOver(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDragOver(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDragOver(false);
+                  if (!uploading && e.dataTransfer.files?.[0]) {
+                    handlePickFile(e.dataTransfer.files[0]);
+                  }
+                }}
+                style={{
+                  border: `1.5px dashed ${isDragOver ? 'var(--color-primary)' : 'var(--color-border-strong)'}`,
+                  borderRadius: 'var(--radius-md)',
+                  padding: '16px 12px',
+                  textAlign: 'center',
+                  background: isDragOver ? 'var(--color-primary-light)' : 'var(--color-surface-subtle)',
+                  cursor: uploading ? 'not-allowed' : 'pointer',
+                  marginBottom: '12px',
+                }}
+              >
+                {uploadFile ? (
+                  <div>
+                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)', wordBreak: 'break-all' }}>
+                      {uploadFile.name}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                      {formatBytes(uploadFile.size)} · 点击可重新选择文件
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <Upload size={20} color="var(--color-text-secondary)" style={{ margin: '0 auto 6px' }} />
+                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                      点击或拖拽证照文件至此处
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                      支持 PNG / JPG / WEBP / 扫描版 PDF（≤30MB，PDF ≤20 页），绝不向量化
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div>
+                  <label className="bm-label">归属证照槽位</label>
+                  <select
+                    value={uploadSlotSelect}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setUploadSlotSelect(val);
+                      const m = slotMap.get(val);
+                      if (m) {
+                        setUploadTitle(m.label);
+                        setUploadSensitive(m.sensitive);
+                        setUploadReplaceExisting(!m.multi_allowed);
+                      }
+                    }}
+                    className="bm-select bm-select-sm"
+                  >
+                    {allSlots.map((s) => (
+                      <option key={s.slot_key} value={s.slot_key}>
+                        {s.label} ({s.slot_key}){s.sensitive ? ' [敏感]' : ''}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_SLOT_OPTION}>+ 自定义新槽位...</option>
+                  </select>
+                </div>
+
+                {uploadSlotSelect === CUSTOM_SLOT_OPTION && (
+                  <div>
+                    <label className="bm-label">自定义槽位标识 (slot_key)</label>
+                    <input
+                      type="text"
+                      value={customSlotKey}
+                      onChange={(e) => setCustomSlotKey(e.target.value)}
+                      placeholder="如：software_copyright（小写字母/数字/下划线）"
+                      className="bm-input bm-input-sm"
+                      style={{ fontFamily: 'var(--font-mono)' }}
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="bm-label">证照显示标题（用于 Word 图题注）</label>
+                  <input
+                    type="text"
+                    value={uploadTitle}
+                    onChange={(e) => setUploadTitle(e.target.value)}
+                    placeholder="如：营业执照副本 / ISO9001质量体系认证证书"
+                    className="bm-input bm-input-sm"
+                  />
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <div>
+                    <label className="bm-label">证书编号（选填）</label>
+                    <input
+                      type="text"
+                      value={uploadCertNo}
+                      onChange={(e) => setUploadCertNo(e.target.value)}
+                      placeholder="证书编号/注册号"
+                      className="bm-input bm-input-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="bm-label">发证机构（选填）</label>
+                    <input
+                      type="text"
+                      value={uploadIssuedBy}
+                      onChange={(e) => setUploadIssuedBy(e.target.value)}
+                      placeholder="发证单位名称"
+                      className="bm-input bm-input-sm"
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <div>
+                    <label className="bm-label">发证日期</label>
+                    <input
+                      type="date"
+                      value={uploadIssueDate}
+                      onChange={(e) => setUploadIssueDate(e.target.value)}
+                      className="bm-input bm-input-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>有效期至</span>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', fontWeight: 400, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={uploadPermanent}
+                          onChange={(e) => {
+                            setUploadPermanent(e.target.checked);
+                            if (e.target.checked) setUploadExpiresAt('');
+                          }}
+                        />
+                        <span>长期有效</span>
+                      </label>
+                    </label>
+                    <input
+                      type="date"
+                      value={uploadExpiresAt}
+                      disabled={uploadPermanent}
+                      onChange={(e) => setUploadExpiresAt(e.target.value)}
+                      className="bm-input bm-input-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="bm-label">备注（选填，多份证照可用关键词区分）</label>
+                  <input
+                    type="text"
+                    value={uploadNotes}
+                    onChange={(e) => setUploadNotes(e.target.value)}
+                    placeholder="如：自然人股东张三身份证正反面 / 电子与智能化一级"
+                    className="bm-input bm-input-sm"
+                  />
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: 'var(--color-text-body)' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={uploadSensitive}
+                      onChange={(e) => setUploadSensitive(e.target.checked)}
+                    />
+                    <span>标记为敏感身份原件（团队模式下限制无权成员预览）</span>
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={uploadReplaceExisting}
+                      onChange={(e) => setUploadReplaceExisting(e.target.checked)}
+                    />
+                    <span>替换同槽位旧证照（关闭则保留并追加一份）</span>
+                  </label>
+                </div>
+
+                {uploadError && (
+                  <div className="bm-callout bm-callout-danger" style={{ padding: '8px 10px', fontSize: '12px' }}>
+                    <span>{uploadError}</span>
+                  </div>
+                )}
+
+                {uploadSuccess && (
+                  <div className="bm-callout bm-callout-success" style={{ padding: '8px 10px', fontSize: '12px' }}>
+                    <span>{uploadSuccess}</span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleUploadSubmit()}
+                  disabled={uploading || !uploadFile}
+                  className="bm-btn bm-btn-primary"
+                  style={{ width: '100%' }}
+                >
+                  {uploading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Upload size={14} />
+                  )}
+                  <span>{uploading ? '正在本地处理并生成高清页图...' : '确认上传到证照库'}</span>
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* 当前槽位已上传证照列表与多页预览 */}
+          <section className="bm-card bm-card-pad-sm">
+            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
+              <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                本槽位已存原件（{selectedSlotAssets.length}）
+              </span>
+            </div>
+
+            {selectedSlotAssets.length === 0 ? (
+              <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12.5px' }}>
+                <FileImage size={26} color="var(--color-border-strong)" style={{ marginBottom: '8px' }} />
+                <div>该槽位尚未上传证照原件</div>
+                {canWrite && !showUploadBox && (
+                  <button
+                    type="button"
+                    onClick={() => setShowUploadBox(true)}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
+                    style={{ marginTop: '10px' }}
+                  >
+                    <Upload size={12} />
+                    <span>立即上传</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                {selectedSlotAssets.map((asset) => {
+                  const expiry = formatExpiryMeta(
+                    asset.expiry_status,
+                    asset.expires_at,
+                    asset.days_remaining,
+                  );
+                  const totalPages = Math.max(1, asset.page_count || 1);
+                  const currentPage = Math.min(totalPages, Math.max(1, pageByAssetId[asset.id] || 1));
+                  const blockedPreview = authRequired && !canSensitive && asset.is_sensitive;
+                  const isEditing = editingAssetId === asset.id;
+                  const confirmingDelete = deleteConfirmId === asset.id;
+
+                  return (
+                    <div
+                      key={asset.id}
+                      style={{
+                        border: '1px solid var(--color-border)',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '12px',
+                        background: 'var(--color-surface)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '8px' }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-word' }}>
+                            {asset.title}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                            <span className={`bm-badge ${expiry.badgeClass}`}>{expiry.label}</span>
+                            {asset.is_sensitive && (
+                              <span className="bm-badge bm-badge-warning">
+                                <Lock size={10} />
+                                敏感
+                              </span>
+                            )}
+                            <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                              {totalPages} 页{asset.file_size ? ` · ${formatBytes(asset.file_size)}` : ''}
+                            </span>
+                          </div>
+                        </div>
+
+                        {canWrite && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                isEditing ? setEditingAssetId(null) : handleStartEditAsset(asset)
+                              }
+                              title="编辑证照信息"
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              style={{ width: '26px', height: '26px' }}
+                            >
+                              <Edit3 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteConfirmId(confirmingDelete ? null : asset.id)}
+                              title="删除证照"
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              style={{ width: '26px', height: '26px' }}
+                            >
+                              <Trash2 size={13} color="var(--color-danger)" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 多页图片预览 */}
+                      {blockedPreview ? (
+                        <div
+                          style={{
+                            padding: '22px 12px',
+                            borderRadius: 'var(--radius-sm)',
+                            border: '1px dashed var(--color-warning-border)',
+                            background: 'var(--color-warning-light)',
+                            textAlign: 'center',
+                            fontSize: '12px',
+                            color: 'var(--color-warning-hover)',
+                            marginBottom: '8px',
+                          }}
+                        >
+                          <Lock size={18} style={{ margin: '0 auto 6px' }} />
+                          <div>无敏感原件预览权限（缺少 company.sensitive），导出标书时仍可由服务端本地贴图</div>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            borderRadius: 'var(--radius-sm)',
+                            border: '1px solid var(--color-border)',
+                            background: 'var(--color-surface-subtle)',
+                            overflow: 'hidden',
+                            marginBottom: '8px',
+                          }}
+                        >
+                          <div
+                            onClick={() => setLightbox({ asset, pageNo: currentPage })}
+                            style={{
+                              height: '190px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'zoom-in',
+                              position: 'relative',
+                              padding: '6px',
+                            }}
+                          >
+                            <img
+                              src={companyApi.getAssetPageUrl(
+                                asset.id,
+                                currentPage,
+                                asset.updated_at || asset.created_at || undefined,
+                              )}
+                              alt={`${asset.title} 第 ${currentPage} 页`}
+                              style={{
+                                maxWidth: '100%',
+                                maxHeight: '100%',
+                                objectFit: 'contain',
+                              }}
+                            />
+                            <span
+                              style={{
+                                position: 'absolute',
+                                right: '8px',
+                                top: '8px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '3px',
+                                padding: '2px 7px',
+                                borderRadius: '999px',
+                                background: 'rgba(15, 23, 42, 0.65)',
+                                color: '#ffffff',
+                                fontSize: '11px',
+                              }}
+                            >
+                              <ZoomIn size={11} />
+                              放大
+                            </span>
+                          </div>
+
+                          {totalPages > 1 && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                padding: '5px 8px',
+                                borderTop: '1px solid var(--color-border)',
+                                background: 'var(--color-surface)',
+                                fontSize: '12px',
+                              }}
+                            >
+                              <button
+                                type="button"
+                                disabled={currentPage <= 1}
+                                onClick={() =>
+                                  setPageByAssetId((prev) => ({
+                                    ...prev,
+                                    [asset.id]: Math.max(1, currentPage - 1),
+                                  }))
+                                }
+                                className="bm-btn bm-btn-ghost bm-btn-sm"
+                                style={{ height: '24px', padding: '0 6px' }}
+                              >
+                                <ChevronLeft size={13} />
+                                上一页
+                              </button>
+                              <span style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                                第 {currentPage} / {totalPages} 页
+                              </span>
+                              <button
+                                type="button"
+                                disabled={currentPage >= totalPages}
+                                onClick={() =>
+                                  setPageByAssetId((prev) => ({
+                                    ...prev,
+                                    [asset.id]: Math.min(totalPages, currentPage + 1),
+                                  }))
+                                }
+                                className="bm-btn bm-btn-ghost bm-btn-sm"
+                                style={{ height: '24px', padding: '0 6px' }}
+                              >
+                                下一页
+                                <ChevronRight size={13} />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* 元数据展示或编辑 */}
+                      {isEditing ? (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '8px',
+                            paddingTop: '8px',
+                            borderTop: '1px solid var(--color-surface-muted)',
+                          }}
+                        >
+                          <input
+                            type="text"
+                            value={editDraft.title || ''}
+                            onChange={(e) => setEditDraft((p) => ({ ...p, title: e.target.value }))}
+                            placeholder="证照标题"
+                            className="bm-input bm-input-sm"
+                          />
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                            <input
+                              type="text"
+                              value={editDraft.cert_no || ''}
+                              onChange={(e) => setEditDraft((p) => ({ ...p, cert_no: e.target.value }))}
+                              placeholder="证书编号"
+                              className="bm-input bm-input-sm"
+                            />
+                            <input
+                              type="text"
+                              value={editDraft.issued_by || ''}
+                              onChange={(e) => setEditDraft((p) => ({ ...p, issued_by: e.target.value }))}
+                              placeholder="发证机构"
+                              className="bm-input bm-input-sm"
+                            />
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                            <input
+                              type="text"
+                              value={editDraft.issue_date || ''}
+                              onChange={(e) => setEditDraft((p) => ({ ...p, issue_date: e.target.value }))}
+                              placeholder="发证日期 YYYY-MM-DD"
+                              className="bm-input bm-input-sm"
+                            />
+                            <input
+                              type="text"
+                              value={editDraft.expires_at || ''}
+                              onChange={(e) => setEditDraft((p) => ({ ...p, expires_at: e.target.value }))}
+                              placeholder="有效期 YYYY-MM-DD 或 长期"
+                              className="bm-input bm-input-sm"
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            value={editDraft.notes || ''}
+                            onChange={(e) => setEditDraft((p) => ({ ...p, notes: e.target.value }))}
+                            placeholder="备注"
+                            className="bm-input bm-input-sm"
+                          />
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditingAssetId(null)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingEdit}
+                              onClick={() => void handleSaveEditAsset(asset.id)}
+                              className="bm-btn bm-btn-primary bm-btn-sm"
+                            >
+                              {savingEdit ? '保存中...' : '保存'}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          {asset.cert_no && <div>编号：{asset.cert_no}</div>}
+                          {asset.issued_by && <div>发证机构：{asset.issued_by}</div>}
+                          {asset.issue_date && <div>发证日期：{asset.issue_date}</div>}
+                          {asset.notes && <div>备注：{asset.notes}</div>}
+                          {selectedSlotMeta.multi_allowed && asset.title && (
+                            <div style={{ marginTop: '4px' }}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopy(`[[证照:${asset.slot_key}:${asset.title}]]`)
+                                }
+                                className="bm-quick-chip"
+                                style={{ padding: '2px 7px', fontSize: '11px', gap: '4px' }}
+                              >
+                                <span>精准引用：</span>
+                                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)' }}>
+                                  {`[[证照:${asset.slot_key}:${asset.title}]]`}
+                                </code>
+                                {copiedText === `[[证照:${asset.slot_key}:${asset.title}]]` ? (
+                                  <Check size={11} color="var(--color-success)" />
+                                ) : (
+                                  <Copy size={11} color="var(--color-text-muted)" />
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {confirmingDelete && (
+                        <div
+                          style={{
+                            marginTop: '10px',
+                            paddingTop: '8px',
+                            borderTop: '1px dashed var(--color-danger-border)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                          }}
+                        >
+                          <span style={{ fontSize: '12px', color: 'var(--color-danger)' }}>
+                            确认永久删除此证照原件？
+                          </span>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteAsset(asset.id)}
+                              disabled={deletingId === asset.id}
+                              className="bm-btn bm-btn-danger bm-btn-sm"
+                              style={{ height: '24px', padding: '0 8px' }}
+                            >
+                              {deletingId === asset.id ? '删除中' : '确认'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteConfirmId(null)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                              style={{ height: '24px', padding: '0 8px' }}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+
+      {/* 原件大图灯箱预览模态框 */}
+      {lightbox && (
+        <div
+          onClick={() => setLightbox(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.72)',
+            zIndex: 300,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '24px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bm-card"
+            style={{
+              maxWidth: '960px',
+              width: '100%',
+              maxHeight: '90vh',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '12px 16px',
+                borderBottom: '1px solid var(--color-border)',
+                background: 'var(--color-surface-subtle)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+                  {lightbox.asset.title}
+                </span>
+                <span className="bm-badge bm-badge-neutral">
+                  第 {lightbox.pageNo} / {Math.max(1, lightbox.asset.page_count || 1)} 页
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLightbox(null)}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div
+              style={{
+                flex: 1,
+                overflow: 'auto',
+                padding: '16px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: '#0f172a',
+              }}
+            >
+              <img
+                src={companyApi.getAssetPageUrl(
+                  lightbox.asset.id,
+                  lightbox.pageNo,
+                  lightbox.asset.updated_at || lightbox.asset.created_at || undefined,
+                )}
+                alt={`${lightbox.asset.title} 第 ${lightbox.pageNo} 页`}
+                style={{ maxWidth: '100%', maxHeight: '72vh', objectFit: 'contain' }}
+              />
+            </div>
+
+            {(lightbox.asset.page_count || 1) > 1 && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '12px',
+                  padding: '10px 16px',
+                  borderTop: '1px solid var(--color-border)',
+                  background: 'var(--color-surface)',
+                }}
+              >
+                <button
+                  type="button"
+                  disabled={lightbox.pageNo <= 1}
+                  onClick={() =>
+                    setLightbox((prev) =>
+                      prev ? { ...prev, pageNo: Math.max(1, prev.pageNo - 1) } : null,
+                    )
+                  }
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <ChevronLeft size={14} />
+                  <span>上一页</span>
+                </button>
+                <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                  第 {lightbox.pageNo} / {lightbox.asset.page_count} 页
+                </span>
+                <button
+                  type="button"
+                  disabled={lightbox.pageNo >= (lightbox.asset.page_count || 1)}
+                  onClick={() =>
+                    setLightbox((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            pageNo: Math.min(prev.asset.page_count || 1, prev.pageNo + 1),
+                          }
+                        : null,
+                    )
+                  }
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <span>下一页</span>
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

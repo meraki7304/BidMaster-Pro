@@ -38,6 +38,9 @@ import {
   ArrowUp,
   ArrowDown,
   SlidersHorizontal,
+  Building2,
+  Stamp,
+  Table2,
 } from 'lucide-react';
 import {
   DndContext,
@@ -61,6 +64,13 @@ import api, {
   aiImageApi,
   tasksApi,
   getApiErrorMessage,
+  parseInlineRichTokens,
+  matchStandaloneCertLine,
+  matchStandaloneShareholdersTableLine,
+  insertSnippetAtCursor,
+  buildKnowledgeJumpRoute,
+  COMPANY_QUICK_INSERT_ITEMS,
+  CERT_QUICK_INSERT_ITEMS,
   type BackgroundTaskResponse,
   type TaskSummaryInfo,
   type ProjectWorkflow,
@@ -430,17 +440,16 @@ const SUB_HEADING_PREVIEW_RE =
   /^(?:[一二三四五六七八九十]+[、.．]\s*\S|（[一二三四五六七八九十]+）\s*\S|\d+(?:\.\d+)*[.．、\s]+\S|#{1,4}\s+\S)/;
 
 function renderInlineRichText(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|【待补[^】]*】)/g);
-  return parts.map((part, idx) => {
-    if (!part) return null;
-    if (part.startsWith('**') && part.endsWith('**') && part.length >= 5) {
+  const tokens = parseInlineRichTokens(text);
+  return tokens.map((token, idx) => {
+    if (token.type === 'bold') {
       return (
         <strong key={idx} style={{ color: 'var(--color-text)', fontWeight: 600 }}>
-          {part.slice(2, -2)}
+          {token.text}
         </strong>
       );
     }
-    if (part.startsWith('【待补') && part.endsWith('】')) {
+    if (token.type === 'todo') {
       return (
         <span
           key={idx}
@@ -454,11 +463,93 @@ function renderInlineRichText(text: string): React.ReactNode {
             fontWeight: 500,
           }}
         >
-          {part}
+          {token.raw}
         </span>
       );
     }
-    return <span key={idx}>{part}</span>;
+    if (token.type === 'company_placeholder') {
+      const isSensitive = token.sensitive;
+      return (
+        <span
+          key={idx}
+          title={
+            isSensitive
+              ? `本地敏感企业字段（${token.label}）：导出 Word/PDF 时从本地企业档案直接写入，永不入向量库或发送大模型`
+              : `企业档案占位符（${token.label}）：导出 Word/PDF 时自动本地填充，技术标暗标模式下自动屏蔽`
+          }
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '3px',
+            background: isSensitive ? '#f5f3ff' : 'var(--color-primary-light)',
+            color: isSensitive ? '#6d28d9' : 'var(--color-primary-hover)',
+            border: isSensitive ? '1px solid #ddd6fe' : '1px solid var(--color-primary-border)',
+            borderRadius: '5px',
+            padding: '0 6px',
+            margin: '0 2px',
+            fontSize: '0.88em',
+            fontWeight: 500,
+            lineHeight: 1.55,
+            verticalAlign: 'baseline',
+            textIndent: 0,
+          }}
+        >
+          {isSensitive ? <Lock size={10} style={{ flexShrink: 0 }} /> : <Building2 size={10} style={{ flexShrink: 0 }} />}
+          <span>{token.label}</span>
+          <code
+            style={{
+              fontSize: '0.88em',
+              fontFamily: 'var(--font-mono)',
+              opacity: 0.78,
+            }}
+          >
+            {token.raw}
+          </code>
+        </span>
+      );
+    }
+    if (token.type === 'cert_tag') {
+      return (
+        <span
+          key={idx}
+          title={
+            token.sensitive
+              ? `本地敏感证照贴图标签（${token.label}）：导出时自动嵌入原件并叠加防盗用水印，永不上传大模型`
+              : `企业证照原件贴图标签（${token.label}）：导出时自动从证照库插图并叠加防盗用水印`
+          }
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '3px',
+            background: 'var(--color-teal-light)',
+            color: 'var(--color-teal)',
+            border: '1px solid var(--color-teal-border)',
+            borderRadius: '5px',
+            padding: '0 6px',
+            margin: '0 2px',
+            fontSize: '0.88em',
+            fontWeight: 500,
+            lineHeight: 1.55,
+            verticalAlign: 'baseline',
+            textIndent: 0,
+          }}
+        >
+          <Stamp size={10} style={{ flexShrink: 0 }} />
+          {token.sensitive && <Lock size={10} style={{ flexShrink: 0 }} />}
+          <span>证照：{token.caption || token.label}</span>
+          <code
+            style={{
+              fontSize: '0.86em',
+              fontFamily: 'var(--font-mono)',
+              opacity: 0.78,
+            }}
+          >
+            {token.slotKey}
+          </code>
+        </span>
+      );
+    }
+    return <span key={idx}>{token.raw}</span>;
   });
 }
 
@@ -469,6 +560,8 @@ function ChapterRichPreview({
   aiImageLoading,
   onGenerateForPlaceholder,
   onOpenIllustrationSettings,
+  onOpenAssetSlot,
+  onOpenCompanyProfile,
 }: {
   content: string;
   chapterTitle: string;
@@ -476,6 +569,8 @@ function ChapterRichPreview({
   aiImageLoading: boolean;
   onGenerateForPlaceholder: (suggestedTitle: string) => void;
   onOpenIllustrationSettings: () => void;
+  onOpenAssetSlot?: (slotKey: string) => void;
+  onOpenCompanyProfile?: (sensitive?: boolean) => void;
 }) {
   const lines = content.split('\n');
   const blocks: React.ReactNode[] = [];
@@ -628,6 +723,147 @@ function ChapterRichPreview({
 
     if (!trimmed) return;
     if (/^[-—*_·~\s]+$/.test(trimmed)) return;
+
+    const standaloneCert = matchStandaloneCertLine(trimmed);
+    if (standaloneCert) {
+      blocks.push(
+        <div
+          key={`cert-${idx}`}
+          style={{
+            margin: '12px 0',
+            padding: '11px 14px',
+            borderRadius: '8px',
+            border: '1px solid var(--color-teal-border)',
+            background: 'var(--color-teal-light)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0, flex: '1 1 280px' }}>
+            <Stamp size={16} color="var(--color-teal)" style={{ flexShrink: 0 }} />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '13px' }}>
+                <strong style={{ color: 'var(--color-text)' }}>
+                  证照原件贴图位：{standaloneCert.caption || standaloneCert.label}
+                </strong>
+                <code
+                  style={{
+                    fontSize: '11.5px',
+                    padding: '1px 6px',
+                    borderRadius: '4px',
+                    background: '#ffffff',
+                    border: '1px solid var(--color-teal-border)',
+                    color: 'var(--color-teal)',
+                    fontFamily: 'var(--font-mono)',
+                  }}
+                >
+                  {standaloneCert.raw}
+                </code>
+                {standaloneCert.sensitive && (
+                  <span
+                    className="bm-badge"
+                    style={{
+                      background: '#f5f3ff',
+                      color: '#6d28d9',
+                      border: '1px solid #ddd6fe',
+                    }}
+                  >
+                    <Lock size={10} />
+                    <span>本地敏感原件</span>
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                导出 Word/PDF 时将从企业证照库自动居中贴图并叠加防盗用水印（技术标暗标模式下自动屏蔽）
+              </div>
+            </div>
+          </div>
+          {onOpenAssetSlot && (
+            <button
+              type="button"
+              onClick={() => onOpenAssetSlot(standaloneCert.slotKey)}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+              style={{ height: '26px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
+            >
+              <span>查看 / 上传该证照</span>
+              <ArrowRight size={11} />
+            </button>
+          )}
+        </div>,
+      );
+      return;
+    }
+
+    if (matchStandaloneShareholdersTableLine(trimmed)) {
+      blocks.push(
+        <div
+          key={`sh-tbl-${idx}`}
+          style={{
+            margin: '12px 0',
+            padding: '11px 14px',
+            borderRadius: '8px',
+            border: '1px solid #ddd6fe',
+            background: '#f5f3ff',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0, flex: '1 1 280px' }}>
+            <Table2 size={16} color="#6d28d9" style={{ flexShrink: 0 }} />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '13px' }}>
+                <strong style={{ color: 'var(--color-text)' }}>股东名单及出资结构表</strong>
+                <code
+                  style={{
+                    fontSize: '11.5px',
+                    padding: '1px 6px',
+                    borderRadius: '4px',
+                    background: '#ffffff',
+                    border: '1px solid #ddd6fe',
+                    color: '#6d28d9',
+                    fontFamily: 'var(--font-mono)',
+                  }}
+                >
+                  {'{{shareholders.table}}'}
+                </code>
+                <span
+                  className="bm-badge"
+                  style={{
+                    background: '#ffffff',
+                    color: '#6d28d9',
+                    border: '1px solid #ddd6fe',
+                  }}
+                >
+                  <Lock size={10} />
+                  <span>本地直出 Word 表格 · 不传 AI</span>
+                </span>
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                导出时直接从本地企业档案生成标准股东信息表格（暗标模式下自动屏蔽）
+              </div>
+            </div>
+          </div>
+          {onOpenCompanyProfile && (
+            <button
+              type="button"
+              onClick={() => onOpenCompanyProfile(true)}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+              style={{ height: '26px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
+            >
+              <span>维护股东名单</span>
+              <ArrowRight size={11} />
+            </button>
+          )}
+        </div>,
+      );
+      return;
+    }
 
     const standaloneFig = trimmed.match(STANDALONE_FIG_RE);
     if (standaloneFig) {
@@ -1217,6 +1453,7 @@ export default function GeneratePage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get('tab');
+  const requestedDrawer = searchParams.get('drawer');
   const { currentProjectId, projects, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
   const currentProjectWorkflow = useMemo<ProjectWorkflow | null>(
@@ -1224,7 +1461,11 @@ export default function GeneratePage() {
     [projects, selectedProjectId],
   );
   const [activeSection, setActiveSection] = useState<'outline' | 'generate' | 'gate'>(() =>
-    requestedTab === 'generate' || requestedTab === 'gate' ? requestedTab : 'outline',
+    requestedTab === 'generate' || requestedDrawer === 'supplement'
+      ? 'generate'
+      : requestedTab === 'gate'
+        ? 'gate'
+        : 'outline',
   );
   const [error, setError] = useState<string>('');
 
@@ -1310,7 +1551,10 @@ export default function GeneratePage() {
   const [chapterIllustrationUrl, setChapterIllustrationUrl] = useState<string>('');
   const [activeToolDrawer, setActiveToolDrawer] = useState<
     'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration' | 'versions'
-  >('none');
+  >(() => (requestedDrawer === 'supplement' ? 'supplement' : 'none'));
+  const [showPlaceholderMenu, setShowPlaceholderMenu] = useState(false);
+  const [placeholderMenuTab, setPlaceholderMenuTab] = useState<'company' | 'cert'>('company');
+  const placeholderMenuRef = useRef<HTMLDivElement | null>(null);
   const [showBatchSettings, setShowBatchSettings] = useState(false);
   const [chapterSidebarCollapsed, setChapterSidebarCollapsed] = useState(false);
   const [collapsedOutlineIds, setCollapsedOutlineIds] = useState<Record<string, boolean>>({});
@@ -3972,7 +4216,7 @@ export default function GeneratePage() {
           }
         : null;
 
-    if (!requestedTab && snap?.activeSection) {
+    if (!requestedTab && requestedDrawer !== 'supplement' && snap?.activeSection) {
       setActiveSection(snap.activeSection);
     }
     const latestPrefs = usePreferencesStore.getState();
@@ -3999,7 +4243,7 @@ export default function GeneratePage() {
     if (typeof snap?.aiImageProvider === 'string') {
       setAiImageProvider(snap.aiImageProvider);
     }
-    if (snap?.activeToolDrawer) {
+    if (snap?.activeToolDrawer && requestedDrawer !== 'supplement') {
       setActiveToolDrawer(snap.activeToolDrawer);
     }
     setShowPipelinePanel(Boolean(snap?.showPipelinePanel));
@@ -4121,28 +4365,62 @@ export default function GeneratePage() {
     refreshSelectedChapterContent,
   ]);
 
-  // 响应 URL ?tab=generate / ?tab=outline / ?tab=gate 参数（如从导出页「返回投标生成」直达 Tab ②）
+  // 响应 URL ?tab=generate / ?tab=outline / ?tab=gate 及 ?drawer=supplement 参数（如从归类助手直达章节补充素材抽屉）
   useEffect(() => {
-    if (!requestedTab) return;
-    if (requestedTab === 'outline' || requestedTab === 'gate') {
+    if (!requestedTab && !requestedDrawer) return;
+    const wantsSupplementDrawer = requestedDrawer === 'supplement';
+    if (!wantsSupplementDrawer && (requestedTab === 'outline' || requestedTab === 'gate')) {
       setActiveSection(requestedTab);
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('tab');
       setSearchParams(nextParams, { replace: true });
       return;
     }
-    if (requestedTab === 'generate') {
+    if (requestedTab === 'generate' || wantsSupplementDrawer) {
       if (!selectedProjectId || chaptersLoading) return;
       if (chapters.length > 0) {
         setActiveSection('generate');
+        if (wantsSupplementDrawer) {
+          setActiveToolDrawer('supplement');
+        }
       } else {
         setActiveSection('outline');
       }
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('tab');
+      nextParams.delete('drawer');
       setSearchParams(nextParams, { replace: true });
     }
-  }, [requestedTab, selectedProjectId, chapters.length, chaptersLoading, searchParams, setSearchParams]);
+  }, [
+    requestedTab,
+    requestedDrawer,
+    selectedProjectId,
+    chapters.length,
+    chaptersLoading,
+    searchParams,
+    setSearchParams,
+  ]);
+
+  // 点击菜单外部或按 Esc 关闭企业占位符快捷插入菜单
+  useEffect(() => {
+    if (!showPlaceholderMenu || !manualEditMode) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (placeholderMenuRef.current && !placeholderMenuRef.current.contains(e.target as Node)) {
+        setShowPlaceholderMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowPlaceholderMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showPlaceholderMenu]);
 
   // 选中章节即自动加载正文、补充说明、多轮修改记忆、历史版本及关联招标要点；若该章正在后台生成则自动挂回实时流
   useEffect(() => {
@@ -5867,6 +6145,26 @@ export default function GeneratePage() {
     } else {
       setStreamContent((prev) => `${prev}${marker}`);
       setContentDirty(true);
+    }
+  };
+
+  const handleInsertPlaceholderSnippet = (snippet: string, blockLine?: boolean) => {
+    const textarea = manualEditorRef.current;
+    const { nextContent, cursorPos } = insertSnippetAtCursor(
+      streamContent,
+      snippet,
+      textarea?.selectionStart,
+      textarea?.selectionEnd,
+      { blockLine },
+    );
+    setStreamContent(nextContent);
+    setContentDirty(true);
+    setShowPlaceholderMenu(false);
+    if (textarea) {
+      setTimeout(() => {
+        textarea.focus();
+        textarea.setSelectionRange(cursorPos, cursorPos);
+      }, 0);
     }
   };
 
@@ -10695,16 +10993,260 @@ export default function GeneratePage() {
                         }}
                       >
                         <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                          编辑正文源码；需要指定插图位置时，可将光标定位到段落间点击右侧按钮插入占位标记。
+                          编辑正文源码；可将光标定位到目标处，快捷插入企业占位符、证照原件贴图位或配图标记。
                         </span>
-                        <button
-                          type="button"
-                          onClick={handleInsertIllustrationPlaceholder}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                          style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                        >
-                          <ImageIcon size={12} /> 在光标处插入 [插图位置]
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <div ref={placeholderMenuRef} style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              onClick={() => setShowPlaceholderMenu((prev) => !prev)}
+                              aria-expanded={showPlaceholderMenu}
+                              className={`bm-btn bm-btn-sm ${showPlaceholderMenu ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+                              style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                            >
+                              <Building2 size={12} />
+                              <span>插入企业字段 / 证照</span>
+                              <ChevronDown size={12} />
+                            </button>
+
+                            {showPlaceholderMenu && (
+                              <div
+                                role="dialog"
+                                aria-label="快捷插入企业字段与证照标签"
+                                style={{
+                                  position: 'absolute',
+                                  top: 'calc(100% + 6px)',
+                                  right: 0,
+                                  width: '430px',
+                                  maxWidth: '90vw',
+                                  zIndex: 40,
+                                  background: 'var(--color-surface)',
+                                  border: '1px solid var(--color-border)',
+                                  borderRadius: '10px',
+                                  boxShadow: 'var(--shadow-popover)',
+                                  padding: '10px',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '8px',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                  <div className="bm-segmented" style={{ flex: 1 }}>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPlaceholderMenuTab('company')}
+                                      className={`bm-segmented-item${placeholderMenuTab === 'company' ? ' is-active' : ''}`}
+                                      style={{ flex: 1, height: '26px', fontSize: '12px' }}
+                                    >
+                                      企业字段 {'{{...}}'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPlaceholderMenuTab('cert')}
+                                      className={`bm-segmented-item${placeholderMenuTab === 'cert' ? ' is-active' : ''}`}
+                                      style={{ flex: 1, height: '26px', fontSize: '12px' }}
+                                    >
+                                      证照原件 [[证照:...]]
+                                    </button>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowPlaceholderMenu(false)}
+                                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                                    title="关闭菜单"
+                                  >
+                                    <X size={13} />
+                                  </button>
+                                </div>
+
+                                <div style={{ maxHeight: '280px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '2px' }}>
+                                  {placeholderMenuTab === 'company' ? (
+                                    <>
+                                      <div>
+                                        <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '5px' }}>
+                                          企业基础信息（导出时自动从企业档案本地填充）
+                                        </div>
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '5px' }}>
+                                          {COMPANY_QUICK_INSERT_ITEMS.filter((it) => it.group === 'basic').map((item) => (
+                                            <button
+                                              key={item.snippet}
+                                              type="button"
+                                              onClick={() => handleInsertPlaceholderSnippet(item.snippet, item.blockLine)}
+                                              style={{
+                                                display: 'flex',
+                                                flexDirection: 'column',
+                                                alignItems: 'flex-start',
+                                                gap: '1px',
+                                                padding: '5px 8px',
+                                                borderRadius: '6px',
+                                                border: '1px solid var(--color-border)',
+                                                background: 'var(--color-surface-subtle)',
+                                                cursor: 'pointer',
+                                                textAlign: 'left',
+                                              }}
+                                            >
+                                              <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
+                                                {item.label}
+                                              </span>
+                                              <code style={{ fontSize: '10.5px', color: 'var(--color-primary)', fontFamily: 'var(--font-mono)' }}>
+                                                {item.snippet}
+                                              </code>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+
+                                      <div>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', fontWeight: 600, color: '#6d28d9', marginBottom: '5px' }}>
+                                          <Lock size={11} />
+                                          <span>本地敏感身份信息（永不传 AI / 向量库，仅导出本地写入）</span>
+                                        </div>
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '5px' }}>
+                                          {COMPANY_QUICK_INSERT_ITEMS.filter((it) => it.group === 'sensitive').map((item) => (
+                                            <button
+                                              key={item.snippet}
+                                              type="button"
+                                              onClick={() => handleInsertPlaceholderSnippet(item.snippet, item.blockLine)}
+                                              style={{
+                                                display: 'flex',
+                                                flexDirection: 'column',
+                                                alignItems: 'flex-start',
+                                                gap: '1px',
+                                                padding: '5px 8px',
+                                                borderRadius: '6px',
+                                                border: '1px solid #ddd6fe',
+                                                background: '#f5f3ff',
+                                                cursor: 'pointer',
+                                                textAlign: 'left',
+                                                gridColumn: item.blockLine ? 'span 2' : undefined,
+                                              }}
+                                            >
+                                              <span style={{ fontSize: '12px', fontWeight: 500, color: '#5b21b6' }}>
+                                                {item.label}
+                                              </span>
+                                              <code style={{ fontSize: '10.5px', color: '#6d28d9', fontFamily: 'var(--font-mono)' }}>
+                                                {item.snippet}
+                                              </code>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div>
+                                        <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '5px' }}>
+                                          主体与身份证明（导出时自动居中贴图并加防盗水印）
+                                        </div>
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                                          {CERT_QUICK_INSERT_ITEMS.filter((it) => it.group === 'cert_core').map((item) => (
+                                            <button
+                                              key={item.snippet}
+                                              type="button"
+                                              onClick={() => handleInsertPlaceholderSnippet(item.snippet, item.blockLine)}
+                                              style={{
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'space-between',
+                                                gap: '8px',
+                                                padding: '6px 9px',
+                                                borderRadius: '6px',
+                                                border: item.sensitive ? '1px solid #ddd6fe' : '1px solid var(--color-teal-border)',
+                                                background: item.sensitive ? '#faf8ff' : 'var(--color-teal-light)',
+                                                cursor: 'pointer',
+                                                textAlign: 'left',
+                                              }}
+                                            >
+                                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
+                                                {item.sensitive ? <Lock size={11} color="#6d28d9" /> : <Stamp size={11} color="var(--color-teal)" />}
+                                                <span>{item.label}</span>
+                                              </span>
+                                              <code style={{ fontSize: '10.5px', color: item.sensitive ? '#6d28d9' : 'var(--color-teal)', fontFamily: 'var(--font-mono)' }}>
+                                                {item.snippet}
+                                              </code>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+
+                                      <div>
+                                        <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '5px' }}>
+                                          体系认证与资质证明
+                                        </div>
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                                          {CERT_QUICK_INSERT_ITEMS.filter((it) => it.group === 'cert_qual').map((item) => (
+                                            <button
+                                              key={item.snippet}
+                                              type="button"
+                                              onClick={() => handleInsertPlaceholderSnippet(item.snippet, item.blockLine)}
+                                              style={{
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'space-between',
+                                                gap: '8px',
+                                                padding: '6px 9px',
+                                                borderRadius: '6px',
+                                                border: '1px solid var(--color-border)',
+                                                background: 'var(--color-surface-subtle)',
+                                                cursor: 'pointer',
+                                                textAlign: 'left',
+                                              }}
+                                            >
+                                              <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
+                                                {item.label}
+                                              </span>
+                                              <code style={{ fontSize: '10.5px', color: 'var(--color-teal)', fontFamily: 'var(--font-mono)' }}>
+                                                {item.snippet}
+                                              </code>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+
+                                <div
+                                  style={{
+                                    paddingTop: '7px',
+                                    borderTop: '1px solid var(--color-border)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '8px',
+                                    fontSize: '11.5px',
+                                    color: 'var(--color-text-secondary)',
+                                  }}
+                                >
+                                  <span>暗标模式下导出时自动屏蔽全部企业占位符与证照</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setShowPlaceholderMenu(false);
+                                      navigate(
+                                        buildKnowledgeJumpRoute(placeholderMenuTab === 'cert' ? 'assets' : 'profile'),
+                                      );
+                                    }}
+                                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                                    style={{ height: '22px', padding: '0 6px', fontSize: '11.5px', color: 'var(--color-primary)' }}
+                                  >
+                                    <span>管理档案/证照</span>
+                                    <ArrowRight size={11} />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleInsertIllustrationPlaceholder}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                          >
+                            <ImageIcon size={12} /> 在光标处插入 [插图位置]
+                          </button>
+                        </div>
                       </div>
                       <textarea
                         ref={manualEditorRef}
@@ -10765,6 +11307,10 @@ export default function GeneratePage() {
                           void handleGenerateAiImage(title);
                         }}
                         onOpenIllustrationSettings={() => setActiveToolDrawer('illustration')}
+                        onOpenAssetSlot={(slotKey) => navigate(buildKnowledgeJumpRoute('assets', slotKey))}
+                        onOpenCompanyProfile={(sensitive) =>
+                          navigate(buildKnowledgeJumpRoute(sensitive ? 'profile_sensitive' : 'profile'))
+                        }
                       />
                     </div>
                   )}

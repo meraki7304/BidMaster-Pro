@@ -348,7 +348,7 @@ async def _do_kb_upload_task(
     task.progress_message = f"正在解析文档「{source_name}」..."
     await asyncio.sleep(0)
 
-    text = content.decode("utf-8", errors="ignore")
+    text = ""
     parse_error = None
     with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp:
         tmp.write(content)
@@ -359,6 +359,8 @@ async def _do_kb_upload_task(
     except Exception as e:
         parse_error = str(e)
         logger.error(f"文档解析失败 [{source_name}]: {e}", exc_info=True)
+        if file_ext in {".txt", ".md", ".html"}:
+            text = content.decode("utf-8", errors="ignore")
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
@@ -508,21 +510,19 @@ async def upload_documents(
             "already_running": False,
         }
 
-    text = content.decode("utf-8", errors="ignore")
-
+    text = ""
     parse_error = None
     with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp:
         tmp.write(content)
         tmp_path = tmp.name
 
     try:
-        from core.doc_engine import get_parser, strip_page_anchors
-        parser = get_parser(file_ext)
-        parsed = parser.parse(tmp_path)
-        text = strip_page_anchors(parsed.text)
+        text = await asyncio.to_thread(_parse_temp_document_sync, tmp_path, file_ext)
     except Exception as e:
         parse_error = str(e)
         logger.error(f"文档解析失败 [{file.filename}]: {e}", exc_info=True)
+        if file_ext in {".txt", ".md", ".html"}:
+            text = content.decode("utf-8", errors="ignore")
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 

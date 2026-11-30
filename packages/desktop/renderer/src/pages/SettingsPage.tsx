@@ -564,7 +564,6 @@ interface RbacUser {
   has_password?: boolean;
   auth_providers?: string[];
   feishu_tenant_key?: string;
-  active_sessions?: number;
   roles?: Array<{ id: string; name: string; display_name: string }>;
 }
 
@@ -2257,34 +2256,14 @@ export default function SettingsPage() {
     const nextActive = target.is_active === false;
     setUserActionBusyId(target.id);
     try {
-      const res = await rbacApi.updateUser(target.id, { is_active: nextActive });
-      const revoked = Number(res.data?.revoked_sessions || 0);
+      await rbacApi.updateUser(target.id, { is_active: nextActive });
       setRbacMessage({
         type: 'success',
-        text: nextActive
-          ? `已重新启用账号「${target.name}」`
-          : `已停用账号「${target.name}」${revoked > 0 ? `并强制下线 ${revoked} 个会话` : ''}`,
+        text: nextActive ? `已重新启用账号「${target.name}」` : `已停用账号「${target.name}」`,
       });
       void loadRbacData();
     } catch (e: unknown) {
       setRbacMessage({ type: 'error', text: getApiErrorMessage(e, nextActive ? '启用账号失败' : '停用账号失败') });
-    } finally {
-      setUserActionBusyId('');
-    }
-  };
-
-  const handleRevokeUserSessions = async (target: RbacUser) => {
-    setUserActionBusyId(target.id);
-    try {
-      const res = await rbacApi.revokeUserSessions(target.id);
-      const count = Number(res.data?.revoked_count || 0);
-      setRbacMessage({
-        type: 'success',
-        text: count > 0 ? `已强制下线「${target.name}」的 ${count} 个会话` : `「${target.name}」当前无活跃会话`,
-      });
-      void loadRbacData();
-    } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '强制下线失败') });
     } finally {
       setUserActionBusyId('');
     }
@@ -5467,7 +5446,7 @@ export default function SettingsPage() {
                     <th>姓名</th>
                     <th>邮箱 / 账号标识</th>
                     <th>登录方式</th>
-                    <th>状态与会话</th>
+                    <th>状态</th>
                     <th>角色</th>
                     <th style={{ textAlign: 'right' }}>操作</th>
                   </tr>
@@ -5478,7 +5457,6 @@ export default function SettingsPage() {
                     const isSelf = currentUser?.id === user.id;
                     const hasFeishu = (user.auth_providers || []).includes('feishu');
                     const isPlaceholderEmail = (user.email || '').endsWith('@feishu.local');
-                    const activeSessions = Number(user.active_sessions || 0);
                     const isBusy = userActionBusyId === user.id;
                     return (
                       <tr key={user.id} style={{ opacity: isActive ? 1 : 0.65 }}>
@@ -5523,16 +5501,9 @@ export default function SettingsPage() {
                           </div>
                         </td>
                         <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            <span className={`bm-badge ${isActive ? 'bm-badge-success' : 'bm-badge-danger'}`}>
-                              {isActive ? '启用' : '已停用'}
-                            </span>
-                            {activeSessions > 0 && (
-                              <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                                {activeSessions} 个在线会话
-                              </span>
-                            )}
-                          </div>
+                          <span className={`bm-badge ${isActive ? 'bm-badge-success' : 'bm-badge-danger'}`}>
+                            {isActive ? '启用' : '已停用'}
+                          </span>
                         </td>
                         <td>
                           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
@@ -5562,23 +5533,12 @@ export default function SettingsPage() {
                             >
                               编辑
                             </button>
-                            {activeSessions > 0 && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleRevokeUserSessions(user)}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                                title="立即令该用户的所有登录令牌失效"
-                              >
-                                强制下线
-                              </button>
-                            )}
                             <button
                               type="button"
                               disabled={isBusy || isSelf}
                               onClick={() => void handleToggleUserActive(user)}
                               className={`bm-btn bm-btn-sm ${isActive ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
-                              title={isSelf ? '不能停用当前登录账号' : isActive ? '停用账号并立即踢下线' : '恢复该账号登录权限'}
+                              title={isSelf ? '不能停用当前登录账号' : isActive ? '停用该账号' : '恢复该账号登录权限'}
                             >
                               {isActive ? '停用' : '启用'}
                             </button>

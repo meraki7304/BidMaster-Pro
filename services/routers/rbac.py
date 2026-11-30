@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -109,6 +108,11 @@ DEFAULT_PERMISSIONS = {
         ("knowledge.search", "搜索知识库"),
         ("knowledge.delete", "删除知识库"),
     ],
+    "company": [
+        ("company.read", "查看企业档案与证照"),
+        ("company.write", "维护企业档案与证照"),
+        ("company.sensitive", "查看与维护敏感身份信息"),
+    ],
     "settings": [
         ("settings.view", "查看设置"),
         ("settings.llm", "配置LLM"),
@@ -138,6 +142,7 @@ DEFAULT_ROLES = {
             "check.run", "check.export",
             "format.run",
             "knowledge.search",
+            "company.read",
         ],
     },
     "reviewer": {
@@ -149,6 +154,7 @@ DEFAULT_ROLES = {
             "generate.review",
             "check.run", "check.export", "check.report",
             "format.run",
+            "company.read",
         ],
     },
 }
@@ -450,16 +456,6 @@ async def list_users(db: AsyncSession = Depends(get_db)):
         if ident.provider == "feishu" and ident.tenant_key:
             user_feishu_tenant[uid] = ident.tenant_key
 
-    now = datetime.now()
-    session_counts_rows = (
-        await db.execute(
-            select(UserSession.user_id, func.count(UserSession.token_hash))
-            .where(UserSession.expires_at > now)
-            .group_by(UserSession.user_id)
-        )
-    ).all()
-    active_sessions_map = {str(uid): int(cnt or 0) for uid, cnt in session_counts_rows}
-
     return {
         "users": [
             {
@@ -472,7 +468,6 @@ async def list_users(db: AsyncSession = Depends(get_db)):
                 "has_password": bool((u.password_hash or "").strip()),
                 "auth_providers": user_providers.get(str(u.id), []),
                 "feishu_tenant_key": user_feishu_tenant.get(str(u.id), ""),
-                "active_sessions": active_sessions_map.get(str(u.id), 0),
                 "roles": user_roles.get(str(u.id), []),
                 "created_at": u.created_at.isoformat() if u.created_at else None,
             }
@@ -718,22 +713,6 @@ async def delete_user(
     await db.delete(user)
     await db.flush()
     return {"success": True}
-
-
-@router.post("/users/{user_id}/revoke-sessions")
-async def revoke_target_user_sessions(
-    user_id: str,
-    db: AsyncSession = Depends(get_db),
-):
-    from services.routers.auth import revoke_user_sessions
-
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
-
-    revoked_count = await revoke_user_sessions(db, str(user.id))
-    return {"success": True, "user_id": str(user.id), "revoked_count": revoked_count}
 
 
 @router.delete("/users/{user_id}/identities/{provider}")
@@ -997,14 +976,32 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
     admin_users = (
         await db.execute(select(User).where(User.role == UserRole.ADMIN.value))
     ).scalars().all()
-    has_passworded_admin = any(bool((u.password_hash or "").strip()) for u in admin_users)
+    active_admin_ids = [
+        str(u.id) for u in admin_users if bool(getattr(u, "is_active", True))
+    ]
+    sso_admin_ids: set[str] = set()
+    if active_admin_ids:
+        sso_rows = (
+            await db.execute(
+                select(UserIdentity.user_id)
+                .where(UserIdentity.user_id.in_(active_admin_ids))
+                .distinct()
+            )
+        ).all()
+        sso_admin_ids = {str(r[0]) for r in sso_rows}
+    # 存在任意启用状态的管理员（带本地密码或已绑定飞书等 SSO 身份），即视为已有可用管理员
+    has_usable_admin = any(
+        bool(getattr(u, "is_active", True))
+        and (bool((u.password_hash or "").strip()) or str(u.id) in sso_admin_ids)
+        for u in admin_users
+    )
 
     admin_seeded = False
     admin_config_missing = False
 
     if admin_email and admin_password:
-        # 仅在尚无可用带密码管理员时按 .env 初始化，已有管理员的环境绝不覆写密码
-        if not has_passworded_admin:
+        # 仅在尚无可用管理员时按 .env 初始化；已有本地密码管理员或飞书管理员的环境不再覆写或重建
+        if not has_usable_admin:
             from core.security import hash_password
 
             existing_by_email = (
@@ -1033,7 +1030,7 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
                 admin_seeded = True
                 logger.info("已按 .env 配置创建管理员账号: %s", admin_email)
     elif auth_required:
-        if not has_passworded_admin:
+        if not has_usable_admin:
             admin_config_missing = True
             logger.warning(
                 "服务端鉴权模式未在 .env 中同时配置 BMP_ADMIN_EMAIL 与 BMP_ADMIN_PASSWORD，"

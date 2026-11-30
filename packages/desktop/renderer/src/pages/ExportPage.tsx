@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   PenTool,
   ShieldCheck,
+  ShieldAlert,
   Settings,
   ArrowRight,
   RefreshCw,
@@ -20,6 +21,12 @@ import {
   X,
   ChevronDown,
   ChevronRight,
+  Building2,
+  HelpCircle,
+  Sparkles,
+  EyeOff,
+  Lock,
+  Upload,
 } from 'lucide-react';
 import {
   generateApi,
@@ -27,10 +34,19 @@ import {
   checkApi,
   projectApi,
   tasksApi,
+  projectCompanyApi,
   getApiErrorMessage,
+  getDefaultWatermarkText,
+  applyProfileToCover,
+  buildKnowledgeJumpRoute,
+  isSensitivePlaceholderKey,
+  isExpiredCertGateBlocking,
+  CERT_SLOT_LABELS,
   type BackgroundTaskResponse,
   type ChapterInfo,
   type BidCoverConfig,
+  type CompanyProfileSummary,
+  type ExportReadinessReport,
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
@@ -179,6 +195,23 @@ export default function ExportPage() {
   }>({ loaded: false, canSubmit: null, blockingReasons: [], manualConfirmRequired: 0 });
   const [ackRiskBeforeExport, setAckRiskBeforeExport] = useState(false);
 
+  // 企业档案绑定、动态证照水印与导出前核验门禁
+  const [companyProfiles, setCompanyProfiles] = useState<CompanyProfileSummary[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+  const [enableWatermark, setEnableWatermark] = useState<boolean>(true);
+  const [watermarkText, setWatermarkText] = useState<string>('');
+  const [bindingDirty, setBindingDirty] = useState<boolean>(false);
+  const [bindingLoaded, setBindingLoaded] = useState<boolean>(false);
+  const [bindingSaving, setBindingSaving] = useState<boolean>(false);
+  const [bindingMsg, setBindingMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [coverTemplateLoaded, setCoverTemplateLoaded] = useState<boolean>(false);
+
+  const [exportReadiness, setExportReadiness] = useState<ExportReadinessReport | null>(null);
+  const [readinessLoading, setReadinessLoading] = useState<boolean>(false);
+  const [readinessError, setReadinessError] = useState<string>('');
+  const [allowExpiredCerts, setAllowExpiredCerts] = useState<boolean>(false);
+
   // 一键版式合规预检与异步导出进度
   const [formatChecking, setFormatChecking] = useState(false);
   const [formatCheckProgress, setFormatCheckProgress] = useState<ExportTaskProgressState | null>(null);
@@ -192,6 +225,7 @@ export default function ExportPage() {
 
   // 项目切换竞态令牌（防止快速切换项目或卸载重挂时旧异步响应覆盖新项目状态）
   const projectSeqRef = useRef(0);
+  const readinessSeqRef = useRef(0);
   const formatPollTokenRef = useRef(0);
   const exportPollTokenRef = useRef(0);
   const selectedProjectIdRef = useRef(selectedProjectId);
@@ -247,9 +281,11 @@ export default function ExportPage() {
       setCoverConfig({ ...DEFAULT_COVER_CONFIG });
       setCoverDirty(false);
       setCoverMsg(null);
+      setCoverTemplateLoaded(false);
       return;
     }
     setCoverLoading(true);
+    setCoverTemplateLoaded(false);
     try {
       const res = await formatApi.getProjectCover(projectId);
       if (projectSeqRef.current !== seq) return;
@@ -276,9 +312,124 @@ export default function ExportPage() {
     } finally {
       if (projectSeqRef.current === seq) {
         setCoverLoading(false);
+        setCoverTemplateLoaded(true);
       }
     }
   }, []);
+
+  const loadCompanyBinding = useCallback(async (projectId: string, seq: number) => {
+    const projName = useAppStore.getState().projects.find((p) => p.id === projectId)?.name || '';
+    const defaultWmText = getDefaultWatermarkText(projName);
+    setProfilesLoading(true);
+    if (!projectId) {
+      try {
+        const profRes = await projectCompanyApi.listProfiles();
+        if (projectSeqRef.current !== seq) return;
+        setCompanyProfiles(Array.isArray(profRes.data?.profiles) ? profRes.data.profiles : []);
+      } catch {
+        // 忽略无企业档案服务或权限异常
+      } finally {
+        if (projectSeqRef.current === seq) {
+          setProfilesLoading(false);
+          setBindingLoaded(false);
+        }
+      }
+      return;
+    }
+
+    setBindingLoaded(false);
+    try {
+      const [profilesSettled, bindingSettled] = await Promise.allSettled([
+        projectCompanyApi.listProfiles(),
+        projectCompanyApi.getProjectBinding(projectId),
+      ]);
+      if (projectSeqRef.current !== seq) return;
+
+      const profiles: CompanyProfileSummary[] =
+        profilesSettled.status === 'fulfilled' && Array.isArray(profilesSettled.value.data?.profiles)
+          ? profilesSettled.value.data.profiles
+          : [];
+      const defaultProfileId =
+        profilesSettled.status === 'fulfilled'
+          ? profilesSettled.value.data?.default_profile_id ||
+            profiles.find((p) => p.is_default)?.id ||
+            ''
+          : '';
+      setCompanyProfiles(profiles);
+
+      const binding =
+        bindingSettled.status === 'fulfilled' ? bindingSettled.value.data : undefined;
+
+      let resolvedProfileId = '';
+      if (typeof binding?.company_profile_id === 'string' && binding.company_profile_id.trim()) {
+        resolvedProfileId = binding.company_profile_id.trim();
+      } else if (
+        typeof binding?.effective_profile_id === 'string' &&
+        binding.effective_profile_id.trim()
+      ) {
+        resolvedProfileId = binding.effective_profile_id.trim();
+      } else if (binding?.company_profile_id === '') {
+        resolvedProfileId = '';
+      } else if (defaultProfileId) {
+        resolvedProfileId = defaultProfileId;
+      }
+
+      if (resolvedProfileId && profiles.length > 0 && !profiles.some((p) => p.id === resolvedProfileId)) {
+        resolvedProfileId = defaultProfileId && profiles.some((p) => p.id === defaultProfileId) ? defaultProfileId : '';
+      }
+
+      const wm = binding?.export_watermark;
+      const resolvedWmEnabled = typeof wm?.enabled === 'boolean' ? wm.enabled : true;
+      const resolvedWmText = typeof wm?.text === 'string' && wm.text.trim() ? wm.text : defaultWmText;
+
+      setSelectedProfileId(resolvedProfileId);
+      setEnableWatermark(resolvedWmEnabled);
+      setWatermarkText(resolvedWmText);
+      setBindingDirty(false);
+    } catch {
+      if (projectSeqRef.current !== seq) return;
+      setEnableWatermark(true);
+      setWatermarkText(defaultWmText);
+      setBindingDirty(false);
+    } finally {
+      if (projectSeqRef.current === seq) {
+        setProfilesLoading(false);
+        setBindingLoaded(true);
+      }
+    }
+  }, []);
+
+  const loadExportReadiness = useCallback(
+    async (projectId: string, templateName: string, profileId: string) => {
+      if (!projectId) {
+        setExportReadiness(null);
+        setReadinessError('');
+        setReadinessLoading(false);
+        return;
+      }
+      const reqSeq = projectSeqRef.current;
+      const checkSeq = ++readinessSeqRef.current;
+      setReadinessLoading(true);
+      setReadinessError('');
+      try {
+        const res = await projectCompanyApi.checkProjectExportReadiness(projectId, {
+          template: templateName,
+          ...(profileId ? { company_profile_id: profileId } : {}),
+        });
+        if (!isSameProjectContext(projectId, reqSeq) || readinessSeqRef.current !== checkSeq) return;
+        setExportReadiness(res.data || null);
+      } catch (e) {
+        if (!isSameProjectContext(projectId, reqSeq) || readinessSeqRef.current !== checkSeq) return;
+        setExportReadiness(null);
+        setReadinessError(getApiErrorMessage(e, '导出前企业资料与证照核验失败'));
+      } finally {
+        if (isSameProjectContext(projectId, reqSeq) && readinessSeqRef.current === checkSeq) {
+          setReadinessLoading(false);
+        }
+      }
+    },
+    [isSameProjectContext],
+  );
 
   // 只读拉取历史检查报告中最新的 selfcheck 报告（严禁在页面加载时 POST /selfcheck 刷报告表）
   const loadSelfcheckGate = useCallback(async (projectId: string, seq: number) => {
@@ -865,11 +1016,13 @@ export default function ExportPage() {
 
   useEffect(() => {
     const seq = ++projectSeqRef.current;
+    readinessSeqRef.current += 1;
     formatPollTokenRef.current += 1;
     exportPollTokenRef.current += 1;
     const snap = selectedProjectId
       ? useTaskStore.getState().getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(selectedProjectId))
       : undefined;
+    const projName = useAppStore.getState().projects.find((p) => p.id === selectedProjectId)?.name || '';
     setChapters([]);
     setChaptersLoaded(false);
     setChaptersError('');
@@ -877,6 +1030,7 @@ export default function ExportPage() {
     setCoverDirty(false);
     setCoverSaving(Boolean(snap?.coverSaving));
     setCoverMsg(snap?.coverMsg ?? null);
+    setCoverTemplateLoaded(false);
     setExportTemplate(DEFAULT_TEMPLATE_NAME);
     setExportingType(snap?.exportingType ?? null);
     setExportTaskProgress(snap?.exportTaskProgress ?? null);
@@ -890,11 +1044,64 @@ export default function ExportPage() {
     setFormatCheckError(snap?.formatCheckError || '');
     setSelfcheckGate({ loaded: false, canSubmit: null, blockingReasons: [], manualConfirmRequired: 0 });
     setAckRiskBeforeExport(false);
+    setSelectedProfileId('');
+    setEnableWatermark(true);
+    setWatermarkText(getDefaultWatermarkText(projName));
+    setBindingDirty(false);
+    setBindingLoaded(false);
+    setBindingSaving(false);
+    setBindingMsg(null);
+    setExportReadiness(null);
+    setReadinessLoading(false);
+    setReadinessError('');
+    setAllowExpiredCerts(false);
     void loadChapters(selectedProjectId, seq);
     void loadCoverAndTemplate(selectedProjectId, seq);
+    void loadCompanyBinding(selectedProjectId, seq);
     void loadSelfcheckGate(selectedProjectId, seq);
     void restoreProjectExportTasks(selectedProjectId, seq);
-  }, [selectedProjectId, loadChapters, loadCoverAndTemplate, loadSelfcheckGate, restoreProjectExportTasks]);
+  }, [
+    selectedProjectId,
+    loadChapters,
+    loadCoverAndTemplate,
+    loadCompanyBinding,
+    loadSelfcheckGate,
+    restoreProjectExportTasks,
+  ]);
+
+  const readyChapterCount = chapters.filter(isChapterGenerated).length;
+
+  // 当项目、章节、模板与企业档案绑定就绪后，自动运行导出前企业资料与暗标合规核验
+  useEffect(() => {
+    if (!selectedProjectId || !bindingLoaded || !coverTemplateLoaded || !chaptersLoaded) {
+      return;
+    }
+    if (readyChapterCount === 0) {
+      setExportReadiness(null);
+      setReadinessError('');
+      setReadinessLoading(false);
+      return;
+    }
+    void loadExportReadiness(selectedProjectId, exportTemplate, selectedProfileId);
+  }, [
+    selectedProjectId,
+    bindingLoaded,
+    coverTemplateLoaded,
+    chaptersLoaded,
+    readyChapterCount,
+    exportTemplate,
+    selectedProfileId,
+    loadExportReadiness,
+  ]);
+
+  const selectedProjectName = projects.find((p) => p.id === selectedProjectId)?.name || '';
+
+  useEffect(() => {
+    if (!selectedProjectName || bindingDirty) return;
+    if (watermarkText === getDefaultWatermarkText('')) {
+      setWatermarkText(getDefaultWatermarkText(selectedProjectName));
+    }
+  }, [selectedProjectName, bindingDirty, watermarkText]);
 
   // 后台进行中的导出/版式预检/封面保存在切 Tab 重挂后完成时，实时同步最新快照到界面
   useEffect(() => {
@@ -1038,10 +1245,174 @@ export default function ExportPage() {
     }
   };
 
+  const persistProjectBinding = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      nextProfileId: string,
+      nextWmEnabled: boolean,
+      nextWmText: string,
+      successNote?: string,
+    ): Promise<boolean> => {
+      if (!reqProjectId) return true;
+      const projName = useAppStore.getState().projects.find((p) => p.id === reqProjectId)?.name || '';
+      const resolvedText = nextWmText.trim() || getDefaultWatermarkText(projName);
+      setBindingSaving(true);
+      setBindingMsg(null);
+      try {
+        await projectCompanyApi.saveProjectBinding(reqProjectId, {
+          company_profile_id: nextProfileId || '',
+          export_watermark: {
+            enabled: nextWmEnabled,
+            text: resolvedText,
+          },
+        });
+        if (!isSameProjectContext(reqProjectId, reqSeq)) return false;
+        setWatermarkText(resolvedText);
+        setBindingDirty(false);
+        if (successNote) {
+          setBindingMsg({ type: 'success', text: successNote });
+        }
+        return true;
+      } catch (e) {
+        if (!isSameProjectContext(reqProjectId, reqSeq)) return false;
+        setBindingMsg({
+          type: 'error',
+          text: getApiErrorMessage(e, '保存企业档案与水印配置失败'),
+        });
+        return false;
+      } finally {
+        if (isSameProjectContext(reqProjectId, reqSeq)) {
+          setBindingSaving(false);
+        }
+      }
+    },
+    [isSameProjectContext],
+  );
+
+  const saveBindingIfDirty = async (reqProjectId: string, reqSeq: number): Promise<boolean> => {
+    if (!bindingDirty) return true;
+    return persistProjectBinding(
+      reqProjectId,
+      reqSeq,
+      selectedProfileId,
+      enableWatermark,
+      watermarkText,
+    );
+  };
+
+  const handleSelectCompanyProfile = async (nextProfileId: string) => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    setSelectedProfileId(nextProfileId);
+    setAllowExpiredCerts(false);
+    const prof = companyProfiles.find((p) => p.id === nextProfileId);
+    const defaultProf = companyProfiles.find((p) => p.is_default) || null;
+    await persistProjectBinding(
+      reqProjectId,
+      reqSeq,
+      nextProfileId,
+      enableWatermark,
+      watermarkText,
+      prof
+        ? `已绑定投标主体「${prof.name}」`
+        : defaultProf
+          ? `已切换为跟随默认企业档案「${defaultProf.name}」`
+          : '已清除显式企业档案绑定',
+    );
+  };
+
+  const handleToggleWatermark = async (nextEnabled: boolean) => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    setEnableWatermark(nextEnabled);
+    await persistProjectBinding(
+      reqProjectId,
+      reqSeq,
+      selectedProfileId,
+      nextEnabled,
+      watermarkText,
+      nextEnabled
+        ? '已开启证照原件防盗用动态水印（仅作用于导出副本）'
+        : '已关闭证照动态水印（将直接嵌入原件清晰图）',
+    );
+  };
+
+  const handleSaveWatermarkText = async (overrideText?: string) => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const targetText = overrideText ?? watermarkText;
+    await persistProjectBinding(
+      reqProjectId,
+      reqSeq,
+      selectedProfileId,
+      enableWatermark,
+      targetText,
+      '证照动态水印文案已保存',
+    );
+  };
+
+  const handleApplyProfileToCover = async () => {
+    if (!selectedProjectId) return;
+    const profile =
+      companyProfiles.find((p) => p.id === selectedProfileId) ||
+      companyProfiles.find((p) => p.is_default) ||
+      null;
+    if (!profile) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const nextCover = applyProfileToCover(coverConfig, profile);
+    setCoverConfig(nextCover);
+    setCoverDirty(false);
+    setCoverSaving(true);
+    setCoverMsg(null);
+    setBindingMsg(null);
+    patchProjectSnapshot(reqProjectId, { coverSaving: true, coverMsg: null });
+    try {
+      const res = await formatApi.saveProjectCover(reqProjectId, nextCover);
+      if (!isSameProjectContext(reqProjectId, reqSeq)) return;
+      if (res.data?.cover) {
+        setCoverConfig({
+          bidder_name: res.data.cover.bidder_name || '',
+          legal_rep: res.data.cover.legal_rep || '',
+          authorized_rep: res.data.cover.authorized_rep || '',
+          project_code: res.data.cover.project_code || '',
+          lot_no: res.data.cover.lot_no || '',
+          bid_date: res.data.cover.bid_date || '',
+          copy_type: res.data.cover.copy_type || '正本',
+        });
+      }
+      const okMsg = {
+        type: 'success' as const,
+        text: `已一键将「${profile.name}」的投标人名称、法定代表人及授权代表回填并保存至封面配置。`,
+      };
+      patchProjectSnapshot(reqProjectId, { coverSaving: false, coverMsg: okMsg });
+      setCoverMsg(okMsg);
+      setBindingMsg(okMsg);
+    } catch (e) {
+      const errMsg = { type: 'error' as const, text: getApiErrorMessage(e, '一键回填并保存封面失败') };
+      patchProjectSnapshot(reqProjectId, { coverSaving: false, coverMsg: errMsg });
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        setCoverDirty(true);
+        setCoverMsg(errMsg);
+        setBindingMsg(errMsg);
+      }
+    } finally {
+      patchProjectSnapshot(reqProjectId, { coverSaving: false });
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        setCoverSaving(false);
+      }
+    }
+  };
+
   const handleSelectExportTemplate = async (nextTpl: string) => {
     const reqSeq = projectSeqRef.current;
     const reqProjectId = selectedProjectId;
     setExportTemplate(nextTpl);
+    setAllowExpiredCerts(false);
     setExportMsg(null);
     setTemplateSyncMsg('');
     if (reqProjectId) {
@@ -1158,10 +1529,22 @@ export default function ExportPage() {
     const reqTemplate = exportTemplate;
     const copyType = coverConfig.copy_type || '正本';
     const exportType = mapKindToExportType(kind);
+    const isDarkBidExport = reqTemplate === '技术标暗标';
+    const projName = useAppStore.getState().projects.find((p) => p.id === reqProjectId)?.name || '';
+    const resolvedWatermarkText = watermarkText.trim() || getDefaultWatermarkText(projName);
+    const exportAssemblyOptions = {
+      company_profile_id: !isDarkBidExport && selectedProfileId ? selectedProfileId : undefined,
+      enable_watermark: !isDarkBidExport ? enableWatermark : false,
+      watermark_text: !isDarkBidExport && enableWatermark ? resolvedWatermarkText : undefined,
+      allow_expired_certs: allowExpiredCerts,
+    };
+
     setExportMsg(null);
     patchProjectSnapshot(reqProjectId, { exportMsg: null, exportTaskProgress: null });
     const savedOk = await saveCoverIfDirty(reqProjectId, reqSeq);
     if (!savedOk || !isSameProjectContext(reqProjectId, reqSeq)) return;
+    const bindingSavedOk = await saveBindingIfDirty(reqProjectId, reqSeq);
+    if (!bindingSavedOk || !isSameProjectContext(reqProjectId, reqSeq)) return;
     patchProjectSnapshot(reqProjectId, { exportingType: kind, exportMsg: null });
     setExportingType(kind);
 
@@ -1170,6 +1553,7 @@ export default function ExportPage() {
       const startRes = await generateApi.startExportTask(reqProjectId, exportType, reqTemplate, {
         copy_type: copyType,
         include_pdf: true,
+        ...exportAssemblyOptions,
       });
       const taskId = startRes.data?.task_id;
       if (taskId) {
@@ -1178,14 +1562,14 @@ export default function ExportPage() {
           task_type: 'project_export',
           status: (startRes.data.status as BackgroundTaskResponse['status']) || 'running',
           progress: 0.12,
-          progress_message: '正在读取封面与目录配置...',
+          progress_message: '正在读取封面、企业档案与目录配置...',
           project_id: reqProjectId,
           meta: { export_type: exportType, template: reqTemplate },
         });
         const initProg: ExportTaskProgressState = {
           taskId,
           progress: 0.12,
-          message: '正在读取封面与目录配置...',
+          message: '正在读取封面、企业档案与目录配置...',
           elapsedSeconds: 0,
           exportType,
         };
@@ -1195,7 +1579,8 @@ export default function ExportPage() {
     } catch (asyncErr) {
       const status = (asyncErr as { response?: { status?: number } })?.response?.status;
       if (status !== 404 && status !== 405 && status !== 501) {
-        const errMsg = { type: 'error' as const, text: getApiErrorMessage(asyncErr, '启动导出任务失败') };
+        const errText = getApiErrorMessage(asyncErr, '启动导出任务失败');
+        const errMsg = { type: 'error' as const, text: errText };
         patchProjectSnapshot(reqProjectId, {
           exportingType: null,
           exportTaskProgress: null,
@@ -1205,6 +1590,9 @@ export default function ExportPage() {
           setExportMsg(errMsg);
           setExportingType(null);
           setExportTaskProgress(null);
+          if (errText.includes('过期') || status === 400) {
+            void loadExportReadiness(reqProjectId, reqTemplate, selectedProfileId);
+          }
         }
         return;
       }
@@ -1213,10 +1601,10 @@ export default function ExportPage() {
     // 仅当旧版服务端未提供 /export-task 时回退同步 Blob 下载
     try {
       const res = kind === 'pdf'
-        ? await generateApi.exportPdf(reqProjectId, reqTemplate, copyType)
+        ? await generateApi.exportPdf(reqProjectId, reqTemplate, copyType, exportAssemblyOptions)
         : kind === 'zip'
-          ? await generateApi.exportPackage(reqProjectId, reqTemplate, true, copyType)
-          : await generateApi.exportDocx(reqProjectId, reqTemplate, copyType);
+          ? await generateApi.exportPackage(reqProjectId, reqTemplate, true, copyType, exportAssemblyOptions)
+          : await generateApi.exportDocx(reqProjectId, reqTemplate, copyType, exportAssemblyOptions);
 
       const mimeType = kind === 'pdf'
         ? 'application/pdf'
@@ -1349,17 +1737,28 @@ export default function ExportPage() {
     !isProjectCompleted;
 
   const customTemplates = templates.filter(t => !BUILTIN_TEMPLATE_NAMES.includes(t.name));
+  const defaultCompanyProfile = companyProfiles.find((p) => p.is_default) || null;
+  const selectedProfile =
+    companyProfiles.find((p) => p.id === selectedProfileId) || defaultCompanyProfile;
+  const isDarkBidSelected =
+    exportTemplate === '技术标暗标' ||
+    Boolean(exportReadiness?.is_dark_bid) ||
+    Boolean(exportReadiness?.dark_bid_guard?.active);
+  const defaultWatermarkForCurrentProject = getDefaultWatermarkText(currentProject?.name);
   const needsRiskConfirm = selfcheckGate.loaded && selfcheckGate.canSubmit === false;
+  const expiredCertBlocked = isExpiredCertGateBlocking(exportReadiness, allowExpiredCerts);
   const exportDisabled =
     !!exportingType ||
     coverSaving ||
+    bindingSaving ||
     !selectedProjectId ||
     chaptersLoading ||
     coverLoading ||
     !chaptersLoaded ||
     Boolean(chaptersError) ||
     generatedCount === 0 ||
-    (needsRiskConfirm && !ackRiskBeforeExport);
+    (needsRiskConfirm && !ackRiskBeforeExport) ||
+    expiredCertBlocked;
 
   const templateOptions: TemplateCardOption[] = [
     {
@@ -1659,6 +2058,263 @@ export default function ExportPage() {
         )}
       </section>
 
+      {/* Section A1.5: 企业档案绑定与证照防盗用水印 */}
+      {selectedProjectId && (
+        <section aria-label="企业档案绑定与证照防盗用水印" className="bm-card bm-card-pad">
+          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+              <h3 className="bm-section-title">
+                <Building2 size={16} color="var(--color-primary)" />
+                <span>二、企业档案与防盗用水印</span>
+              </h3>
+              {exportTemplate === '技术标暗标' ? (
+                <span className="bm-badge bm-badge-warning">
+                  <EyeOff size={12} />
+                  <span>暗标模式自动屏蔽企业信息与证照</span>
+                </span>
+              ) : selectedProfile ? (
+                <span className="bm-badge bm-badge-success">
+                  已绑定：{selectedProfile.name}
+                  {typeof selectedProfile.asset_count === 'number' ? ` · ${selectedProfile.asset_count} 份证照` : ''}
+                </span>
+              ) : (
+                <span className="bm-badge bm-badge-neutral">未绑定企业档案</span>
+              )}
+              {bindingDirty && exportTemplate !== '技术标暗标' && (
+                <span className="bm-badge bm-badge-warning">水印未保存</span>
+              )}
+            </div>
+            <div className="bm-filter-bar">
+              <button
+                type="button"
+                onClick={() => void loadCompanyBinding(selectedProjectId, projectSeqRef.current)}
+                disabled={profilesLoading}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+              >
+                <RefreshCw size={12} />
+                <span>{profilesLoading ? '刷新中...' : '刷新档案'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                <Building2 size={12} />
+                <span>维护企业档案与证照</span>
+              </button>
+              <Tooltip
+                title="文件放哪儿？智能归类助手"
+                content="拿不准营业执照、身份证、历史标书或报价表应存放在哪里？点此获取隐私与暗标安全归类建议"
+              >
+                <button
+                  type="button"
+                  onClick={() => navigate(buildKnowledgeJumpRoute('advisor'))}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
+                >
+                  <HelpCircle size={12} />
+                  <span>文件放哪儿？</span>
+                </button>
+              </Tooltip>
+            </div>
+          </div>
+
+          {exportTemplate === '技术标暗标' ? (
+            <div className="bm-callout bm-callout-warning" style={{ padding: '10px 12px' }}>
+              <EyeOff size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                已选用「技术标暗标」：导出时将强制屏蔽全部企业档案占位符与证照扫描件（0 张证照嵌入），并自动关闭封面与水印，避免盲评阶段因泄露投标人信息导致废标。
+              </span>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {/* 企业主体档案选择 + 一键回填封面 */}
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: '1 1 320px', flexWrap: 'wrap' }}>
+                  <label
+                    htmlFor="export-company-profile-select"
+                    style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)', whiteSpace: 'nowrap' }}
+                  >
+                    投标主体档案
+                  </label>
+                  {companyProfiles.length > 0 ? (
+                    <select
+                      id="export-company-profile-select"
+                      value={selectedProfileId}
+                      disabled={profilesLoading || bindingSaving}
+                      onChange={(e) => void handleSelectCompanyProfile(e.target.value)}
+                      className="bm-select bm-input-sm"
+                      style={{ minWidth: '240px', maxWidth: '380px', flex: '1 1 240px' }}
+                    >
+                      <option value="">
+                        {defaultCompanyProfile
+                          ? `跟随默认企业档案（${defaultCompanyProfile.name}）`
+                          : '未指定企业档案'}
+                      </option>
+                      {companyProfiles.map((prof) => {
+                        const metaParts: string[] = [];
+                        if (prof.is_default) metaParts.push('默认');
+                        if (typeof prof.asset_count === 'number') metaParts.push(`${prof.asset_count}份证照`);
+                        if (prof.expired_asset_count && prof.expired_asset_count > 0) {
+                          metaParts.push(`${prof.expired_asset_count}份过期`);
+                        }
+                        const suffix = metaParts.length > 0 ? `（${metaParts.join(' · ')}）` : '';
+                        return (
+                          <option key={prof.id} value={prof.id}>
+                            {prof.name}{suffix}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+                      <span>尚未创建企业档案，创建后可自动本地填充正文占位符与证照原件。</span>
+                      <button
+                        type="button"
+                        onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        <span>前往创建企业档案</span>
+                        <ArrowRight size={12} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {selectedProfile && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
+                    <Tooltip
+                      title="一键回填并保存投标封面"
+                      content={`将「${selectedProfile.name}」的投标人名称、法定代表人、授权代表自动写入封面配置并保存`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleApplyProfileToCover()}
+                        disabled={coverSaving || coverLoading}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        <Sparkles size={13} />
+                        <span>{coverSaving ? '回填中...' : '一键回填封面'}</span>
+                      </button>
+                    </Tooltip>
+                    <button
+                      type="button"
+                      onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      <span>查看证照库</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* 证照原件动态防盗用水印配置 */}
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      color: 'var(--color-text)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={enableWatermark}
+                      disabled={bindingSaving}
+                      onChange={(e) => void handleToggleWatermark(e.target.checked)}
+                      style={{ accentColor: 'var(--color-primary)', width: '15px', height: '15px' }}
+                    />
+                    <Stamp size={14} color="var(--color-primary)" />
+                    <span>证照原件动态防盗用水印</span>
+                    <span className={`bm-badge ${enableWatermark ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
+                      {enableWatermark ? '已开启' : '已关闭'}
+                    </span>
+                  </label>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    仅导出时在临时副本的证照扫描件上叠加半透明斜向水印，绝不修改证照库原图
+                  </span>
+                </div>
+
+                {enableWatermark && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <input
+                      type="text"
+                      aria-label="证照动态水印文案"
+                      value={watermarkText}
+                      onChange={(e) => {
+                        setWatermarkText(e.target.value);
+                        setBindingDirty(true);
+                      }}
+                      placeholder={defaultWatermarkForCurrentProject}
+                      className="bm-input bm-input-sm"
+                      style={{ flex: '1 1 300px' }}
+                    />
+                    {watermarkText.trim() !== defaultWatermarkForCurrentProject && (
+                      <button
+                        type="button"
+                        disabled={bindingSaving}
+                        onClick={() => {
+                          setWatermarkText(defaultWatermarkForCurrentProject);
+                          void handleSaveWatermarkText(defaultWatermarkForCurrentProject);
+                        }}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                      >
+                        恢复默认文案
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={bindingSaving || !bindingDirty}
+                      onClick={() => void handleSaveWatermarkText()}
+                      className={`bm-btn bm-btn-sm ${bindingDirty ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
+                    >
+                      <Save size={12} />
+                      <span>{bindingSaving ? '保存中...' : '保存水印文案'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {bindingMsg && (
+                <div
+                  className={`bm-callout ${bindingMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+                  style={{ padding: '8px 12px' }}
+                >
+                  {bindingMsg.type === 'success' ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+                  <span>{bindingMsg.text}</span>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Section A2: 投标封面信息配置（默认折叠为单行摘要，暗标模式自动隐藏表单） */}
       {selectedProjectId && (
         <section aria-label="投标封面信息配置" className="bm-card bm-card-pad">
@@ -1666,7 +2322,7 @@ export default function ExportPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
               <h3 className="bm-section-title">
                 <Stamp size={16} color="var(--color-primary)" />
-                <span>二、投标封面信息配置</span>
+                <span>三、投标封面信息配置</span>
               </h3>
               {exportTemplate === '技术标暗标' ? (
                 <span className="bm-badge bm-badge-warning">暗标模式自动省略封面与作者信息</span>
@@ -1682,6 +2338,17 @@ export default function ExportPage() {
             </div>
             {exportTemplate !== '技术标暗标' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                {showCoverForm && selectedProfile && (
+                  <button
+                    type="button"
+                    onClick={() => void handleApplyProfileToCover()}
+                    disabled={coverSaving || coverLoading}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
+                  >
+                    <Sparkles size={12} />
+                    <span>从企业档案填充</span>
+                  </button>
+                )}
                 {showCoverForm && (
                   <button
                     type="button"
@@ -1826,7 +2493,7 @@ export default function ExportPage() {
         <div className="bm-card-header" style={{ marginBottom: '8px' }}>
           <h3 className="bm-section-title">
             <Download size={16} color="var(--color-primary)" />
-            <span>三、选择排版样式与导出</span>
+            <span>四、选择排版样式与导出</span>
           </h3>
           <div className="bm-filter-bar">
             {isProjectCompleted && (
@@ -2214,6 +2881,486 @@ export default function ExportPage() {
             )}
           </div>
         )}
+
+        {/* 导出前企业资料、证照有效期与暗标合规核验卡 */}
+        {selectedProjectId && generatedCount > 0 && (() => {
+          const r = exportReadiness;
+          const darkBidGuard = r?.dark_bid_guard;
+          const literalLeaks = Array.isArray(darkBidGuard?.literal_leaks) ? darkBidGuard.literal_leaks : [];
+          const missingFields = Array.isArray(r?.missing_profile_fields) ? r.missing_profile_fields : [];
+          const missingCerts = Array.isArray(r?.missing_certificates) ? r.missing_certificates : [];
+          const expiredCerts = Array.isArray(r?.expired_certificates) ? r.expired_certificates : [];
+          const expiringSoonCerts = Array.isArray(r?.expiring_soon_certificates)
+            ? r.expiring_soon_certificates
+            : [];
+          const refPlaceholders = Array.isArray(r?.referenced_placeholders) ? r.referenced_placeholders : [];
+          const refCertSlots = Array.isArray(r?.referenced_cert_slots) ? r.referenced_cert_slots : [];
+          const hasBlockingExpired = Boolean(r && !r.is_dark_bid && r.has_blocking_expired_certs);
+
+          const statusBadge = readinessLoading
+            ? { cls: 'bm-badge-primary', text: '正在核验...' }
+            : isDarkBidSelected
+              ? literalLeaks.length > 0
+                ? { cls: 'bm-badge-danger', text: `检测到 ${literalLeaks.length} 处暗标泄密风险` }
+                : { cls: 'bm-badge-warning', text: '暗标防护已生效' }
+              : hasBlockingExpired
+                ? { cls: 'bm-badge-danger', text: '证照已过期 · 正式导出已拦截' }
+                : missingFields.length > 0 || missingCerts.length > 0 || expiredCerts.length > 0
+                  ? { cls: 'bm-badge-warning', text: '存在待补资料或证照提醒' }
+                  : expiringSoonCerts.length > 0
+                    ? { cls: 'bm-badge-warning', text: `${expiringSoonCerts.length} 份证照即将到期` }
+                    : r
+                      ? { cls: 'bm-badge-success', text: '企业资料与证照已就绪' }
+                      : { cls: 'bm-badge-neutral', text: '待核验' };
+
+          return (
+            <div
+              aria-label="导出前企业资料与证照核验"
+              style={{
+                marginBottom: '14px',
+                padding: '14px 16px',
+                borderRadius: '10px',
+                border:
+                  hasBlockingExpired || (isDarkBidSelected && literalLeaks.length > 0)
+                    ? '1px solid var(--color-danger-border)'
+                    : missingFields.length > 0 || missingCerts.length > 0 || isDarkBidSelected
+                      ? '1px solid var(--color-warning-border)'
+                      : '1px solid var(--color-border)',
+                background:
+                  hasBlockingExpired || (isDarkBidSelected && literalLeaks.length > 0)
+                    ? '#fffafa'
+                    : 'var(--color-surface-subtle)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  {hasBlockingExpired || (isDarkBidSelected && literalLeaks.length > 0) ? (
+                    <ShieldAlert size={16} color="var(--color-danger)" />
+                  ) : isDarkBidSelected ? (
+                    <EyeOff size={16} color="var(--color-warning)" />
+                  ) : (
+                    <ShieldCheck size={16} color={r?.can_export_cleanly ? 'var(--color-success)' : 'var(--color-primary)'} />
+                  )}
+                  <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    导出前企业资料与证照核验
+                  </span>
+                  <span className={`bm-badge ${statusBadge.cls}`}>{statusBadge.text}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={readinessLoading}
+                  onClick={() => void loadExportReadiness(selectedProjectId, exportTemplate, selectedProfileId)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                >
+                  {readinessLoading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                  <span>{readinessLoading ? '核验中...' : '重新核验'}</span>
+                </button>
+              </div>
+
+              {readinessError && (
+                <div className="bm-callout bm-callout-danger" style={{ padding: '8px 12px' }}>
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>{readinessError}</span>
+                </div>
+              )}
+
+              {/* 暗标防护与泄密扫描 */}
+              {isDarkBidSelected && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div className="bm-callout bm-callout-warning" style={{ padding: '9px 12px' }}>
+                    <EyeOff size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                    <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                      <strong>技术标暗标防护已开启：</strong>
+                      导出时自动省略封面、页眉页脚与文档作者，并拦截全部企业信息占位符与证照原件贴图（保证 0 张证照嵌入）。
+                      {darkBidGuard && (darkBidGuard.blocked_placeholder_count > 0 || darkBidGuard.blocked_cert_count > 0) && (
+                        <span>
+                          {' '}本次正文共检测到 <strong>{darkBidGuard.blocked_placeholder_count}</strong> 处企业占位符、
+                          <strong>{darkBidGuard.blocked_cert_count}</strong> 处证照标签，导出时将自动脱敏/剥离。
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {literalLeaks.length > 0 && (
+                    <div
+                      className="bm-callout bm-callout-danger"
+                      style={{ flexDirection: 'column', gap: '8px', padding: '10px 12px' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', width: '100%' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+                          <ShieldAlert size={15} />
+                          <span>暗标泄密预警：正文中直接写出了企业明文信息，盲评阶段可能直接废标！</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigate('/generate?tab=generate')}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <PenTool size={12} />
+                          <span>前往投标生成脱敏修改</span>
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px' }}>
+                        {literalLeaks.slice(0, 8).map((leak, idx) => (
+                          <div key={`${leak.chapter_title}-${leak.field_label}-${idx}`}>
+                            · 章节「<strong>{leak.chapter_title}</strong>」疑似泄露 <strong>{leak.field_label}</strong>（出现 {leak.hit_count} 次）
+                          </div>
+                        ))}
+                        {literalLeaks.length > 8 && (
+                          <div style={{ color: 'var(--color-text-secondary)' }}>
+                            另有 {literalLeaks.length - 8} 处疑似明文泄密，请前往章节正文全面排查。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 非暗标模式：过期证照阻断门禁 + 临期提醒 + 缺失字段 + 缺失证照 */}
+              {r && !isDarkBidSelected && (
+                <>
+                  {/* 1. 已过期证照（带强制拦截与显式草稿放行开关） */}
+                  {expiredCerts.length > 0 && (
+                    <div
+                      className="bm-callout bm-callout-danger"
+                      style={{ flexDirection: 'column', gap: '10px', padding: '10px 12px' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', width: '100%' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+                          <ShieldAlert size={15} />
+                          <span>
+                            {hasBlockingExpired
+                              ? `导出已拦截：标书正文引用了 ${expiredCerts.filter((c) => c.referenced).length} 份已过期证照`
+                              : `企业档案中存在 ${expiredCerts.length} 份已过期证照（当前正文未引用）`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <span>前往证照库管理</span>
+                          <ArrowRight size={12} />
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', width: '100%' }}>
+                        {expiredCerts.map((cert) => {
+                          const slotLabel = CERT_SLOT_LABELS[cert.slot_key]?.label || cert.slot_key;
+                          return (
+                            <div
+                              key={cert.asset_id || `${cert.slot_key}-${cert.title}`}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                                flexWrap: 'wrap',
+                                padding: '6px 10px',
+                                borderRadius: '7px',
+                                background: 'rgba(255, 255, 255, 0.78)',
+                                border: '1px solid var(--color-danger-border)',
+                                fontSize: '12.5px',
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 }}>
+                                <span className={`bm-badge ${cert.referenced ? 'bm-badge-danger' : 'bm-badge-neutral'}`}>
+                                  {cert.referenced ? '正文已引用' : '未引用'}
+                                </span>
+                                <strong>{cert.title || slotLabel}</strong>
+                                <span style={{ color: 'var(--color-text-secondary)' }}>
+                                  （到期日：{cert.expires_at}，已过期 {cert.days_overdue} 天）
+                                </span>
+                                {cert.chapters && cert.chapters.length > 0 && (
+                                  <span style={{ color: 'var(--color-text-secondary)', fontSize: '12px' }}>
+                                    引用章节：{cert.chapters.slice(0, 3).join('、')}
+                                    {cert.chapters.length > 3 ? ` 等 ${cert.chapters.length} 章` : ''}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                              >
+                                <Upload size={11} />
+                                <span>立即更新证照</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {hasBlockingExpired && (
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            fontSize: '12.5px',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            paddingTop: '4px',
+                            borderTop: '1px dashed var(--color-danger-border)',
+                            width: '100%',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allowExpiredCerts}
+                            onChange={(e) => setAllowExpiredCerts(e.target.checked)}
+                            style={{ accentColor: 'var(--color-danger)', width: '15px', height: '15px' }}
+                          />
+                          <span>
+                            我已知悉上述引用的证照已过期，仍允许本次导出内部审阅草稿（正式投递前必须更换有效证照）
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 2. 即将到期证照提醒 */}
+                  {expiringSoonCerts.length > 0 && (
+                    <div
+                      className="bm-callout bm-callout-warning"
+                      style={{ flexDirection: 'column', gap: '6px', padding: '9px 12px' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+                        <Clock size={14} />
+                        <span>证照临期提醒：{expiringSoonCerts.length} 份证照即将到期（请核对投标有效期要求）</span>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', width: '100%' }}>
+                        {expiringSoonCerts.map((cert) => {
+                          const slotLabel = CERT_SLOT_LABELS[cert.slot_key]?.label || cert.slot_key;
+                          return (
+                            <div
+                              key={cert.asset_id || `${cert.slot_key}-${cert.title}`}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                                flexWrap: 'wrap',
+                                fontSize: '12.5px',
+                              }}
+                            >
+                              <span>
+                                · <strong>{cert.title || slotLabel}</strong>
+                                {cert.referenced ? '（正文已引用）' : ''}：将于 {cert.expires_at} 到期（剩余 {cert.days_remaining} 天）
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
+                                className="bm-btn bm-btn-ghost bm-btn-sm"
+                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-warning-hover)' }}
+                              >
+                                <span>提前更新</span>
+                                <ArrowRight size={11} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 3. 缺失的企业档案字段 */}
+                  {missingFields.length > 0 && (
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        background: 'var(--color-warning-light)',
+                        border: '1px solid var(--color-warning-border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)' }}>
+                          <AlertTriangle size={14} />
+                          <span>缺少 {missingFields.length} 项企业档案字段（导出时将保留为【待补】标记）</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            navigate(
+                              buildKnowledgeJumpRoute(
+                                missingFields.some((f) => isSensitivePlaceholderKey(f.placeholder))
+                                  ? 'profile_sensitive'
+                                  : 'profile',
+                              ),
+                            )
+                          }
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                        >
+                          <span>去补充企业档案</span>
+                          <ArrowRight size={11} />
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        {missingFields.map((field) => {
+                          const sensitive = isSensitivePlaceholderKey(field.placeholder);
+                          return (
+                            <button
+                              key={field.placeholder}
+                              type="button"
+                              onClick={() =>
+                                navigate(buildKnowledgeJumpRoute(sensitive ? 'profile_sensitive' : 'profile'))
+                              }
+                              title={`点击前往补充「${field.label}」${field.chapters?.length ? `（引用章节：${field.chapters.join('、')}）` : ''}`}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                padding: '3px 8px',
+                                borderRadius: '6px',
+                                border: sensitive ? '1px solid #ddd6fe' : '1px solid var(--color-warning-border)',
+                                background: '#ffffff',
+                                fontSize: '12px',
+                                color: sensitive ? '#6d28d9' : 'var(--color-text-body)',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {sensitive && <Lock size={11} />}
+                              <span style={{ fontWeight: 500 }}>{field.label}</span>
+                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                                {field.placeholder}
+                              </code>
+                              {field.chapters && field.chapters.length > 0 && (
+                                <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                  ({field.chapters.length}章)
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 4. 缺失的证照原件槽位 */}
+                  {missingCerts.length > 0 && (
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        background: 'var(--color-warning-light)',
+                        border: '1px solid var(--color-warning-border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)' }}>
+                          <AlertTriangle size={14} />
+                          <span>缺少 {missingCerts.length} 项正文引用的证照原件（点击即可直达对应槽位上传）</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                        >
+                          <span>打开证照原件库</span>
+                          <ArrowRight size={11} />
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                        {missingCerts.map((cert) => (
+                          <div
+                            key={cert.slot_key}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '8px',
+                              flexWrap: 'wrap',
+                              padding: '5px 9px',
+                              borderRadius: '6px',
+                              background: '#ffffff',
+                              border: '1px solid var(--color-warning-border)',
+                              fontSize: '12.5px',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                                {cert.label || CERT_SLOT_LABELS[cert.slot_key]?.label || cert.slot_key}
+                              </span>
+                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                                [[证照:{cert.slot_key}]]
+                              </code>
+                              {cert.chapters && cert.chapters.length > 0 && (
+                                <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                                  引用章节：{cert.chapters.slice(0, 3).join('、')}
+                                  {cert.chapters.length > 3 ? ` 等 ${cert.chapters.length} 章` : ''}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
+                              className="bm-btn bm-btn-soft bm-btn-sm"
+                              style={{ height: '24px', padding: '0 9px', fontSize: '11.5px', flexShrink: 0 }}
+                            >
+                              <Upload size={11} />
+                              <span>去上传</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 5. 全部就绪状态摘要 */}
+                  {missingFields.length === 0 &&
+                    missingCerts.length === 0 &&
+                    expiredCerts.length === 0 && (
+                      <div
+                        style={{
+                          fontSize: '12.5px',
+                          color: 'var(--color-text-secondary)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span>
+                          {r.profile_id ? (
+                            <>
+                              当前企业主体：<strong>{r.profile_name || selectedProfile?.name || '已绑定'}</strong>
+                              {refPlaceholders.length > 0 || refCertSlots.length > 0 ? (
+                                <>
+                                  {' '}· 已核验正文引用的 <strong>{refPlaceholders.length}</strong> 项企业字段与{' '}
+                                  <strong>{refCertSlots.length}</strong> 项证照原件，导出时将自动本地填充与贴图
+                                  {enableWatermark ? '（含防盗用水印）' : ''}。
+                                </>
+                              ) : (
+                                <> · 正文暂未引用企业占位符或证照标签，封面与基础版式已就绪。</>
+                              )}
+                            </>
+                          ) : (
+                            <>当前未绑定企业档案，正文未检测到待填充的企业占位符或证照标签。</>
+                          )}
+                        </span>
+                      </div>
+                    )}
+                </>
+              )}
+            </div>
+          );
+        })()}
 
         {/* 投递门禁风险提示 */}
         {needsRiskConfirm && (

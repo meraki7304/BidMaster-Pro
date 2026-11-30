@@ -400,3 +400,83 @@ class ModelBinding(Base):
     model = Column(String(200), default="")
     config = Column(JSON, default=dict)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class CompanyProfile(Base):
+    __tablename__ = "company_profiles"
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    # 企业基础档案字段（公开/商务常见信息）
+    name = Column(String(200), nullable=False)
+    short_name = Column(String(100), default="")
+    credit_code = Column(String(64), default="")
+    registered_capital = Column(String(100), default="")
+    established_date = Column(String(50), default="")
+    company_type = Column(String(100), default="")
+    registered_address = Column(String(500), default="")
+    business_scope = Column(Text, default="")
+    phone = Column(String(64), default="")
+    email = Column(String(120), default="")
+    website = Column(String(255), default="")
+    postal_code = Column(String(20), default="")
+    bank_name = Column(String(200), default="")
+    bank_account = Column(String(100), default="")
+    legal_rep_name = Column(String(100), default="")
+    legal_rep_title = Column(String(100), default="法定代表人")
+    legal_rep_phone = Column(String(64), default="")
+    authorized_rep_name = Column(String(100), default="")
+    authorized_rep_title = Column(String(100), default="")
+    authorized_rep_phone = Column(String(64), default="")
+    extra_fields = Column(JSON, default=dict)
+
+    # 严格本地专用敏感 PII 字段（永不入 ChromaDB/Embedding，永不发送给外部 LLM）
+    legal_rep_id_no = Column(String(64), default="")
+    authorized_rep_id_no = Column(String(64), default="")
+    shareholders = Column(JSON, default=list)
+
+    # 元数据（created_by 不设 users 外键，防止 delete_user 触发 SQLite FK 约束冲突）
+    is_default = Column(Boolean, default=False, index=True)
+    created_by = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    assets = relationship(
+        "CompanyAsset",
+        back_populates="profile",
+        cascade="all, delete-orphan",
+    )
+
+
+class CompanyAsset(Base):
+    __tablename__ = "company_assets"
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    profile_id = Column(
+        String(36),
+        ForeignKey("company_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    slot_key = Column(String(80), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    cert_no = Column(String(120), default="")
+    issued_by = Column(String(200), default="")
+    issue_date = Column(String(32), default="")
+    expires_at = Column(String(32), nullable=True, index=True)
+    is_sensitive = Column(Boolean, default=False)
+    notes = Column(Text, default="")
+
+    # 本地落盘原件与页面渲染图元数据（永不入向量库）
+    original_filename = Column(String(255), default="")
+    mime_type = Column(String(80), default="")
+    file_size = Column(Integer, default=0)
+    original_file = Column(String(500), default="")
+    page_images = Column(JSON, default=list)
+    page_count = Column(Integer, default=1)
+    width = Column(Integer, default=0)
+    height = Column(Integer, default=0)
+    sort_order = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    profile = relationship("CompanyProfile", back_populates="assets")

@@ -159,6 +159,7 @@ class Settings(BaseSettings):
     uploads_dir: str = "./uploads"
     exports_dir: str = "./exports"
     checkpoints_dir: str = "./checkpoints"
+    company_assets_dir: str = "./data/company_assets"
 
     model_config = {
         "env_file": ".env",
@@ -193,6 +194,9 @@ class Settings(BaseSettings):
 
     def get_chroma_dir(self) -> Path:
         return self._resolve_dir(self.chroma_dir, "./chroma_db")
+
+    def get_company_assets_dir(self) -> Path:
+        return self._resolve_dir(self.company_assets_dir, "./data/company_assets")
 
     def get_env_file_path(self) -> Path:
         return Path(_resolve_env_file()).resolve()

@@ -710,22 +710,42 @@ def update_docx_toc_page_numbers(doc, page_numbers_by_index: list[int]) -> bool:
     return changed
 
 
-def _embed_picture_centered(doc, img_path: Path) -> bool:
-    """将章节配图居中嵌入 Word 文档（版心内自适应宽度 13.5cm）"""
+def _embed_picture_centered(
+    doc,
+    img_path: Path,
+    *,
+    max_width_cm: float = 13.5,
+    max_height_cm: float | None = None,
+    keep_with_next: bool = True,
+) -> bool:
+    """将图片居中嵌入 Word 文档，支持按最大宽/高约束等比自适应尺寸。"""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Cm, Pt
 
     if not img_path or not img_path.exists():
         return False
     try:
+        width_cm = float(max_width_cm)
+        if max_height_cm is not None and max_height_cm > 0:
+            try:
+                from PIL import Image
+
+                with Image.open(img_path) as im:
+                    w, h = im.size
+                if w > 0 and h > 0:
+                    width_cm = min(width_cm, float(max_height_cm) * (float(w) / float(h)))
+                    width_cm = max(2.5, width_cm)
+            except Exception as dim_err:
+                logger.debug(f"[导出Word] 读取图片尺寸失败({img_path}): {dim_err}")
+
         pic_para = doc.add_paragraph()
         pic_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
         pic_para.paragraph_format.first_line_indent = Pt(0)
         pic_para.paragraph_format.space_before = Pt(6)
         pic_para.paragraph_format.space_after = Pt(4)
-        pic_para.paragraph_format.keep_with_next = True
+        pic_para.paragraph_format.keep_with_next = keep_with_next
         run = pic_para.add_run()
-        run.add_picture(str(img_path), width=Cm(13.5))
+        run.add_picture(str(img_path), width=Cm(width_cm))
         return True
     except Exception as e:
         logger.warning(f"[导出Word] 嵌入配图失败({img_path}): {e}")
@@ -933,8 +953,9 @@ async def resolve_project_cover(
     *,
     copy_type: str | None = None,
     override: dict[str, Any] | None = None,
+    company_profile: Any | None = None,
 ) -> dict[str, str]:
-    """合并 Project.config['bid_cover'] 与 Analysis.project_info，组装正式封面字典。"""
+    """合并 Project.config['bid_cover']、Analysis.project_info 与 CompanyProfile，组装正式封面字典。"""
     from sqlalchemy import select
 
     from services.check.skills._passage_matcher import extract_analysis_context
@@ -976,8 +997,12 @@ async def resolve_project_cover(
     ).strip()
     default_code = str(proj_info.get("project_code") or "").strip()
 
+    default_bidder = str(getattr(company_profile, "name", "") or "").strip() if company_profile is not None else ""
+    default_legal = str(getattr(company_profile, "legal_rep_name", "") or "").strip() if company_profile is not None else ""
+    default_auth = str(getattr(company_profile, "authorized_rep_name", "") or "").strip() if company_profile is not None else ""
+
     def _pick_saved(key: str, default_val: str) -> str:
-        # 显式保存过的键（含空字符串 ""）保留用户值，不回弹为 AI 提取默认值
+        # 显式保存过的键（含空字符串 ""）保留用户值，不回弹为 AI 提取或档案默认值
         if key in saved and saved[key] is not None:
             return str(saved[key]).strip()
         return default_val
@@ -986,9 +1011,9 @@ async def resolve_project_cover(
         "project_name": str(getattr(project, "name", "") or proj_info.get("project_name") or "投标文件").strip(),
         "project_code": _pick_saved("project_code", default_code),
         "lot_no": _pick_saved("lot_no", default_lot_no),
-        "bidder_name": _pick_saved("bidder_name", ""),
-        "legal_rep": _pick_saved("legal_rep", ""),
-        "authorized_rep": _pick_saved("authorized_rep", ""),
+        "bidder_name": _pick_saved("bidder_name", default_bidder),
+        "legal_rep": _pick_saved("legal_rep", default_legal),
+        "authorized_rep": _pick_saved("authorized_rep", default_auth),
         "bid_date": _pick_saved("bid_date", datetime.now().strftime("%Y年%m月%d日")),
         "copy_type": (
             str(copy_type).strip()
@@ -1008,26 +1033,149 @@ async def resolve_project_cover(
     return merged
 
 
+_RE_SHAREHOLDERS_TABLE_PH = re.compile(r"\{\{\s*shareholders\.table\s*\}\}")
+
+
+def _replace_placeholders_in_paragraph(
+    para,
+    *,
+    is_dark_bid: bool,
+    field_map: dict[str, tuple[str, str]],
+    unresolved_out: list[str],
+    dark_stats: dict[str, int],
+) -> None:
+    """对段落全文执行兜底占位符替换或暗标清洗，保留首 run 样式（避免跨 run 拆分漏替换）。"""
+    from services.company_vault import (
+        CERT_PLACEHOLDER_RE,
+        COMPANY_PLACEHOLDER_RE,
+        strip_dark_bid_placeholders,
+        substitute_text_placeholders,
+    )
+
+    full_text = para.text or ""
+    if not full_text:
+        return
+    if not COMPANY_PLACEHOLDER_RE.search(full_text) and not CERT_PLACEHOLDER_RE.search(full_text):
+        return
+
+    if is_dark_bid:
+        new_text = strip_dark_bid_placeholders(full_text, stats=dark_stats)
+    else:
+        new_text = substitute_text_placeholders(full_text, field_map, unresolved_out=unresolved_out)
+
+    if new_text == full_text:
+        return
+    if para.runs:
+        para.runs[0].text = new_text
+        for extra_run in para.runs[1:]:
+            extra_run.text = ""
+    else:
+        para.text = new_text
+
+
+def _sweep_document_placeholders(
+    doc,
+    *,
+    is_dark_bid: bool,
+    field_map: dict[str, tuple[str, str]],
+    unresolved_out: list[str],
+    dark_stats: dict[str, int],
+) -> None:
+    """终扫文档全部段落与表格单元格，确保不遗漏任何企业占位符或暗标禁用标签。"""
+    for p in doc.paragraphs:
+        _replace_placeholders_in_paragraph(
+            p,
+            is_dark_bid=is_dark_bid,
+            field_map=field_map,
+            unresolved_out=unresolved_out,
+            dark_stats=dark_stats,
+        )
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                for p in cell.paragraphs:
+                    _replace_placeholders_in_paragraph(
+                        p,
+                        is_dark_bid=is_dark_bid,
+                        field_map=field_map,
+                        unresolved_out=unresolved_out,
+                        dark_stats=dark_stats,
+                    )
+
+
 def build_bid_document(
     project_name: str,
     chapters: list[tuple[str, str]],
     chapter_images: dict[int, Path] | None = None,
     include_toc: bool = True,
     cover: dict[str, Any] | None = None,
+    *,
+    company_profile: Any | None = None,
+    company_assets: list[Any] | None = None,
+    is_dark_bid: bool = False,
+    enable_watermark: bool = False,
+    watermark_text: str = "",
+    assembly_report: dict[str, Any] | None = None,
 ):
     """把（章标题, 章正文）列表组装为 Word 文档对象。纯函数，不依赖 DB。
 
-    - cover is None：保持原有单节兼容结构（大标题 + 可选目录 + 正文）。
-    - cover 为 dict：生成标准三节正式标书（第 0 节正式封面 + 第 1 节独立目录罗马页码 + 第 2 节独立正文阿拉伯页码）。
+    - cover is None（或 is_dark_bid=True）：保持单节无封面结构（大标题 + 可选目录 + 正文）。
+    - cover 为 dict（且非暗标）：生成标准三节正式标书（封面 + 目录罗马页码 + 正文阿拉伯页码）。
+    - is_dark_bid=True：严格阻断企业档案与证照贴图，{{company.name}} 替换为「投标人」，其余占位符与 [[证照:*]] 全部剥离。
+    - is_dark_bid=False：本地确定性替换 {{...}} 文本占位符、渲染 {{shareholders.table}} 表格、嵌入 [[证照:...]] 原件图（含正反面身份证配对与可选动态水印）。
     """
+    import tempfile
+
     from docx import Document
     from docx.enum.section import WD_SECTION
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt, RGBColor
 
+    from services.company_vault import (
+        CERT_PLACEHOLDER_RE,
+        COMPOSITE_CERT_ALIASES,
+        build_shareholders_table_rows,
+        get_slot_label,
+        match_assets_for_tag,
+        parse_cert_tag_match,
+        resolve_asset_path,
+        resolve_profile_field_map,
+        strip_dark_bid_placeholders,
+        substitute_text_placeholders,
+    )
+    from services.format.watermark import apply_diagonal_watermark, default_watermark_text
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+
     doc = Document()
     _neutralize_builtin_styles(doc)
     _enable_update_fields_on_open(doc)
+
+    # 暗标模式强制无封面、无企业档案注入、无证照嵌入
+    if is_dark_bid:
+        cover = None
+        effective_profile = None
+        effective_assets: list[Any] = []
+    else:
+        effective_profile = company_profile
+        effective_assets = list(company_assets or [])
+
+    field_map = resolve_profile_field_map(effective_profile)
+    effective_wm_text = (
+        (watermark_text or "").strip() or default_watermark_text(project_name)
+        if (enable_watermark and not is_dark_bid)
+        else ""
+    )
+
+    unresolved_placeholders: list[str] = []
+    missing_certificates: list[dict[str, str]] = []
+    missing_cert_seen: set[str] = set()
+    embedded_slots: list[str] = []
+    embedded_cert_images = 0
+    shareholders_table_rendered = False
+    dark_stats: dict[str, int] = {
+        "blocked_placeholder_count": 0,
+        "blocked_cert_count": 0,
+    }
 
     use_formal_cover = cover is not None
     has_toc = bool(include_toc and chapters)
@@ -1051,130 +1199,423 @@ def build_bid_document(
         if has_toc:
             _insert_toc_block(doc, chapters)
 
-    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+    with tempfile.TemporaryDirectory(prefix="bid_cert_wm_") as wm_tmp_dir:
+        wm_tmp_root = Path(wm_tmp_dir)
+        wm_seq = 0
 
-    for ch_idx, (ch_title, ch_content) in enumerate(chapters):
-        # 章节标题：Heading 1 样式标记结构（导航窗格/目录可见），黑体三号加粗
-        h = doc.add_paragraph(style="Heading 1")
-        h.paragraph_format.space_before = Pt(16)
-        h.paragraph_format.space_after = Pt(12)
-        h.paragraph_format.keep_with_next = True
-        h.paragraph_format.keep_together = True
-        if use_formal_cover:
-            # 三节模式下正文节已自带 NEW_PAGE，首章不加多余 page_break_before
-            if ch_idx > 0:
-                h.paragraph_format.page_break_before = True
-        else:
-            if include_toc or ch_idx > 0:
-                h.paragraph_format.page_break_before = True
-        display_ch_title = _normalize_export_text((ch_title or f"第{ch_idx + 1}章").strip())
-        h_run = h.add_run(display_ch_title)
-        _style_run(h_run, "黑体", 16, bold=True)
+        def _prepare_cert_image(src_path: Path) -> Path:
+            nonlocal wm_seq
+            if enable_watermark and effective_wm_text and not is_dark_bid:
+                wm_seq += 1
+                out_p = wm_tmp_root / f"cert_wm_{wm_seq}.png"
+                try:
+                    return apply_diagonal_watermark(src_path, out_p, effective_wm_text)
+                except Exception as wm_err:
+                    logger.warning(f"[导出Word] 证照水印合成失败，回退原图({src_path}): {wm_err}")
+            return src_path
 
-        sanitized_content = _normalize_export_text(strip_leaked_selfcheck(ch_content or ""))
-        raw_lines = sanitized_content.split("\n")
-        # 剔除 LLM 常在正文第一行重复输出的本章标题
-        first_non_empty_checked = False
-        chapter_img = (chapter_images or {}).get(ch_idx)
-        img_embedded = False
+        def _add_missing_cert_placeholder(slot_k: str, custom_label: str = "") -> None:
+            lbl = custom_label or get_slot_label(slot_k)
+            if slot_k not in missing_cert_seen:
+                missing_cert_seen.add(slot_k)
+                missing_certificates.append({"slot_key": slot_k, "label": lbl})
+            p_miss = doc.add_paragraph()
+            p_miss.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_miss.paragraph_format.first_line_indent = Pt(0)
+            p_miss.paragraph_format.space_before = Pt(4)
+            p_miss.paragraph_format.space_after = Pt(6)
+            _style_run(
+                p_miss.add_run(f"[插图：缺少证照原件-{lbl}({slot_k})]"),
+                "楷体",
+                12,
+                color=RGBColor(0x94, 0xA3, 0xB8),
+            )
 
-        table_buf: list = []
-        for raw_line in raw_lines:
-            stripped = raw_line.strip()
+        def _add_fig_caption(ch_idx_val: int, fig_no: int, caption_text: str) -> None:
+            cap_p = doc.add_paragraph()
+            cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            cap_p.paragraph_format.first_line_indent = Pt(0)
+            cap_p.paragraph_format.space_before = Pt(2)
+            cap_p.paragraph_format.space_after = Pt(8)
+            _style_run(cap_p.add_run(f"图{ch_idx_val + 1}-{fig_no} {caption_text}"), "宋体", 10.5)
 
-            if not first_non_empty_checked and stripped:
-                first_non_empty_checked = True
-                if _is_duplicate_chapter_title(stripped, display_ch_title):
+        def _collect_asset_valid_pages(asset) -> list[Path]:
+            pages: list[Path] = []
+            raw_imgs = getattr(asset, "page_images", None)
+            if not isinstance(raw_imgs, list):
+                return pages
+            for rel in raw_imgs:
+                try:
+                    p = resolve_asset_path(str(rel))
+                    if p.is_file():
+                        pages.append(p)
+                except ValueError:
                     continue
+            return pages
 
-            # Markdown 表格行：先缓存，遇到非表格行时统一落表
-            if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
-                table_buf.append([c.strip() for c in stripped.strip("|").split("|")])
-                continue
-            if table_buf:
-                _flush_table(doc, table_buf)
-                table_buf = []
+        def _embed_paired_id_cards(
+            ch_idx_val: int,
+            fig_seq_box: list[int],
+            front_slot: str,
+            back_slot: str,
+            caption_override: str,
+            default_caption: str,
+        ) -> None:
+            nonlocal embedded_cert_images
+            front_assets = match_assets_for_tag(effective_assets, front_slot, "")
+            back_assets = match_assets_for_tag(effective_assets, back_slot, "")
+            front_pages = _collect_asset_valid_pages(front_assets[0]) if front_assets else []
+            back_pages = _collect_asset_valid_pages(back_assets[0]) if back_assets else []
 
-            if not stripped:
-                continue
-            # 水平线（--- / *** 等）直接跳过
-            if set(stripped) <= set("-—*_·~ "):
-                continue
-            # 引用块：去掉 > 前缀按正文处理
-            if stripped.startswith(">"):
-                stripped = stripped.lstrip("> ").strip()
-                if not stripped:
-                    continue
+            if not front_pages and not back_pages:
+                _add_missing_cert_placeholder(front_slot)
+                _add_missing_cert_placeholder(back_slot)
+                return
 
-            # Markdown 标题（# ~ ######）→ Heading 样式子标题（章标题是 Heading 1，正文内标题降一级）
-            if stripped.startswith("#"):
-                level = len(stripped) - len(stripped.lstrip("#"))
-                text = _clean_inline(stripped[level:].strip())
-                if text:
-                    style_level = min(level + 1, 8)
-                    hp = doc.add_paragraph(style=f"Heading {style_level}")
-                    hp.paragraph_format.space_before = Pt(8)
-                    hp.paragraph_format.space_after = Pt(6)
-                    hp.paragraph_format.keep_with_next = True
-                    hp.paragraph_format.keep_together = True
-                    run = hp.add_run(text)
-                    size = 15 if style_level == 2 else (14 if style_level == 3 else 12)
-                    font = "黑体" if style_level <= 3 else "楷体"
-                    _style_run(run, font, size, bold=True)
-                continue
+            embedded_any = False
+            if front_pages:
+                for pg in front_pages:
+                    if _embed_picture_centered(
+                        doc,
+                        _prepare_cert_image(pg),
+                        max_width_cm=9.2,
+                        max_height_cm=6.2,
+                        keep_with_next=True,
+                    ):
+                        embedded_cert_images += 1
+                        embedded_any = True
+                if front_slot not in embedded_slots:
+                    embedded_slots.append(front_slot)
+            else:
+                _add_missing_cert_placeholder(front_slot)
 
-            # [插图位置] / 【插图】类占位标记：若该章已有 AI 配图文件则嵌入真实图片；无图或已嵌入过第 1 张图则跳过占位符，绝不把原始占位文字印入正式标书
-            if (stripped.startswith("[") and stripped.endswith("]") and "插图" in stripped) or (
-                stripped.startswith("【") and stripped.endswith("】") and "插图" in stripped
-            ) or (stripped.startswith("[") and stripped.endswith("]") and len(stripped) <= 40):
-                if "插图" in stripped:
-                    if chapter_img and not img_embedded:
-                        img_embedded = _embed_picture_centered(doc, chapter_img)
-                    continue
-                p_cap = doc.add_paragraph()
-                p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_cap.paragraph_format.first_line_indent = Pt(0)
-                p_cap.paragraph_format.keep_with_next = True
-                _style_run(p_cap.add_run(stripped), "楷体", 12, color=RGBColor(0x94, 0xA3, 0xB8))
-                continue
+            if back_pages:
+                for pg in back_pages:
+                    if _embed_picture_centered(
+                        doc,
+                        _prepare_cert_image(pg),
+                        max_width_cm=9.2,
+                        max_height_cm=6.2,
+                        keep_with_next=True,
+                    ):
+                        embedded_cert_images += 1
+                        embedded_any = True
+                if back_slot not in embedded_slots:
+                    embedded_slots.append(back_slot)
+            else:
+                _add_missing_cert_placeholder(back_slot)
 
-            inline_fig_hit = _RE_INLINE_FIG_PLACEHOLDER.search(stripped)
-            if inline_fig_hit:
-                stripped = _RE_INLINE_FIG_PLACEHOLDER.sub(r"《\1》", stripped)
+            if embedded_any:
+                cap_title = caption_override or default_caption
+                _add_fig_caption(ch_idx_val, fig_seq_box[0], cap_title)
+                fig_seq_box[0] += 1
 
+        def _embed_standard_cert_tag(
+            ch_idx_val: int,
+            fig_seq_box: list[int],
+            slot_k: str,
+            keyword: str,
+            caption_override: str,
+        ) -> None:
+            nonlocal embedded_cert_images
+            if slot_k in COMPOSITE_CERT_ALIASES:
+                (f_slot, b_slot), def_cap = COMPOSITE_CERT_ALIASES[slot_k]
+                _embed_paired_id_cards(
+                    ch_idx_val, fig_seq_box, f_slot, b_slot, caption_override, def_cap
+                )
+                return
+
+            matched_assets = match_assets_for_tag(effective_assets, slot_k, keyword)
+            usable_entries: list[tuple[Any, list[Path]]] = []
+            for a in matched_assets:
+                pgs = _collect_asset_valid_pages(a)
+                if pgs:
+                    usable_entries.append((a, pgs))
+
+            if not usable_entries:
+                _add_missing_cert_placeholder(slot_k)
+                return
+
+            if slot_k not in embedded_slots:
+                embedded_slots.append(slot_k)
+
+            for a_idx, (asset, pages) in enumerate(usable_entries):
+                base_cap = caption_override or str(getattr(asset, "title", "") or "").strip() or get_slot_label(slot_k)
+                if caption_override and len(usable_entries) > 1:
+                    base_cap = f"{caption_override}（{a_idx + 1}）"
+                total_p = len(pages)
+                for p_idx, pg in enumerate(pages, start=1):
+                    if _embed_picture_centered(
+                        doc,
+                        _prepare_cert_image(pg),
+                        max_width_cm=13.5,
+                        max_height_cm=17.5,
+                        keep_with_next=True,
+                    ):
+                        embedded_cert_images += 1
+                        page_cap = f"{base_cap}（第{p_idx}/{total_p}页）" if total_p > 1 else base_cap
+                        _add_fig_caption(ch_idx_val, fig_seq_box[0], page_cap)
+                        fig_seq_box[0] += 1
+
+        def _add_prose_line(line_text: str) -> None:
             p = doc.add_paragraph()
             p.paragraph_format.line_spacing = Pt(28)
-
-            # 无序列表（- / * / •）→ 项目符号段落
-            m_bullet = re.match(r"^[-*•]\s+(.*)$", stripped)
+            m_bullet = re.match(r"^[-*•]\s+(.*)$", line_text)
             if m_bullet:
                 p.paragraph_format.first_line_indent = Pt(0)
                 p.paragraph_format.left_indent = Pt(24)
                 _add_runs_with_bold(p, "• " + m_bullet.group(1), "仿宋", 12)
             else:
-                # 普通正文段落（仿宋小四、首行缩进2字符；编号子标题由 DocxFormatSkill 统一识别赋 Heading 样式）
                 p.paragraph_format.first_line_indent = Pt(24)
-                _add_runs_with_bold(p, stripped, "仿宋", 12)
+                _add_runs_with_bold(p, line_text, "仿宋", 12)
 
-            if inline_fig_hit and chapter_img and not img_embedded:
-                img_embedded = _embed_picture_centered(doc, chapter_img)
+        for ch_idx, (ch_title, ch_content) in enumerate(chapters):
+            # 章节标题：Heading 1 样式标记结构（导航窗格/目录可见），黑体三号加粗
+            h = doc.add_paragraph(style="Heading 1")
+            h.paragraph_format.space_before = Pt(16)
+            h.paragraph_format.space_after = Pt(12)
+            h.paragraph_format.keep_with_next = True
+            h.paragraph_format.keep_together = True
+            if use_formal_cover:
+                if ch_idx > 0:
+                    h.paragraph_format.page_break_before = True
+            else:
+                if include_toc or ch_idx > 0:
+                    h.paragraph_format.page_break_before = True
+            display_ch_title = _normalize_export_text((ch_title or f"第{ch_idx + 1}章").strip())
+            if is_dark_bid:
+                display_ch_title = strip_dark_bid_placeholders(display_ch_title, stats=dark_stats).strip() or f"第{ch_idx + 1}章"
+            else:
+                display_ch_title = substitute_text_placeholders(
+                    display_ch_title, field_map, unresolved_out=unresolved_placeholders
+                )
+            h_run = h.add_run(display_ch_title)
+            _style_run(h_run, "黑体", 16, bold=True)
 
-        if table_buf:
-            _flush_table(doc, table_buf)
+            sanitized_content = _normalize_export_text(strip_leaked_selfcheck(ch_content or ""))
+            raw_lines = sanitized_content.split("\n")
+            first_non_empty_checked = False
+            chapter_img = (chapter_images or {}).get(ch_idx)
+            img_embedded = False
+            fig_seq_box = [1]
 
-        # 若该章绑定了配图但正文中未写 [插图位置] 标记，在章末自动补入配图与图题注
-        if chapter_img and not img_embedded:
-            if _embed_picture_centered(doc, chapter_img):
-                cap_p = doc.add_paragraph()
-                cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                cap_p.paragraph_format.first_line_indent = Pt(0)
-                _style_run(cap_p.add_run(f"图{ch_idx + 1}-1 {display_ch_title}示意图"), "宋体", 10.5)
+            table_buf: list = []
+            line_idx = 0
+            n_lines = len(raw_lines)
+            while line_idx < n_lines:
+                raw_line = raw_lines[line_idx]
+                stripped = raw_line.strip()
+
+                if is_dark_bid:
+                    stripped = strip_dark_bid_placeholders(stripped, stats=dark_stats).strip()
+
+                if not first_non_empty_checked and stripped:
+                    first_non_empty_checked = True
+                    if _is_duplicate_chapter_title(stripped, display_ch_title):
+                        line_idx += 1
+                        continue
+
+                # ── 1. 非暗标模式处理 {{shareholders.table}} 表格占位符 ──
+                if not is_dark_bid and _RE_SHAREHOLDERS_TABLE_PH.search(stripped):
+                    if table_buf:
+                        _flush_table(doc, table_buf)
+                        table_buf = []
+                    parts = _RE_SHAREHOLDERS_TABLE_PH.split(stripped)
+                    for part_idx, seg in enumerate(parts):
+                        seg_clean = substitute_text_placeholders(
+                            seg.strip(), field_map, unresolved_out=unresolved_placeholders
+                        )
+                        if seg_clean:
+                            _add_prose_line(seg_clean)
+                        if part_idx < len(parts) - 1:
+                            sh_rows = build_shareholders_table_rows(effective_profile)
+                            if sh_rows:
+                                _flush_table(doc, sh_rows)
+                                shareholders_table_rendered = True
+                            else:
+                                if "{{shareholders.table}}" not in unresolved_placeholders:
+                                    unresolved_placeholders.append("{{shareholders.table}}")
+                                _add_prose_line("【待补：股东名单及出资结构表】")
+                    line_idx += 1
+                    continue
+
+                # ── 2. 非暗标模式处理 [[证照:...]] 原件贴图（含身份证正反面同页配对） ──
+                if not is_dark_bid and CERT_PLACEHOLDER_RE.search(stripped):
+                    if table_buf:
+                        _flush_table(doc, table_buf)
+                        table_buf = []
+
+                    cert_matches = list(CERT_PLACEHOLDER_RE.finditer(stripped))
+                    # 检测独立行正反面身份证相邻配对
+                    if len(cert_matches) == 1 and stripped == cert_matches[0].group(0):
+                        first_info = parse_cert_tag_match(cert_matches[0])
+                        first_slot = first_info["slot_key"]
+                        pair_back_map = {
+                            "legal_rep_id_front": ("legal_rep_id_back", "法定代表人身份证（正反面）"),
+                            "authorized_rep_id_front": ("authorized_rep_id_back", "授权代表身份证（正反面）"),
+                        }
+                        if first_slot in pair_back_map:
+                            expected_back, pair_cap = pair_back_map[first_slot]
+                            peek = line_idx + 1
+                            while peek < n_lines and not raw_lines[peek].strip():
+                                peek += 1
+                            if peek < n_lines:
+                                next_stripped = raw_lines[peek].strip()
+                                next_matches = list(CERT_PLACEHOLDER_RE.finditer(next_stripped))
+                                if len(next_matches) == 1 and next_stripped == next_matches[0].group(0):
+                                    next_info = parse_cert_tag_match(next_matches[0])
+                                    if next_info["slot_key"] == expected_back:
+                                        _embed_paired_id_cards(
+                                            ch_idx,
+                                            fig_seq_box,
+                                            first_slot,
+                                            expected_back,
+                                            first_info["caption"] or next_info["caption"],
+                                            pair_cap,
+                                        )
+                                        line_idx = peek + 1
+                                        continue
+
+                    # 若行内混有正文文字与 [[证照:...]]，先输出清洗后的正文，再顺次贴图
+                    prose_only = CERT_PLACEHOLDER_RE.sub("", stripped).strip()
+                    if prose_only:
+                        prose_sub = substitute_text_placeholders(
+                            prose_only, field_map, unresolved_out=unresolved_placeholders
+                        )
+                        if prose_sub.strip():
+                            _add_prose_line(prose_sub.strip())
+
+                    for cm in cert_matches:
+                        cinfo = parse_cert_tag_match(cm)
+                        _embed_standard_cert_tag(
+                            ch_idx,
+                            fig_seq_box,
+                            cinfo["slot_key"],
+                            cinfo["keyword"],
+                            cinfo["caption"],
+                        )
+                    line_idx += 1
+                    continue
+
+                # ── 3. 非暗标模式对普通行及 Markdown 表格行先做文本占位符替换 ──
+                if not is_dark_bid and "{{" in stripped:
+                    stripped = substitute_text_placeholders(
+                        stripped, field_map, unresolved_out=unresolved_placeholders
+                    )
+
+                # Markdown 表格行：先缓存，遇到非表格行时统一落表
+                if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+                    table_buf.append([c.strip() for c in stripped.strip("|").split("|")])
+                    line_idx += 1
+                    continue
+                if table_buf:
+                    _flush_table(doc, table_buf)
+                    table_buf = []
+
+                if not stripped:
+                    line_idx += 1
+                    continue
+                # 水平线（--- / *** 等）直接跳过
+                if set(stripped) <= set("-—*_·~ "):
+                    line_idx += 1
+                    continue
+                # 引用块：去掉 > 前缀按正文处理
+                if stripped.startswith(">"):
+                    stripped = stripped.lstrip("> ").strip()
+                    if not stripped:
+                        line_idx += 1
+                        continue
+
+                # Markdown 标题（# ~ ######）→ Heading 样式子标题（章标题是 Heading 1，正文内标题降一级）
+                if stripped.startswith("#"):
+                    level = len(stripped) - len(stripped.lstrip("#"))
+                    text = _clean_inline(stripped[level:].strip())
+                    if text:
+                        style_level = min(level + 1, 8)
+                        hp = doc.add_paragraph(style=f"Heading {style_level}")
+                        hp.paragraph_format.space_before = Pt(8)
+                        hp.paragraph_format.space_after = Pt(6)
+                        hp.paragraph_format.keep_with_next = True
+                        hp.paragraph_format.keep_together = True
+                        run = hp.add_run(text)
+                        size = 15 if style_level == 2 else (14 if style_level == 3 else 12)
+                        font = "黑体" if style_level <= 3 else "楷体"
+                        _style_run(run, font, size, bold=True)
+                    line_idx += 1
+                    continue
+
+                # [插图位置] / 【插图】类占位标记：若该章已有 AI 配图文件则嵌入真实图片
+                if (stripped.startswith("[") and stripped.endswith("]") and "插图" in stripped) or (
+                    stripped.startswith("【") and stripped.endswith("】") and "插图" in stripped
+                ) or (stripped.startswith("[") and stripped.endswith("]") and len(stripped) <= 40):
+                    if "插图" in stripped:
+                        if chapter_img and not img_embedded:
+                            img_embedded = _embed_picture_centered(doc, chapter_img)
+                            if img_embedded:
+                                fig_seq_box[0] += 1
+                        line_idx += 1
+                        continue
+                    p_cap = doc.add_paragraph()
+                    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_cap.paragraph_format.first_line_indent = Pt(0)
+                    p_cap.paragraph_format.keep_with_next = True
+                    _style_run(p_cap.add_run(stripped), "楷体", 12, color=RGBColor(0x94, 0xA3, 0xB8))
+                    line_idx += 1
+                    continue
+
+                inline_fig_hit = _RE_INLINE_FIG_PLACEHOLDER.search(stripped)
+                if inline_fig_hit:
+                    stripped = _RE_INLINE_FIG_PLACEHOLDER.sub(r"《\1》", stripped)
+
+                _add_prose_line(stripped)
+
+                if inline_fig_hit and chapter_img and not img_embedded:
+                    img_embedded = _embed_picture_centered(doc, chapter_img)
+                    if img_embedded:
+                        fig_seq_box[0] += 1
+
+                line_idx += 1
+
+            if table_buf:
+                _flush_table(doc, table_buf)
+
+            # 若该章绑定了配图但正文中未写 [插图位置] 标记，在章末自动补入配图与图题注
+            if chapter_img and not img_embedded:
+                if _embed_picture_centered(doc, chapter_img):
+                    _add_fig_caption(ch_idx, fig_seq_box[0], f"{display_ch_title}示意图")
+                    fig_seq_box[0] += 1
+
+    # 终扫全篇段落与表格单元格，确保零漏网占位符
+    _sweep_document_placeholders(
+        doc,
+        is_dark_bid=is_dark_bid,
+        field_map=field_map,
+        unresolved_out=unresolved_placeholders,
+        dark_stats=dark_stats,
+    )
 
     if has_toc:
         populate_docx_toc(doc, config=None, max_level=3)
 
     if use_formal_cover:
         _configure_three_section_headers_footers(doc, project_name or "投标文件", has_toc=has_toc)
+
+    if assembly_report is not None:
+        assembly_report.clear()
+        assembly_report.update({
+            "is_dark_bid": bool(is_dark_bid),
+            "profile_id": str(effective_profile.id) if effective_profile is not None else None,
+            "profile_name": str(getattr(effective_profile, "name", "") or "") if effective_profile is not None else "",
+            "watermark_enabled": bool(enable_watermark and effective_wm_text and not is_dark_bid),
+            "watermark_text": effective_wm_text,
+            "embedded_certificates": embedded_cert_images,
+            "embedded_slots": embedded_slots,
+            "missing_certificates": missing_certificates,
+            "unresolved_placeholders": unresolved_placeholders,
+            "shareholders_table_rendered": shareholders_table_rendered,
+            "dark_bid_blocked_placeholders": dark_stats["blocked_placeholder_count"],
+            "dark_bid_blocked_certs": dark_stats["blocked_cert_count"],
+        })
 
     return doc
 
@@ -1245,8 +1686,13 @@ class BidDocxExportSkill(Skill):
             raw_template = project.config.get("export_template")
         template = normalize_template_name(raw_template)
         tpl_cfg = DocxFormatSkill._load_template_config(template)
-        if raw_include_cover is None:
-            include_cover = not bool(tpl_cfg.get("strip_metadata", False))
+        is_dark_bid = bool(tpl_cfg.get("strip_metadata", False)) or template == "技术标暗标"
+
+        if is_dark_bid:
+            # 技术标暗标强制省略正式封面，杜绝投标人信息暴露
+            include_cover = False
+        elif raw_include_cover is None:
+            include_cover = True
         else:
             include_cover = bool(raw_include_cover)
 
@@ -1265,6 +1711,65 @@ class BidDocxExportSkill(Skill):
         except ImportError:
             return SkillResult(success=False, error="服务器缺少 python-docx 库，无法导出 Word")
 
+        from services.company_vault import (
+            find_referenced_expired_assets,
+            load_profile_assets,
+            resolve_company_profile_for_project,
+        )
+        from services.format.watermark import default_watermark_text
+
+        chapter_pairs = [(c.title or "", c.content or "") for c in chapters]
+        explicit_profile_id = str(ctx.parameters.get("company_profile_id") or "").strip() or None
+        allow_expired_certs = bool(ctx.parameters.get("allow_expired_certs", False))
+
+        company_profile = None
+        company_assets: list[Any] = []
+        enable_watermark = False
+        watermark_text = ""
+
+        if not is_dark_bid:
+            company_profile = await resolve_company_profile_for_project(
+                ctx.db,
+                project,
+                explicit_profile_id=explicit_profile_id,
+            )
+            if company_profile is not None:
+                company_assets = await load_profile_assets(ctx.db, company_profile.id)
+
+            # 过期证照导出硬拦截（除非用户显式勾选 allow_expired_certs 导出草稿）
+            if company_assets and not allow_expired_certs:
+                expired_refs = find_referenced_expired_assets(chapter_pairs, company_assets)
+                if expired_refs:
+                    desc = "、".join(
+                        f"{item['title']}(到期日:{item['expires_at']})"
+                        for item in expired_refs[:5]
+                    )
+                    return SkillResult(
+                        success=False,
+                        error=f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿",
+                    )
+
+            saved_wm = (
+                project.config.get("export_watermark")
+                if isinstance(project.config, dict) and isinstance(project.config.get("export_watermark"), dict)
+                else {}
+            )
+            raw_enable_wm = ctx.parameters.get("enable_watermark")
+            if raw_enable_wm is not None:
+                enable_watermark = bool(raw_enable_wm)
+            elif "enabled" in saved_wm:
+                enable_watermark = bool(saved_wm.get("enabled"))
+            else:
+                enable_watermark = company_profile is not None
+
+            raw_wm_text = ctx.parameters.get("watermark_text")
+            if raw_wm_text is not None and str(raw_wm_text).strip():
+                watermark_text = str(raw_wm_text).strip()
+            elif str(saved_wm.get("text") or "").strip():
+                watermark_text = str(saved_wm.get("text")).strip()
+            else:
+                watermark_text = default_watermark_text(project.name)
+
         settings = get_settings()
         chapter_images: dict[int, Path] = {}
         ill_dir = settings.get_projects_dir() / project_id / "illustrations"
@@ -1275,20 +1780,28 @@ class BidDocxExportSkill(Skill):
                     chapter_images[idx] = candidate
 
         cover_data: dict[str, Any] | None = None
-        if include_cover:
+        if include_cover and not is_dark_bid:
             cover_data = await resolve_project_cover(
                 ctx.db,
                 project,
                 copy_type=copy_type,
                 override=cover_override,
+                company_profile=company_profile,
             )
 
+        assembly_report: dict[str, Any] = {}
         doc = build_bid_document(
             project.name or "投标文件",
-            [(c.title or "", c.content or "") for c in chapters],
+            chapter_pairs,
             chapter_images=chapter_images,
             include_toc=include_toc,
             cover=cover_data,
+            company_profile=company_profile,
+            company_assets=company_assets,
+            is_dark_bid=is_dark_bid,
+            enable_watermark=enable_watermark,
+            watermark_text=watermark_text,
+            assembly_report=assembly_report,
         )
 
         export_dir = settings.get_exports_dir() / str(project.id)
@@ -1335,6 +1848,8 @@ class BidDocxExportSkill(Skill):
                 "filename": f"{safe_name}.docx",
                 "generated_chapters": f"{len(chapters)}/{len(all_chapters)}",
                 "embedded_illustrations": len(chapter_images),
+                "embedded_certificates": assembly_report.get("embedded_certificates", 0),
+                "assembly_report": assembly_report,
                 "format_warning": format_warning,
             },
             warnings=[format_warning] if format_warning else [],

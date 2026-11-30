@@ -437,11 +437,6 @@ async def _find_or_provision_feishu_user(
                 open_id[:8],
             )
             raise PermissionError("您所在的飞书企业无权访问本系统")
-    else:
-        logger.warning(
-            "未配置 BMP_FEISHU_ALLOWED_TENANT_KEY；建议将其设为 %s 以严格限制仅本企业成员登录",
-            tenant_key or "<你的企业tenant_key>",
-        )
 
     # 1) 优先按 (provider='feishu', external_open_id) 匹配
     identity = (

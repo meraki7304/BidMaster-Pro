@@ -1,7 +1,10 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   BookOpen,
+  Building2,
+  FileImage,
+  Compass,
   Plus,
   Trash2,
   Upload,
@@ -33,11 +36,26 @@ import {
   type KnowledgeBaseItem,
   type KnowledgeSearchResult,
 } from '../services/api';
+import {
+  companyApi,
+  FALLBACK_ADVISOR_EXAMPLES,
+  FALLBACK_PLACEHOLDER_SPECS,
+  FALLBACK_STANDARD_ASSET_SLOTS,
+  parseKnowledgeSearchParams,
+  type AdvisorExampleItem,
+  type AssetSlotMeta,
+  type CompanyProfile,
+  type KnowledgeTab,
+  type PlaceholderSpec,
+} from '../services/companyApi';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
+import CompanyProfilePanel from '../components/company/CompanyProfilePanel';
+import CompanyAssetsPanel from '../components/company/CompanyAssetsPanel';
+import PlacementAdvisorPanel from '../components/company/PlacementAdvisorPanel';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.md', '.html'];
 
@@ -209,6 +227,10 @@ function getFileExt(name: string): string {
 
 export default function KnowledgePage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const parsedQuery = useMemo(() => parseKnowledgeSearchParams(searchParams), [searchParams]);
+  const activeTab = parsedQuery.tab;
+
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
@@ -220,9 +242,23 @@ export default function KnowledgePage() {
     .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
 
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseItem[]>([]);
+  const [kbListLoaded, setKbListLoaded] = useState(false);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [selectedKbId, setSelectedKbId] = useState<string>(initialUploadSnap?.kbId || '');
+  const [suggestKbNotice, setSuggestKbNotice] = useState<string | null>(null);
+  const lastAppliedSuggestKbRef = useRef<string>('');
+
+  const [companyProfiles, setCompanyProfiles] = useState<CompanyProfile[]>([]);
+  const [selectedCompanyProfileId, setSelectedCompanyProfileId] = useState<string>('');
+  const [companyProfilesLoading, setCompanyProfilesLoading] = useState(false);
+  const [companySlots, setCompanySlots] = useState<AssetSlotMeta[]>(FALLBACK_STANDARD_ASSET_SLOTS);
+  const [companyPlaceholders, setCompanyPlaceholders] = useState<PlaceholderSpec[]>(
+    FALLBACK_PLACEHOLDER_SPECS,
+  );
+  const [advisorExamples, setAdvisorExamples] = useState<AdvisorExampleItem[]>(
+    FALLBACK_ADVISOR_EXAMPLES,
+  );
 
   const [embeddingConfig, setEmbeddingConfig] = useState<EmbeddingConfigResponse | null>(null);
 
@@ -325,7 +361,39 @@ export default function KnowledgePage() {
     } catch (err: unknown) {
       setListError(getApiErrorMessage(err, '加载知识库列表失败'));
     } finally {
+      setKbListLoaded(true);
       setListLoading(false);
+    }
+  }, []);
+
+  const loadCompanyMeta = useCallback(async () => {
+    try {
+      const meta = await companyApi.getMeta();
+      if (meta.slots.length > 0) setCompanySlots(meta.slots);
+      if (meta.placeholders.length > 0) setCompanyPlaceholders(meta.placeholders);
+      if (meta.advisor_examples.length > 0) setAdvisorExamples(meta.advisor_examples);
+    } catch {
+      // 回退到内置标准槽位与示例配置
+    }
+  }, []);
+
+  const loadCompanyProfiles = useCallback(async (preferredId?: string) => {
+    setCompanyProfilesLoading(true);
+    try {
+      const res = await companyApi.listProfiles();
+      const list = Array.isArray(res.data?.profiles) ? res.data.profiles : [];
+      const defaultId = res.data?.default_profile_id || list.find((p) => p.is_default)?.id || '';
+      setCompanyProfiles(list);
+      setSelectedCompanyProfileId((prev) => {
+        if (preferredId && list.some((p) => p.id === preferredId)) return preferredId;
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        if (defaultId && list.some((p) => p.id === defaultId)) return defaultId;
+        return list[0]?.id || '';
+      });
+    } catch {
+      // 企业档案接口受限或暂未就绪时不阻塞知识库浏览
+    } finally {
+      setCompanyProfilesLoading(false);
     }
   }, []);
 
@@ -344,6 +412,8 @@ export default function KnowledgePage() {
       .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY)?.kbId;
     void loadKnowledgeBases(preferredKbId || undefined);
     void loadEmbeddingConfig();
+    void loadCompanyMeta();
+    void loadCompanyProfiles();
 
     const recoverKbUploadTask = async () => {
       try {
@@ -471,7 +541,47 @@ export default function KnowledgePage() {
     };
 
     void recoverKbUploadTask();
-  }, [loadKnowledgeBases, loadEmbeddingConfig]);
+  }, [loadKnowledgeBases, loadEmbeddingConfig, loadCompanyMeta, loadCompanyProfiles]);
+
+  // 响应 URL 参数 &suggest_kb=...：命中已有知识库则自动定位，否则打开新建表单并预填名称
+  useEffect(() => {
+    if (activeTab !== 'kb' || !kbListLoaded) return;
+    const suggest = parsedQuery.suggestKb;
+    if (!suggest) {
+      lastAppliedSuggestKbRef.current = '';
+      return;
+    }
+    if (lastAppliedSuggestKbRef.current === suggest) return;
+    lastAppliedSuggestKbRef.current = suggest;
+
+    const matched = knowledgeBases.find(
+      (kb) => kb.name.trim().toLowerCase() === suggest.toLowerCase(),
+    );
+    if (matched) {
+      setSelectedKbId(matched.id);
+      setShowCreateForm(false);
+      setSuggestKbNotice(`归类助手已为您定位到推荐知识库「${matched.name}」，可直接拖拽文档入库。`);
+    } else {
+      setKbSidebarCollapsed(false);
+      setShowCreateForm(true);
+      setNewKbName(suggest);
+      setCreateError(null);
+      setSuggestKbNotice(`归类助手建议新建知识库「${suggest}」，已在左侧为您预填名称，确认创建后即可上传文档。`);
+    }
+  }, [activeTab, kbListLoaded, parsedQuery.suggestKb, knowledgeBases]);
+
+  const handleTabChange = (nextTab: KnowledgeTab) => {
+    setSearchParams({ tab: nextTab });
+  };
+
+  const totalCompanyAssets = useMemo(
+    () => companyProfiles.reduce((sum, p) => sum + (p.asset_count || 0), 0),
+    [companyProfiles],
+  );
+  const totalExpiredAssets = useMemo(
+    () => companyProfiles.reduce((sum, p) => sum + (p.expired_asset_count || 0), 0),
+    [companyProfiles],
+  );
 
   // 切换知识库时清空旧的检索与非进行中的上传队列，避免跨库混淆
   const handleSelectKb = (kbId: string) => {
@@ -500,6 +610,7 @@ export default function KnowledgePage() {
       });
       setNewKbName('');
       setShowCreateForm(false);
+      setSuggestKbNotice(null);
       setSearchResults(null);
       setSearchError(null);
       if (!uploading) {
@@ -753,54 +864,209 @@ export default function KnowledgePage() {
       {/* 顶部标题区 */}
       <div className="bm-page-header">
         <div className="bm-page-header-main">
-          <h2 className="bm-page-title">企业知识库</h2>
+          <h2 className="bm-page-title">企业资料与知识库</h2>
           <p className="bm-page-subtitle">
-            管理企业资质、业绩、历史标书与产品手册
+            统一管理企业基础档案、证照原件库、RAG 文档知识库，或通过归类助手秒查文件存放位置
           </p>
         </div>
 
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap', gap: '8px' }}>
-          <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-            共 {knowledgeBases.length} 个知识库 · {totalChunks} 段资料
-          </span>
-          <span
-            className={`bm-badge ${
-              needsEmbeddingKey
-                ? 'bm-badge-warning'
-                : embeddingConfig
-                  ? 'bm-badge-success'
-                  : 'bm-badge-neutral'
-            }`}
-            title={embeddingConfig?.model ? `当前检索模型：${embeddingConfig.model}` : '未检测到检索模型配置'}
-            style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
-          >
-            <Database size={12} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {embeddingConfig
-                ? needsEmbeddingKey
-                  ? '检索模型待填密钥'
-                  : `检索模型已就绪${embeddingConfig.model ? ` · ${embeddingConfig.model}` : ''}`
-                : '未配置检索模型'}
-            </span>
-          </span>
-          <Tooltip
-            title="配置资料检索模型"
-            content="前往「平台设置 → 模型配置」配置检索模型与密钥"
-          >
-            <button
-              type="button"
-              onClick={() => navigate('/settings?tab=llm')}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <Settings size={13} />
-              <span>配置资料检索模型</span>
-            </button>
-          </Tooltip>
+          {activeTab === 'kb' ? (
+            <>
+              <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                共 {knowledgeBases.length} 个知识库 · {totalChunks} 段资料
+              </span>
+              <span
+                className={`bm-badge ${
+                  needsEmbeddingKey
+                    ? 'bm-badge-warning'
+                    : embeddingConfig
+                      ? 'bm-badge-success'
+                      : 'bm-badge-neutral'
+                }`}
+                title={embeddingConfig?.model ? `当前检索模型：${embeddingConfig.model}` : '未检测到检索模型配置'}
+                style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+              >
+                <Database size={12} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {embeddingConfig
+                    ? needsEmbeddingKey
+                      ? '检索模型待填密钥'
+                      : `检索模型已就绪${embeddingConfig.model ? ` · ${embeddingConfig.model}` : ''}`
+                    : '未配置检索模型'}
+                </span>
+              </span>
+              <Tooltip
+                title="配置资料检索模型"
+                content="前往「平台设置 → 模型配置」配置检索模型与密钥"
+              >
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings?tab=llm')}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <Settings size={13} />
+                  <span>配置资料检索模型</span>
+                </button>
+              </Tooltip>
+            </>
+          ) : (
+            <>
+              <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                {companyProfiles.length} 份企业档案 · {totalCompanyAssets} 份证照原件
+              </span>
+              {totalExpiredAssets > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('assets')}
+                  className="bm-badge bm-badge-danger"
+                  style={{ cursor: 'pointer' }}
+                >
+                  <AlertTriangle size={11} />
+                  <span>{totalExpiredAssets} 份证照已过期</span>
+                </button>
+              )}
+              {activeTab !== 'advisor' && (
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('advisor')}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
+                >
+                  <Compass size={13} />
+                  <span>文件放哪儿？</span>
+                </button>
+              )}
+            </>
+          )}
         </div>
       </div>
 
-      {/* 渐进式披露：本页操作步骤指引 */}
-      <PageHelpGuide id="knowledge-help-guide" moduleKey="knowledge" />
+      {/* 顶部四功能分区页签（与 URL ?tab=kb|profile|assets|advisor 双向同步） */}
+      <div className="bm-tabs-underline" role="tablist" aria-label="企业资料与知识库功能切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'kb'}
+          onClick={() => handleTabChange('kb')}
+          className={`bm-tab-underline${activeTab === 'kb' ? ' is-active' : ''}`}
+        >
+          <BookOpen size={14} />
+          <span>文档知识库 (RAG)</span>
+          <span className="bm-tab-count">{knowledgeBases.length}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'profile'}
+          onClick={() => handleTabChange('profile')}
+          className={`bm-tab-underline${activeTab === 'profile' ? ' is-active' : ''}`}
+        >
+          <Building2 size={14} />
+          <span>企业基础档案</span>
+          <span className="bm-tab-count">{companyProfiles.length}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'assets'}
+          onClick={() => handleTabChange('assets')}
+          className={`bm-tab-underline${activeTab === 'assets' ? ' is-active' : ''}`}
+        >
+          <FileImage size={14} />
+          <span>企业证照原件库</span>
+          <span className="bm-tab-count">{totalCompanyAssets}</span>
+          {totalExpiredAssets > 0 && (
+            <span
+              title={`${totalExpiredAssets} 份证照已过期`}
+              style={{
+                width: '7px',
+                height: '7px',
+                borderRadius: '50%',
+                background: 'var(--color-danger)',
+                flexShrink: 0,
+              }}
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'advisor'}
+          onClick={() => handleTabChange('advisor')}
+          className={`bm-tab-underline${activeTab === 'advisor' ? ' is-active' : ''}`}
+        >
+          <Compass size={14} />
+          <span>文件放哪儿？</span>
+          <span
+            className="bm-badge bm-badge-primary"
+            style={{ height: '18px', fontSize: '10.5px', padding: '0 6px' }}
+          >
+            智能归类
+          </span>
+        </button>
+      </div>
+
+      {activeTab === 'profile' && (
+        <CompanyProfilePanel
+          profiles={companyProfiles}
+          selectedProfileId={selectedCompanyProfileId}
+          loadingProfiles={companyProfilesLoading}
+          placeholders={companyPlaceholders}
+          focusSection={parsedQuery.section}
+          onSelectProfile={setSelectedCompanyProfileId}
+          onProfilesChanged={loadCompanyProfiles}
+          onSwitchToAssets={() => handleTabChange('assets')}
+          onOpenAdvisor={() => handleTabChange('advisor')}
+        />
+      )}
+
+      {activeTab === 'assets' && (
+        <CompanyAssetsPanel
+          profiles={companyProfiles}
+          selectedProfileId={selectedCompanyProfileId}
+          slots={companySlots}
+          initialSlotKey={parsedQuery.slot}
+          onSelectProfile={setSelectedCompanyProfileId}
+          onProfilesChanged={loadCompanyProfiles}
+          onSwitchToProfile={() => handleTabChange('profile')}
+          onOpenAdvisor={() => handleTabChange('advisor')}
+        />
+      )}
+
+      {activeTab === 'advisor' && (
+        <PlacementAdvisorPanel
+          examples={advisorExamples}
+          onNavigateRoute={(route) => navigate(route)}
+        />
+      )}
+
+      {activeTab === 'kb' && (
+        <>
+          {/* 渐进式披露：本页操作步骤指引 */}
+          <PageHelpGuide id="knowledge-help-guide" moduleKey="knowledge" />
+
+          {suggestKbNotice && (
+            <div
+              className="bm-callout bm-callout-info"
+              style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Compass size={15} style={{ flexShrink: 0 }} />
+                <span>{suggestKbNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSuggestKbNotice(null)}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                style={{ width: '24px', height: '24px' }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
       {/* 未配置检索模型密钥醒目警告条 */}
       {needsEmbeddingKey && (
@@ -1801,6 +2067,8 @@ export default function KnowledgePage() {
       </div>
         );
       })()}
+        </>
+      )}
     </div>
   );
 }

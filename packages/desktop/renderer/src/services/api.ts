@@ -214,7 +214,7 @@ function resolveInitialApiBase(): string {
     const injectedBase = (window.__BMP_API_BASE__ || '').trim();
     return injectedBase ? normalizeApiBase(injectedBase) : 'http://127.0.0.1:8000/api';
   }
-  const envBase = (import.meta.env.VITE_API_BASE as string | undefined)?.trim();
+  const envBase = (import.meta.env?.VITE_API_BASE as string | undefined)?.trim();
   if (envBase) {
     return normalizeApiBase(envBase);
   }
@@ -1322,25 +1322,57 @@ export const generateApi = {
     projectId: string,
     exportType: 'docx' | 'pdf' | 'package',
     template?: string,
-    options?: { copy_type?: string; include_pdf?: boolean },
-  ) =>
-    api.post<{ task_id: string; task_type: string; status: string; already_running?: boolean }>(
+    options?: ProjectExportOptions,
+  ) => {
+    const body: Record<string, unknown> = {
+      template: template || 'government',
+    };
+    if (options?.copy_type !== undefined) body.copy_type = options.copy_type;
+    if (options?.include_pdf !== undefined) body.include_pdf = options.include_pdf;
+    if (options?.company_profile_id) body.company_profile_id = options.company_profile_id;
+    if (typeof options?.enable_watermark === 'boolean') body.enable_watermark = options.enable_watermark;
+    if (options?.watermark_text !== undefined && options.watermark_text !== '') {
+      body.watermark_text = options.watermark_text;
+    }
+    if (typeof options?.allow_expired_certs === 'boolean') {
+      body.allow_expired_certs = options.allow_expired_certs;
+    }
+    return api.post<{ task_id: string; task_type: string; status: string; already_running?: boolean }>(
       `/generate/${projectId}/export-task/${exportType}`,
-      { template: template || 'government', ...(options || {}) },
-    ),
+      body,
+    );
+  },
   downloadExportTask: (projectId: string, taskId: string) =>
     api.get(`/generate/${projectId}/export-task/${encodeURIComponent(taskId)}/download`, {
       responseType: 'blob',
       timeout: 180000,
     }),
-  exportDocx: (projectId: string, template: string = '通用标准标书', copyType: string = '正本') =>
+  exportDocx: (
+    projectId: string,
+    template: string = '通用标准标书',
+    copyType: string = '正本',
+    options?: Omit<ProjectExportOptions, 'copy_type' | 'include_pdf'>,
+  ) =>
     api.get(
-      `/generate/${projectId}/export/docx?template=${encodeURIComponent(template)}&copy_type=${encodeURIComponent(copyType)}`,
+      `/generate/${projectId}/export/docx?${buildExportQueryString({
+        template,
+        copy_type: copyType,
+        ...(options || {}),
+      })}`,
       { responseType: 'blob', timeout: 180000 },
     ),
-  exportPdf: (projectId: string, template: string = '通用标准标书', copyType: string = '正本') =>
+  exportPdf: (
+    projectId: string,
+    template: string = '通用标准标书',
+    copyType: string = '正本',
+    options?: Omit<ProjectExportOptions, 'copy_type' | 'include_pdf'>,
+  ) =>
     api.get(
-      `/generate/${projectId}/export/pdf?template=${encodeURIComponent(template)}&copy_type=${encodeURIComponent(copyType)}`,
+      `/generate/${projectId}/export/pdf?${buildExportQueryString({
+        template,
+        copy_type: copyType,
+        ...(options || {}),
+      })}`,
       { responseType: 'blob', timeout: 300000 },
     ),
   exportPackage: (
@@ -1348,9 +1380,15 @@ export const generateApi = {
     template: string = '通用标准标书',
     includePdf: boolean = true,
     copyType: string = '正本',
+    options?: Omit<ProjectExportOptions, 'copy_type' | 'include_pdf'>,
   ) =>
     api.get(
-      `/generate/${projectId}/export/package?template=${encodeURIComponent(template)}&include_pdf=${includePdf}&copy_type=${encodeURIComponent(copyType)}`,
+      `/generate/${projectId}/export/package?${buildExportQueryString({
+        template,
+        include_pdf: includePdf,
+        copy_type: copyType,
+        ...(options || {}),
+      })}`,
       { responseType: 'blob', timeout: 300000 },
     ),
 };
@@ -1583,9 +1621,12 @@ export const formatApi = {
   downloadFile: (path: string) =>
     api.get(`/format/download?path=${encodeURIComponent(path)}`, { responseType: 'blob' }),
   getProjectCover: (projectId: string) =>
-    api.get<{ project_id: string; cover: BidCoverConfig; export_template: string }>(
-      `/format/project/${projectId}/cover`,
-    ),
+    api.get<{
+      project_id: string;
+      cover: BidCoverConfig;
+      export_template: string;
+      company_profile_id?: string | null;
+    }>(`/format/project/${projectId}/cover`),
   saveProjectCover: (projectId: string, payload: BidCoverConfig) =>
     api.put<{ success: boolean; project_id: string; cover: BidCoverConfig }>(
       `/format/project/${projectId}/cover`,
@@ -2787,8 +2828,6 @@ export const rbacApi = {
     data: { name?: string; email?: string; password?: string; role_ids?: string[]; is_active?: boolean },
   ) => api.put(`/rbac/users/${id}`, data),
   deleteUser: (id: string) => api.delete(`/rbac/users/${id}`),
-  revokeUserSessions: (userId: string) =>
-    api.post<{ success: boolean; user_id: string; revoked_count: number }>(`/rbac/users/${userId}/revoke-sessions`),
   unbindUserIdentity: (userId: string, provider: string) =>
     api.delete<{ success: boolean; revoked_sessions: number }>(`/rbac/users/${userId}/identities/${encodeURIComponent(provider)}`),
   assignRoles: (userId: string, roleIds: string[]) => api.post(`/rbac/users/${userId}/roles`, { role_ids: roleIds }),
@@ -2886,5 +2925,489 @@ export const aiImageApi = {
   listProviders: () => api.get<AiImageProvidersResponse>('/ai-image/providers'),
   saveConfig: (provider: string, apiKey: string) => api.put('/ai-image/config', { provider, api_key: apiKey }),
 };
+
+export interface ProjectExportOptions {
+  copy_type?: string;
+  include_pdf?: boolean;
+  company_profile_id?: string;
+  enable_watermark?: boolean;
+  watermark_text?: string;
+  allow_expired_certs?: boolean;
+}
+
+export function buildExportQueryString(params: {
+  template: string;
+  copy_type: string;
+  include_pdf?: boolean;
+  company_profile_id?: string;
+  enable_watermark?: boolean;
+  watermark_text?: string;
+  allow_expired_certs?: boolean;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('template', params.template);
+  if (typeof params.include_pdf === 'boolean') {
+    qs.set('include_pdf', String(params.include_pdf));
+  }
+  qs.set('copy_type', params.copy_type);
+  if (params.company_profile_id) {
+    qs.set('company_profile_id', params.company_profile_id);
+  }
+  if (typeof params.enable_watermark === 'boolean') {
+    qs.set('enable_watermark', String(params.enable_watermark));
+  }
+  if (params.watermark_text !== undefined && params.watermark_text !== '') {
+    qs.set('watermark_text', params.watermark_text);
+  }
+  if (typeof params.allow_expired_certs === 'boolean') {
+    qs.set('allow_expired_certs', String(params.allow_expired_certs));
+  }
+  return qs.toString();
+}
+
+export interface CompanyProfileSummary {
+  id: string;
+  name: string;
+  short_name?: string;
+  credit_code?: string;
+  registered_capital?: string;
+  established_date?: string;
+  company_type?: string;
+  registered_address?: string;
+  business_scope?: string;
+  phone?: string;
+  email?: string;
+  website?: string;
+  postal_code?: string;
+  bank_name?: string;
+  bank_account?: string;
+  legal_rep_name?: string;
+  legal_rep_title?: string;
+  legal_rep_phone?: string;
+  authorized_rep_name?: string;
+  authorized_rep_title?: string;
+  authorized_rep_phone?: string;
+  is_default?: boolean;
+  asset_count?: number;
+  expired_asset_count?: number;
+  expiring_soon_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CompanyProfilesListResponse {
+  profiles: CompanyProfileSummary[];
+  default_profile_id?: string | null;
+}
+
+export interface ProjectExportWatermarkConfig {
+  enabled: boolean;
+  text: string;
+}
+
+export interface ProjectCompanyBinding {
+  project_id?: string;
+  company_profile_id?: string | null;
+  effective_profile_id?: string | null;
+  export_watermark?: Partial<ProjectExportWatermarkConfig> | null;
+}
+
+export interface ProjectCompanyBindingUpdate {
+  company_profile_id?: string | null;
+  export_watermark?: ProjectExportWatermarkConfig;
+}
+
+export interface ExportCheckMissingField {
+  placeholder: string;
+  label: string;
+  chapters: string[];
+}
+
+export interface ExportCheckMissingCert {
+  slot_key: string;
+  label: string;
+  chapters: string[];
+}
+
+export interface ExportCheckExpiredCert {
+  asset_id: string;
+  slot_key: string;
+  title: string;
+  expires_at: string;
+  days_overdue: number;
+  referenced: boolean;
+  chapters: string[];
+}
+
+export interface ExportCheckExpiringSoonCert {
+  asset_id: string;
+  slot_key: string;
+  title: string;
+  expires_at: string;
+  days_remaining: number;
+  referenced: boolean;
+}
+
+export interface ExportCheckDarkBidLeak {
+  field_label: string;
+  chapter_title: string;
+  hit_count: number;
+}
+
+export interface ExportCheckDarkBidGuard {
+  active: boolean;
+  blocked_placeholder_count: number;
+  blocked_cert_count: number;
+  literal_leaks: ExportCheckDarkBidLeak[];
+}
+
+export interface ExportReadinessReport {
+  project_id: string;
+  template: string;
+  is_dark_bid: boolean;
+  profile_id: string | null;
+  profile_name: string;
+  can_export_cleanly: boolean;
+  has_blocking_expired_certs: boolean;
+  referenced_placeholders: string[];
+  missing_profile_fields: ExportCheckMissingField[];
+  referenced_cert_slots: string[];
+  missing_certificates: ExportCheckMissingCert[];
+  expired_certificates: ExportCheckExpiredCert[];
+  expiring_soon_certificates: ExportCheckExpiringSoonCert[];
+  dark_bid_guard: ExportCheckDarkBidGuard;
+}
+
+export const projectCompanyApi = {
+  listProfiles: () => api.get<CompanyProfilesListResponse>('/company/profiles'),
+  getProjectBinding: (projectId: string) =>
+    api.get<ProjectCompanyBinding>(`/company/projects/${projectId}/binding`),
+  saveProjectBinding: (projectId: string, payload: ProjectCompanyBindingUpdate) =>
+    api.put<ProjectCompanyBinding & { success?: boolean }>(
+      `/company/projects/${projectId}/binding`,
+      payload,
+    ),
+  checkProjectExportReadiness: (
+    projectId: string,
+    payload?: { template?: string; company_profile_id?: string },
+  ) =>
+    api.post<ExportReadinessReport>(
+      `/company/projects/${projectId}/export-check`,
+      payload || {},
+    ),
+};
+
+export interface CompanyPlaceholderMeta {
+  label: string;
+  sensitive?: boolean;
+  isTable?: boolean;
+}
+
+export const COMPANY_PLACEHOLDER_LABELS: Record<string, CompanyPlaceholderMeta> = {
+  'company.name': { label: '企业全称' },
+  'company.short_name': { label: '企业简称' },
+  'company.credit_code': { label: '统一社会信用代码' },
+  'company.registered_capital': { label: '注册资本' },
+  'company.established_date': { label: '成立日期' },
+  'company.company_type': { label: '企业类型' },
+  'company.address': { label: '注册地址' },
+  'company.registered_address': { label: '注册地址' },
+  'company.business_scope': { label: '经营范围' },
+  'company.phone': { label: '联系电话' },
+  'company.email': { label: '企业邮箱' },
+  'company.website': { label: '企业网站' },
+  'company.postal_code': { label: '邮政编码' },
+  'company.bank_name': { label: '开户银行' },
+  'company.bank_account': { label: '银行账号' },
+  'legal_rep.name': { label: '法定代表人姓名' },
+  'legal_rep.title': { label: '法定代表人职务' },
+  'legal_rep.phone': { label: '法定代表人电话' },
+  'legal_rep.id_no': { label: '法定代表人身份证号', sensitive: true },
+  'authorized_rep.name': { label: '授权代表姓名' },
+  'authorized_rep.title': { label: '授权代表职务' },
+  'authorized_rep.phone': { label: '授权代表电话' },
+  'authorized_rep.id_no': { label: '授权代表身份证号', sensitive: true },
+  'shareholders.table': { label: '股东名单及出资结构表', sensitive: true, isTable: true },
+};
+
+export interface CertSlotMeta {
+  label: string;
+  sensitive?: boolean;
+}
+
+export const CERT_SLOT_LABELS: Record<string, CertSlotMeta> = {
+  business_license: { label: '营业执照' },
+  bank_permit: { label: '开户许可证 / 基本户信息' },
+  legal_rep_id_card: { label: '法人身份证（正反面）', sensitive: true },
+  legal_rep_id_front: { label: '法人身份证人像面', sensitive: true },
+  legal_rep_id_back: { label: '法人身份证国徽面', sensitive: true },
+  authorized_rep_id_card: { label: '授权代表身份证（正反面）', sensitive: true },
+  authorized_rep_id_front: { label: '授权代表身份证人像面', sensitive: true },
+  authorized_rep_id_back: { label: '授权代表身份证国徽面', sensitive: true },
+  shareholder_id: { label: '股东身份证 / 主体资格证明', sensitive: true },
+  iso_9001: { label: 'ISO 9001 质量管理体系认证' },
+  iso_14001: { label: 'ISO 14001 环境管理体系认证' },
+  iso_45001: { label: 'ISO 45001 职业健康安全认证' },
+  iso_27001: { label: 'ISO 27001 信息安全认证' },
+  iso_20000: { label: 'ISO 20000 IT服务管理认证' },
+  cmmi: { label: 'CMMI 资质证书' },
+  qualification_cert: { label: '行业资质证书' },
+  credit_report: { label: '信用记录截图' },
+  audit_report: { label: '财务审计关键页' },
+  tax_social_proof: { label: '完税与社保证明' },
+  other_cert: { label: '其他证照' },
+};
+
+export interface QuickInsertPlaceholderItem {
+  snippet: string;
+  label: string;
+  group: 'basic' | 'sensitive' | 'cert_core' | 'cert_qual';
+  sensitive?: boolean;
+  blockLine?: boolean;
+}
+
+export const COMPANY_QUICK_INSERT_ITEMS: QuickInsertPlaceholderItem[] = [
+  { snippet: '{{company.name}}', label: '企业全称', group: 'basic' },
+  { snippet: '{{company.short_name}}', label: '企业简称', group: 'basic' },
+  { snippet: '{{company.credit_code}}', label: '统一社会信用代码', group: 'basic' },
+  { snippet: '{{company.registered_capital}}', label: '注册资本', group: 'basic' },
+  { snippet: '{{company.established_date}}', label: '成立日期', group: 'basic' },
+  { snippet: '{{company.address}}', label: '注册地址', group: 'basic' },
+  { snippet: '{{company.phone}}', label: '联系电话', group: 'basic' },
+  { snippet: '{{company.email}}', label: '企业邮箱', group: 'basic' },
+  { snippet: '{{company.bank_name}}', label: '开户银行', group: 'basic' },
+  { snippet: '{{company.bank_account}}', label: '银行账号', group: 'basic' },
+  { snippet: '{{legal_rep.name}}', label: '法定代表人姓名', group: 'basic' },
+  { snippet: '{{legal_rep.title}}', label: '法定代表人职务', group: 'basic' },
+  { snippet: '{{legal_rep.phone}}', label: '法定代表人电话', group: 'basic' },
+  { snippet: '{{authorized_rep.name}}', label: '授权代表姓名', group: 'basic' },
+  { snippet: '{{authorized_rep.title}}', label: '授权代表职务', group: 'basic' },
+  { snippet: '{{authorized_rep.phone}}', label: '授权代表电话', group: 'basic' },
+  { snippet: '{{legal_rep.id_no}}', label: '法人身份证号', group: 'sensitive', sensitive: true },
+  { snippet: '{{authorized_rep.id_no}}', label: '授权代表身份证号', group: 'sensitive', sensitive: true },
+  {
+    snippet: '{{shareholders.table}}',
+    label: '股东名单及出资结构表',
+    group: 'sensitive',
+    sensitive: true,
+    blockLine: true,
+  },
+];
+
+export const CERT_QUICK_INSERT_ITEMS: QuickInsertPlaceholderItem[] = [
+  { snippet: '[[证照:business_license]]', label: '营业执照', group: 'cert_core', blockLine: true },
+  { snippet: '[[证照:bank_permit]]', label: '开户许可证 / 基本户', group: 'cert_core', blockLine: true },
+  {
+    snippet: '[[证照:legal_rep_id_card]]',
+    label: '法人身份证（正反面同页）',
+    group: 'cert_core',
+    sensitive: true,
+    blockLine: true,
+  },
+  {
+    snippet: '[[证照:authorized_rep_id_card]]',
+    label: '授权代表身份证（正反面）',
+    group: 'cert_core',
+    sensitive: true,
+    blockLine: true,
+  },
+  {
+    snippet: '[[证照:shareholder_id]]',
+    label: '股东身份证 / 主体证明',
+    group: 'cert_core',
+    sensitive: true,
+    blockLine: true,
+  },
+  { snippet: '[[证照:iso_9001]]', label: 'ISO 9001 质量体系认证', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:iso_14001]]', label: 'ISO 14001 环境体系认证', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:iso_45001]]', label: 'ISO 45001 职业健康安全', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:iso_27001]]', label: 'ISO 27001 信息安全认证', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:cmmi]]', label: 'CMMI 资质证书', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:qualification_cert]]', label: '行业资质证书', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:credit_report]]', label: '信用记录截图', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:audit_report]]', label: '财务审计关键页', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:tax_social_proof]]', label: '完税与社保证明', group: 'cert_qual', blockLine: true },
+];
+
+export function getDefaultWatermarkText(projectName?: string | null): string {
+  const cleaned = (projectName || '').trim() || '本项目';
+  return `仅供《${cleaned}》投标使用，他用无效`;
+}
+
+export function isSensitivePlaceholderKey(placeholderOrKey: string): boolean {
+  const key = placeholderOrKey.replace(/^\{\{\s*|\s*\}\}$/g, '').trim();
+  return Boolean(COMPANY_PLACEHOLDER_LABELS[key]?.sensitive);
+}
+
+export function resolveCertSlotJumpKey(rawSlotKey: string): string {
+  const base = rawSlotKey.split(/[:：]/)[0]?.trim() || '';
+  if (base === 'legal_rep_id_card') return 'legal_rep_id_front';
+  if (base === 'authorized_rep_id_card') return 'authorized_rep_id_front';
+  return base;
+}
+
+export function buildKnowledgeJumpRoute(
+  kind: 'profile' | 'profile_sensitive' | 'assets' | 'advisor',
+  slotKey?: string,
+): string {
+  if (kind === 'profile_sensitive') return '/knowledge?tab=profile&section=sensitive';
+  if (kind === 'profile') return '/knowledge?tab=profile';
+  if (kind === 'advisor') return '/knowledge?tab=advisor';
+  const resolved = slotKey ? resolveCertSlotJumpKey(slotKey) : '';
+  return resolved ? `/knowledge?tab=assets&slot=${encodeURIComponent(resolved)}` : '/knowledge?tab=assets';
+}
+
+export interface ParsedCertTag {
+  raw: string;
+  slotKey: string;
+  keyword: string;
+  caption: string;
+  label: string;
+  sensitive: boolean;
+}
+
+export function parseCertTagRaw(rawTag: string): ParsedCertTag | null {
+  const m = rawTag.match(/^\[\[证照[:：]\s*([^\]\n]+)\]\]$/);
+  if (!m) return null;
+  const body = m[1].trim();
+  if (!body) return null;
+  const pipeIdx = body.indexOf('|');
+  const slotPart = (pipeIdx >= 0 ? body.slice(0, pipeIdx) : body).trim();
+  const caption = (pipeIdx >= 0 ? body.slice(pipeIdx + 1) : '').trim();
+  const colonMatch = slotPart.match(/[:：]/);
+  const colonIdx = colonMatch && typeof colonMatch.index === 'number' ? colonMatch.index : -1;
+  const slotKey = (colonIdx >= 0 ? slotPart.slice(0, colonIdx) : slotPart).trim();
+  const keyword = (colonIdx >= 0 ? slotPart.slice(colonIdx + 1) : '').trim();
+  if (!slotKey) return null;
+  const meta = CERT_SLOT_LABELS[slotKey];
+  return {
+    raw: rawTag,
+    slotKey,
+    keyword,
+    caption,
+    label: meta?.label || slotKey,
+    sensitive: Boolean(meta?.sensitive),
+  };
+}
+
+export function matchStandaloneCertLine(trimmedLine: string): ParsedCertTag | null {
+  return parseCertTagRaw(trimmedLine.trim());
+}
+
+export function matchStandaloneShareholdersTableLine(trimmedLine: string): boolean {
+  return /^\{\{\s*shareholders\.table\s*\}\}$/.test(trimmedLine.trim());
+}
+
+export type InlineRichToken =
+  | { type: 'text'; raw: string }
+  | { type: 'bold'; raw: string; text: string }
+  | { type: 'todo'; raw: string }
+  | {
+      type: 'company_placeholder';
+      raw: string;
+      key: string;
+      label: string;
+      sensitive: boolean;
+      isTable: boolean;
+    }
+  | ({ type: 'cert_tag' } & ParsedCertTag);
+
+const INLINE_RICH_TOKEN_RE =
+  /(\*\*[^*]+\*\*|【待补[^】]*】|\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}|\[\[证照[:：][^\]\n]+\]\])/g;
+
+export function parseInlineRichTokens(text: string): InlineRichToken[] {
+  if (!text) return [];
+  const parts = text.split(INLINE_RICH_TOKEN_RE);
+  const tokens: InlineRichToken[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith('**') && part.endsWith('**') && part.length >= 5) {
+      tokens.push({ type: 'bold', raw: part, text: part.slice(2, -2) });
+      continue;
+    }
+    if (part.startsWith('【待补') && part.endsWith('】')) {
+      tokens.push({ type: 'todo', raw: part });
+      continue;
+    }
+    if (part.startsWith('{{') && part.endsWith('}}')) {
+      const key = part.slice(2, -2).trim();
+      const meta = COMPANY_PLACEHOLDER_LABELS[key];
+      tokens.push({
+        type: 'company_placeholder',
+        raw: part,
+        key,
+        label: meta?.label || key,
+        sensitive: Boolean(meta?.sensitive),
+        isTable: Boolean(meta?.isTable),
+      });
+      continue;
+    }
+    if (part.startsWith('[[证照') && part.endsWith(']]')) {
+      const parsed = parseCertTagRaw(part);
+      if (parsed) {
+        tokens.push({ type: 'cert_tag', ...parsed });
+        continue;
+      }
+    }
+    tokens.push({ type: 'text', raw: part });
+  }
+  return tokens;
+}
+
+export function insertSnippetAtCursor(
+  content: string,
+  snippet: string,
+  selectionStart?: number | null,
+  selectionEnd?: number | null,
+  options?: { blockLine?: boolean },
+): { nextContent: string; cursorPos: number } {
+  const safeStart =
+    typeof selectionStart === 'number' && Number.isFinite(selectionStart)
+      ? Math.max(0, Math.min(content.length, selectionStart))
+      : content.length;
+  const safeEnd =
+    typeof selectionEnd === 'number' && Number.isFinite(selectionEnd)
+      ? Math.max(safeStart, Math.min(content.length, selectionEnd))
+      : safeStart;
+
+  const before = content.slice(0, safeStart);
+  const after = content.slice(safeEnd);
+  let inserted = snippet;
+  if (options?.blockLine) {
+    const prefix = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
+    const suffix = after.length > 0 && !after.startsWith('\n') ? '\n' : '';
+    inserted = `${prefix}${snippet}${suffix}`;
+  }
+  return {
+    nextContent: before + inserted + after,
+    cursorPos: safeStart + inserted.length,
+  };
+}
+
+export function applyProfileToCover(
+  currentCover: BidCoverConfig,
+  profile: CompanyProfileSummary,
+): BidCoverConfig {
+  const nextName = (profile.name || '').trim();
+  const switchingCompany = Boolean(
+    currentCover.bidder_name?.trim() && nextName && currentCover.bidder_name.trim() !== nextName,
+  );
+  const nextLegalRep = (profile.legal_rep_name || '').trim();
+  const nextAuthorizedRep = (profile.authorized_rep_name || '').trim();
+  return {
+    ...currentCover,
+    bidder_name: nextName || currentCover.bidder_name || '',
+    legal_rep: nextLegalRep || (switchingCompany ? '' : currentCover.legal_rep || ''),
+    authorized_rep: nextAuthorizedRep || (switchingCompany ? '' : currentCover.authorized_rep || ''),
+  };
+}
+
+export function isExpiredCertGateBlocking(
+  readiness: ExportReadinessReport | null | undefined,
+  allowExpiredCerts: boolean,
+): boolean {
+  if (!readiness || readiness.is_dark_bid) return false;
+  return Boolean(readiness.has_blocking_expired_certs) && !allowExpiredCerts;
+}
 
 export default api;

@@ -445,6 +445,79 @@ COMMENT ON COLUMN knowledge_bases.embedding_model IS '使用的嵌入模型名�
 COMMENT ON COLUMN knowledge_bases.collection_name IS 'ChromaDB 集合名称';
 COMMENT ON COLUMN knowledge_bases.created_at IS '知识库创建时间';
 
+-- 7.1.1 企业档案表 - 结构化企业基础资料与本地专用敏感身份信息（永不入 ChromaDB/Embedding，敏感字段永不外发 LLM）
+CREATE TABLE IF NOT EXISTS company_profiles (
+    id VARCHAR(36) PRIMARY KEY,                        -- 企业档案唯一标识，UUID 字符串格式
+    name VARCHAR(200) NOT NULL,                        -- 企业全称
+    short_name VARCHAR(100) DEFAULT '',                -- 企业简称
+    credit_code VARCHAR(64) DEFAULT '',                -- 统一社会信用代码
+    registered_capital VARCHAR(100) DEFAULT '',        -- 注册资本
+    established_date VARCHAR(50) DEFAULT '',           -- 成立日期
+    company_type VARCHAR(100) DEFAULT '',              -- 企业类型（有限责任公司/股份有限公司等）
+    registered_address VARCHAR(500) DEFAULT '',        -- 注册地址
+    business_scope TEXT DEFAULT '',                    -- 经营范围
+    phone VARCHAR(64) DEFAULT '',                      -- 企业联系电话
+    email VARCHAR(120) DEFAULT '',                     -- 企业电子邮箱
+    website VARCHAR(255) DEFAULT '',                   -- 企业官网
+    postal_code VARCHAR(20) DEFAULT '',                -- 邮政编码
+    bank_name VARCHAR(200) DEFAULT '',                 -- 开户银行名称
+    bank_account VARCHAR(100) DEFAULT '',              -- 基本户银行账号（本地装配使用，不外发 LLM）
+    legal_rep_name VARCHAR(100) DEFAULT '',            -- 法定代表人姓名
+    legal_rep_title VARCHAR(100) DEFAULT '法定代表人', -- 法定代表人职务
+    legal_rep_phone VARCHAR(64) DEFAULT '',            -- 法定代表人联系电话
+    authorized_rep_name VARCHAR(100) DEFAULT '',       -- 常用授权代表姓名
+    authorized_rep_title VARCHAR(100) DEFAULT '',      -- 常用授权代表职务
+    authorized_rep_phone VARCHAR(64) DEFAULT '',       -- 常用授权代表联系电话
+    extra_fields JSON DEFAULT '{}',                    -- 扩展自定义字段
+    legal_rep_id_no VARCHAR(64) DEFAULT '',            -- [本地敏感] 法定代表人身份证号（永不入向量库/LLM）
+    authorized_rep_id_no VARCHAR(64) DEFAULT '',       -- [本地敏感] 授权代表身份证号（永不入向量库/LLM）
+    shareholders JSON DEFAULT '[]',                    -- [本地敏感] 股东名单及持股结构 JSON 数组
+    is_default BOOLEAN DEFAULT FALSE,                  -- 是否为默认企业档案
+    created_by VARCHAR(36),                            -- 创建人用户ID（不设硬外键，便于删除用户）
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+COMMENT ON TABLE company_profiles IS '企业档案表 - 存储结构化企业基础资料及本地敏感身份字段';
+COMMENT ON COLUMN company_profiles.id IS '企业档案唯一标识，UUID 字符串格式';
+COMMENT ON COLUMN company_profiles.name IS '企业全称';
+COMMENT ON COLUMN company_profiles.credit_code IS '统一社会信用代码';
+COMMENT ON COLUMN company_profiles.legal_rep_id_no IS '法定代表人身份证号（严格本地存储，不入向量库/LLM）';
+COMMENT ON COLUMN company_profiles.authorized_rep_id_no IS '授权代表身份证号（严格本地存储，不入向量库/LLM）';
+COMMENT ON COLUMN company_profiles.shareholders IS '股东名单及出资结构 JSON 列表（严格本地存储）';
+COMMENT ON COLUMN company_profiles.is_default IS '是否为默认企业档案';
+COMMENT ON COLUMN company_profiles.created_by IS '创建者用户ID（弱引用，无外键约束）';
+
+-- 7.1.2 企业证照原件库表 - 存储营业执照/身份证/体系认证/资质证书等原件与渲染页面（永不入向量库）
+CREATE TABLE IF NOT EXISTS company_assets (
+    id VARCHAR(36) PRIMARY KEY,                        -- 证照记录唯一标识，UUID 字符串格式
+    profile_id VARCHAR(36) NOT NULL REFERENCES company_profiles(id) ON DELETE CASCADE,
+    slot_key VARCHAR(80) NOT NULL,                     -- 证照槽位标识（如 business_license/legal_rep_id_front/iso_9001）
+    title VARCHAR(200) NOT NULL,                       -- 证照显示名称
+    cert_no VARCHAR(120) DEFAULT '',                   -- 证书/证件编号
+    issued_by VARCHAR(200) DEFAULT '',                 -- 发证机关/认证机构
+    issue_date VARCHAR(32) DEFAULT '',                 -- 发证日期
+    expires_at VARCHAR(32),                            -- 有效期截止日（YYYY-MM-DD 或空/长期）
+    is_sensitive BOOLEAN DEFAULT FALSE,                -- 是否敏感证件（如身份证件）
+    notes TEXT DEFAULT '',                             -- 备注说明
+    original_filename VARCHAR(255) DEFAULT '',         -- 原始上传文件名
+    mime_type VARCHAR(80) DEFAULT '',                  -- 原始文件 MIME 类型
+    file_size INTEGER DEFAULT 0,                       -- 原始文件字节数
+    original_file VARCHAR(500) DEFAULT '',             -- 原件相对路径（相对 company_assets_dir）
+    page_images JSON DEFAULT '[]',                     -- 渲染页面 PNG 相对路径列表
+    page_count INTEGER DEFAULT 1,                      -- 页面总数
+    width INTEGER DEFAULT 0,                           -- 首页图片像素宽度
+    height INTEGER DEFAULT 0,                          -- 首页图片像素高度
+    sort_order INTEGER DEFAULT 0,                      -- 展示与贴图顺序
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+COMMENT ON TABLE company_assets IS '企业证照原件库表 - 存储本地原件与高清页面图元数据，导出时按占位符自动贴图';
+COMMENT ON COLUMN company_assets.profile_id IS '所属企业档案ID（级联删除）';
+COMMENT ON COLUMN company_assets.slot_key IS '标准或自定义证照槽位键';
+COMMENT ON COLUMN company_assets.expires_at IS '有效期截止日（YYYY-MM-DD，空或长期表示永久有效）';
+COMMENT ON COLUMN company_assets.is_sensitive IS '是否敏感个人证件原件';
+COMMENT ON COLUMN company_assets.page_images IS '渲染后的各页 PNG 相对路径列表';
+
 -- 7.2 监控任务表 - 招投标资讯监控
 CREATE TABLE IF NOT EXISTS monitoring_tasks (
     id VARCHAR(36) PRIMARY KEY,
@@ -597,6 +670,13 @@ CREATE INDEX IF NOT EXISTS idx_crawl_results_area ON crawl_results(area);
 CREATE INDEX IF NOT EXISTS idx_crawl_results_category ON crawl_results(category);
 CREATE INDEX IF NOT EXISTS idx_crawl_results_hot ON crawl_results(is_hot) WHERE is_hot = TRUE;
 
+-- 企业档案与证照索引
+CREATE INDEX IF NOT EXISTS idx_company_profiles_default ON company_profiles(is_default);
+CREATE INDEX IF NOT EXISTS idx_company_profiles_created_by ON company_profiles(created_by);
+CREATE INDEX IF NOT EXISTS idx_company_assets_profile ON company_assets(profile_id);
+CREATE INDEX IF NOT EXISTS idx_company_assets_slot ON company_assets(slot_key);
+CREATE INDEX IF NOT EXISTS idx_company_assets_expires ON company_assets(expires_at);
+
 -- ============================================================
 -- 九、初始数据 - 角色
 -- ============================================================
@@ -643,6 +723,10 @@ INSERT INTO rbac_permissions (id, code, name, category, description) VALUES
     ('00000000-0000-0000-0000-perm00021', 'knowledge.upload', '上传知识文档', 'knowledge', '上传知识文档'),
     ('00000000-0000-0000-0000-perm00022', 'knowledge.search', '搜索知识库', 'knowledge', '搜索知识库内容'),
     ('00000000-0000-0000-0000-perm00023', 'knowledge.delete', '删除知识库', 'knowledge', '删除知识库'),
+    -- 企业档案与证照权限
+    ('00000000-0000-0000-0000-perm00028', 'company.read', '查看企业档案与证照', 'company', '查看企业档案、证照原件列表与占位符'),
+    ('00000000-0000-0000-0000-perm00029', 'company.write', '维护企业档案与证照', 'company', '新建/修改/删除企业档案及上传证照原件'),
+    ('00000000-0000-0000-0000-perm00030', 'company.sensitive', '查看与维护敏感身份信息', 'company', '查看及维护法人/授权代表/股东身份证号及敏感证照原件'),
     -- 系统设置权限
     ('00000000-0000-0000-0000-perm00024', 'settings.view', '查看设置', 'settings', '查看系统设置'),
     ('00000000-0000-0000-0000-perm00025', 'settings.llm', '配置LLM', 'settings', '配置大语言模型参数'),
@@ -677,7 +761,7 @@ WHERE r.name = 'project_manager'
   )
 ON CONFLICT (id) DO NOTHING;
 
--- 撰写员: 项目读写 + 解读 + 生成 + 检查执行/导出 + 格式化执行 + 知识搜索
+-- 撰写员: 项目读写 + 解读 + 生成 + 检查执行/导出 + 格式化执行 + 知识搜索 + 企业档案查看
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
 SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
@@ -688,7 +772,8 @@ WHERE r.name = 'writer'
       'generate.outline', 'generate.content', 'generate.review',
       'check.run', 'check.export',
       'format.run',
-      'knowledge.search'
+      'knowledge.search',
+      'company.read'
   )
   AND NOT EXISTS (
       SELECT 1 FROM rbac_role_permissions rp
@@ -696,7 +781,7 @@ WHERE r.name = 'writer'
   )
 ON CONFLICT (id) DO NOTHING;
 
--- 审核员: 项目查看 + 解读查看 + 内容审核 + 检查 + 格式化
+-- 审核员: 项目查看 + 解读查看 + 内容审核 + 检查 + 格式化 + 企业档案查看
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
 SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
@@ -706,7 +791,8 @@ WHERE r.name = 'reviewer'
       'interpret.view',
       'generate.review',
       'check.run', 'check.export', 'check.report',
-      'format.run'
+      'format.run',
+      'company.read'
   )
   AND NOT EXISTS (
       SELECT 1 FROM rbac_role_permissions rp

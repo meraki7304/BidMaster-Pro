@@ -66,6 +66,14 @@ class BidPackageSkill(Skill):
             gen_params: dict = {"project_id": project_id, "template": template}
             if copy_type:
                 gen_params["copy_type"] = copy_type
+            for forward_key in (
+                "company_profile_id",
+                "enable_watermark",
+                "watermark_text",
+                "allow_expired_certs",
+            ):
+                if forward_key in ctx.parameters and ctx.parameters[forward_key] is not None:
+                    gen_params[forward_key] = ctx.parameters[forward_key]
             gen = await BidDocxExportSkill().safe_execute(
                 SkillContext(
                     project_id=project_id,
@@ -75,7 +83,10 @@ class BidPackageSkill(Skill):
                 )
             )
             if not gen.success:
-                return SkillResult(success=False, error=f"生成Word失败：{gen.error}")
+                err_msg = str(gen.error or "生成Word失败")
+                if "导出已拦截" in err_msg:
+                    return SkillResult(success=False, error=err_msg)
+                return SkillResult(success=False, error=f"生成Word失败：{err_msg}")
             gen_data = gen.data or {}
             docx_path = Path(gen_data["output_path"])
             generated_chapters = str(gen_data.get("generated_chapters", ""))

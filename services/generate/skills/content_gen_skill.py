@@ -53,6 +53,33 @@ BANNED_PHRASES: tuple[str, ...] = (
 SELFCHECK_DELIMITER = "<<<SELFCHECK>>>"
 SELFCHECK_MARKER_RE = re.compile(r"<{2,3}\s*SELFCHECK\s*>{2,3}", re.IGNORECASE)
 
+# 企业档案与证照原件确定性占位符写作规范（仅明标模式注入，避免 LLM 编造信用代码/身份证号/股东信息）
+PLACEHOLDER_WRITING_RULES = (
+    "【企业档案与证照原件占位符规范（导出时由本地安全精准填充）】\n"
+    "1. 凡涉及投标人基础信息与敏感身份信息，一律使用确定性双大括号占位符，严禁编造或猜测号码：\n"
+    "   - 基础信息：`{{company.name}}`（企业全称）、`{{company.short_name}}`（简称）、`{{company.credit_code}}`（统一社会信用代码）、"
+    "`{{company.registered_capital}}`（注册资本）、`{{company.established_date}}`（成立日期）、`{{company.company_type}}`（企业类型）、"
+    "`{{company.address}}`（注册地址）、`{{company.phone}}`（电话）、`{{company.email}}`（邮箱）、`{{company.bank_name}}`（开户银行）、"
+    "`{{company.bank_account}}`（银行账号）；\n"
+    "   - 人员与本地敏感字段：`{{legal_rep.name}}`（法定代表人姓名）、`{{legal_rep.title}}`（职务）、`{{legal_rep.id_no}}`（法人身份证号，本地填充）、"
+    "`{{authorized_rep.name}}`（授权代表姓名）、`{{authorized_rep.title}}`（职务）、`{{authorized_rep.id_no}}`（授权代表身份证号，本地填充）；\n"
+    "   - 股东出资结构表：需要列示股东名单与持股比例时，独占一行写 `{{shareholders.table}}`，导出时自动渲染标准 Word 表格；\n"
+    "2. 凡需附营业执照、身份证正反面、体系认证或行业资质原件扫描件处，独占一行使用 `[[证照:<slot_key>]]`（如 "
+    "`[[证照:business_license]]`、`[[证照:bank_permit]]`、`[[证照:legal_rep_id_front]]`、`[[证照:legal_rep_id_back]]`、"
+    "`[[证照:authorized_rep_id_front]]`、`[[证照:authorized_rep_id_back]]`、`[[证照:shareholder_id]]`、"
+    "`[[证照:iso_9001]]`、`[[证照:qualification_cert]]`、`[[证照:credit_report]]`、`[[证照:audit_report]]`、`[[证照:tax_social_proof]]`），"
+    "导出 Word 时将自动高清居中贴图并生成规范图题注。"
+)
+
+# 暗标（技术标暗标）盲评防废标硬约束
+DARK_BID_WRITING_RULES = (
+    "【技术标暗标盲评防废标硬约束（最高优先级）】\n"
+    "本项目当前为技术标暗标模式！正文中严禁出现任何可识别投标人身份的信息：\n"
+    "1. 严禁出现投标人企业全称、简称、品牌/商标名称、统一社会信用代码、注册地址、官网、电话、邮箱、开户行或任何真实人员姓名与证件号；\n"
+    "2. 严禁输出任何 `{{company.*}}`、`{{legal_rep.*}}`、`{{authorized_rep.*}}`、`{{shareholders.table}}` 或 `[[证照:*]]` 占位符；\n"
+    "3. 涉及主体或团队角色时一律统一表述为「投标人」「项目经理」「技术负责人」「实施团队」等中性称谓。"
+)
+
 # 五类专业标书骨架（含 form 复用商务/格式约束）
 SECTION_SKELETONS: dict[str, dict[str, Any]] = {
     "business": {
@@ -186,7 +213,12 @@ def estimate_chapter_target_words(
 
 
 def lint_bid_text(content: str) -> dict[str, Any]:
-    """对生成的标书正文做确定性质量体检：禁用空话命中、量化/国标密度、【待补】占位符统计。"""
+    """对生成的标书正文做确定性质量体检：禁用空话命中、量化/国标密度、【待补】与企业/证照占位符统计。"""
+    from services.company_vault import (
+        extract_cert_placeholders,
+        extract_company_placeholders,
+    )
+
     text = str(content or "")
     if not text.strip():
         return {
@@ -196,6 +228,8 @@ def lint_bid_text(content: str) -> dict[str, Any]:
             "number_density": 0.0,
             "placeholders": [],
             "placeholder_count": 0,
+            "company_placeholders": [],
+            "cert_placeholders": [],
             "has_table": False,
             "warnings": [],
         }
@@ -210,6 +244,8 @@ def lint_bid_text(content: str) -> dict[str, Any]:
 
     num_matches = _NUMBER_OR_STANDARD_RE.findall(text)
     placeholders = _PLACEHOLDER_RE.findall(text)
+    company_placeholders = extract_company_placeholders(text)
+    cert_placeholders = extract_cert_placeholders(text)
 
     # 统计二级小节数（至少按 1 计）并计算每千字量化/国标密度
     lines = text.splitlines()
@@ -235,6 +271,8 @@ def lint_bid_text(content: str) -> dict[str, Any]:
         "subsection_count": sub_cnt,
         "placeholders": placeholders,
         "placeholder_count": len(placeholders),
+        "company_placeholders": company_placeholders,
+        "cert_placeholders": cert_placeholders,
         "has_table": has_table,
         "warnings": warnings,
     }
@@ -558,6 +596,8 @@ class ContentGenSkill(Skill):
         score_items: list[dict] | None = None,
         star_items: list[dict] | None = None,
         include_selfcheck: bool = False,
+        company_context: str = "",
+        is_dark_bid: bool = False,
     ) -> list[dict]:
         """按 UI 四模式语义构建对话消息（流式/非流式共用）。
 
@@ -737,6 +777,18 @@ class ContentGenSkill(Skill):
         if extra_user_parts:
             user = "\n\n".join(([user] if user else []) + extra_user_parts)
 
+        # 企业档案占位符规则与技术标暗标隔离（严格确保暗标绝不注入任何企业公开档案）
+        if is_dark_bid:
+            system += "\n" + DARK_BID_WRITING_RULES
+        else:
+            clean_company_ctx = (company_context or "").strip()
+            if resolved_type in ("business", "form") or clean_company_ctx:
+                system += "\n" + PLACEHOLDER_WRITING_RULES
+            if clean_company_ctx:
+                user = "\n\n".join(
+                    p for p in (user, clean_company_ctx[:3500]) if p
+                )
+
         if json_output:
             system += (
                 ' 返回JSON: {"content": "章节正文内容", "word_count": 实际字数, '
@@ -807,6 +859,8 @@ class ContentGenSkill(Skill):
         revision_instruction: str = "",
         revision_history: list[str] | None = None,
         per_section_words: int = 1600,
+        company_context: str = "",
+        is_dark_bid: bool = False,
     ) -> dict[str, Any]:
         """超长章节按二级子节点逐节分段生成，按子节相关性分配评分项并传入已写摘要。"""
         cn_nums = ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二")
@@ -844,6 +898,8 @@ class ContentGenSkill(Skill):
                 chapter_type=chapter_type,
                 score_items=sub_scores,
                 star_items=sub_stars,
+                company_context=company_context,
+                is_dark_bid=is_dark_bid,
             )
             call_kwargs: dict[str, Any] = {"messages": msgs, "max_tokens": max_tokens}
             if temperature is not None:
@@ -931,6 +987,8 @@ class ContentGenSkill(Skill):
         illustration_model = str(ctx.parameters.get("illustration_model", "") or "").strip()
         illustration_size = ctx.parameters.get("illustration_size", "landscape_16_9")
         remove_watermark = bool(ctx.parameters.get("remove_watermark", True))
+        company_context = str(ctx.parameters.get("company_context") or "")
+        is_dark_bid = bool(ctx.parameters.get("is_dark_bid", False))
 
         # 偏离表章节：若有全量 star_items 且未传修改重写指令，可确定性生成完整点对点偏离表（无 12 条上限）
         if (
@@ -997,6 +1055,8 @@ class ContentGenSkill(Skill):
                 revision_instruction=revision_instruction,
                 revision_history=revision_history,
                 per_section_words=per_sec,
+                company_context=company_context,
+                is_dark_bid=is_dark_bid,
             )
         else:
             try:
@@ -1015,6 +1075,8 @@ class ContentGenSkill(Skill):
                     chapter_type=resolved_type,
                     score_items=score_items,
                     star_items=star_items,
+                    company_context=company_context,
+                    is_dark_bid=is_dark_bid,
                 )
             except ValueError as e:
                 return SkillResult(success=False, error=str(e))

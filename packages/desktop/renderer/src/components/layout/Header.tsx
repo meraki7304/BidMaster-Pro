@@ -16,6 +16,7 @@ import {
   Check,
   RefreshCw,
   Loader2,
+  Compass,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
@@ -134,7 +135,7 @@ const pipelineMeta: Record<string, { label: string; step: number; color: string 
 const otherPageMeta: Record<string, { label: string; color: string }> = {
   '/check': { label: '标书合规审查', color: '#d97706' },
   '/format': { label: 'Word 排版', color: '#475569' },
-  '/knowledge': { label: '企业知识库', color: '#059669' },
+  '/knowledge': { label: '企业资料与知识库', color: '#059669' },
   '/news': { label: '资讯中心', color: '#2563eb' },
   '/settings': { label: '平台设置', color: '#475569' },
 };
@@ -971,6 +972,46 @@ export default function Header() {
             />
           </>
         )}
+
+        {/* 文件放哪儿？全局快速助手入口 */}
+        <button
+          type="button"
+          onClick={() => {
+            setShowProjectMenu(false);
+            setShowNotif(false);
+            setShowUserMenu(false);
+            navigate('/knowledge?tab=advisor');
+          }}
+          title="不确定某份资料该放企业档案、证照库还是知识库？点此一键判定"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            height: '30px',
+            padding: '0 10px',
+            borderRadius: 'var(--radius-pill)',
+            fontSize: '12px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            border:
+              currentPath === '/knowledge' && searchParams.get('tab') === 'advisor'
+                ? '1px solid var(--color-primary)'
+                : '1px solid var(--color-primary-border)',
+            background:
+              currentPath === '/knowledge' && searchParams.get('tab') === 'advisor'
+                ? 'var(--color-primary)'
+                : 'var(--color-primary-light)',
+            color:
+              currentPath === '/knowledge' && searchParams.get('tab') === 'advisor'
+                ? '#ffffff'
+                : 'var(--color-primary-hover)',
+            whiteSpace: 'nowrap',
+            transition: 'all var(--transition-fast)',
+          }}
+        >
+          <Compass size={13} style={{ flexShrink: 0 }} />
+          <span>文件放哪儿？</span>
+        </button>
 
         {/* Notifications */}
         <div style={{ position: 'relative' }}>

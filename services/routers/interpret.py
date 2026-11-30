@@ -334,10 +334,11 @@ async def get_task_status(
 
 def _doc_parse_error_message(file_name: str, error: Exception) -> str:
     ext = Path(file_name).suffix.lower()
+    err_text = str(error)
     hint = ""
-    if ext in (".doc", ".wps"):
-        hint = "（.doc/.wps 老格式请先在Word中另存为 .docx 或导出 PDF 后重新上传）"
-    return f"{file_name}: 解析失败 {error} {hint}".strip()
+    if ext in (".doc", ".wps") and "另存为 .docx" not in err_text and "加密" not in err_text:
+        hint = "（如为加密或损坏的 .doc/.wps 文件，请先在 Word/WPS 中另存为 .docx 或导出 PDF 后重新上传）"
+    return f"{file_name}: 解析失败 {err_text} {hint}".strip()
 
 
 async def _do_parse(task, project_id: str) -> dict:

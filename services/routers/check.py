@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -144,7 +145,7 @@ async def _load_analysis_context(db: AsyncSession, project_id: str | None) -> di
 
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
-BID_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md"}
+BID_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".wps", ".txt", ".md"}
 
 
 def _clean_filename(filename: str) -> str:
@@ -1340,6 +1341,115 @@ async def check_deposit(
     )
 
 
+def _extract_docx_for_check(docx_path: str) -> str:
+    """读取标准 .docx 正文供审查：过滤自动目录与封面占位行，保持表格原地连续块。"""
+    from docx import Document as DocxDocument
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+    from services.format.skills.bid_docx_export_skill import find_toc_paragraph_span
+
+    doc = DocxDocument(docx_path)
+    toc_span = find_toc_paragraph_span(doc)
+    toc_els: set = set()
+    if toc_span is not None:
+        all_ps = doc.paragraphs
+        for tidx in range(toc_span[0], toc_span[1] + 1):
+            toc_els.add(all_ps[tidx]._p)
+
+    blocks: list[str] = []
+    for child in doc.element.body:
+        tag = child.tag
+        if tag == qn("w:p"):
+            if child in toc_els:
+                continue
+            para = Paragraph(child, doc)
+            text = para.text.strip()
+            if not text:
+                continue
+            raw_sname = (para.style.name or "") if para.style else ""
+            style_name = raw_sname.lower()
+            if style_name.startswith("toc") or re.sub(r"\s+", "", text) == "目录":
+                continue
+            if raw_sname == "BidCover" and "________" in text:
+                continue
+            if "heading" in style_name or "标题" in style_name:
+                level = "1"
+                for ch in style_name:
+                    if ch.isdigit():
+                        level = ch
+                        break
+                blocks.append(f"{'#' * int(level)} {text}")
+            else:
+                blocks.append(text)
+        elif tag == qn("w:tbl"):
+            table = Table(child, doc)
+            md_rows: list[str] = []
+            for r_idx, row in enumerate(table.rows):
+                cells = [
+                    re.sub(r"\s+", " ", (cell.text or "").strip())
+                    for cell in row.cells
+                ]
+                if not any(cells):
+                    continue
+                md_rows.append("| " + " | ".join(cells) + " |")
+                if r_idx == 0:
+                    md_rows.append("| " + " | ".join("---" for _ in cells) + " |")
+            if md_rows:
+                # 整表作为单个连续 Markdown 块保留在对应章节原地，避免按行拆成 \n\n 段落触发查重误报
+                blocks.append("\n".join(md_rows))
+
+    return "\n\n".join(blocks)
+
+
+def _format_legacy_text_for_check(text: str) -> str:
+    """将兜底解析器输出的单换行段落转为审查所需的块格式，同时保持连续 Markdown 表格块不拆分。"""
+    blocks: list[str] = []
+    table_buf: list[str] = []
+
+    def _flush_table() -> None:
+        if table_buf:
+            blocks.append("\n".join(table_buf))
+            table_buf.clear()
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush_table()
+            continue
+        if line.startswith("|") and line.endswith("|"):
+            table_buf.append(line)
+        else:
+            _flush_table()
+            blocks.append(line)
+
+    _flush_table()
+    return "\n\n".join(blocks)
+
+
+def _parse_word_file_for_check(tmp_path: str) -> str:
+    """解析上传的 .docx/.doc/.wps 文件：优先转为标准 .docx 复用目录过滤，否则回退多级兜底解析。"""
+    from core.doc_engine.parsers.base import ParsedDocument
+    from core.doc_engine.parsers.legacy_doc import (
+        detect_word_file_kind,
+        parse_legacy_word_document,
+    )
+
+    if detect_word_file_kind(tmp_path) == "ooxml":
+        return _extract_docx_for_check(tmp_path)
+
+    def _parse_converted_docx(docx_path: str) -> ParsedDocument:
+        return ParsedDocument(
+            text=_extract_docx_for_check(docx_path),
+            metadata={"check_formatted": True},
+        )
+
+    parsed = parse_legacy_word_document(tmp_path, _parse_converted_docx)
+    if parsed.metadata.get("check_formatted"):
+        return parsed.text
+    return _format_legacy_text_for_check(parsed.text)
+
+
 async def _parse_uploaded_file(file: UploadFile) -> str:
     suffix = os.path.splitext(file.filename or "")[1].lower()
     content_bytes = await file.read()
@@ -1354,74 +1464,21 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
     if suffix == ".txt" or suffix == ".md":
         return strip_leaked_selfcheck(content_bytes.decode("utf-8", errors="replace"))
 
-    if suffix == ".docx":
+    if suffix in (".docx", ".doc", ".wps"):
         tmp_path = ""
         try:
-            with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
                 tmp.write(content_bytes)
                 tmp_path = tmp.name
 
-            from docx import Document as DocxDocument
-            from docx.oxml.ns import qn
-            from docx.table import Table
-            from docx.text.paragraph import Paragraph
-            from services.format.skills.bid_docx_export_skill import find_toc_paragraph_span
-
-            doc = DocxDocument(tmp_path)
-            toc_span = find_toc_paragraph_span(doc)
-            toc_els: set = set()
-            if toc_span is not None:
-                all_ps = doc.paragraphs
-                for tidx in range(toc_span[0], toc_span[1] + 1):
-                    toc_els.add(all_ps[tidx]._p)
-
-            blocks: list[str] = []
-            for child in doc.element.body:
-                tag = child.tag
-                if tag == qn("w:p"):
-                    if child in toc_els:
-                        continue
-                    para = Paragraph(child, doc)
-                    text = para.text.strip()
-                    if not text:
-                        continue
-                    raw_sname = (para.style.name or "") if para.style else ""
-                    style_name = raw_sname.lower()
-                    if style_name.startswith("toc") or re.sub(r"\s+", "", text) == "目录":
-                        continue
-                    if raw_sname == "BidCover" and "________" in text:
-                        continue
-                    if "heading" in style_name or "标题" in style_name:
-                        level = "1"
-                        for ch in style_name:
-                            if ch.isdigit():
-                                level = ch
-                                break
-                        blocks.append(f"{'#' * int(level)} {text}")
-                    else:
-                        blocks.append(text)
-                elif tag == qn("w:tbl"):
-                    table = Table(child, doc)
-                    md_rows: list[str] = []
-                    for r_idx, row in enumerate(table.rows):
-                        cells = [
-                            re.sub(r"\s+", " ", (cell.text or "").strip())
-                            for cell in row.cells
-                        ]
-                        if not any(cells):
-                            continue
-                        md_rows.append("| " + " | ".join(cells) + " |")
-                        if r_idx == 0:
-                            md_rows.append("| " + " | ".join("---" for _ in cells) + " |")
-                    if md_rows:
-                        # 整表作为单个连续 Markdown 块保留在对应章节原地，避免按行拆成 \n\n 段落触发查重误报
-                        blocks.append("\n".join(md_rows))
-
-            return strip_leaked_selfcheck("\n\n".join(blocks))
+            raw_text = await asyncio.to_thread(_parse_word_file_for_check, tmp_path)
+            return strip_leaked_selfcheck(raw_text)
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(
                 status_code=400,
-                detail=f"Word 文件解析失败: {e}（.doc 老格式请先另存为 .docx）",
+                detail=f"Word 文件解析失败: {e}",
             )
         finally:
             if tmp_path and os.path.exists(tmp_path):
@@ -1477,7 +1534,7 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
 
     raise HTTPException(
         status_code=400,
-        detail=f"暂不支持该格式的文本解析: {suffix}（.doc 老格式请先在 Word 中另存为 .docx）",
+        detail=f"暂不支持该格式的文本解析: {suffix}（支持 .docx/.doc/.wps/.pdf/.txt/.md）",
     )
 
 
@@ -1493,7 +1550,7 @@ _UPLOAD_BID_ONLY_SUBSET = ["consistency", "duplicate", "aiTextCheck"]
 @router.post("/{project_id}/upload-bid")
 async def upload_bid_file(
     project_id: str,
-    file: UploadFile = File(..., description="投标文件(.docx/.pdf/.txt)"),
+    file: UploadFile = File(..., description="投标文件(.docx/.doc/.wps/.pdf/.txt/.md)"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1572,8 +1629,8 @@ async def clear_bid_documents(
 
 @router.post("/upload-check")
 async def upload_and_check(
-    bid_file: UploadFile = File(..., description="投标文件(.docx/.pdf/.txt)"),
-    tender_file: UploadFile | None = File(None, description="招标文件(可选，.docx/.pdf/.txt)"),
+    bid_file: UploadFile = File(..., description="投标文件(.docx/.doc/.wps/.pdf/.txt/.md)"),
+    tender_file: UploadFile | None = File(None, description="招标文件(可选，.docx/.doc/.wps/.pdf/.txt/.md)"),
     check_type: str = Form("fullCheck", description="检查类型: fullCheck/compliance/disqualification/..."),
     project_id: str = Form("", description="项目ID(可选)：提供时投标文件入库、检查报告落库"),
     async_mode: bool = Query(False),

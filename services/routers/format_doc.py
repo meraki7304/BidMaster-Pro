@@ -458,6 +458,7 @@ async def _do_project_format_check_task(
     export_params: dict = {
         "project_id": target_project_id,
         "template": target_tpl,
+        "allow_expired_certs": True,
     }
     if copy_type:
         export_params["copy_type"] = copy_type
@@ -1006,21 +1007,27 @@ async def delete_template(
 @router.get("/project/{project_id}/cover")
 async def get_project_cover(
     project_id: str,
+    company_profile_id: str | None = Query(None, description="可选指定企业档案ID覆盖默认绑定"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from services.company_vault import resolve_company_profile_for_project
     from services.format.skills.bid_docx_export_skill import resolve_project_cover
     from services.format.skills.docx_format_skill import normalize_template_name
 
     project = await load_project_with_access(db, project_id, current_user)
+    profile = await resolve_company_profile_for_project(
+        db, project, explicit_profile_id=company_profile_id
+    )
 
-    cover = await resolve_project_cover(db, project)
+    cover = await resolve_project_cover(db, project, company_profile=profile)
     raw_tpl = (project.config or {}).get("export_template") if isinstance(project.config, dict) else None
     export_template = "none" if raw_tpl == "none" else normalize_template_name(raw_tpl)
     return {
         "project_id": project_id,
         "cover": cover,
         "export_template": export_template,
+        "company_profile_id": str(profile.id) if profile else None,
     }
 
 
@@ -1031,6 +1038,7 @@ async def update_project_cover(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from services.company_vault import resolve_company_profile_for_project
     from services.format.skills.bid_docx_export_skill import resolve_project_cover
 
     project = await load_project_with_access(db, project_id, current_user)
@@ -1044,8 +1052,14 @@ async def update_project_cover(
     project.config = cfg
     await db.commit()
 
-    cover = await resolve_project_cover(db, project)
-    return {"success": True, "project_id": project_id, "cover": cover}
+    profile = await resolve_company_profile_for_project(db, project)
+    cover = await resolve_project_cover(db, project, company_profile=profile)
+    return {
+        "success": True,
+        "project_id": project_id,
+        "cover": cover,
+        "company_profile_id": str(profile.id) if profile else None,
+    }
 
 
 @router.put("/project/{project_id}/export-template")
@@ -1121,6 +1135,7 @@ async def check_project_format(
     export_params: dict = {
         "project_id": project_id,
         "template": target_tpl,
+        "allow_expired_certs": True,
     }
     if copy_type:
         export_params["copy_type"] = copy_type

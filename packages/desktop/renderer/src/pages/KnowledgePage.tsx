@@ -118,7 +118,7 @@ async function pollKbUploadTaskInBackground(
                   status: 'uploading',
                   taskId,
                   progress: pct,
-                  progressMessage: task.progress_message || '正在解析与向量化...',
+                  progressMessage: task.progress_message || '正在解析并建立索引...',
                   elapsedSeconds: Math.max(0, Math.round(task.elapsed_seconds || 0)),
                 }
               : q,
@@ -364,7 +364,7 @@ export default function KnowledgePage() {
                         ...q,
                         status: 'uploading' as const,
                         progress: Math.max(0.05, Math.min(0.99, activeTask.progress || 0.1)),
-                        progressMessage: activeTask.progress_message || '正在解析与向量化...',
+                        progressMessage: activeTask.progress_message || '正在解析并建立索引...',
                         elapsedSeconds: Math.max(0, Math.round(activeTask.elapsed_seconds || 0)),
                       }
                     : q,
@@ -377,7 +377,7 @@ export default function KnowledgePage() {
                     status: 'uploading' as const,
                     taskId: activeTask.task_id,
                     progress: Math.max(0.05, Math.min(0.99, activeTask.progress || 0.1)),
-                    progressMessage: activeTask.progress_message || '正在解析与向量化...',
+                    progressMessage: activeTask.progress_message || '正在解析并建立索引...',
                     elapsedSeconds: Math.max(0, Math.round(activeTask.elapsed_seconds || 0)),
                   },
                   ...(prev.uploadQueue || []),
@@ -749,15 +749,15 @@ export default function KnowledgePage() {
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">企业知识库</h2>
           <p className="bm-page-subtitle">
-            沉淀公司资质、历史优秀标书、项目业绩与产品参数手册，为 AI 投标正文生成提供真实依据
+            管理企业资质、业绩、历史标书与产品手册
           </p>
         </div>
 
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
           {embeddingConfig && (
             <Tooltip
-              title="资料检索模型（自动查资料引擎）"
-              content="用来帮您把上传的公司文件建好智能查找目录。只要显示绿色已就绪，AI 写标书时就能自动搜出对应的公司资质与案例。"
+              title="资料检索模型"
+              content="就绪后，上传资料将自动建立检索索引"
             >
               <span
                 className={`bm-badge ${needsEmbeddingKey ? 'bm-badge-warning' : 'bm-badge-success'}`}
@@ -772,7 +772,7 @@ export default function KnowledgePage() {
           )}
           <Tooltip
             title="配置资料检索模型"
-            content="前往「平台设置 → 模型中心」填写服务商密钥或切换用于知识库查资料的模型（一般首次配好一次即可）。"
+            content="前往模型中心配置检索模型与密钥"
           >
             <button
               type="button"
@@ -803,10 +803,9 @@ export default function KnowledgePage() {
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1, minWidth: '240px' }}>
             <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
             <div>
-              <strong>尚未配好资料检索模型密钥：</strong>
-              上传公司资料后需要靠检索模型建立查找目录
-              {embeddingConfig?.model ? `（当前所选：${embeddingConfig.model}）` : ''}
-              ，请先前往「平台设置 → 模型中心」填写服务商密钥并绑定检索模型后再上传文档。
+              <strong>未配置资料检索模型密钥：</strong>
+              {embeddingConfig?.model ? `当前模型 ${embeddingConfig.model}，` : ''}
+              请前往「平台设置 → 模型中心」填写密钥后再上传文档。
             </div>
           </div>
           <button
@@ -815,7 +814,7 @@ export default function KnowledgePage() {
             className="bm-btn bm-btn-secondary bm-btn-sm"
             style={{ flexShrink: 0 }}
           >
-            <span>去设置里配置</span>
+            <span>去配置</span>
             <ArrowRight size={13} />
           </button>
         </div>
@@ -823,87 +822,69 @@ export default function KnowledgePage() {
 
       {/* 顶部精炼 KPI 概览 */}
       <div className="bm-kpi-grid bm-kpi-grid-3">
-        <Tooltip
-          display="block"
-          title="知识库总数（分类资料夹）"
-          content="相当于分门别类的公司资料柜，建议按「公司资质与业绩」、「产品技术白皮书」、「历史满分标书」分开创建，方便管理。"
-        >
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">知识库总数</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-              >
-                <FolderOpen size={15} />
-              </span>
-            </div>
-            <div className="bm-kpi-value">{knowledgeBases.length}</div>
-            <div className="bm-kpi-meta">
-              {selectedKb ? `当前选中：${selectedKb.name}` : '按资质、标书、手册分类保存'}
-            </div>
-          </div>
-        </Tooltip>
-
-        <Tooltip
-          display="block"
-          title="已收录资料段落"
-          content="一份几十页的 Word / PDF 传上来后，系统会自动拆成一段一段的小卡片保存，这样 AI 写某一章时能精准摘出最对口的那几段真实内容，不用您手工拆分。"
-        >
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">已收录资料段落</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
-              >
-                <FileText size={15} />
-              </span>
-            </div>
-            <div className="bm-kpi-value">{totalChunks}</div>
-            <div className="bm-kpi-meta">
-              {selectedKb ? `当前库已收录 ${selectedKb.doc_count} 段资料` : '上传文档后自动按段落整理保存'}
-            </div>
-          </div>
-        </Tooltip>
-
-        <Tooltip
-          display="block"
-          title="资料检索模型状态"
-          content="显示「已就绪」即可直接上传文件；若显示「待填写密钥」，点右上角「配置资料检索模型」补上服务商密钥即可。"
-        >
-          <div
-            className={`bm-kpi-card ${
-              needsEmbeddingKey ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'
-            }`}
-          >
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">资料检索模型状态</span>
-              <span
-                className="bm-kpi-icon"
-                style={{
-                  background: needsEmbeddingKey ? 'var(--color-warning-light)' : 'var(--color-surface-muted)',
-                  color: needsEmbeddingKey ? 'var(--color-warning)' : 'var(--color-text-secondary)',
-                }}
-              >
-                <Database size={15} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{ fontSize: '18px', lineHeight: 1.45, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+        <div className="bm-kpi-card bm-kpi-accent-primary">
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">知识库总数</span>
+            <span
+              className="bm-kpi-icon"
+              style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
             >
-              {embeddingConfig
-                ? needsEmbeddingKey
-                  ? '待填写密钥'
-                  : '已就绪'
-                : '未检测到配置'}
-            </div>
-            <div className="bm-kpi-meta" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {embeddingConfig?.model ? `模型：${embeddingConfig.model}` : '点击右上角配置资料检索模型'}
-            </div>
+              <FolderOpen size={15} />
+            </span>
           </div>
-        </Tooltip>
+          <div className="bm-kpi-value">{knowledgeBases.length}</div>
+          <div className="bm-kpi-meta">
+            {selectedKb ? `当前选中：${selectedKb.name}` : '按资质、标书、手册分类保存'}
+          </div>
+        </div>
+
+        <div className="bm-kpi-card bm-kpi-accent-success">
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">已收录资料段落</span>
+            <span
+              className="bm-kpi-icon"
+              style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
+            >
+              <FileText size={15} />
+            </span>
+          </div>
+          <div className="bm-kpi-value">{totalChunks}</div>
+          <div className="bm-kpi-meta">
+            {selectedKb ? `当前库已收录 ${selectedKb.doc_count} 段资料` : '上传文档后自动分段入库'}
+          </div>
+        </div>
+
+        <div
+          className={`bm-kpi-card ${
+            needsEmbeddingKey ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'
+          }`}
+        >
+          <div className="bm-kpi-head">
+            <span className="bm-kpi-label">资料检索模型状态</span>
+            <span
+              className="bm-kpi-icon"
+              style={{
+                background: needsEmbeddingKey ? 'var(--color-warning-light)' : 'var(--color-surface-muted)',
+                color: needsEmbeddingKey ? 'var(--color-warning)' : 'var(--color-text-secondary)',
+              }}
+            >
+              <Database size={15} />
+            </span>
+          </div>
+          <div
+            className="bm-kpi-value"
+            style={{ fontSize: '18px', lineHeight: 1.45, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
+            {embeddingConfig
+              ? needsEmbeddingKey
+                ? '待填写密钥'
+                : '已就绪'
+              : '未检测到配置'}
+          </div>
+          <div className="bm-kpi-meta" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {embeddingConfig?.model ? `模型：${embeddingConfig.model}` : '点击右上角配置资料检索模型'}
+          </div>
+        </div>
       </div>
 
       {/* 主工作区：左侧知识库列表 + 右侧上传与检索 */}
@@ -1249,15 +1230,10 @@ export default function KnowledgePage() {
             {/* a) 文档上传入库卡片 */}
             <section className="bm-card bm-card-pad">
               <div className="bm-card-header">
-                <div>
-                  <h3 className="bm-section-title">
-                    <Upload size={15} color="var(--color-primary)" />
-                    <span>上传公司资料文档</span>
-                  </h3>
-                  <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-                    支持批量上传 PDF、Word (.docx/.doc)、TXT、Markdown 等文件，系统会自动按段落拆分保存以供写标书引用
-                  </p>
-                </div>
+                <h3 className="bm-section-title">
+                  <Upload size={15} color="var(--color-primary)" />
+                  <span>上传公司资料文档</span>
+                </h3>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   {uploadQueue.length > 0 && !uploading && (
                     <button
@@ -1336,7 +1312,7 @@ export default function KnowledgePage() {
                           style={{ margin: '0 auto 8px', animation: 'spin 1s linear infinite' }}
                         />
                         <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
-                          {activeItem?.progressMessage || '正在读取文档并向量化入库，请稍候...'}
+                          {activeItem?.progressMessage || '正在解析文档并入库...'}
                         </div>
                         <div
                           style={{
@@ -1568,15 +1544,10 @@ export default function KnowledgePage() {
             {/* b) 搜索效果测试卡片 */}
             <section className="bm-card bm-card-pad">
               <div className="bm-card-header">
-                <div>
-                  <h3 className="bm-section-title">
-                    <Search size={15} color="var(--color-primary)" />
-                    <span>资料搜索效果测试</span>
-                  </h3>
-                  <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-                    输入平时写标书常找的词（如资质名、产品名），试试能不能把刚传的资料准确搜出来
-                  </p>
-                </div>
+                <h3 className="bm-section-title">
+                  <Search size={15} color="var(--color-primary)" />
+                  <span>资料搜索测试</span>
+                </h3>
               </div>
 
               <div className="bm-filter-bar">
@@ -1594,69 +1565,59 @@ export default function KnowledgePage() {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') void handleSearch();
                     }}
-                    placeholder="输入要找的内容，如：信息安全资质、售后服务响应时间"
+                    placeholder="输入关键词，如：信息安全资质、售后服务响应时间"
                     className="bm-input"
                   />
                 </div>
-                <Tooltip
-                  title="最多显示条数"
-                  content="控制每次搜索测试最多展示最相关的前几段公司资料，平时保持默认 5 条即可。"
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '0 10px',
+                    height: 'var(--control-height)',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-border-strong)',
+                    background: 'var(--color-surface-subtle)',
+                    fontSize: '12px',
+                    color: 'var(--color-text-secondary)',
+                    whiteSpace: 'nowrap',
+                  }}
                 >
-                  <label
+                  <span>最多显示</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={topK}
+                    onChange={(e) => setTopK(Math.max(1, Math.min(20, Number(e.target.value) || 5)))}
                     style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      padding: '0 10px',
-                      height: 'var(--control-height)',
-                      borderRadius: 'var(--radius-md)',
+                      width: '46px',
+                      height: '24px',
+                      padding: '0 6px',
                       border: '1px solid var(--color-border-strong)',
-                      background: 'var(--color-surface-subtle)',
+                      borderRadius: 'var(--radius-sm)',
                       fontSize: '12px',
-                      color: 'var(--color-text-secondary)',
-                      whiteSpace: 'nowrap',
+                      background: 'var(--color-surface)',
+                      color: 'var(--color-text)',
+                      textAlign: 'center',
                     }}
-                  >
-                    <span>最多显示</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={topK}
-                      onChange={(e) => setTopK(Math.max(1, Math.min(20, Number(e.target.value) || 5)))}
-                      style={{
-                        width: '46px',
-                        height: '24px',
-                        padding: '0 6px',
-                        border: '1px solid var(--color-border-strong)',
-                        borderRadius: 'var(--radius-sm)',
-                        fontSize: '12px',
-                        background: 'var(--color-surface)',
-                        color: 'var(--color-text)',
-                        textAlign: 'center',
-                      }}
-                    />
-                    <span>条</span>
-                  </label>
-                </Tooltip>
-                <Tooltip
-                  title="搜索测试"
-                  content="模拟 AI 写标书时查找资料的过程：只要这里能搜出您刚传的业绩或产品段落，去「投标生成」选 A/B 模式就能自动引用上了。"
+                  />
+                  <span>条</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleSearch()}
+                  disabled={searching || !searchQuery.trim()}
+                  className="bm-btn bm-btn-primary"
                 >
-                  <button
-                    type="button"
-                    onClick={() => void handleSearch()}
-                    disabled={searching || !searchQuery.trim()}
-                    className="bm-btn bm-btn-primary"
-                  >
-                    {searching ? (
-                      <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                    ) : (
-                      <Search size={14} />
-                    )}
-                    <span>{searching ? '搜索中...' : '搜索测试'}</span>
-                  </button>
-                </Tooltip>
+                  {searching ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Search size={14} />
+                  )}
+                  <span>{searching ? '搜索中...' : '搜索测试'}</span>
+                </button>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '10px' }}>
@@ -1812,7 +1773,7 @@ export default function KnowledgePage() {
               请先在左侧选择或新建一个企业知识库
             </div>
             <div style={{ fontSize: '13px', marginBottom: '18px' }}>
-              建议按用途分类建立知识库，例如「公司资质与业绩库」「历史优秀标书库」「产品参数手册」
+              按资质、业绩或历史标书分类创建，便于写作时引用
             </div>
             <button
               type="button"

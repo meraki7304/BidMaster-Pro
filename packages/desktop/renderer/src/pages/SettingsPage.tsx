@@ -67,11 +67,15 @@ import {
   type UpdateModelProviderRequest,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
+import {
+  usePreferencesStore,
+  type DefaultGenMode,
+} from '../stores/preferencesStore';
 import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 
-type SettingsTab = 'users' | 'rbac' | 'agents' | 'llm' | 'skills' | 'connection';
+type SettingsTab = 'users' | 'rbac' | 'agents' | 'preferences' | 'llm' | 'skills' | 'connection';
 
 const DEFAULT_LLM_PROTOCOLS: LlmProtocolInfo[] = [
   {
@@ -459,7 +463,7 @@ function createDraftFromProvider(p: ModelProviderItem): ProviderEditorDraft {
 }
 
 function resolveTabParam(param: string | null, authRequired: boolean, isElectron: boolean): SettingsTab | null {
-  if (param === 'agents' || param === 'llm' || param === 'skills') {
+  if (param === 'agents' || param === 'preferences' || param === 'llm' || param === 'skills') {
     return param;
   }
   if (param === 'users') {
@@ -520,6 +524,41 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<SettingsTab>(
     () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || (authRequired ? 'users' : 'agents')
   );
+  const {
+    batchChapterConcurrency,
+    pipelineConcurrency,
+    defaultGenMode,
+    defaultApplyRevisionHistory,
+    defaultEnableIllustration,
+    defaultIllustrationSize,
+    defaultRemoveWatermark,
+    defaultNewsLookbackHours,
+    defaultNewsMaxPages,
+    defaultAiPickThreshold,
+    updatePreferences,
+    resetPreferences,
+  } = usePreferencesStore();
+  const [prefsNotice, setPrefsNotice] = useState<string>('');
+  const prefsNoticeTimerRef = useRef<number | null>(null);
+
+  const flashPrefsNotice = useCallback((text: string) => {
+    setPrefsNotice(text);
+    if (prefsNoticeTimerRef.current !== null) {
+      window.clearTimeout(prefsNoticeTimerRef.current);
+    }
+    prefsNoticeTimerRef.current = window.setTimeout(() => {
+      setPrefsNotice('');
+      prefsNoticeTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (prefsNoticeTimerRef.current !== null) {
+        window.clearTimeout(prefsNoticeTimerRef.current);
+      }
+    };
+  }, []);
   const [connActiveMode, setConnActiveMode] = useState<ConnectionMode>(() =>
     isLocalApiBase(getApiBase()) ? 'local' : 'remote'
   );
@@ -2481,7 +2520,7 @@ export default function SettingsPage() {
                 <Layers size={15} color="var(--color-primary)" />
                 <span>默认能力模型分配</span>
               </h3>
-              <span className="bm-section-meta">从下方已启用且已配置的供应商模型中指定系统默认路由</span>
+              <span className="bm-section-meta">指定默认对话、向量与配图模型</span>
             </div>
             <button
               type="button"
@@ -2620,7 +2659,7 @@ export default function SettingsPage() {
                 <KeyRound size={15} color="var(--color-primary)" />
                 <span>模型供应商管理</span>
               </h3>
-              <span className="bm-section-meta">统一管理各平台 API Key、接口协议与可用模型清单</span>
+              <span className="bm-section-meta">管理平台 API Key、协议与模型清单</span>
             </div>
           </div>
 
@@ -2937,8 +2976,8 @@ export default function SettingsPage() {
                             </div>
                             <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
                               {selectedProvider.configured
-                                ? '已就绪，可在上方「默认能力模型分配」中直接选用'
-                                : '填写 API Key 并保存后即可用于已勾选的能力'}
+                                ? '已就绪，可在上方默认模型中选用'
+                                : '填写 API Key 并保存后启用'}
                             </div>
                           </div>
                         </div>
@@ -3040,7 +3079,7 @@ export default function SettingsPage() {
 
                   {/* 支持的能力多选 + 对应协议选择 */}
                   <div>
-                    <label className="bm-label">支持的能力（勾选后该供应商将出现在对应默认路由选项中）</label>
+                    <label className="bm-label">支持的能力</label>
                     <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                       {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
                         const checked = providerDraft.capabilities.includes(cap);
@@ -3307,7 +3346,7 @@ export default function SettingsPage() {
                           </>
                         ) : (
                           <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                            填写一次即可复用于该供应商勾选的全部能力
+                            同供应商各能力共用此 Key
                           </span>
                         )}
                       </div>
@@ -3372,7 +3411,7 @@ export default function SettingsPage() {
                       <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                         {providerDraft.custom_headers.length === 0 ? (
                           <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                            暂未添加自定义 Header。适用于代理鉴权头、OpenRouter 来源标识（如 HTTP-Referer / X-Title）等场景。
+                            暂未添加，可用于代理鉴权或来源标识。
                           </div>
                         ) : (
                           providerDraft.custom_headers.map((entry) => (
@@ -3520,12 +3559,10 @@ export default function SettingsPage() {
                       <div className="bm-toolbar">
                         <div>
                           <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            模型清单（按能力分类管理）
+                            模型清单
                           </div>
                           <div className="bm-section-meta" style={{ marginTop: '2px' }}>
-                            {isCreatingProvider
-                              ? '可先拉取远端 /models 或手动添加模型，创建供应商时将一并保存'
-                              : '拉取远端 /models 自动归类至对话 / 向量 / 配图，也可手动添加并设为默认'}
+                            拉取远端 /models 自动分类，或手动添加模型
                           </div>
                         </div>
                         <button
@@ -3721,7 +3758,7 @@ export default function SettingsPage() {
                           }}
                         >
                           {providerCategoryModels.length === 0
-                            ? `暂无${CAPABILITY_META[providerModelTab].shortLabel}模型，可点击右上角「拉取并分类模型」或在上方手动添加`
+                            ? `暂无${CAPABILITY_META[providerModelTab].shortLabel}模型，可拉取或手动添加`
                             : `未找到包含「${providerModelFilter}」的${CAPABILITY_META[providerModelTab].shortLabel}模型`}
                         </div>
                       )}
@@ -3781,7 +3818,7 @@ export default function SettingsPage() {
               <span>多智能体模型配置</span>
             </h3>
             <span className="bm-section-meta">
-              为各业务环节 Agent 指定独立供应商与模型，留空时自动跟随全局默认对话模型
+              按环节单独指定模型，留空跟随全局默认
             </span>
           </div>
           <button
@@ -4011,8 +4048,8 @@ export default function SettingsPage() {
                       </select>
                       <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
                         {selectedAgentProviderId
-                          ? `将使用「${effectiveProvider?.name || selectedAgentProviderId}」的接口与密钥`
-                          : '留空时自动跟随「模型配置」中绑定的默认对话供应商'}
+                          ? `使用「${effectiveProvider?.name || selectedAgentProviderId}」接口与密钥`
+                          : '留空则跟随默认对话供应商'}
                       </div>
                     </div>
 
@@ -4200,7 +4237,7 @@ export default function SettingsPage() {
                         </span>
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                        低值更精确稳定，高值更具创意多样性
+                        低值严谨稳定，高值更具创意
                       </div>
                     </div>
 
@@ -4244,7 +4281,7 @@ export default function SettingsPage() {
                         )}
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                        不同模型支持上限不同，超出将被自动截断
+                        超出模型上限时自动截断
                       </div>
                     </div>
 
@@ -4259,16 +4296,16 @@ export default function SettingsPage() {
                     </div>
                   </div>
 
-                  <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '10px 12px' }}>
+                  <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '8px 12px' }}>
                     <div>
-                      <strong>配置建议：</strong>
-                      {agent.name === 'interpret' && '招标解读需要精确提取信息，建议使用强推理/长上下文模型，Temperature 设为 0.1-0.3'}
-                      {agent.name === 'outline' && '大纲生成需要结构化思维，建议使用中等 Temperature (0.4-0.6) 与综合能力较强的模型'}
-                      {agent.name === 'content' && '内容生成需要丰富度与专业表达，建议使用较高 Temperature (0.6-0.8) 与长输出能力较强的模型'}
-                      {agent.name === 'check' && '质量检查需要精确判断与逐条核验，建议使用低 Temperature (0.1-0.2) 与指令遵循能力强的模型'}
-                      {agent.name === 'format' && '格式排版为规则性任务，建议使用最低 Temperature，跟随全局默认模型即可'}
-                      {agent.name === 'final_check' && '终审需要全面严谨，建议使用强推理模型，Temperature 设为 0.1'}
-                      {agent.name === 'export' && '导出为确定性任务，Temperature 设为 0 即可，跟随全局默认模型即可'}
+                      <strong>推荐：</strong>
+                      {agent.name === 'interpret' && '强推理/长上下文模型，Temperature 0.1~0.3'}
+                      {agent.name === 'outline' && '综合能力强的模型，Temperature 0.4~0.6'}
+                      {agent.name === 'content' && '长输出能力强的模型，Temperature 0.6~0.8'}
+                      {agent.name === 'check' && '指令遵循强的模型，Temperature 0.1~0.2'}
+                      {agent.name === 'format' && '跟随默认模型，低 Temperature 即可'}
+                      {agent.name === 'final_check' && '强推理模型，Temperature 设为 0.1'}
+                      {agent.name === 'export' && '跟随默认模型，Temperature 设为 0'}
                     </div>
                   </div>
                 </div>
@@ -5206,9 +5243,6 @@ export default function SettingsPage() {
               <span>已注册 Skill</span>
               <span className="bm-tab-count">{skills.length}</span>
             </h3>
-            <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-              系统已加载的招投标专业技能模块与自动化处理能力
-            </p>
           </div>
           {skills.length > 0 && (
             <div className="bm-search-box" style={{ width: '240px', maxWidth: '100%' }}>
@@ -5639,7 +5673,7 @@ export default function SettingsPage() {
               <span>服务连接模式切换</span>
             </h3>
             <p className="bm-section-meta" style={{ marginTop: '4px' }}>
-              个人推荐使用本地单机模式（SQLite 免登录直进），多人协作可切换至远程团队服务端
+              单人使用选本地模式，多人协作可切至远程服务端
             </p>
           </div>
 
@@ -5795,8 +5829,8 @@ export default function SettingsPage() {
                     </div>
                     <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
                       {connDraftAllowLan
-                        ? `保存后监听 0.0.0.0:${connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort}，同局域网浏览器可通过本机 IP 访问`
-                        : '默认关闭（仅监听 127.0.0.1，仅本机客户端与本机浏览器可访问）'}
+                        ? `保存后监听 0.0.0.0:${connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort}，局域网可访问`
+                        : '仅本机 127.0.0.1 可访问'}
                     </div>
                   </div>
                   <button
@@ -6179,6 +6213,496 @@ export default function SettingsPage() {
     );
   };
 
+  const renderPreferencesTab = () => {
+    const genModeOptions: Array<{ value: DefaultGenMode; label: string; desc: string }> = [
+      {
+        value: 'A',
+        label: '结合企业知识库 + 大纲编写（推荐）',
+        desc: '优先引用企业知识库素材，按招标大纲撰写。',
+      },
+      {
+        value: 'B',
+        label: '严格仅用企业知识库（客观资质专用）',
+        desc: '严格依据企业知识库原文整理，不自由发挥。',
+      },
+      {
+        value: 'C',
+        label: '按招标要求与大纲编写（无需知识库）',
+        desc: '无企业知识库时，按招标要求与大纲撰写。',
+      },
+      {
+        value: 'D',
+        label: '自由发散扩充构思（亮点方案适用）',
+        desc: '自由拓展技术亮点与创新服务方案。',
+      },
+    ];
+
+    const lookbackOptions = [
+      { value: 24, label: '近 24 小时（最近 1 天）' },
+      { value: 72, label: '近 72 小时（最近 3 天 · 推荐）' },
+      { value: 168, label: '近 168 小时（最近 7 天）' },
+      { value: 336, label: '近 336 小时（最近 14 天）' },
+    ];
+
+    const thresholdPresets = [
+      { value: 50, label: '50% 宽泛' },
+      { value: 65, label: '65% 推荐' },
+      { value: 75, label: '75% 精准' },
+      { value: 85, label: '85% 严格' },
+    ];
+
+    const applyPatch = (patch: Parameters<typeof updatePreferences>[0]) => {
+      updatePreferences(patch);
+      flashPrefsNotice('已自动保存生效');
+    };
+
+    const handleResetPrefs = () => {
+      resetPreferences();
+      flashPrefsNotice('已恢复默认推荐值');
+    };
+
+    const selectedGenModeMeta =
+      genModeOptions.find((item) => item.value === defaultGenMode) || genModeOptions[0];
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        {/* 顶部紧凑操作栏 */}
+        <div className="bm-toolbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <h3 className="bm-section-title" style={{ margin: 0 }}>
+              <SlidersHorizontal size={15} color="var(--color-primary)" />
+              <span>运行参数设置</span>
+            </h3>
+            <span className="bm-badge bm-badge-success" style={{ fontSize: '11px' }}>
+              <CheckCircle2 size={11} /> 自动保存生效
+            </span>
+            {prefsNotice && (
+              <span className="bm-badge bm-badge-primary" style={{ fontSize: '11px' }}>
+                <Check size={11} /> {prefsNotice}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleResetPrefs}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+            style={{ flexShrink: 0 }}
+          >
+            <RotateCcw size={13} />
+            <span>恢复默认推荐值</span>
+          </button>
+        </div>
+
+        {/* 分组 1：标书生成与任务并行策略 */}
+        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <Zap size={16} color="var(--color-primary)" />
+            <h3 className="bm-section-title" style={{ margin: 0 }}>
+              1. 标书生成与任务并行策略
+            </h3>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+              gap: '16px',
+            }}
+          >
+            {/* 一键批量生成并行章节数 */}
+            <div
+              style={{
+                padding: '14px',
+                borderRadius: '10px',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <label htmlFor="pref-batch-concurrency" className="bm-label" style={{ margin: 0 }}>
+                一键批量生成并行章节数
+              </label>
+              <select
+                id="pref-batch-concurrency"
+                value={batchChapterConcurrency}
+                onChange={(e) => applyPatch({ batchChapterConcurrency: Number(e.target.value) })}
+                className="bm-select"
+              >
+                <option value={1}>1 章（逐章顺序生成，最稳妥）</option>
+                <option value={2}>2 章同时生成</option>
+                <option value={3}>3 章同时生成（推荐）</option>
+                <option value={4}>4 章同时生成</option>
+                <option value={5}>5 章同时生成（适合高配额接口）</option>
+              </select>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                同时撰写的章节数，接口限流时建议调低。
+              </div>
+            </div>
+
+            {/* 智能流水线最大并行数 */}
+            <div
+              style={{
+                padding: '14px',
+                borderRadius: '10px',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <label htmlFor="pref-pipeline-concurrency" className="bm-label" style={{ margin: 0 }}>
+                智能流水线最大并行数
+              </label>
+              <select
+                id="pref-pipeline-concurrency"
+                value={pipelineConcurrency}
+                onChange={(e) => applyPatch({ pipelineConcurrency: Number(e.target.value) })}
+                className="bm-select"
+              >
+                <option value={1}>1 路（顺序执行）</option>
+                <option value={2}>2 路并行</option>
+                <option value={3}>3 路并行（推荐）</option>
+                <option value={4}>4 路并行</option>
+                <option value={5}>5 路并行</option>
+              </select>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                智能流水线多任务环节的最大并发路数。
+              </div>
+            </div>
+          </div>
+
+          {/* 默认章节编写方式 */}
+          <div
+            style={{
+              padding: '14px',
+              borderRadius: '10px',
+              background: 'var(--color-bg)',
+              border: '1px solid var(--color-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+            }}
+          >
+            <label htmlFor="pref-default-gen-mode" className="bm-label" style={{ margin: 0 }}>
+              默认章节编写方式
+            </label>
+            <select
+              id="pref-default-gen-mode"
+              value={defaultGenMode}
+              onChange={(e) => applyPatch({ defaultGenMode: e.target.value as DefaultGenMode })}
+              className="bm-select"
+              style={{ maxWidth: '460px' }}
+            >
+              {genModeOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+              {selectedGenModeMeta.desc}
+            </div>
+          </div>
+
+          {/* 按建议重写时默认保留历次修改要求 */}
+          <div
+            style={{
+              padding: '14px',
+              borderRadius: '10px',
+              background: 'var(--color-bg)',
+              border: '1px solid var(--color-border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '16px',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                按建议重写时默认保留历次修改要求
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+                重写时自动携带历次修改约束，防止旧要求丢失。
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={defaultApplyRevisionHistory}
+              aria-label="按建议重写时默认保留历次修改要求"
+              onClick={() => applyPatch({ defaultApplyRevisionHistory: !defaultApplyRevisionHistory })}
+              className={`bm-switch${defaultApplyRevisionHistory ? ' is-checked' : ''}`}
+              style={{ flexShrink: 0 }}
+            >
+              <span className="bm-switch-thumb" />
+            </button>
+          </div>
+        </section>
+
+        {/* 分组 2：AI 自动配图默认设置 */}
+        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <ImageIcon size={16} color="var(--color-primary)" />
+            <h3 className="bm-section-title" style={{ margin: 0 }}>
+              2. AI 自动配图默认设置
+            </h3>
+          </div>
+
+          <div
+            style={{
+              padding: '14px',
+              borderRadius: '10px',
+              background: 'var(--color-bg)',
+              border: '1px solid var(--color-border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '16px',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                默认开启章节自动配图
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+                写标时默认自动配图，关闭可节省生图额度。
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={defaultEnableIllustration}
+              aria-label="默认开启章节自动配图"
+              onClick={() => applyPatch({ defaultEnableIllustration: !defaultEnableIllustration })}
+              className={`bm-switch${defaultEnableIllustration ? ' is-checked' : ''}`}
+              style={{ flexShrink: 0 }}
+            >
+              <span className="bm-switch-thumb" />
+            </button>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+              gap: '16px',
+            }}
+          >
+            <div
+              style={{
+                padding: '14px',
+                borderRadius: '10px',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <label htmlFor="pref-illustration-size" className="bm-label" style={{ margin: 0 }}>
+                默认图片版式比例
+              </label>
+              <select
+                id="pref-illustration-size"
+                value={defaultIllustrationSize}
+                onChange={(e) => applyPatch({ defaultIllustrationSize: e.target.value })}
+                className="bm-select"
+              >
+                {IMAGE_SIZE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                正文插图默认比例，推荐横版 16:9。
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: '14px',
+                borderRadius: '10px',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '16px',
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                  默认去除图片水印
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+                  生图时自动请求无水印版本。
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={defaultRemoveWatermark}
+                aria-label="默认去除图片水印"
+                onClick={() => applyPatch({ defaultRemoveWatermark: !defaultRemoveWatermark })}
+                className={`bm-switch${defaultRemoveWatermark ? ' is-checked' : ''}`}
+                style={{ flexShrink: 0 }}
+              >
+                <span className="bm-switch-thumb" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* 分组 3：标讯采集与筛选默认设置 */}
+        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <Globe size={16} color="var(--color-primary)" />
+            <h3 className="bm-section-title" style={{ margin: 0 }}>
+              3. 标讯采集与筛选默认设置
+            </h3>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+              gap: '16px',
+            }}
+          >
+            <div
+              style={{
+                padding: '14px',
+                borderRadius: '10px',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <label htmlFor="pref-news-lookback" className="bm-label" style={{ margin: 0 }}>
+                默认回溯时间范围
+              </label>
+              <select
+                id="pref-news-lookback"
+                value={defaultNewsLookbackHours}
+                onChange={(e) => applyPatch({ defaultNewsLookbackHours: Number(e.target.value) })}
+                className="bm-select"
+              >
+                {lookbackOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                采集时默认抓取该时间段内的新公告。
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: '14px',
+                borderRadius: '10px',
+                background: 'var(--color-bg)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <label htmlFor="pref-news-max-pages" className="bm-label" style={{ margin: 0 }}>
+                单网站默认抓取深度
+              </label>
+              <select
+                id="pref-news-max-pages"
+                value={defaultNewsMaxPages}
+                onChange={(e) => applyPatch({ defaultNewsMaxPages: Number(e.target.value) })}
+                className="bm-select"
+              >
+                <option value={1}>最多 1 页（最快）</option>
+                <option value={2}>最多 2 页（推荐）</option>
+                <option value={3}>最多 3 页</option>
+                <option value={4}>最多 4 页</option>
+                <option value={5}>最多 5 页（最全）</option>
+              </select>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                单个招标栏目默认最多翻阅的页数。
+              </div>
+            </div>
+          </div>
+
+          <div
+            style={{
+              padding: '14px',
+              borderRadius: '10px',
+              background: 'var(--color-bg)',
+              border: '1px solid var(--color-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <label htmlFor="pref-ai-pick-threshold" className="bm-label" style={{ margin: 0 }}>
+                AI 挑标与筛选默认匹配度门槛
+              </label>
+              <span
+                className="bm-badge bm-badge-primary"
+                style={{ fontVariantNumeric: 'tabular-nums', fontSize: '12px' }}
+              >
+                ≥ {defaultAiPickThreshold}% 匹配推荐
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <input
+                id="pref-ai-pick-threshold"
+                type="range"
+                min={30}
+                max={95}
+                step={5}
+                value={defaultAiPickThreshold}
+                onChange={(e) => applyPatch({ defaultAiPickThreshold: Number(e.target.value) })}
+                style={{ flex: '1 1 220px', accentColor: 'var(--color-primary)', cursor: 'pointer' }}
+              />
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                {thresholdPresets.map((preset) => {
+                  const isSelected = defaultAiPickThreshold === preset.value;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => applyPatch({ defaultAiPickThreshold: preset.value })}
+                      className={`bm-btn bm-btn-sm ${isSelected ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
+                      style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+              AI 挑标与监控筛选分数线，越高越严格（默认 65%）。
+            </div>
+          </div>
+        </section>
+      </div>
+    );
+  };
+
   const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
     ...(authRequired
       ? [
@@ -6188,17 +6712,11 @@ export default function SettingsPage() {
       : []),
     { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
     { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
+    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
     { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
     ...(isElectron
       ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server size={14} /> }]
       : []),
-  ];
-
-  const subtitleParts = [
-    ...(authRequired ? ['用户与权限管理'] : []),
-    '多智能体模型路由',
-    '供应商池与模型能力',
-    ...(isElectron ? ['服务连接'] : []),
   ];
 
   return (
@@ -6206,9 +6724,7 @@ export default function SettingsPage() {
       <div className="bm-page-header">
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">平台设置</h2>
-          <p className="bm-page-subtitle">
-            {`统一配置${subtitleParts.join('、')}及 Skill 模块`}
-          </p>
+          <p className="bm-page-subtitle">管理模型供应商、智能体路由、运行参数与系统服务</p>
         </div>
       </div>
 
@@ -6218,12 +6734,13 @@ export default function SettingsPage() {
         {tabs.map((tab) => {
           const isActive = activeTab === tab.key;
           const tabTips: Record<SettingsTab, string> = {
-            llm: '【最常用】添加 AI 服务商（如 DeepSeek、通义千问、OpenAI 等）、填写密钥并指定默认对话/检索/配图模型；首次使用一般只配这里即可。',
-            agents: '【进阶可选】如果希望让不同环节（如读招标书、写正文、做终审）分别使用不同的 AI 模型分工搭配，可在这里单独指定；不改则自动共用默认模型。',
-            skills: '【内置能力】查看软件内置的招投标业务处理模块开关，普通用户保持默认全部开启即可，无需改动。',
-            connection: '【单机/多人联网】切换使用本机内置服务还是连接公司共享服务器，或开启局域网浏览器访问地址。',
-            users: '【管理员】管理多人团队版登录账号、密码重置与启停状态。',
-            rbac: '【管理员】配置不同角色的操作权限范围。',
+            llm: '配置 AI 供应商、密钥及默认对话/向量/配图模型。',
+            agents: '为各环节 Agent 单独指定模型，留空跟随默认。',
+            preferences: '设置并发速度、编写模式、配图与标讯采集默认值。',
+            skills: '查看系统内置招投标业务处理模块。',
+            connection: '切换单机或远程团队服务，管理局域网访问。',
+            users: '管理团队账号与启停状态。',
+            rbac: '配置角色权限范围。',
           };
           return (
             <Tooltip key={tab.key} title={tab.label} content={tabTips[tab.key]}>
@@ -6247,6 +6764,7 @@ export default function SettingsPage() {
       {activeTab === 'rbac' && authRequired && renderRbacTab()}
       {activeTab === 'agents' && renderAgentsTab()}
       {activeTab === 'llm' && renderLLMTab()}
+      {activeTab === 'preferences' && renderPreferencesTab()}
       {activeTab === 'skills' && renderSkillsTab()}
       {activeTab === 'connection' && isElectron && renderConnectionTab()}
     </div>

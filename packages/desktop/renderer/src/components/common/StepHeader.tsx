@@ -7,7 +7,7 @@ import Tooltip from './Tooltip';
 export interface StepHeaderProps {
   step: number;
   title: string;
-  subtitle: string;
+  subtitle?: string;
   color: string;
   nextPath?: string;
   nextLabel?: string;
@@ -106,20 +106,22 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
               步骤 {step}/3
             </span>
           </div>
-          <p
-            title={subtitle}
-            style={{
-              fontSize: '13px',
-              lineHeight: 1.45,
-              color: 'var(--color-text-secondary)',
-              margin: '2px 0 0',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {subtitle}
-          </p>
+          {subtitle && (
+            <p
+              title={subtitle}
+              style={{
+                fontSize: '13px',
+                lineHeight: 1.45,
+                color: 'var(--color-text-secondary)',
+                margin: '2px 0 0',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {subtitle}
+            </p>
+          )}
         </div>
       </div>
 
@@ -146,14 +148,8 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
             return (
               <div key={s.path} style={{ display: 'inline-flex', alignItems: 'center' }}>
                 <Tooltip
-                  title={`第 ${idx + 1} 步：${s.fullLabel}`}
-                  content={
-                    isLocked
-                      ? `${stepAccess.disabledReason}（完成上一步后自动解锁）`
-                      : isCurrent
-                        ? `您当前正在「${s.fullLabel}」步骤中`
-                        : `点击跳转到第 ${idx + 1} 步「${s.fullLabel}」`
-                  }
+                  disabled={!isLocked}
+                  content={isLocked ? stepAccess.disabledReason : ''}
                 >
                   <button
                     type="button"
@@ -225,12 +221,8 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
 
         {nextPath && nextLabel && (
           <Tooltip
-            title={nextLabel}
-            content={
-              isNextLocked
-                ? `${nextAccess?.disabledReason || '请先完成当前步骤'}（完成后即可进入下一步）`
-                : `当前步骤已就绪，点击进入「${nextLabel}」`
-            }
+            disabled={!isNextLocked}
+            content={isNextLocked ? (nextAccess?.disabledReason || '请先完成当前步骤') : ''}
           >
             <button
               type="button"

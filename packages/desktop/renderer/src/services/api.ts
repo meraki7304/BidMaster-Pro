@@ -1213,7 +1213,7 @@ export const generateApi = {
   // 一键智能流水线（含人工审核闸门）
   startPipeline: (
     projectId: string,
-    payload?: { start_stage?: string; skip_gates?: boolean },
+    payload?: { start_stage?: string; skip_gates?: boolean; max_concurrent?: number },
   ) =>
     api.post<{ task_id: string; status?: string; already_running?: boolean }>(
       `/generate/${projectId}/pipeline`,

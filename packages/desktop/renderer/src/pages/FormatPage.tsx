@@ -1585,10 +1585,10 @@ export default function FormatPage() {
 
     const emptyHint =
       pageTab === 'check'
-        ? '上传 .docx 文档并点击「开始格式检查」，将按所选模板逐项检出字体、字号与边距偏差'
+        ? '上传 .docx 文档后点击「开始格式检查」'
         : pageTab === 'diff'
-          ? '上传 .docx 文档并点击「执行前后对比」，查看文档与目标模板之间的逐处属性差异'
-          : '上传 .docx 文档并选择输出方式后，点击左侧执行按钮即可生成规范标书';
+          ? '上传 .docx 文档后点击「执行前后对比」'
+          : '上传 .docx 文档并选择输出方式后点击执行';
 
     return (
       <div
@@ -1639,7 +1639,7 @@ export default function FormatPage() {
                 marginTop: '4px',
               }}
             >
-              {file ? `文件大小：${(file.size / 1024).toFixed(1)} KB（点击可重新选择）` : '仅支持 .docx 格式，切换标签页将自动保留当前文件'}
+              {file ? `${(file.size / 1024).toFixed(1)} KB（点击替换）` : '仅支持 .docx 格式'}
             </div>
           </div>
           <input ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} style={{ display: 'none' }} />
@@ -1682,70 +1682,64 @@ export default function FormatPage() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 {formatSubOptions.map(opt => {
                   const selected = formatSubMode === opt.key;
-                  const subTips: Record<FormatSubMode, string> = {
-                    format: '最常用：统一全篇标题字号、正文行距、首行缩进与页眉页脚，直接下载排好版的 .docx 文档。',
-                    pdf: '先按模板把 Word 排整齐，再自动转成版面锁定的正式 PDF（适合最终封标打印或电子投标系统上传）。',
-                    beautify: '进阶美化：除常规字体行距外，还会把全文表格边框底纹、单元格内边距与多级编号修得更工整美观。',
-                  };
                   return (
-                    <Tooltip key={opt.key} display="block" title={opt.label} content={subTips[opt.key]}>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectSubMode(opt.key)}
-                        style={{
-                          width: '100%',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '10px',
-                          padding: '10px 12px',
-                          borderRadius: '9px',
-                          border: selected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                          background: selected ? '#f8fbff' : 'var(--color-surface)',
-                          boxShadow: selected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          transition: 'all var(--transition-fast)',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-                          <span
-                            style={{
-                              width: '28px',
-                              height: '28px',
-                              borderRadius: '7px',
-                              background: selected ? 'var(--color-primary-light)' : 'var(--color-surface-muted)',
-                              color: selected ? 'var(--color-primary)' : 'var(--color-text-secondary)',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {opt.icon}
-                          </span>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: '13px', fontWeight: 600, color: selected ? 'var(--color-primary)' : 'var(--color-text)' }}>
-                              {opt.label}
-                            </div>
-                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '1px' }}>
-                              {opt.desc}
-                            </div>
-                          </div>
-                        </div>
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => handleSelectSubMode(opt.key)}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        padding: '10px 12px',
+                        borderRadius: '9px',
+                        border: selected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                        background: selected ? '#f8fbff' : 'var(--color-surface)',
+                        boxShadow: selected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                        transition: 'all var(--transition-fast)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
                         <span
-                          aria-hidden="true"
                           style={{
-                            width: '14px',
-                            height: '14px',
-                            borderRadius: '50%',
-                            border: selected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                            background: 'var(--color-surface)',
+                            width: '28px',
+                            height: '28px',
+                            borderRadius: '7px',
+                            background: selected ? 'var(--color-primary-light)' : 'var(--color-surface-muted)',
+                            color: selected ? 'var(--color-primary)' : 'var(--color-text-secondary)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
                             flexShrink: 0,
                           }}
-                        />
-                      </button>
-                    </Tooltip>
+                        >
+                          {opt.icon}
+                        </span>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: '13px', fontWeight: 600, color: selected ? 'var(--color-primary)' : 'var(--color-text)' }}>
+                            {opt.label}
+                          </div>
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '1px' }}>
+                            {opt.desc}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: '14px',
+                          height: '14px',
+                          borderRadius: '50%',
+                          border: selected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                          background: 'var(--color-surface)',
+                          flexShrink: 0,
+                        }}
+                      />
+                    </button>
                   );
                 })}
               </div>
@@ -1851,7 +1845,7 @@ export default function FormatPage() {
                   />
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                  切换其他标签页不会中断当前处理，完成后结果与下载按钮将自动保留。
+                  后台处理中，切换页面不中断。
                 </div>
               </div>
             );
@@ -1885,40 +1879,6 @@ export default function FormatPage() {
 
   const renderConfigTab = () => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <div
-        className="bm-callout bm-callout-info"
-        style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <Info size={15} style={{ flexShrink: 0 }} />
-          <span>
-            此处配置并保存的样式模板为全站共用，在「Step 3 标书导出」与「一键排版 / 检查 / 对比」中均可直接选用。
-          </span>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <span
-            className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-            style={{ maxWidth: '180px', overflow: 'hidden', textOverflow: 'ellipsis' }}
-            title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
-          >
-            {currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
-          </span>
-          <button
-            type="button"
-            disabled={!exportStepAccess.unlocked}
-            onClick={() => {
-              if (exportStepAccess.unlocked) navigate('/export');
-            }}
-            title={exportStepAccess.unlocked ? '前往第 3 步：标书导出' : exportStepAccess.disabledReason}
-            className="bm-btn bm-btn-soft bm-btn-sm"
-            style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
-          >
-            <span>前往标书导出使用模板</span>
-            {exportStepAccess.unlocked ? <ArrowRight size={12} /> : <Lock size={12} />}
-          </button>
-        </div>
-      </div>
-
       <div style={{ display: 'grid', gridTemplateColumns: '296px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
         {/* Left Sidebar: Template Management */}
         <aside className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -2091,7 +2051,7 @@ export default function FormatPage() {
             <div className="bm-callout bm-callout-warning" style={{ marginBottom: '16px' }}>
               <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
               <span>
-                当前选中为内置标准模板，受保护不可直接覆盖保存；如需个性化修改，请点击左侧「复制为自定义模板」或「新建模板」另存为新名称。
+                内置模板不可直接修改，请先「复制为自定义模板」或「新建模板」后保存。
               </span>
             </div>
           )}
@@ -2283,12 +2243,9 @@ export default function FormatPage() {
             <span>双版本标书修订对比</span>
           </h3>
         </div>
-        <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
-          上传修改前后的两份 .docx 标书，自动逐段比对并生成带 Word「审阅 → 修订」红蓝批注痕迹的对比文档，一眼看清同事改了哪句话。
-        </p>
 
         <div>
-          <label className="bm-label">原版标书（Original .docx）</label>
+          <label className="bm-label">原版标书（.docx）</label>
           <div
             onClick={() => {
               if (!revLoading) revOrigInputRef.current?.click();
@@ -2346,7 +2303,7 @@ export default function FormatPage() {
         </div>
 
         <div>
-          <label className="bm-label">修改版标书（Revised .docx）</label>
+          <label className="bm-label">修改版标书（.docx）</label>
           <div
             onClick={() => {
               if (!revLoading) revNewInputRef.current?.click();
@@ -2510,7 +2467,7 @@ export default function FormatPage() {
                 />
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                切换其他标签页不会中断对比任务，完成后将自动保留下载入口与变更统计。
+                后台对比中，切换页面不中断。
               </div>
             </div>
           );
@@ -2523,7 +2480,7 @@ export default function FormatPage() {
               等待上传双版本标书
             </div>
             <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '380px', lineHeight: 1.6 }}>
-              在左侧分别上传原版与修改版 .docx 文档，系统将精准定位新增、删除与字符级修改段落并生成可直接用 Word 审阅接受/拒绝的修订痕迹文件。
+              上传原版与修改版 .docx，生成带 Word 审阅修订痕迹的对比文档
             </div>
           </div>
         )}
@@ -2602,31 +2559,31 @@ export default function FormatPage() {
     {
       key: 'format',
       label: '一键排版',
-      tip: '上传写好的 .docx 标书，自动套用公文/暗标模板统一字体、行距、缩进与表格样式并下载。',
+      tip: '按模板统一标题、正文、页眉与表格样式',
       icon: <Wand2 size={14} />,
     },
     {
       key: 'check',
       label: '格式检查',
-      tip: '不直接改动原文件，先帮您扫描页边距、字号、行距哪些地方不符合模板或暗标规定。',
+      tip: '扫描页边距、字号与行距偏差（不修改原文件）',
       icon: <CheckCircle size={14} />,
     },
     {
       key: 'diff',
       label: '前后对比',
-      tip: '预览一份文档在执行自动排版前与排版后的版式调整统计明细。',
+      tip: '预览按模板排版前后的属性差异明细',
       icon: <Eye size={14} />,
     },
     {
       key: 'revision',
       label: '双版本修订对比',
-      tip: '同时传初稿和定稿两份 Word，生成带 Word 审阅修订红蓝标记的对比文件，方便领导复核改动点。',
+      tip: '对比两份 Word，生成带审阅修订标记的文档',
       icon: <GitCompareArrows size={14} />,
     },
     {
       key: 'config',
       label: '样式模板配置',
-      tip: '自定义或新建排版模板（如按招标书指定宋体小四、1.5 倍行距、特定页眉页脚保存为专属模板）。',
+      tip: '管理与自定义全站共用排版模板',
       icon: <Settings size={14} />,
     },
   ];
@@ -2641,7 +2598,7 @@ export default function FormatPage() {
             <span className="bm-badge bm-badge-neutral">独立工具</span>
           </div>
           <p className="bm-page-subtitle">
-            针对外部 .docx 文档执行一键规范排版、格式合规检查、前后差异对比与全站样式模板管理
+            外部 .docx 排版、格式检查、修订对比与模板管理
           </p>
         </div>
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
@@ -2656,7 +2613,7 @@ export default function FormatPage() {
             title="去导出站内项目标书"
             content={
               exportStepAccess.unlocked
-                ? '本页用于给线下已有的 .docx 文件调格式；若要导出软件内生成的投标章节，点此前往第 3 步「标书导出」。'
+                ? '导出软件内生成的项目章节标书'
                 : exportStepAccess.disabledReason
             }
           >

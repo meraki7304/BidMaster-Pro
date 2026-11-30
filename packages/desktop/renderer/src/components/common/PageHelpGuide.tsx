@@ -1,5 +1,10 @@
 import { useState } from 'react';
-import { ListOrdered, ChevronDown, ChevronRight, Lightbulb, MousePointerClick } from 'lucide-react';
+import {
+  ListOrdered,
+  ChevronDown,
+  ChevronUp,
+  AlertCircle,
+} from 'lucide-react';
 import {
   Collapsible,
   CollapsibleTrigger,
@@ -7,30 +12,31 @@ import {
 } from '@/components/ui/collapsible';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { cn } from '@/lib/utils';
 
+const CIRCLED_NUMS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧'] as const;
+
 export interface GuideStepItem {
-  /** 步骤标题，如“先上传招标文件” */
+  /** 具体操作标题 */
   title: string;
-  /** 具体怎么做的一句话大白话 */
+  /** 细致操作说明（点击位置、提交资料、查看结果与下一步衔接） */
   detail: string;
 }
 
-export interface GuideIfThenItem {
-  /** 如果遇到什么情况 */
-  when: string;
-  /** 就怎么操作 */
-  then: string;
+export interface GuideNoteItem {
+  /** 注意事项小标题 */
+  title: string;
+  /** 自然通顺的专业实操说明 */
+  detail: string;
 }
 
 export interface ModuleHelpConfig {
-  /** 收起状态直接展示的一句话步骤主线 */
-  summary: string;
-  /** 到这一页按顺序怎么做的步骤列表 */
+  /** 收起状态展示的精炼粗略步骤条（3~5 步） */
+  shortSteps: string[];
+  /** 展开状态上方全宽展示的详细操作步骤 */
   steps: GuideStepItem[];
-  /** “如果…就…”场景化注意事项 */
-  ifThens: GuideIfThenItem[];
+  /** 展开状态正下方全宽展示的注意事项 */
+  notes: GuideNoteItem[];
 }
 
 export type ModuleHelpKey =
@@ -46,305 +52,568 @@ export type ModuleHelpKey =
 
 export const MODULE_HELP_CONFIGS: Record<ModuleHelpKey, ModuleHelpConfig> = {
   dashboard: {
-    summary: '第 1 步 新建或选中投标项目 → 第 2 步 按「读招标书 → 写投标书 → 排版导出」顺序推进',
+    shortSteps: [
+      '新建或选中项目',
+      '招标解读拆解要点',
+      '投标生成编写正文',
+      '标书导出与合规审查',
+    ],
     steps: [
       {
-        title: '第一步：新建或点选当前要做的项目',
-        detail: '点击右上角「新建项目」输入项目名称；已有项目直接点列表行选中它，后续所有操作都会自动关联到该项目。',
+        title: '新建投标项目或选中待办项目',
+        detail:
+          '点右上角「新建项目」输入名称创建；已有项目点对应行即可设为当前工作项目。',
       },
       {
-        title: '下一步：进入「1 招标解读」读懂招标要求',
-        detail: '点击项目行右侧的蓝色推进按钮（或左侧菜单的「招标解读」），先把招标文件传上去提取废标红线和打分标准。',
+        title: '进入「招标解读」拆解招标要求',
+        detail:
+          '从项目行推进按钮或左侧「招标解读」进入，上传招标书及补遗澄清文件，提取废标红线、资格条件和评分细则。',
       },
       {
-        title: '再下一步：依次完成「2 投标生成」与「3 标书导出」',
-        detail: '每做完一步会自动解锁下一步：先排目录写各章正文，最后套用公文格式一键下载 Word 或 PDF 成稿。',
+        title: '推进至「投标生成」定大纲、写正文',
+        detail:
+          '解读完成后自动解锁「投标生成」，按评分标准生成并保存目录，再结合企业资料单章细写或批量生成全书正文。',
+      },
+      {
+        title: '前往「标书导出」组装交付文件',
+        detail:
+          '章节完成后进入「标书导出」，核对封面信息与正/副本标识、选定版式并预检，一键导出 Word、PDF 或完整投标包。',
+      },
+      {
+        title: '按需独立使用审查与排版工具',
+        detail:
+          '对现成标书查错或调格式时，直接从左侧打开「标书合规审查」或「Word 排版与模板」；耗时任务进度可在顶部及对应页面查看。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果您手里已经有写好的现成标书 Word/PDF，只想查错或调格式',
-        then: '不用建项目走三步流程，直接点左侧菜单的「标书合规审查」或「Word排版与模板」单独使用即可。',
+        title: '选中项目与左侧核心菜单联动',
+        detail:
+          '选中项目后，左侧「招标解读」「投标生成」「标书导出」均围绕该项目展开，不同项目资料与正文相互隔离。',
       },
       {
-        when: '如果您是第一次打开软件、还没配过大模型密钥',
-        then: '先点左下角「平台设置」，填好大模型 API Key 并保存，AI 解读和写标书功能就能正常使用了。',
+        title: '三步核心流程按顺序递进解锁',
+        detail:
+          '完成招标解读后解锁「投标生成」，保存大纲并产生章节后解锁「标书导出」，防止跳过前置解读漏答得分项。',
       },
       {
-        when: '如果想让 AI 写标书时自动填进贵司真实的资质和业绩',
-        then: '可以先去左侧「企业知识库」把公司营业执照、业绩合同和产品手册传进去备好。',
+        title: '已有现成标书可直接独立审查和排版',
+        detail:
+          '线下写好的 Word/PDF 标书无需建项，直接打开左侧「标书合规审查」或「Word 排版与模板」上传处理。',
+      },
+      {
+        title: '后台任务运行期间可切换项目或页面',
+        detail:
+          '招标解读、批量写作、合规审查、标讯采集均在后台执行，切换页面不中断，切回即可查看进度与结果。',
+      },
+      {
+        title: '首次使用前先完成模型与资料准备',
+        detail:
+          '初次使用先在「平台设置」填写模型密钥并测通；需自动引用公司资质与业绩时，提前在「企业知识库」分类上传。',
       },
     ],
   },
 
   interpret: {
-    summary: '第 1 步 上传招标文件 → 第 2 步 解析文字与表格 → 第 3 步 AI 解读核对废标点与打分表 → 下一步去写标书',
+    shortSteps: [
+      '上传招标与补遗文件',
+      '提取全文与表格',
+      'AI 解读核对废标与打分项',
+      '进入投标生成',
+    ],
     steps: [
       {
-        title: '第一步：上传招标文件',
-        detail: '把招标书（支持 PDF、Word 等，有补遗澄清文件也可一起多选）拖入框内点击上传。',
+        title: '上传招标文件正本及全部补遗澄清文件',
+        detail:
+          '拖入或选择招标文件（支持 PDF、Word 等）；如有补充通知、答疑纪要或更正公告，一并多选上传以保持口径最新。',
       },
       {
-        title: '下一步：点击「开始解析」提取文字与表格',
-        detail: '把文档里的正文和参数表格识别出来，解析完成后点「前往 AI 解读」。',
+        title: '启动文档解析，提取正文与参数表格',
+        detail:
+          '执行「开始解析」将正文、技术参数表和评分表转为结构化内容，核对提取字数完整后再进入 AI 解读。',
       },
       {
-        title: '第三步：点击「开始全量 AI 解读」查看重点',
-        detail: '等待 1～3 分钟生成工作台，重点看清「重点清单」里的 ★ 废标项能不能满足、以及「评分细则表」怎么打分。',
+        title: '运行全量 AI 解读生成分析工作台',
+        detail:
+          '启动「开始全量 AI 解读」（约 1～3 分钟），自动提炼项目概况、资格要求、废标红线、商务条款、评分细则与控标风险。',
       },
       {
-        title: '最后一步：确认无误后前往写标书',
-        detail: '点击工作台右下角「下一步：前往投标文件生成」，提取好的红线和评分点会自动带过去。',
+        title: '逐项核对废标红线、评分细则与商务条款',
+        detail:
+          '切换查看「重点清单」「必满足红线核验」「评分细则表」「控标与风险预警」，核实 ★/▲ 实质性指标及需澄清条款。',
+      },
+      {
+        title: '确认无误后进入「投标生成」',
+        detail:
+          '核对完毕后点右下角「下一步：前往投标文件生成」，本次提取的红线与评分标准将自动带入后续目录和写作环节。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果删掉了旧标书、换上了一本全新的招标文件重新解读',
-        then: '就在「AI解读」步骤勾上「覆盖历史解读结果」再开始，避免上一本标书的旧数据混进来。',
+        title: '多文件合并解读，避免遗漏补遗变更',
+        detail:
+          '将招标书正本与全部补遗、答疑文件一并上传解析，合并通读可避免按过期条款编标。',
       },
       {
-        when: '如果基础信息已经有了，只是觉得 6 大类重点条款提炼得不够全',
-        then: '就点工作台右上角的「单独刷新重点提炼」，不用从头全跑一遍，省一半时间。',
+        title: '扫描件或图片版 PDF 务必核查提取字数',
+        detail:
+          '模糊或倾斜的纯图片扫描件识别易漏字或表格错位，解析后应核对字数与核心参数，有条件时优先上传官方文字版。',
       },
       {
-        when: '如果招标书上百页、担心表格角落里漏掉了 ★ 或 ▲ 硬指标',
-        then: '就切到「必满足红线核验」标签页，点一次右侧的「全书 ★/▲ 深度扫描核验」逐行过筛。',
+        title: '带 ★ 实质性条款与打分权重须对照原件复核',
+        detail:
+          '资格条件、★/▲ 一票否决项、保证金金额、开标截止时间与分值计算方式，务必与招标书原件逐字核对。',
       },
       {
-        when: '如果发现招标书里有明显偏向某厂家的苛刻参数或霸王条款',
-        then: '就切到「控标与风险预警」查看应对建议，在答疑截止前向招标方发函要求澄清或放宽。',
+        title: '解析与解读在后台运行，切页不丢进度',
+        detail:
+          '大型文件解析和全量解读期间可切去处理知识库、标讯或其他项目，回到本页即可查看结果。',
+      },
+      {
+        title: '支持局部重跑与换标书覆盖旧记录',
+        detail:
+          '需局部刷新重点清单或深挖隐藏 ★/▲ 指标时，直接用工作台局部刷新或深度扫描；更换全新招标书时勾选「覆盖历史解读结果」。',
       },
     ],
   },
 
   generate: {
-    summary: '第 1 步 生成并保存标书目录（补齐漏分项） → 第 2 步 切到章节正文逐章或批量生成 → 下一步去导出成稿',
+    shortSteps: [
+      '编排并保存标书大纲',
+      '选定知识库引用方式',
+      '单章精写或一键批量生成',
+      '配图润色审核并去导出',
+    ],
     steps: [
       {
-        title: '第一步：在「① 大纲编排」生成标书目录并核对覆盖率',
-        detail: '保持默认的「对齐评分项模式」点击「AI 生成大纲」，再看下方评分覆盖表把漏掉的得分项补齐。',
+        title: '在「① 大纲编排」生成目录并补齐漏分项',
+        detail:
+          '在默认「对齐评分项模式」下生成大纲，检查下方评分覆盖诊断表，一键补齐标红漏项并按需调整目录顺序。',
       },
       {
-        title: '下一步：点击「保存大纲」锁定章节列表',
-        detail: '目录增删调整满意后务必点一次「保存大纲」，上方「② 章节正文生成与精修」就会自动解锁。',
+        title: '点击「保存大纲」锁定章节结构',
+        detail:
+          '确认目录层级与写作要点后点击「保存大纲」，随即解锁并同步「② 章节正文生成与精修」。',
       },
       {
-        title: '第三步：进入「② 章节正文」选好模式撰写各章',
-        detail: '在左侧选好生成模式，既可以点右侧「AI 撰写本章」一章章细磨，也可以点左侧「一键生成未完成章节」批量写完。',
+        title: '切换至「② 章节正文」并选定写作方式',
+        detail:
+          '已上传公司资料选用「结合企业知识库 + 大纲编写（推荐）」，暂无资料选「按招标要求与大纲编写」；重点章节可先录入「章节补充素材」。',
       },
       {
-        title: '最后一步：补充真实信息并前往导出',
-        detail: '把正文里标有【待补】的地方改成贵司真实数据并保存，完成后点右上角「下一步：标书导出」。',
+        title: '单章精细撰写或一键批量生成未完成章节',
+        detail:
+          '逐章精写点右侧「AI 撰写本章」；快速出初稿点左侧「一键生成未完成章节」，后台并行编写并逐章保存。',
+      },
+      {
+        title: '按需开启自动配图、局部扩写与润色',
+        detail:
+          '技术方案、组织架构、实施流程等章节可启用 AI 自动配图；编辑模式下可框选段落扩写/润色，或使用「按修改建议重写」。',
+      },
+      {
+        title: '核改【待补】占位项并前往「标书导出」',
+        detail:
+          '通读各章，将【待补】替换为公司真实数据、人员名单与承诺指标并保存，完成后点右上角「下一步：标书导出」。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果下方覆盖诊断提示有标红的「未覆盖（漏分预警）」',
-        then: '就点击「一键补齐全部缺失章节」并保存大纲，防止评委打分时找不到对应章节而白白丢分。',
+        title: '修改大纲后须先「保存大纲」再写正文',
+        detail:
+          '在「① 大纲编排」增删改或调序后必须点击「保存大纲」生效，否则正文区仍沿用旧目录。',
       },
       {
-        when: '如果已在「企业知识库」传过公司资料 vs 还没建过知识库',
-        then: '传过资料就在左侧选「A模式（知识库+大纲）」引用真实业绩；没传过资料就选「C模式（纯大纲）」直接写方案。',
+        title: '批量生成逐章落库，边写边审',
+        detail:
+          '每完成一章立即保存并更新字数状态，无需等全书写完即可点开已完成章节审阅编辑。',
       },
       {
-        when: '如果希望某一章把贵司特定设备型号、人员名单或承诺数字写进去',
-        then: '就在写该章前先点工具条的「章节补充素材」填进去保存，再点生成或重写。',
+        title: '生成期间切章或离开页面不中断',
+        detail:
+          '单章撰写、批量生成与配图均在后台运行，期间可自由切换章节或页面，返回自动接续进度。',
       },
       {
-        when: '如果写完觉得整章方向不对 vs 只是某一段想扩充字数或润色',
-        then: '整章重来就点「按修改建议重写」提要求；只改局部就切到「编辑」框选那段文字再点「AI 精修」。',
+        title: '引用真实资质与业绩前先完善企业知识库',
+        detail:
+          '知识库模式优先检索已上传材料，提前备齐营业执照、同类业绩合同与人员证书可减少【待补】占位。',
+      },
+      {
+        title: '整章重写前自动保存历史版本',
+        detail:
+          '再次生成或重写已有内容章节时自动留存旧稿，新稿不理想可在历史版本中一键还原。',
+      },
+      {
+        title: '启用自动配图须先配置生图模型',
+        detail:
+          '章节配图依赖文生图能力，使用前请先在「平台设置 → 模型配置」绑定并测通 AI 配图模型。',
       },
     ],
   },
 
   export: {
-    summary: '第 1 步 核对各章都已生成 → 第 2 步 填写封面信息并选正/副本 → 第 3 步 选定排版模板下载 Word 或 PDF',
+    shortSteps: [
+      '核对章节完成度',
+      '填写封面与正副本',
+      '选样式并做合规预检',
+      '一键导出交付文件',
+    ],
     steps: [
       {
-        title: '第一步：核对章节完成度',
-        detail: '在第一栏确认需要交付的章节都显示「已生成」（空章节或半途草稿建议先回上一步补完）。',
+        title: '在「一、章节完成度核对」确认各章完稿',
+        detail:
+          '检查汇总指标与目录清单，确认交付章节均为「已生成」；有空章或草稿时先回「投标生成」补齐再刷新。',
       },
       {
-        title: '下一步：填写封面信息并保存',
-        detail: '在第二栏填好投标单位全称、法人/授权代表、项目编号，选好「正本」或「副本」后点保存封面配置。',
+        title: '填写投标封面信息与正/副本标识',
+        detail:
+          '准确填写项目名称、招标编号、投标人全称、法定代表人/授权代表及落款日期，选定「正本」或「副本」并保存。',
       },
       {
-        title: '最后一步：选定排版样式模板并导出文件',
-        detail: '在第三栏点选符合本项目的版式模板，点击底部「导出 Word」或「导出 PDF」下载到本地。',
+        title: '选择符合招标要求的排版样式',
+        detail:
+          '在「二、选择排版样式与一键导出」挑选通用公文、政府采购、工程建设、技术标暗标或自定义样式模板。',
+      },
+      {
+        title: '执行版式与合规预检',
+        detail:
+          '导出前运行预检，排查未完成章节、残留【待补】占位符及未闭环的废标自查告警。',
+      },
+      {
+        title: '一键导出 Word、PDF 或完整投标压缩包',
+        detail:
+          '按递交要求导出 Word、PDF 或完整压缩包并下载到本地，用于签章、打印或上传电子标平台。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果招标文件明确要求技术标采用「暗标 / 盲评」（严禁出现公司名与特殊记号）',
-        then: '排版模板就必须选「技术标暗标」，系统会自动隐藏封面、页眉页码并抹除文档作者属性防废标。',
+        title: '封面项目名称与招标编号须与招标书一字不差',
+        detail:
+          '开标初审严格核对封面项目全称、招标编号、分包号、公章全称及正/副本标识，保存前请对照招标书首页逐字核验。',
       },
       {
-        when: '如果纸质投标要求同时递交「一正多副」',
-        then: '先选「正本」导出一次，再把下拉框切换为「副本」保存后再导出一次，封面字样会自动切换。',
+        title: '导出前先跑预检可拦截低级疏漏',
+        detail:
+          '预检可提前发现漏写章节、未替换【待补】占位符和未确认合规提醒，避免装订或上传后返工。',
       },
       {
-        when: '如果导出按钮上方弹出「废标自查未全部通过」的拦截提醒',
-        then: '建议先点链接回「标书合规审查」核改问题；若确认线下已处理妥当，勾上已知悉复选框即可放行导出。',
+        title: '技术标暗标与“一正多副”操作规范',
+        detail:
+          '盲评/暗标须选「技术标暗标」模板自动隐藏封面、页眉页脚与作者信息；一正多副先选「正本」导出，再改「副本」保存导出。',
+      },
+      {
+        title: '导出 PDF 依赖本机已安装 Word 或 LibreOffice',
+        detail:
+          '本机未安装 Microsoft Word 或 LibreOffice 时，可先导出 Word 成稿，再通过本地 WPS/Word 另存为 PDF。',
+      },
+      {
+        title: '大体积标书后台组装，切页不中断',
+        detail:
+          '含大量配图或数百页正文的标书组装耗时略长，切去其他页面不影响任务，完成后回来下载即可。',
       },
     ],
   },
 
   check: {
-    summary: '第 1 步 选择检查「外部标书」还是「站内项目」 → 第 2 步 选「全面检查」或单项 → 第 3 步 按问题清单逐条整改',
+    shortSteps: [
+      '选择站内项目或外部标书',
+      '执行全面或专项合规体检',
+      '排查废标与评分项漏项',
+      '核对人工清单并导出报告',
+    ],
     steps: [
       {
-        title: '第一步：确定要检查哪份标书',
-        detail: '检查电脑里现成的 Word/PDF 选「外部标书对比」并上传文件；检查本软件刚写的项目选「站内项目体检」。',
+        title: '选择站内项目或上传外部标书',
+        detail:
+          '审查站内项目切至「站内项目体检」自动读取；审查线下 Word/PDF 标书保持「外部标书对比」并上传投标文件（建议附带招标文件）。',
       },
       {
-        title: '下一步：选择审查范围并点击开始',
-        detail: '初次体检直接保持默认的「全面检查」点开始；改完某处复查时再点对应的单项卡片。',
+        title: '运行「全面检查」或按需执行专项核查',
+        detail:
+          '初次把关选「全面检查」，一次覆盖响应完整性、废标风险、报价算术、查重与错别字；局部复查可选专项卡片。',
       },
       {
-        title: '最后一步：展开高风险与警告项逐条核改',
-        detail: '结果出来后点「仅看风险/异常项」，点开红色和黄色条目查看具体漏在哪一章、该怎么补。',
+        title: '优先排查高风险废标点与评分漏项',
+        detail:
+          '筛选高风险与警告项，逐条查看缺失的资格证明、未响应的 ★/▲ 指标或漏写评分项，分工补齐。',
+      },
+      {
+        title: '核对签章、密封与保证金人工自查清单',
+        detail:
+          '切至「废标自查」清单，结合线下准备逐项核对公章骑缝章、法人签字授权、密封标识、投标有效期与保证金到账时间。',
+      },
+      {
+        title: '导出整改报告并回看历史记录',
+        detail:
+          '导出整改报告发团队修改；页面底部保留该项目历次审查快照，可随时查看详情对比。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果在「外部标书对比」模式下只传了投标文件、没传招标文件',
-        then: '依然可以做标书查重、报价算术核查与错别字检查；若想核对是否漏答 ★/▲ 条款和打分点，就请把招标文件也一并传上。',
+        title: 'AI 审查不能替代开标前的线下实物复核',
+        detail:
+          '纸质盖章清晰度、骑缝章、法人手签、密封袋外贴信息及银行保证金到账时间，必须人工对照原件最终复核。',
       },
       {
-        when: '如果是封标打印前的最后一次总把关',
-        then: '就点选一次「废标自查」，对照 20 项开标一票否决清单（盖章、保证金、有效期等）逐条打钩确认。',
+        title: '外部对比同时上传招标书才能核对红线与打分项',
+        detail:
+          '仅传投标文件可查内部查重、算术与错别字；同时上传招标文件才能对照核验 ★/▲ 条款与评分覆盖度。',
       },
       {
-        when: '如果站内项目导出 Word 后您在线下手工大改过，想拿定稿再做一次体检',
-        then: '就在「站内项目体检」展开高级选项上传这份外部定稿，查完也可随时清除恢复。',
+        title: '整改后建议重新审查确认高风险清零',
+        detail:
+          '无论在「投标生成」修改还是线下修订重传，改完后再跑一次体检确认红灯消除后再封标。',
+      },
+      {
+        title: '历次审查报告自动留痕',
+        detail:
+          '底部历史记录按时间保留每次审查快照，点「查看详情」即可回看当时问题清单与整改建议。',
+      },
+      {
+        title: '审查任务在后台运行，切页不中断',
+        detail:
+          '全维度深度审查需一到数分钟，运行期间可切去其他页面工作，完成后回来查看报告。',
       },
     ],
   },
 
   format: {
-    summary: '第 1 步 切到上方要用的功能标签 → 第 2 步 上传本地 .docx 文档并选好模板 → 第 3 步 点击执行并下载结果',
+    shortSteps: [
+      '选择排版或对比工具页签',
+      '上传 .docx 文档',
+      '选定样式模板并执行处理',
+      '查看统计并下载新文件',
+    ],
     steps: [
       {
-        title: '第一步：在顶部选择您要做的排版操作',
-        detail: '想直接把乱格式调整齐就留「一键排版」；只想找格式毛病选「格式检查」；两份稿子比对改动选「双版本修订对比」。',
+        title: '选择需要使用的工具页签',
+        detail:
+          '统一版式选「一键排版」；扫描版式问题选「格式检查」；看调整统计选「前后对比」；比对修改痕迹选「双版本修订对比」；定制规范选「样式模板配置」。',
       },
       {
-        title: '下一步：上传 .docx 格式的 Word 文档并选定目标模板',
-        detail: '在左侧上传文件，下拉选择行业模板（如通用标准、政府采购、工程建设等）与输出方式。',
+        title: '上传本地 `.docx` 标书文档',
+        detail:
+          '拖入待处理的 `.docx` 文件；「双版本修订对比」按左原稿、右定稿顺序上传两份文件。',
       },
       {
-        title: '最后一步：点击底部主按钮执行并下载新文档',
-        detail: '几秒处理完成后，点击右侧绿色提示条上的下载按钮保存排好版的新文件（原文件不会被破坏）。',
+        title: '选定样式模板与输出格式',
+        detail:
+          '选择通用公文、政府采购、工程建设、技术标暗标或自定义样式模板，并选定输出 Word 或 PDF。',
+      },
+      {
+        title: '执行排版、检查或对比',
+        detail:
+          '自动规整标题层级、字体字号、行距缩进、页眉页脚与表格边框，或生成带 Word 审阅标记的对比文档。',
+      },
+      {
+        title: '查看统计明细并下载新文件',
+        detail:
+          '在结果区核对版式调整汇总或格式问题明细，下载处理后的新文件。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果手头的文件是老旧的 .doc 或 .wps 格式上传不了',
-        then: '就先用本地 Word 或 WPS 打开它，点击「另存为 .docx」格式后再上传。',
+        title: '仅支持 `.docx` 格式，老版 `.doc` 需先另存转换',
+        detail:
+          '旧版 `.doc` 或 `.wps` 请先在本地 Word/WPS 中「另存为 .docx」再上传。',
       },
       {
-        when: '如果同事改了一版标书发回来，看不出他到底删改了哪些字句',
-        then: '就切到「双版本修订对比」，左边传原稿、右边传修改稿，下载后在 Word「审阅」里就能逐条点接受或拒绝。',
+        title: '只调整版式外观，不改正文且不覆盖原稿',
+        detail:
+          '一键排版仅调整字体、字号、行距、页边距与页眉页脚等样式，生成独立新文件供下载，原文件保持不变。',
       },
       {
-        when: '如果招标书专门指定了特殊的正文字体、字号或页边距',
-        then: '就切到「样式模板配置」按招标要求改好并保存为自定义模板，全站排版和导出都能直接选用。',
+        title: '双版本修订对比按“左原稿、右定稿”上传',
+        detail:
+          '生成的对比稿可在 Microsoft Word「审阅」窗格中逐条查看并接受/拒绝增删修订。',
+      },
+      {
+        title: '特殊排版参数可存为自定义模板复用',
+        detail:
+          '招标书指定特殊字体、字号或页边距时，在「样式模板配置」保存为自定义模板，全站排版与导出通用。',
+      },
+      {
+        title: '大文档处理在后台执行，切页不中断',
+        detail:
+          '数百页或含大量高分辨率图片的文档处理耗时略长，切去其他页面不影响任务，完成后回来下载。',
       },
     ],
   },
 
   knowledge: {
-    summary: '第 1 步 左侧新建分类知识库 → 第 2 步 上传公司资质、业绩与手册 → 第 3 步 搜索测试通过后在写标书时调用',
+    shortSteps: [
+      '按类别新建知识库',
+      '批量上传企业资质与方案',
+      '等待入库并搜索验证',
+      '写标书时按需引用',
+    ],
     steps: [
       {
-        title: '第一步：在左侧新建或选中一个企业知识库',
-        detail: '点击左侧「新建」，建议按资料用途分开建库（如「公司资质与业绩库」「核心产品手册」）。',
+        title: '在左侧按资料类型新建知识库',
+        detail:
+          '点左侧「新建」按用途分库管理，便于精准检索与日常维护。',
       },
       {
-        title: '下一步：把公司资料拖入右侧上传框',
-        detail: '支持批量拖入文字版 PDF、Word 等资料，等待状态全部变成绿色的「入库成功」。',
+        title: '批量上传公司资质、业绩合同与技术方案',
+        detail:
+          '选中目标知识库，将营业执照说明、资质清单、同类业绩合同、人员履历、产品白皮书和技术方案拖入右侧上传区。',
       },
       {
-        title: '最后一步：搜个词测试一下，再去写标书时开启引用',
-        detail: '在下方输入一个产品或资质词点「搜索测试」确认能搜出原文；随后在「投标生成」选 A 模式即可自动引用。',
+        title: '等待入库并用搜索框验证',
+        detail:
+          '状态变为绿色「入库成功」后，在下方搜索框输入核心产品、资质或业绩关键词试查，确认能检出对应原文。',
+      },
+      {
+        title: '在「投标生成」选用知识库模式引用',
+        detail:
+          '前往「投标生成 → ② 章节正文」，选择「结合企业知识库 + 大纲编写（推荐）」，写作时自动匹配带入企业真实资料。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果页面上方弹出黄色警告提示「尚未配好资料检索模型密钥」',
-        then: '先点警告条右侧「去设置里配置」，在模型中心绑好向量检索模型并保存，否则上传资料时会报错。',
+        title: '按“资质、业绩、人员、技术方案”分库命中率更高',
+        detail:
+          '建议分建「企业资质与荣誉」「同类业绩合同」「核心人员证书」「产品与技术方案」等分类库，避免不同资料混杂。',
       },
       {
-        when: '如果传上去的营业执照或业绩合同是纯图片扫描件 PDF',
-        then: '图片里没有可提取的文字会导致搜不出来，请先转为可复制文字的 Word 或文字版 PDF 再上传。',
+        title: '切勿上传过期证书或涉密底价文件',
+        detail:
+          '过期证书、作废授权书和未脱敏成本表入库后可能被误写入标书正文，入库前须把关并定期清理。',
       },
       {
-        when: '如果上传了资料但发现 AI 写标书时完全没用上',
-        then: '请检查「投标生成 → ② 章节正文」左侧的生成模式是否选成了 C 或 D 模式，切回「A模式（知识库+大纲）」就会自动调用了。',
+        title: '同名文件重新上传会自动覆盖旧版',
+        detail:
+          '资质换证、业绩补充或手册升级时保持同名上传即可自动替换旧内容，防止新旧信息冲突。',
+      },
+      {
+        title: '须先配置向量模型，避免纯图片扫描件',
+        detail:
+          '上传前须在「平台设置 → 模型配置」测通向量模型；纯图片扫描件建议先整理为 Word 或文字版 PDF。',
+      },
+      {
+        title: '大批量文档在后台解析入库',
+        detail:
+          '一次上传多份厚重手册或历史标书时，后台持续解析入库，期间可切去其他页面稍后查看状态。',
       },
     ],
   },
 
   news: {
-    summary: '第 1 步 采集或搜索最新招标公告 → 第 2 步 点开公告核对预算与截止期 → 第 3 步 看中商机一键立项去解读',
+    shortSteps: [
+      '完善主营业务关键词',
+      '定向采集或看今日热点',
+      'AI 挑标筛选高匹配商机',
+      '定时监控与一键立项',
+    ],
     steps: [
       {
-        title: '第一步：获取最新标讯',
-        detail: '首次使用先去「六张网采集台」点击采集拉取最新公告，之后即可在「标讯搜索库」按关键词、地区和预算筛选。',
+        title: '维护企业主营业务关键词与画像条件',
+        detail:
+          '梳理核心业务词、目标地区、预算区间及排除词，精准锁定对口商机。',
       },
       {
-        title: '下一步：点开感兴趣的公告查看详情',
-        detail: '点击公告标题，在右侧抽屉查看清洗整理好的预算金额、开标时间、采购人电话及原文链接。',
+        title: '通过「六张网采集台」或「今日热点/商机」拉取公告',
+        detail:
+          '在「六张网采集台」输入业务词一键采集各大官方站点最新公告，或在「今日热点/商机」浏览近期高预算项目。',
       },
       {
-        title: '最后一步：决定投标时点击「一键立项」',
-        detail: '直接把该条标讯转为站内投标项目，下载好招标文件后无缝衔接进入「招标解读」。',
+        title: '在「标讯搜索库」筛选并用 AI 智能挑标评估',
+        detail:
+          '按关键词、地区、预算和时间筛选并启用 AI 智能挑标；点公告标题可在右侧抽屉查看预算、截止时间、联系方式与原文链接。',
+      },
+      {
+        title: '在「定时监控任务」配置自动巡检',
+        detail:
+          '为长期跟进的核心行业词新建定时规则和抓取周期，按时自动拉取新标讯并汇总提醒。',
+      },
+      {
+        title: '看中商机后点击「一键立项」开始做标',
+        detail:
+          '在详情区点「一键立项」，后台自动创建项目并尝试拉取公告附件，完成后直接进入「招标解读」。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果某个外部采购网站提示「冷却中」或「验证码跳过」',
-        then: '说明对方网站开启了防频繁访问保护，直接点公告里的「原文链接」去浏览器查看，或过几分钟再试即可。',
+        title: '关键词宽窄适中，善用排除词',
+        detail:
+          '核心业务词搭配目标地区、预算门槛与排除词组合过滤，可减少无关项目干扰。',
       },
       {
-        when: '如果在微信群或内网看到一条外部没抓到的招标公告想统一纳管',
-        then: '就点「手动导入公告」把网页文字粘贴进来，系统会自动提取预算、时间和联系人入库。',
+        title: '采集与一键立项拉取附件均在后台执行',
+        detail:
+          '采集公告、智能挑标和下载附件均在后台运行，顶部进度条实时更新，切页不中断。',
       },
       {
-        when: '如果想每天自动盯住某几个固定业务词（如“智慧园区”“物业服务”）',
-        then: '就切到「定时监控任务」新建一条监控规则，系统会按设定周期自动为您汇总商机。',
+        title: '定时巡检需保持软件运行',
+        detail:
+          '常驻监控按设定周期自动抓取，需每日定时提醒时请保持软件处于开启状态。',
+      },
+      {
+        title: '需登录下载的附件可在立项后手动补充',
+        detail:
+          '部分交易中心或央企平台需账号登录、扫码或缴费下载文件，立项后从官网下载再拖入「招标解读」即可。',
+      },
+      {
+        title: '遇到站点冷却提示可直达原文或稍后重试',
+        detail:
+          '外部站点出现冷却或验证提示属官网防频繁访问机制，点「原文链接」在浏览器查看或几分钟后重试。',
       },
     ],
   },
 
   settings: {
-    summary: '第 1 步 在下方添加 AI 服务商填好密钥并测试通过 → 第 2 步 在上方选好默认对话与检索模型并保存',
+    shortSteps: [
+      '添加服务商并填 API Key',
+      '指定默认模型并测试连通',
+      '按需配置环节专属模型',
+      '调整运行参数与默认偏好',
+    ],
     steps: [
       {
-        title: '第一步：在「模型中心」下方添加服务商并填入 API Key',
-        detail: '选中您开通的服务商（如 DeepSeek、通义千问、硅基流动等），粘贴密钥，点击「测试连接」确认连通后点保存并开启开关。',
+        title: '在「模型配置」添加服务商并填入 API Key',
+        detail:
+          '选择已开通的服务商（如 DeepSeek、通义千问、硅基流动、OpenAI 等），粘贴 API Key 与接口地址，测试连通后保存并启用。',
       },
       {
-        title: '下一步：在「模型中心」上方绑定默认使用的模型',
-        detail: '分别为「对话生成」（负责读标书和写文章）和「向量检索」（负责企业知识库查资料）选定可用模型并点保存。',
+        title: '指定系统默认模型并测试连通性',
+        detail:
+          '分别为「对话 (LLM)」「向量 (Embedding)」「AI 配图」选定默认模型，逐一测通后保存。',
       },
       {
-        title: '最后一步：回到工作台或招标解读开始干活',
-        detail: '上面两步保存成功后全站 AI 能力就已全部打通，其余高级标签保持默认即可，无需逐个修改。',
+        title: '按需在「智能体模型配置」分配环节专属模型',
+        detail:
+          '可为招标解读、正文编写等不同环节单独指定推理或高速模型；未调整时统一沿用默认对话模型。',
+      },
+      {
+        title: '在「运行参数设置」调整并发与默认偏好',
+        detail:
+          '按需调整批量生成并行章节数、默认写作方式、配图比例与去水印偏好，以及标讯采集回溯时长与挑标门槛。',
       },
     ],
-    ifThens: [
+    notes: [
       {
-        when: '如果点「测试连接」提示失败或拉取不到模型列表',
-        then: '请检查 API Key 前后有没有多粘空格、账户是否有余额，以及接口地址是否填对。',
+        title: '普通用户配好「模型配置」即可使用全套功能',
+        detail:
+          '完成服务商 API Key 录入和默认模型绑定即可开始解读、写标书与审查，其余进阶页签保持默认即可。',
       },
       {
-        when: '如果不用「企业知识库」、只用招标解读和按大纲写标书',
-        then: '只需配好第一项「对话生成」模型就能跑通三步做标书流程；等以后要用知识库时再补配检索模型即可。',
+        title: '知识库与自动配图分别依赖向量模型与生图模型',
+        detail:
+          '招标解读、大纲写标书和审查仅需对话模型；启用「企业知识库」须测通向量模型，启用「AI 自动配图」须测通文生图模型。',
       },
       {
-        when: '如果想让“招标解读”用深度推理模型、“写正文”用高速便宜模型分工搭配',
-        then: '再去「Agent 智能体」标签页单独为对应环节指定模型；平时不改时会自动共用默认模型。',
+        title: '接口限流时调低并行章节数',
+        detail:
+          '批量写作频繁触发限流或排队时，在「运行参数设置」将并行章节数调至 1～2 章，或检查账号配额。',
+      },
+      {
+        title: '连接测试失败优先排查密钥与额度',
+        detail:
+          '常见原因为 API Key 首尾多余空格、接口地址不完整、账户欠费或对应模型未在控制台开通权限。',
+      },
+      {
+        title: 'API 密钥仅存储在本地或自有服务器',
+        detail:
+          '密钥不上传给无关第三方；在「服务连接」开启局域网访问时，请仅在可信办公内网使用并妥善保管。',
       },
     ],
   },
@@ -368,112 +637,139 @@ export default function PageHelpGuide({ moduleKey, style, id }: PageHelpGuidePro
     <Collapsible open={isOpen} onOpenChange={setIsOpen} asChild>
       <Card
         id={id}
-        aria-label="本页操作步骤指引"
+        aria-label="本页操作指引与注意事项"
         style={style}
         className={cn(
           'gap-0 overflow-hidden transition-colors',
-          isOpen ? 'border-blue-200 bg-blue-50/20' : 'border-border bg-card',
+          isOpen ? 'border-blue-200 bg-blue-50/15' : 'border-border bg-card',
         )}
       >
-        {/* 顶部单行步骤主线 + 右侧简洁「展开说明 / 收起说明」（基于 shadcn CollapsibleTrigger） */}
+        {/* 顶部栏：非展开态直接展示粗略步骤胶囊条，窄屏自动换行 */}
         <CollapsibleTrigger asChild>
           <button
             type="button"
-            className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-slate-50/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/20"
+            className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-50/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/20"
           >
-            <div className="flex min-w-0 flex-1 basis-[280px] items-center gap-2.5">
-              <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-blue-50 text-blue-600">
-                <ListOrdered size={14} />
-              </span>
-              <Badge variant="secondary" className="px-2 py-0.5 text-xs">
-                本页步骤
-              </Badge>
-              <span
-                className={cn(
-                  'text-[13px] leading-snug text-slate-700',
-                  isOpen ? 'whitespace-normal' : 'truncate',
-                )}
+            <div className="flex min-w-0 flex-1 basis-[320px] flex-wrap items-center gap-x-2 gap-y-2">
+              <div className="inline-flex shrink-0 items-center gap-2">
+                <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-blue-50 text-blue-600">
+                  <ListOrdered size={14} />
+                </span>
+                <Badge variant="secondary" className="px-2 py-0.5 text-xs font-semibold">
+                  本页流程
+                </Badge>
+              </div>
+
+              <div
+                className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5"
+                aria-label="本页简要流程步骤"
               >
-                {config.summary}
-              </span>
+                {config.shortSteps.map((step, idx) => (
+                  <div key={idx} className="inline-flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-slate-200/90 bg-slate-50/90 px-2.5 py-0.5 text-[12.5px] font-medium leading-snug text-slate-700">
+                      <span className="font-semibold text-blue-600">
+                        {CIRCLED_NUMS[idx] ?? `${idx + 1}.`}
+                      </span>
+                      <span>{step}</span>
+                    </span>
+                    {idx < config.shortSteps.length - 1 && (
+                      <span
+                        aria-hidden="true"
+                        className="select-none text-xs font-medium text-slate-400"
+                      >
+                        →
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
 
-            <span className="inline-flex shrink-0 items-center gap-1 text-[12.5px] font-semibold text-blue-600">
-              <span>{isOpen ? '收起说明' : '展开说明'}</span>
-              {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-blue-200/80 bg-blue-50/70 px-2.5 py-1 text-[12.5px] font-semibold text-blue-700 transition-colors hover:bg-blue-100/70">
+              <span>{isOpen ? '收起' : '展开说明'}</span>
+              {isOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
             </span>
           </button>
         </CollapsibleTrigger>
 
-        {/* 展开内容：左栏「第一步干啥→下一步干啥」，右栏「如果…就…」事项（基于 shadcn CollapsibleContent） */}
+        {/* 展开内容：纯上下垂直结构（上方全宽「详细操作步骤」，正下方全宽「注意事项」） */}
         <CollapsibleContent>
-          <div className="flex flex-col gap-3 border-t border-border bg-card px-4 pt-3.5 pb-4">
-            <div className="grid grid-cols-1 items-start gap-3.5 lg:grid-cols-2">
-              {/* 左栏：按顺序操作步骤 */}
-              <div className="rounded-lg border border-border bg-slate-50/70 p-3.5">
-                <div className="mb-2.5 flex items-center gap-1.5 text-[13px] font-bold text-slate-900">
-                  <ListOrdered size={14} className="text-blue-600" />
-                  <span>到这一页怎么做？（按步骤走）</span>
-                </div>
-
-                <div className="flex flex-col gap-2.5">
-                  {config.steps.map((step, idx) => (
-                    <div
-                      key={idx}
-                      className={cn(
-                        'flex items-start gap-2.5',
-                        idx < config.steps.length - 1 && 'border-b border-dashed border-border pb-2.5',
-                      )}
-                    >
-                      <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-blue-600 text-[11.5px] font-bold text-white tabular-nums">
-                        {idx + 1}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="mb-0.5 text-[13px] font-semibold text-slate-900">
-                          {step.title}
-                        </div>
-                        <div className="text-[12.5px] leading-relaxed text-slate-600">
-                          {step.detail}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+          <div className="flex flex-col gap-4 border-t border-border bg-card px-4 pt-4 pb-4">
+            {/* 第一块（上方，全宽）：详细操作步骤 */}
+            <section
+              aria-label="详细操作步骤"
+              className="w-full rounded-lg border border-border bg-slate-50/70 p-4"
+            >
+              <div className="mb-3 flex items-center gap-2 text-[13.5px] font-bold text-slate-900">
+                <span className="inline-flex size-5 items-center justify-center rounded bg-blue-100/80 text-blue-600">
+                  <ListOrdered size={13} />
+                </span>
+                <span>详细操作步骤</span>
               </div>
 
-              {/* 右栏：如果…就…场景注意事项 */}
-              <div className="rounded-lg border border-border bg-slate-50/70 p-3.5">
-                <div className="mb-2.5 flex items-center gap-1.5 text-[13px] font-bold text-slate-900">
-                  <Lightbulb size={14} className="text-amber-600" />
-                  <span>不同情况怎么处理？（如果…就…）</span>
-                </div>
-
-                <div className="flex flex-col gap-2.5">
-                  {config.ifThens.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className={cn(
-                        idx < config.ifThens.length - 1 && 'border-b border-dashed border-border pb-2.5',
-                      )}
-                    >
-                      <div className="mb-0.5 text-[12.5px] font-semibold leading-snug text-slate-900">
-                        {item.when}
+              <ol className="m-0 flex list-none flex-col gap-3 p-0">
+                {config.steps.map((step, idx) => (
+                  <li
+                    key={idx}
+                    className={cn(
+                      'flex items-start gap-3',
+                      idx < config.steps.length - 1 && 'border-b border-dashed border-border pb-3',
+                    )}
+                  >
+                    <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-blue-600 text-[11.5px] font-bold text-white tabular-nums">
+                      {idx + 1}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-1 text-[13px] font-semibold leading-snug text-slate-900">
+                        {step.title}
                       </div>
-                      <div className="text-[12.5px] leading-relaxed text-slate-600">
-                        → {item.then}
-                      </div>
+                      <p className="m-0 text-[12.5px] leading-relaxed text-slate-600">
+                        {step.detail}
+                      </p>
                     </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+                  </li>
+                ))}
+              </ol>
+            </section>
 
-            <Alert variant="info" className="py-2">
-              <MousePointerClick />
-              <AlertDescription className="text-slate-600">
-                把鼠标停在页面上的任意按钮、统计卡片、模式选项或 ★/▲ 标记上，即可弹出通俗大白话解释。
-              </AlertDescription>
-            </Alert>
+            {/* 第二块（正下方，全宽）：注意事项 */}
+            <section
+              aria-label="注意事项"
+              className="w-full rounded-lg border border-amber-200/80 bg-amber-50/40 p-4"
+            >
+              <div className="mb-3 flex items-center gap-2 text-[13.5px] font-bold text-slate-900">
+                <span className="inline-flex size-5 items-center justify-center rounded bg-amber-100 text-amber-700">
+                  <AlertCircle size={13} />
+                </span>
+                <span>注意事项</span>
+              </div>
+
+              <ul className="m-0 flex list-none flex-col gap-3 p-0">
+                {config.notes.map((note, idx) => (
+                  <li
+                    key={idx}
+                    className={cn(
+                      'flex items-start gap-2.5',
+                      idx < config.notes.length - 1 &&
+                        'border-b border-dashed border-amber-200/80 pb-3',
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-0.5 text-[13px] font-semibold leading-snug text-slate-900">
+                        {note.title}
+                      </div>
+                      <p className="m-0 text-[12.5px] leading-relaxed text-slate-600">
+                        {note.detail}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
           </div>
         </CollapsibleContent>
       </Card>

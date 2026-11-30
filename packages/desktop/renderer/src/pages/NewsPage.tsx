@@ -65,6 +65,7 @@ import {
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { usePreferencesStore } from '../stores/preferencesStore';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 
@@ -246,6 +247,25 @@ const PACE_OPTIONS = [
   { value: 'normal', label: '正常（稳健）' },
   { value: 'calm', label: '从容（低频防封）' },
 ];
+
+const BASE_THRESHOLD_OPTIONS = [
+  { value: 0.5, label: '50%（宽泛）' },
+  { value: 0.6, label: '60%（均衡）' },
+  { value: 0.65, label: '65%（推荐）' },
+  { value: 0.7, label: '70%（精准）' },
+  { value: 0.8, label: '80%（严格）' },
+];
+
+function buildThresholdOptions(currentVal: number): Array<{ value: number; label: string }> {
+  const normalized = Math.round(currentVal * 100) / 100;
+  if (BASE_THRESHOLD_OPTIONS.some((opt) => Math.abs(opt.value - normalized) < 0.001)) {
+    return BASE_THRESHOLD_OPTIONS;
+  }
+  return [
+    ...BASE_THRESHOLD_OPTIONS,
+    { value: normalized, label: `${Math.round(normalized * 100)}%（默认设置）` },
+  ].sort((a, b) => a.value - b.value);
+}
 
 const BUDGET_RANGE_OPTIONS: Array<{ value: BudgetRangeKey; label: string }> = [
   { value: '', label: '不限预算' },
@@ -571,7 +591,9 @@ export default function NewsPage() {
       return val;
     });
   }, []);
-  const [aiPickThreshold, setAiPickThreshold] = useState<number>(0.6);
+  const [aiPickThreshold, setAiPickThreshold] = useState<number>(
+    () => usePreferencesStore.getState().defaultSemanticThreshold,
+  );
   const [aiPickLimit, setAiPickLimit] = useState<number>(30);
   const [aiPickLoading, setAiPickLoading] = useState<boolean>(Boolean(initialNewsSnap?.aiPickLoading));
   const [aiPickProgress, setAiPickProgress] = useState<AiPickProgressState | null>(
@@ -595,11 +617,15 @@ export default function NewsPage() {
 
   // ========== Tab 2: 六张网采集台 ==========
   const [crawlerNetFilter, setCrawlerNetFilter] = useState<string>('all');
-  const [crawlLookbackHours, setCrawlLookbackHours] = useState<number>(72);
+  const [crawlLookbackHours, setCrawlLookbackHours] = useState<number>(
+    () => usePreferencesStore.getState().defaultNewsLookbackHours,
+  );
   const [crawlKeywords, setCrawlKeywords] = useState('');
   const [crawlMustContain, setCrawlMustContain] = useState('');
   const [crawlExclude, setCrawlExclude] = useState('');
-  const [crawlMaxPages, setCrawlMaxPages] = useState<number>(2);
+  const [crawlMaxPages, setCrawlMaxPages] = useState<number>(
+    () => usePreferencesStore.getState().defaultNewsMaxPages,
+  );
   const [crawlPace, setCrawlPace] = useState<string>('fast');
   const [crawlStrictFilter, setCrawlStrictFilter] = useState<boolean>(false);
   const [crawlTaskId, setCrawlTaskId] = useState<string | null>(initialNewsSnap?.crawlTaskId ?? null);
@@ -658,8 +684,12 @@ export default function NewsPage() {
   const [newTaskSources, setNewTaskSources] = useState<string[]>([]);
   const [newTaskCustomSites, setNewTaskCustomSites] = useState('');
   const [newTaskWebhook, setNewTaskWebhook] = useState('');
-  const [newTaskLookback, setNewTaskLookback] = useState<number>(72);
-  const [newTaskMaxPages, setNewTaskMaxPages] = useState<number>(2);
+  const [newTaskLookback, setNewTaskLookback] = useState<number>(
+    () => usePreferencesStore.getState().defaultNewsLookbackHours,
+  );
+  const [newTaskMaxPages, setNewTaskMaxPages] = useState<number>(
+    () => usePreferencesStore.getState().defaultNewsMaxPages,
+  );
   const [newTaskInterval, setNewTaskInterval] = useState<number>(60);
   const [creatingTask, setCreatingTask] = useState(false);
   const [runningTaskId, setRunningTaskId] = useState<string>(initialNewsSnap?.runningTaskId || '');
@@ -679,7 +709,9 @@ export default function NewsPage() {
       return '';
     }
   });
-  const [semanticThreshold, setSemanticThreshold] = useState<number>(0.6);
+  const [semanticThreshold, setSemanticThreshold] = useState<number>(
+    () => usePreferencesStore.getState().defaultSemanticThreshold,
+  );
   const [taskPreviewTitle, setTaskPreviewTitle] = useState<string>(initialNewsSnap?.taskPreviewTitle || '');
   const [taskPreviewTaskId, setTaskPreviewTaskId] = useState<string>(initialNewsSnap?.taskPreviewTaskId || '');
   const [taskPreviewItems, setTaskPreviewItems] = useState<TenderNoticeItem[]>(
@@ -2933,7 +2965,7 @@ export default function NewsPage() {
       if (res.data?.duplicate) {
         showToast('检测到相同链接或标题指纹的已有标讯，已为您打开既有记录');
       } else {
-        showToast('导入成功！系统已自动完成 6 级正则结构化提取并入库');
+        showToast('导入成功，已自动提取关键字段并入库');
       }
       await loadNotices({ page: 1 });
       setSearchPage(1);
@@ -3341,8 +3373,8 @@ export default function NewsPage() {
       setNewTaskSources([]);
       setNewTaskCustomSites('');
       setNewTaskWebhook('');
-      setNewTaskLookback(72);
-      setNewTaskMaxPages(2);
+      setNewTaskLookback(usePreferencesStore.getState().defaultNewsLookbackHours);
+      setNewTaskMaxPages(usePreferencesStore.getState().defaultNewsMaxPages);
       setNewTaskInterval(60);
       setShowAddTask(false);
       showToast('监控任务创建成功');
@@ -4034,7 +4066,7 @@ export default function NewsPage() {
                   16 大官方招投标网站直达导航
                 </span>
                 <span className="bm-section-meta">
-                  点击可在系统默认浏览器直达官网，复制正文后使用「粘贴网页公告导入」快速结构化入库
+                  点击打开官网，复制正文后可粘贴导入
                 </span>
               </div>
               {(catalog?.nets || []).map((net) => {
@@ -4092,15 +4124,10 @@ export default function NewsPage() {
               }}
             />
             <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-              <div>
-                <h3 className="bm-section-title">
-                  <Sparkles size={16} color="var(--color-primary)" />
-                  <span>AI 智能挑标（基于本地标讯库，不重复爬取外网）</span>
-                </h3>
-                <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-                  填写企业画像后直接对当前筛选范围内的标讯逐条打分，落库保存匹配分与一句话推荐理由
-                </p>
-              </div>
+              <h3 className="bm-section-title">
+                <Sparkles size={16} color="var(--color-primary)" />
+                <span>AI 智能挑标</span>
+              </h3>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <label style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                   <span>匹配阈值</span>
@@ -4110,10 +4137,11 @@ export default function NewsPage() {
                     className="bm-select bm-select-sm"
                     style={{ width: 'auto' }}
                   >
-                    <option value={0.5}>50%（宽泛）</option>
-                    <option value={0.6}>60%（推荐）</option>
-                    <option value={0.7}>70%（精准）</option>
-                    <option value={0.8}>80%（严格）</option>
+                    {buildThresholdOptions(aiPickThreshold).map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
@@ -4142,13 +4170,13 @@ export default function NewsPage() {
 
             <div style={{ marginBottom: '12px' }}>
               <label className="bm-label" style={{ fontSize: '12.5px' }}>
-                本公司主营业务、核心产品与资质画像（自动本地保存，与定时监控任务共用）
+                企业业务与资质画像
               </label>
               <textarea
                 rows={3}
                 value={companyProfile}
                 onChange={(e) => setCompanyProfile(e.target.value)}
-                placeholder="例如：本公司具备电子与智能化一级、电力工程施工总承包二级资质，主营华东及华南地区智慧变电站监控、数据中心算力基础设施、工业物联网及政务数字化平台建设项目，优先关注 200 万以上公开招标项目。"
+                placeholder="如：主营智慧园区、算力中心与电力物联网，具备电子与智能化一级资质，关注 200 万以上项目"
                 className="bm-textarea"
                 style={{ minHeight: '72px' }}
               />
@@ -4156,7 +4184,7 @@ export default function NewsPage() {
 
             <div className="bm-toolbar">
               <span className="bm-section-meta">
-                将按上方当前关键词、六张网、公告类型、省份地区及「隐藏已截止」条件筛选待评估标讯
+                按上方当前筛选条件评估待选标讯
               </span>
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                 {aiPickResult && (
@@ -4837,16 +4865,11 @@ export default function NewsPage() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {/* 顶部定向采集控制面板 */}
         <div className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ alignItems: 'flex-start', marginBottom: '16px' }}>
-            <div>
-              <h3 className="bm-section-title">
-                <Globe size={16} color="var(--color-primary)" />
-                <span>六张网定向采集参数配置</span>
-              </h3>
-              <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-                配置回溯时间窗口、关键词漏斗与限流节奏，点击单源或整网立即直采并自动完成 6 级结构化提取
-              </p>
-            </div>
+          <div className="bm-card-header" style={{ alignItems: 'center', marginBottom: '16px' }}>
+            <h3 className="bm-section-title">
+              <Globe size={16} color="var(--color-primary)" />
+              <span>六张网定向采集参数配置</span>
+            </h3>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
               {openBreakerCount > 0 && (
                 <button
@@ -5013,7 +5036,7 @@ export default function NewsPage() {
               <span>仅入库命中关键词的公告</span>
             </label>
             <span className="bm-section-meta">
-              默认不勾选：将抓到的全部最新公告入库并置顶关键词命中项，避免非搜索型门户整批过滤为空
+              不勾选时保留全部最新公告并置顶命中项
             </span>
           </div>
 
@@ -5200,18 +5223,18 @@ export default function NewsPage() {
                 ? {
                     calloutClass: 'bm-callout bm-callout-info',
                     icon: <Compass size={15} style={{ flexShrink: 0, marginTop: '2px' }} />,
-                    title: '前端动态渲染平台（支持点开官网浏览器查看，复制正文即可导入）',
+                    title: '需网页查看的平台（可打开官网复制正文导入）',
                   }
                 : kind === 'blocked'
                   ? {
                       calloutClass: 'bm-callout bm-callout-warning',
                       icon: <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />,
-                      title: '验证码 / WAF 安全防护平台（已主动合规跳过，可点开官网查看）',
+                      title: '需验证访问的平台（已跳过，可打开官网查看）',
                     }
                   : {
                       calloutClass: 'bm-callout bm-callout-danger',
                       icon: <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />,
-                      title: '部分源头网络波动或改版提醒（可点击右侧直达官网浏览）',
+                      title: '部分源头访问异常（可打开官网查看）',
                     };
 
             return (
@@ -5353,7 +5376,7 @@ export default function NewsPage() {
                     </div>
                   </div>
                   <div className="bm-kpi-card bm-kpi-accent-neutral">
-                    <span className="bm-kpi-label">跨平台 MD5 去重跳过</span>
+                    <span className="bm-kpi-label">重复公告跳过</span>
                     <div className="bm-kpi-value" style={{ color: 'var(--color-text-secondary)' }}>
                       {duplicatesSkipped}
                     </div>
@@ -5364,7 +5387,7 @@ export default function NewsPage() {
                   <div className="bm-callout bm-callout-success" style={{ marginTop: '12px', alignItems: 'center' }}>
                     <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
                     <span>
-                      本次扫描到的 {duplicatesSkipped} 条最新公告均已在「标讯搜索库」中（已自动跳过重复入库），下方直接为您展示库内最新标讯：
+                      本次扫描的 {duplicatesSkipped} 条公告均已在库中，下方展示库内最新标讯：
                     </span>
                   </div>
                 )}
@@ -5372,7 +5395,7 @@ export default function NewsPage() {
                 {showNoKeywordHitInfo && (
                   <div className="bm-callout bm-callout-info" style={{ marginTop: '12px' }}>
                     <span>
-                      本次抓到的最新公告暂未直接命中「{crawlReport.usedKeywords}」，系统已为您保留并入库全部 {reportResults.length} 条最新公告供浏览排查；如只想保留命中项，可勾选上方“仅入库命中关键词的公告”。
+                      未命中「{crawlReport.usedKeywords}」，已保留全部 {reportResults.length} 条最新公告；如需仅保留命中项，可勾选上方“仅入库命中关键词的公告”。
                     </span>
                   </div>
                 )}
@@ -5392,16 +5415,11 @@ export default function NewsPage() {
                       borderBottom: '1px solid var(--color-border)',
                     }}
                   >
-                    <div>
-                      <h4 className="bm-section-title">
-                        {isAllDedupFallback
-                          ? `库内已有最新标讯（展示前 ${displayResults.length} 条 / 共 ${noticesTotal} 条）`
-                          : `本次采集到的标讯（展示前 ${previewResults.length} 条 / 共 ${reportResults.length} 条）`}
-                      </h4>
-                      <div className="bm-section-meta" style={{ marginTop: '2px' }}>
-                        无需切页，可直接点击标题查看结构化详情、一键立项解读或打开原网页
-                      </div>
-                    </div>
+                    <h4 className="bm-section-title">
+                      {isAllDedupFallback
+                        ? `库内已有最新标讯（展示前 ${displayResults.length} 条 / 共 ${noticesTotal} 条）`
+                        : `本次采集到的标讯（展示前 ${previewResults.length} 条 / 共 ${reportResults.length} 条）`}
+                    </h4>
                     <button
                       type="button"
                       onClick={handleJumpToNoticesResetAll}
@@ -5668,7 +5686,7 @@ export default function NewsPage() {
                               className="bm-callout bm-callout-warning"
                               style={{ marginTop: '10px', padding: '7px 10px', fontSize: '12px' }}
                             >
-                              <span>该源支持动态渲染，当前未检测到本地浏览器驱动，将仅尝试 HTTP 直采。</span>
+                              <span>未启用深度渲染，当前仅尝试常规抓取。</span>
                             </div>
                           )}
                         </div>
@@ -6154,7 +6172,7 @@ export default function NewsPage() {
         <div className="bm-card-header" style={{ marginBottom: '10px' }}>
           <h3 className="bm-section-title">
             <Sparkles size={15} color="var(--color-primary)" />
-            <span>企业画像描述（用于监控任务「AI 语义过滤」）</span>
+            <span>企业画像（用于 AI 语义过滤）</span>
           </h3>
           <label
             style={{
@@ -6172,10 +6190,11 @@ export default function NewsPage() {
               className="bm-select bm-select-sm"
               style={{ width: 'auto' }}
             >
-              <option value={0.5}>50%（宽泛）</option>
-              <option value={0.6}>60%（推荐）</option>
-              <option value={0.7}>70%（精准）</option>
-              <option value={0.8}>80%（严格）</option>
+              {buildThresholdOptions(semanticThreshold).map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           </label>
         </div>
@@ -6183,7 +6202,7 @@ export default function NewsPage() {
           rows={2}
           value={companyProfile}
           onChange={(e) => setCompanyProfile(e.target.value)}
-          placeholder="填写企业主营产品/服务、行业资质、优势区域及预算偏好（例如：具备电子与智能化一级资质，主营华东及华南地区智慧园区、数据中心算力建设与电力物联网项目，偏好预算 200 万以上项目）"
+          placeholder="填写主营业务、核心资质、优势区域及预算偏好"
           className="bm-textarea"
           style={{ minHeight: '64px' }}
         />
@@ -6192,40 +6211,35 @@ export default function NewsPage() {
       {/* 监控任务列表与新建面板 */}
       <div className="bm-card bm-card-pad">
         <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <h3 className="bm-section-title">
-                <Bell size={16} color="var(--color-primary)" />
-                <span>定时监控任务</span>
-              </h3>
-              {schedulerStatus && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <h3 className="bm-section-title">
+              <Bell size={16} color="var(--color-primary)" />
+              <span>定时监控任务</span>
+            </h3>
+            {schedulerStatus && (
+              <span
+                className={`bm-badge ${schedulerStatus.running ? 'bm-badge-success' : 'bm-badge-neutral'}`}
+                title={
+                  schedulerStatus.last_tick_at
+                    ? `最近巡检：${new Date(schedulerStatus.last_tick_at).toLocaleString()}`
+                    : '定时巡检状态'
+                }
+              >
                 <span
-                  className={`bm-badge ${schedulerStatus.running ? 'bm-badge-success' : 'bm-badge-neutral'}`}
-                  title={
-                    schedulerStatus.last_tick_at
-                      ? `最近巡检：${new Date(schedulerStatus.last_tick_at).toLocaleString()}`
-                      : '内置免 Redis 定时巡检引擎状态'
-                  }
-                >
-                  <span
-                    style={{
-                      width: '6px',
-                      height: '6px',
-                      borderRadius: '50%',
-                      background: schedulerStatus.running ? 'var(--color-success)' : 'var(--color-text-muted)',
-                    }}
-                  />
-                  <span>
-                    {schedulerStatus.running
-                      ? `内置自动巡检运行中（${schedulerStatus.active_tasks_count} 个活跃）`
-                      : '内置自动巡检未启动'}
-                  </span>
+                  style={{
+                    width: '6px',
+                    height: '6px',
+                    borderRadius: '50%',
+                    background: schedulerStatus.running ? 'var(--color-success)' : 'var(--color-text-muted)',
+                  }}
+                />
+                <span>
+                  {schedulerStatus.running
+                    ? `自动巡检运行中（${schedulerStatus.active_tasks_count} 个活跃）`
+                    : '自动巡检未启动'}
                 </span>
-              )}
-            </div>
-            <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-              配置多源关键词漏斗与群机器人 Webhook，内置调度器自动周期巡检并触发桌面通知推送
-            </p>
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             <button
@@ -6275,7 +6289,7 @@ export default function NewsPage() {
               </div>
               <div>
                 <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                  包含关键词（逗号分隔，命中任意即匹配）*
+                  包含关键词（逗号分隔）*
                 </label>
                 <input
                   type="text"
@@ -6287,7 +6301,7 @@ export default function NewsPage() {
               </div>
               <div>
                 <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                  必含关键词（可选，须全部包含）
+                  必含关键词（可选）
                 </label>
                 <input
                   type="text"
@@ -6299,7 +6313,7 @@ export default function NewsPage() {
               </div>
               <div>
                 <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                  排除关键词（可选，命中即剔除）
+                  排除关键词（可选）
                 </label>
                 <input
                   type="text"
@@ -6362,7 +6376,7 @@ export default function NewsPage() {
             {/* 点选六张网 */}
             <div style={{ marginBottom: '12px' }}>
               <label className="bm-label" style={{ fontSize: '12px', marginBottom: '6px' }}>
-                按「六张网」快捷选择监控领域（可多选，不选则按下方源头或默认高可用源执行）
+                按「六张网」选择领域（可多选）
               </label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
                 {(catalog?.nets || []).map((net) => {
@@ -6385,7 +6399,7 @@ export default function NewsPage() {
             {/* 勾选 16 个内置采集源头 */}
             <div style={{ marginBottom: '12px' }}>
               <label className="bm-label" style={{ fontSize: '12px', marginBottom: '6px' }}>
-                精准勾选内置采集源头（已选 {newTaskSources.length} / {catalog?.sources.length || 0}）
+                勾选采集源头（已选 {newTaskSources.length} / {catalog?.sources.length || 0}）
               </label>
               <div
                 style={{
@@ -6436,7 +6450,7 @@ export default function NewsPage() {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px', marginBottom: '16px' }}>
               <div>
                 <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                  附加自定义监控网址（逗号分隔，可选）
+                  自定义监控网址（可选）
                 </label>
                 <input
                   type="text"
@@ -6448,7 +6462,7 @@ export default function NewsPage() {
               </div>
               <div>
                 <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                  群机器人 Webhook（支持飞书 / 企业微信 / 钉钉群机器人自动推送）
+                  群机器人推送地址（飞书 / 企微 / 钉钉，可选）
                 </label>
                 <input
                   type="url"
@@ -6991,7 +7005,7 @@ export default function NewsPage() {
                 }}
               >
                 <Hash size={12} />
-                <span>MD5 指纹：</span>
+                <span>内容指纹：</span>
                 <code
                   style={{
                     background: 'var(--color-surface)',
@@ -7257,7 +7271,7 @@ export default function NewsPage() {
             <section>
               <div className="bm-section-title" style={{ fontSize: '14px', marginBottom: '10px' }}>
                 <Briefcase size={15} color="var(--color-warning)" />
-                <span>商务核心要素（6 级漏斗提取）</span>
+                <span>商务核心要素</span>
               </div>
               <div
                 className="bm-card bm-card-pad-sm"
@@ -7278,7 +7292,7 @@ export default function NewsPage() {
                   <div>
                     <div className="bm-kpi-label">
                       预算 / 控制价
-                      {drawerNotice.budget_label ? `（命中级别：${drawerNotice.budget_label}）` : ''}
+                      {drawerNotice.budget_label ? `（${drawerNotice.budget_label}）` : ''}
                     </div>
                     <div
                       className="bm-kpi-value"
@@ -7351,7 +7365,7 @@ export default function NewsPage() {
             <section>
               <div className="bm-section-title" style={{ fontSize: '14px', marginBottom: '10px' }}>
                 <Phone size={15} color="var(--color-success)" />
-                <span>防错配联系人列表（50 字符邻近窗口配对）</span>
+                <span>联系人列表</span>
               </div>
               {drawerNotice.contacts && drawerNotice.contacts.length > 0 ? (
                 <div className="bm-table-wrap">
@@ -7614,15 +7628,10 @@ export default function NewsPage() {
               flexShrink: 0,
             }}
           >
-            <div>
-              <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
-                <ClipboardPaste size={17} color="var(--color-primary)" />
-                <span>粘贴网页公告导入</span>
-              </h3>
-              <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-                复制任意招投标网页公告直接粘贴，系统自动解析关键商务字段并入库，立即进入投标解读
-              </p>
-            </div>
+            <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
+              <ClipboardPaste size={17} color="var(--color-primary)" />
+              <span>粘贴网页公告导入</span>
+            </h3>
             <button
               type="button"
               onClick={() => setManualModalOpen(false)}
@@ -7635,22 +7644,9 @@ export default function NewsPage() {
 
           {/* 弹窗滚动表单区 */}
           <div style={{ flex: 1, overflowY: 'auto', padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            {/* 三步使用提示 */}
-            <div className="bm-callout bm-callout-info" style={{ flexDirection: 'column', gap: '4px', fontSize: '12.5px' }}>
-              <div>
-                <strong>1.</strong> 遇到需验证码或动态网页，可点击「打开官网」在浏览器中打开原公告
-              </div>
-              <div>
-                <strong>2.</strong> 复制网页上的公告标题与正文粘贴到下方（原文链接为选填项）
-              </div>
-              <div>
-                <strong>3.</strong> 系统自动提取预算、截止时间、采购人与联系人电话并入库，随后可一键转投标项目
-              </div>
-            </div>
-
             <div>
               <label className="bm-label" style={{ fontSize: '12.5px' }}>
-                公告标题（推荐填写；留空将自动取正文首行）
+                公告标题（留空取正文首行）
               </label>
               <input
                 type="text"
@@ -7663,13 +7659,13 @@ export default function NewsPage() {
 
             <div>
               <label className="bm-label" style={{ fontSize: '12.5px' }}>
-                公告正文内容（推荐直接 Ctrl+A / Ctrl+C 复制粘贴网页正文）
+                公告正文 *
               </label>
               <textarea
                 rows={7}
                 value={manualContent}
                 onChange={(e) => setManualContent(e.target.value)}
-                placeholder="粘贴招标公告全文（系统将自动提取预算金额/最高限价、采购人、代理机构、投标截止时间、项目联系人及电话）..."
+                placeholder="粘贴公告全文，自动提取预算、截止时间、采购人与联系方式..."
                 className="bm-textarea"
                 style={{ minHeight: '150px' }}
               />
@@ -7731,13 +7727,13 @@ export default function NewsPage() {
 
             <div>
               <label className="bm-label" style={{ fontSize: '12.5px' }}>
-                原文链接（选填，不填也可直接导入）
+                原文链接（选填）
               </label>
               <input
                 type="url"
                 value={manualUrl}
                 onChange={(e) => setManualUrl(e.target.value)}
-                placeholder="选填：https://...（粘贴浏览器地址栏链接，留空不影响导入）"
+                placeholder="https://..."
                 className="bm-input"
               />
             </div>
@@ -7759,7 +7755,7 @@ export default function NewsPage() {
               )}
               <div>
                 <label className="bm-label" style={{ fontSize: '12.5px' }}>
-                  项目编号（选填，正文含编号时可自动提取）
+                  项目编号（选填）
                 </label>
                 <input
                   type="text"
@@ -7816,7 +7812,7 @@ export default function NewsPage() {
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">招投标标讯与六张网采集中心</h2>
           <p className="bm-page-subtitle">
-            六张网多源深网采集 · 6 级预算与防错配联系人结构化检索 · 今日商机监控 · 一键立项招标解读
+            六张网标讯采集、商机筛选与一键立项解读
           </p>
         </div>
 
@@ -7824,8 +7820,8 @@ export default function NewsPage() {
           {catalog && (
             <>
               <Tooltip
-                title="六张网招采站点覆盖范围"
-                content="“六张网”是行业里对政府采购网、公共资源交易中心、央企国企采购平台、军队采购网、金融招采、通信运营商招采六大主流官方招标渠道的统称。"
+                title="六张网招采站点"
+                content="覆盖政采、公资、央国企、军队、金融、运营商六大官方渠道"
               >
                 <span className="bm-badge bm-badge-neutral" style={{ height: '26px', padding: '0 10px' }}>
                   已接入 <strong style={{ color: 'var(--color-text)' }}>{catalog.nets.length}</strong> 张网 /{' '}
@@ -7833,11 +7829,11 @@ export default function NewsPage() {
                 </span>
               </Tooltip>
               <Tooltip
-                title="网页采集引擎状态"
+                title="采集模式"
                 content={
                   catalog.browser?.available
-                    ? '已支持自动渲染动态采购网页，采集成功率更高。'
-                    : '当前使用轻量快速抓取模式，绝大部分公开招标公告均可正常采集。'
+                    ? '支持动态网页渲染采集'
+                    : '常规网页快速抓取模式'
                 }
               >
                 <span
@@ -8030,28 +8026,28 @@ export default function NewsPage() {
                 label: '标讯搜索库',
                 count: noticesTotal,
                 icon: <Search size={14} />,
-                tip: '在已经抓取到本地的招标公告里按关键词、省份、预算金额快速筛选，挑中后可一键转成投标项目。',
+                tip: '按关键词、地区、预算筛选本地标讯并一键立项',
               },
               {
                 key: 'crawler' as NewsTab,
                 label: '六张网采集台',
                 count: catalog?.sources.length || 16,
                 icon: <Globe size={14} />,
-                tip: '输入业务关键词（如智慧园区、服务器采购），实时去政采、公资、央企等官方招标网拉取最新公告入库。',
+                tip: '从六张网官方招采平台实时抓取最新公告',
               },
               {
                 key: 'today-hot' as NewsTab,
                 label: '今日热点/商机',
                 count: hotStats.total,
                 icon: <TrendingUp size={14} />,
-                tip: '自动汇总近期预算较高或与您常搜领域高度契合的重点招标商机。',
+                tip: '汇总近期高预算与高匹配度重点商机',
               },
               {
                 key: 'tasks' as NewsTab,
                 label: '定时监控任务',
                 count: tasks.length,
                 icon: <Bell size={14} />,
-                tip: '设好关注的关键词与自动巡检时间（如每天早 9 点），有新标讯自动采集并提醒，不用天天手工刷网。',
+                tip: '按周期自动巡检新标讯并推送提醒',
               },
             ] as const
           ).map((tab) => {

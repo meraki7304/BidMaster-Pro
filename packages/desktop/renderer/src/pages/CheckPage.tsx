@@ -3483,19 +3483,19 @@ export default function CheckPage() {
     {
       key: 'core',
       title: '核心合规与招投标对照',
-      subtitle: '对照招标文件逐条核查硬性响应、废标红线与评分覆盖',
+      subtitle: '硬性响应、废标红线与评分覆盖',
       keys: ['fullCheck', 'compliance', 'disqualification', 'mandatoryReq', 'crossCheck', 'fitScore'],
     },
     {
       key: 'qualification',
       title: '资质、商务与程序合规',
-      subtitle: '证书有效期、保证金、签章、联合体与电子标规范校验',
+      subtitle: '证书有效期、保证金、签章与电子标规范',
       keys: ['qualification', 'deposit', 'signature', 'validity', 'sampleReport', 'jointBid', 'ebidSubmit'],
     },
     {
       key: 'quality',
       title: '报价与内容质量风控',
-      subtitle: '限价算术逻辑、跨章一致性、查重与文本质量综合评估',
+      subtitle: '报价逻辑、跨章一致性、查重与文本质检',
       keys: ['pricing', 'pricingLogic', 'consistency', 'duplicate', 'docIntegrity', 'aiTextCheck', 'selfcheck', 'riskScore'],
     },
   ];
@@ -3936,7 +3936,7 @@ export default function CheckPage() {
             <span className="bm-badge bm-badge-neutral">独立工具</span>
           </div>
           <p className="bm-page-subtitle">
-            面向外部已有标书或站内生成项目，提供 21 项合规性、废标红线、★▲ 参数偏离与交叉比对审查
+            21 项合规、废标红线、参数偏离与交叉审查
           </p>
         </div>
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
@@ -3945,7 +3945,7 @@ export default function CheckPage() {
               title="前往标书导出"
               content={
                 exportStepAccess.unlocked
-                  ? '体检没问题后，点击进入第 3 步把站内标书导出为正式 Word / PDF 成稿。'
+                  ? '审查完成后导出正式 Word / PDF 标书'
                   : exportStepAccess.disabledReason
               }
             >
@@ -3974,8 +3974,8 @@ export default function CheckPage() {
       <div className="bm-toolbar">
         <div className="bm-segmented" role="tablist" aria-label="标书审查模式">
           <Tooltip
-            title="外部标书对比（独立查错）"
-            content="适合您手里已经有在线下写好的投标 Word / PDF，直接上传文件和招标书做体检，不需要建站内项目。"
+            title="外部标书对比"
+            content="上传线下投标与招标文件直接审查"
           >
             <button
               type="button"
@@ -3989,8 +3989,8 @@ export default function CheckPage() {
             </button>
           </Tooltip>
           <Tooltip
-            title="站内项目体检（免上传）"
-            content="适合您刚在本软件第 1 步解读完招标书、第 2 步写完各章正文的项目，直接读取站内内容自动体检，不用重新传文件。"
+            title="站内项目体检"
+            content="直接读取当前项目的招标解读与生成章节"
           >
             <button
               type="button"
@@ -4004,11 +4004,6 @@ export default function CheckPage() {
             </button>
           </Tooltip>
         </div>
-        <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-          {checkMode === 'upload'
-            ? '上传线下投标与招标文件执行对照审查；仅上传投标文件可做查重、报价与文本质检'
-            : '自动读取顶部所选项目的招标解读结果与已生成标书章节正文，无需重复上传'}
-        </span>
       </div>
 
       {/* 审查对象上下文 / 文件上传区 */}
@@ -4024,37 +4019,21 @@ export default function CheckPage() {
                 ? '双文件就绪（支持全部 21 项审查）'
                 : bidFile
                   ? '已上传投标文件'
-                  : uploadFileHints.bidFileName
-                    ? `上次审查文件：${uploadFileHints.bidFileName}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}（如需重跑请重新选择文件）`
-                    : '请上传投标文件开始审查'}
+                  : (uploadFileHints.bidFileName || uploadFileHints.tenderFileName)
+                    ? `上次审查：${uploadFileHints.bidFileName || '未记录'}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}（重跑请重新选择文件）`
+                    : '请上传投标文件'}
             </span>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
             {renderUploadZone('投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.pdf,.txt,.md', true)}
             {renderUploadZone('招标文件（可选）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.pdf,.txt,.md', false)}
           </div>
-          {!bidFile && (uploadFileHints.bidFileName || uploadFileHints.tenderFileName) && (
-            <div className="bm-callout bm-callout-warning" style={{ marginTop: '12px' }}>
-              <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>
-                已保留上次外部审查上下文（投标文件：{uploadFileHints.bidFileName || '未记录'}
-                {uploadFileHints.tenderFileName ? `；招标文件：${uploadFileHints.tenderFileName}` : ''}
-                ）。浏览器安全限制无法自动恢复本地文件句柄，如需发起新一轮审查请重新选择文件。
-              </span>
-            </div>
-          )}
-          <div className="bm-callout bm-callout-info" style={{ marginTop: '14px' }}>
-            <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>
-              上传招标文件后可解锁合规性检查、废标项检查、★▲ 参数对照、交叉比对与贴合度评分；仅上传投标文件时可执行标书查重、AI 文本检查与报价核查等专项体检。
-            </span>
-          </div>
         </section>
       )}
 
       {checkMode === 'project' && (
         <section aria-label="当前检查的投标项目" className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ marginBottom: '6px' }}>
+          <div className="bm-card-header" style={{ marginBottom: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <h3 className="bm-section-title">
                 <FolderOpen size={16} color="var(--color-primary)" />
@@ -4071,11 +4050,8 @@ export default function CheckPage() {
               )}
             </div>
           </div>
-          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.55 }}>
-            直接关联当前项目已解析的招标要求与「Step 2 投标生成」产出的各章节正文，免上传一键核查。
-          </p>
 
-          <details style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px dashed var(--color-border)' }}>
+          <details style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px dashed var(--color-border)' }}>
             <summary style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
               上传外部成稿覆盖项目正文（高级可选）
             </summary>
@@ -4130,7 +4106,7 @@ export default function CheckPage() {
                     {bidUploadMsg.text}
                   </span>
                 ) : (
-                  '仅在您已线下修改定稿并希望以该文件替代站内章节正文参与本项目审查时使用；一般场景请直接跳过。'
+                  '上传线下定稿以替代站内章节参与审查（一般无需上传）'
                 )}
               </div>
             </div>
@@ -4198,80 +4174,70 @@ export default function CheckPage() {
                     const isSelected = activeCheck === opt.key;
 
                     return (
-                      <Tooltip
+                      <button
                         key={opt.key}
-                        display="block"
-                        title={opt.label}
-                        content={
-                          disabled
-                            ? `${opt.description}（此项需对照招标要求，请先在上方补传招标文件后即可使用）`
-                            : opt.description
-                        }
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'flex-start',
+                          gap: '4px',
+                          padding: '11px 13px',
+                          borderRadius: '9px',
+                          border: isSelected
+                            ? '1.5px solid var(--color-primary)'
+                            : '1px solid var(--color-border)',
+                          background: isSelected
+                            ? '#f8fbff'
+                            : disabled
+                              ? 'var(--color-surface-subtle)'
+                              : 'var(--color-surface)',
+                          boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
+                          cursor: disabled ? 'not-allowed' : 'pointer',
+                          textAlign: 'left',
+                          opacity: disabled ? 0.58 : 1,
+                          transition: 'all var(--transition-fast)',
+                        }}
                       >
-                        <button
-                          type="button"
-                          disabled={disabled}
-                          onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
-                          style={{
-                            width: '100%',
-                            height: '100%',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            alignItems: 'flex-start',
-                            gap: '4px',
-                            padding: '11px 13px',
-                            borderRadius: '9px',
-                            border: isSelected
-                              ? '1.5px solid var(--color-primary)'
-                              : '1px solid var(--color-border)',
-                            background: isSelected
-                              ? '#f8fbff'
-                              : disabled
-                                ? 'var(--color-surface-subtle)'
-                                : 'var(--color-surface)',
-                            boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                            cursor: disabled ? 'not-allowed' : 'pointer',
-                            textAlign: 'left',
-                            opacity: disabled ? 0.58 : 1,
-                            transition: 'all var(--transition-fast)',
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
-                            <span
-                              style={{
-                                fontSize: '13px',
-                                fontWeight: 600,
-                                color: isSelected
-                                  ? 'var(--color-primary)'
-                                  : disabled
-                                    ? 'var(--color-text-muted)'
-                                    : 'var(--color-text)',
-                              }}
-                            >
-                              {opt.label}
-                            </span>
-                            <span
-                              aria-hidden="true"
-                              style={{
-                                width: '13px',
-                                height: '13px',
-                                borderRadius: '50%',
-                                border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                                background: 'var(--color-surface)',
-                                flexShrink: 0,
-                              }}
-                            />
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                          <span
+                            style={{
+                              fontSize: '13px',
+                              fontWeight: 600,
+                              color: isSelected
+                                ? 'var(--color-primary)'
+                                : disabled
+                                  ? 'var(--color-text-muted)'
+                                  : 'var(--color-text)',
+                            }}
+                          >
+                            {opt.label}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: '13px',
+                              height: '13px',
+                              borderRadius: '50%',
+                              border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                              background: 'var(--color-surface)',
+                              flexShrink: 0,
+                            }}
+                          />
+                        </div>
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                          {opt.description}
+                        </div>
+                        {disabled && (
+                          <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
+                            需先上传招标文件
                           </div>
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
-                            {opt.description}
-                          </div>
-                          {disabled && (
-                            <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
-                              需先上传招标文件
-                            </div>
-                          )}
-                        </button>
-                      </Tooltip>
+                        )}
+                      </button>
                     );
                   })}
                 </div>

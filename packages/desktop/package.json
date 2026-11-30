@@ -50,6 +50,10 @@
     "electron@41.5.1": true,
     "esbuild@0.27.7": true
   },
+  "trustedDependencies": [
+    "electron",
+    "esbuild"
+  ],
   "build": {
     "appId": "pro.bidmaster.desktop",
     "productName": "BidMaster Pro",

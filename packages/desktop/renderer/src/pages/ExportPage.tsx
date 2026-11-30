@@ -401,7 +401,7 @@ export default function ExportPage() {
         setTimeout(() => URL.revokeObjectURL(url), 3000);
         const okMsg = {
           type: 'success' as const,
-          text: `《${a.download}》已开始下载（${(blob.size / 1024).toFixed(0)} KB），您可随时点击下方按钮再次下载。`,
+          text: `《${a.download}》已开始下载（${(blob.size / 1024).toFixed(0)} KB）`,
         };
         patchProjectSnapshot(reqProjectId, { exportMsg: okMsg });
         if (mountedRef.current && selectedProjectIdRef.current === reqProjectId) {
@@ -600,8 +600,8 @@ export default function ExportPage() {
             const okMsg = {
               type: 'success' as const,
               text: autoDownloadOnFinish
-                ? `《${filename}》导出已就绪，正在触发浏览器下载...`
-                : `上次导出的《${filename}》已在后台生成完成，点击下方按钮即可下载。`,
+                ? `《${filename}》已就绪，正在下载...`
+                : `上次导出的《${filename}》已在后台生成，点击下方按钮下载。`,
             };
             patchProjectSnapshot(reqProjectId, {
               exportingType: null,
@@ -1392,7 +1392,7 @@ export default function ExportPage() {
         <StepHeader
           step={3}
           title="标书导出"
-          subtitle="汇总当前项目章节完成情况，选择版式模板一键组装导出 Word / PDF / 压缩包"
+          subtitle="核对章节进度，套用模板导出 Word / PDF / 压缩包"
           color="#0f766e"
         />
       </div>
@@ -1451,7 +1451,7 @@ export default function ExportPage() {
               尚未选择投标项目
             </div>
             <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-              请先在顶部导航栏的「项目」下拉框中选择需要导出的投标项目，系统将自动汇总该项目已生成的标书章节进度。
+              请在顶部选择需要导出的投标项目
             </div>
           </div>
         ) : chaptersLoading ? (
@@ -1469,109 +1469,91 @@ export default function ExportPage() {
           <>
             {/* 3 张纯白人因 KPI 指标卡 */}
             <div className="bm-kpi-grid bm-kpi-grid-3" style={{ marginBottom: '16px' }}>
-              <Tooltip
-                display="block"
-                title="已生成章节"
-                content="当前项目已经写好正文的章节数占总大纲章节数的比例。只有已写好正文的章节会被组装进导出的正式标书中。"
-              >
-                <div className={`bm-kpi-card ${completionPct === 100 ? 'bm-kpi-accent-success' : 'bm-kpi-accent-primary'}`}>
-                  <div className="bm-kpi-head">
-                    <span className="bm-kpi-label">已生成章节</span>
-                    <span
-                      className="bm-kpi-icon"
-                      style={{
-                        background: completionPct === 100 ? 'var(--color-success-light)' : 'var(--color-primary-light)',
-                        color: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
-                      }}
-                    >
-                      <CheckCircle2 size={15} />
-                    </span>
-                  </div>
-                  <div className="bm-kpi-value">
-                    {generatedCount}{' '}
-                    <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
-                      / {totalChapters} 章
-                    </span>
-                  </div>
-                  <div
+              <div className={`bm-kpi-card ${completionPct === 100 ? 'bm-kpi-accent-success' : 'bm-kpi-accent-primary'}`}>
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">已生成章节</span>
+                  <span
+                    className="bm-kpi-icon"
                     style={{
-                      height: '5px',
-                      background: 'var(--color-surface-muted)',
-                      borderRadius: '999px',
-                      overflow: 'hidden',
-                      marginTop: '2px',
+                      background: completionPct === 100 ? 'var(--color-success-light)' : 'var(--color-primary-light)',
+                      color: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
                     }}
                   >
-                    <div
-                      style={{
-                        width: `${completionPct}%`,
-                        height: '100%',
-                        borderRadius: '999px',
-                        background: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
-                        transition: 'width 0.25s ease',
-                      }}
-                    />
-                  </div>
+                    <CheckCircle2 size={15} />
+                  </span>
                 </div>
-              </Tooltip>
-
-              <Tooltip
-                display="block"
-                title="累计正文字数"
-                content="所有已完成章节合并后的标书总字数预估（不含自动生成的封面与目录页）。"
-              >
-                <div className="bm-kpi-card bm-kpi-accent-neutral">
-                  <div className="bm-kpi-head">
-                    <span className="bm-kpi-label">累计正文字数</span>
-                    <span
-                      className="bm-kpi-icon"
-                      style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-body)' }}
-                    >
-                      <FileText size={15} />
-                    </span>
-                  </div>
-                  <div className="bm-kpi-value">
-                    {totalWords.toLocaleString()}{' '}
-                    <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>字</span>
-                  </div>
-                  <div className="bm-kpi-meta">
-                    {generatedCount > 0
-                      ? `平均每章约 ${Math.round(totalWords / generatedCount).toLocaleString()} 字`
-                      : '暂无已生成正文'}
-                  </div>
+                <div className="bm-kpi-value">
+                  {generatedCount}{' '}
+                  <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                    / {totalChapters} 章
+                  </span>
                 </div>
-              </Tooltip>
-
-              <Tooltip
-                display="block"
-                title="待完成章节"
-                content="大纲里还没写正文的空白章节数量。若大于 0，建议先点右上角「返回投标生成」补齐，避免导出的标书缺章。"
-              >
-                <div className={`bm-kpi-card ${pendingCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-success'}`}>
-                  <div className="bm-kpi-head">
-                    <span className="bm-kpi-label">待完成章节</span>
-                    <span
-                      className="bm-kpi-icon"
-                      style={{
-                        background: pendingCount > 0 ? 'var(--color-warning-light)' : 'var(--color-success-light)',
-                        color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)',
-                      }}
-                    >
-                      {pendingCount > 0 ? <Clock size={15} /> : <CheckCircle2 size={15} />}
-                    </span>
-                  </div>
+                <div
+                  style={{
+                    height: '5px',
+                    background: 'var(--color-surface-muted)',
+                    borderRadius: '999px',
+                    overflow: 'hidden',
+                    marginTop: '2px',
+                  }}
+                >
                   <div
-                    className="bm-kpi-value"
-                    style={{ color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)' }}
-                  >
-                    {pendingCount}{' '}
-                    <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>章</span>
-                  </div>
-                  <div className="bm-kpi-meta">
-                    {pendingCount > 0 ? '导出时仅组装已生成正文的章节' : '全部章节正文已就绪'}
-                  </div>
+                    style={{
+                      width: `${completionPct}%`,
+                      height: '100%',
+                      borderRadius: '999px',
+                      background: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
+                      transition: 'width 0.25s ease',
+                    }}
+                  />
                 </div>
-              </Tooltip>
+              </div>
+
+              <div className="bm-kpi-card bm-kpi-accent-neutral">
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">累计正文字数</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-body)' }}
+                  >
+                    <FileText size={15} />
+                  </span>
+                </div>
+                <div className="bm-kpi-value">
+                  {totalWords.toLocaleString()}{' '}
+                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>字</span>
+                </div>
+                <div className="bm-kpi-meta">
+                  {generatedCount > 0
+                    ? `平均每章约 ${Math.round(totalWords / generatedCount).toLocaleString()} 字`
+                    : '暂无已生成正文'}
+                </div>
+              </div>
+
+              <div className={`bm-kpi-card ${pendingCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-success'}`}>
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">待完成章节</span>
+                  <span
+                    className="bm-kpi-icon"
+                    style={{
+                      background: pendingCount > 0 ? 'var(--color-warning-light)' : 'var(--color-success-light)',
+                      color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)',
+                    }}
+                  >
+                    {pendingCount > 0 ? <Clock size={15} /> : <CheckCircle2 size={15} />}
+                  </span>
+                </div>
+                <div
+                  className="bm-kpi-value"
+                  style={{ color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)' }}
+                >
+                  {pendingCount}{' '}
+                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>章</span>
+                </div>
+                <div className="bm-kpi-meta">
+                  {pendingCount > 0 ? '仅导出已生成章节' : '全部章节已就绪'}
+                </div>
+              </div>
             </div>
 
             {generatedCount === 0 ? (
@@ -1586,7 +1568,7 @@ export default function ExportPage() {
                       {totalChapters === 0 ? '当前项目尚未创建大纲或章节' : '当前项目尚未生成任何章节正文'}
                     </div>
                     <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
-                      请先前往「Step 2 投标生成」编排大纲并生成至少 1 个章节的正文内容，完成后即可在此套用模板一键组装导出 Word / PDF。
+                      请先前往「投标生成」生成至少 1 个章节正文后再导出。
                     </div>
                   </div>
                 </div>
@@ -1606,7 +1588,7 @@ export default function ExportPage() {
                   <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
                     <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
                     <span>
-                      当前还有 {pendingCount} 个章节待生成，直接导出时仅组装已生成正文的 {generatedCount} 个章节；您也可以先返回「投标生成」补齐后再导出。
+                      还有 {pendingCount} 章待生成，当前导出仅包含已生成的 {generatedCount} 章。
                     </span>
                   </div>
                 )}
@@ -1673,9 +1655,8 @@ export default function ExportPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <h3 className="bm-section-title">
                 <Stamp size={16} color="var(--color-primary)" />
-                <span>投标封面信息配置（正式三节标书）</span>
+                <span>投标封面配置</span>
               </h3>
-              <span className="bm-badge bm-badge-primary">封面无页码 · 目录罗马数字 · 正文阿拉伯数字</span>
               {coverDirty && (
                 <span className="bm-badge bm-badge-warning">未保存（导出时自动保存）</span>
               )}
@@ -1695,7 +1676,7 @@ export default function ExportPage() {
             <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
               <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
               <span>
-                当前已选用「技术标暗标」：默认导出将自动省略含投标人/法定代表人信息的明标封面，并清空页眉横线、页码与 Word/PDF 文档作者元数据以防盲评废标。
+                已选用「技术标暗标」：导出将自动省略封面、页眉页脚、页码及文档作者信息。
               </span>
             </div>
           )}
@@ -1768,17 +1749,17 @@ export default function ExportPage() {
               />
             </div>
             <div>
-              <label className="bm-label">标书版本（右上角框注）</label>
+              <label className="bm-label">标书版本</label>
               <div className="bm-segmented" style={{ width: '100%' }}>
                 {(['正本', '副本'] as const).map((ct) => (
                   <Tooltip
                     key={ct}
                     wrapperStyle={{ flex: 1 }}
-                    title={ct === '正本' ? '正本（法律基准原件）' : '副本（评委审阅分发件）'}
+                    title={ct}
                     content={
                       ct === '正本'
-                        ? '将在封面右上角自动印上「正本」方框，用于逐页加盖鲜章或作为唯一法律效力原件。'
-                        : '将在封面右上角自动印上「副本」方框。纸质标常见“一正四副”要求，先导一份正本，再切到这里导一份副本打印即可。'
+                        ? '封面右上角标注「正本」，用于加盖鲜章'
+                        : '封面右上角标注「副本」，用于分发审阅'
                     }
                   >
                     <button
@@ -1824,7 +1805,7 @@ export default function ExportPage() {
             {canMarkCompleted && (
               <Tooltip
                 title="标记项目已完成"
-                content="封标交付后点击此按钮，把该项目在工作台列表归入「已完成」状态，方便后续复盘管理。"
+                content="将项目在工作台归入「已完成」状态"
               >
                 <button
                   type="button"
@@ -1840,7 +1821,7 @@ export default function ExportPage() {
             {selectedProjectId && generatedCount > 0 && (
               <Tooltip
                 title="一键版式合规预检"
-                content="在正式下载前先模拟组装一遍文档，帮您检查封面必填项、页边距、标题字号或暗标脱敏是否有遗漏。"
+                content="检查封面、页边距、字号与暗标脱敏是否合规"
               >
                 <button
                   type="button"
@@ -1865,10 +1846,6 @@ export default function ExportPage() {
           </div>
         </div>
 
-        <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.65, marginBottom: '16px' }}>
-          按所选标书模板一键组装并正式排版：自动生成正式三节封面、目录（TOC 罗马数字页码）、多级标题层级、正文首行缩进、跨页重复表头、正文独立页眉页脚并嵌入已绑定的 AI 配图；导出 PDF 同步保留中文字体、版心与大纲书签。
-        </p>
-
         {/* 版式模板卡片单选组 */}
         <div style={{ marginBottom: '18px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
@@ -1890,78 +1867,64 @@ export default function ExportPage() {
           >
             {templateOptions.map((opt) => {
               const isSelected = exportTemplate === opt.value;
-              const tplTips: Record<string, string> = {
-                通用标准标书: '日常企业招采与公开招标最稳妥的标准版式，带正式封面、自动目录与清晰页眉页脚。',
-                政府采购标书: '严格遵循国家公文版心（GB/T 9704）与政采评审阅读习惯，适合党政机关及事业单位项目。',
-                工程建设标书: '行距与表格更紧凑，适合页数较多的施工组织设计、机电安装与工程总承包标书。',
-                技术标暗标: '盲评项目必选！自动隐藏封面、页眉页脚与页码，清除公司名称等身份线索并锁定字号行距，防止因暴露身份或版式违规被直接判废标。',
-                信息化现代标书: '采用微软雅黑无衬线清晰字体，适合电子标系统在线屏幕评标的软件开发、云平台与算力项目。',
-                none: '不套任何排版样式，仅将各章原始内容合并为一个文档，适合导出后粘贴进贵司自有特殊模板。',
-              };
               return (
-                <Tooltip
+                <button
                   key={opt.value}
-                  display="block"
-                  title={opt.title}
-                  content={tplTips[opt.value] || opt.desc}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  onClick={() => void handleSelectExportTemplate(opt.value)}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: isSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                    background: isSelected ? '#f8fbff' : 'var(--color-surface)',
+                    boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'var(--shadow-xs)',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    transition: 'all var(--transition-fast)',
+                  }}
                 >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    onClick={() => void handleSelectExportTemplate(opt.value)}
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '6px',
-                      padding: '12px 14px',
-                      borderRadius: '10px',
-                      border: isSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                      background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                      boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'var(--shadow-xs)',
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                      transition: 'all var(--transition-fast)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                        <span
-                          aria-hidden="true"
-                          style={{
-                            width: '15px',
-                            height: '15px',
-                            borderRadius: '50%',
-                            border: isSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                            background: 'var(--color-surface)',
-                            flexShrink: 0,
-                            transition: 'all var(--transition-fast)',
-                          }}
-                        />
-                        <span
-                          style={{
-                            fontSize: '13.5px',
-                            fontWeight: 600,
-                            color: isSelected ? 'var(--color-primary)' : 'var(--color-text)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {opt.title}
-                        </span>
-                      </div>
-                      <span className={`bm-badge ${isSelected ? 'bm-badge-primary' : 'bm-badge-neutral'}`} style={{ height: '20px', fontSize: '11.5px' }}>
-                        {opt.tag}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: '15px',
+                          height: '15px',
+                          borderRadius: '50%',
+                          border: isSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                          background: 'var(--color-surface)',
+                          flexShrink: 0,
+                          transition: 'all var(--transition-fast)',
+                        }}
+                      />
+                      <span
+                        style={{
+                          fontSize: '13.5px',
+                          fontWeight: 600,
+                          color: isSelected ? 'var(--color-primary)' : 'var(--color-text)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {opt.title}
                       </span>
                     </div>
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5, paddingLeft: '23px' }}>
-                      {opt.desc}
-                    </div>
-                  </button>
-                </Tooltip>
+                    <span className={`bm-badge ${isSelected ? 'bm-badge-primary' : 'bm-badge-neutral'}`} style={{ height: '20px', fontSize: '11.5px' }}>
+                      {opt.tag}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5, paddingLeft: '23px' }}>
+                    {opt.desc}
+                  </div>
+                </button>
               );
             })}
           </div>
@@ -2083,25 +2046,19 @@ export default function ExportPage() {
                 <span className="bm-badge bm-badge-primary">主交付格式</span>
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                生成完整可编辑 .docx，支持后续签章与本地微调
+                可编辑 .docx，便于签章与微调
               </div>
             </div>
-            <Tooltip
-              display="block"
-              title="导出可编辑 Word (.docx)"
-              content="把封面、自动目录与各章正文合成为一份排好版的标准 Word 文件，方便您在电脑上继续插扫描件、填报价明细或微调文字。"
+            <button
+              type="button"
+              onClick={() => handleExportProjectFile('docx')}
+              disabled={exportDisabled}
+              className="bm-btn bm-btn-primary bm-btn-lg"
+              style={{ width: '100%' }}
             >
-              <button
-                type="button"
-                onClick={() => handleExportProjectFile('docx')}
-                disabled={exportDisabled}
-                className="bm-btn bm-btn-primary bm-btn-lg"
-                style={{ width: '100%' }}
-              >
-                <Download size={16} />
-                <span>{exportingType === 'docx' ? '导出 Word 中...' : '导出 Word (.docx)'}</span>
-              </button>
-            </Tooltip>
+              <Download size={16} />
+              <span>{exportingType === 'docx' ? '导出 Word 中...' : '导出 Word (.docx)'}</span>
+            </button>
           </div>
 
           {/* 次级导出：PDF */}
@@ -2123,25 +2080,19 @@ export default function ExportPage() {
                 <span className="bm-badge bm-badge-neutral">带大纲书签</span>
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                锁定版心与中文字体，适合电子招投标平台直接上传
+                锁定版心与字体，适合平台直传
               </div>
             </div>
-            <Tooltip
-              display="block"
-              title="导出定稿 PDF (.pdf)"
-              content="生成固定版面、自带左侧章节书签导航的正式 PDF 文件，不会在其他电脑打开时错位跑版，适合直接盖电子章上传招投标系统或送印。"
+            <button
+              type="button"
+              onClick={() => handleExportProjectFile('pdf')}
+              disabled={exportDisabled}
+              className="bm-btn bm-btn-soft bm-btn-lg"
+              style={{ width: '100%' }}
             >
-              <button
-                type="button"
-                onClick={() => handleExportProjectFile('pdf')}
-                disabled={exportDisabled}
-                className="bm-btn bm-btn-soft bm-btn-lg"
-                style={{ width: '100%' }}
-              >
-                <FileText size={16} />
-                <span>{exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF (.pdf)'}</span>
-              </button>
-            </Tooltip>
+              <FileText size={16} />
+              <span>{exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF (.pdf)'}</span>
+            </button>
           </div>
 
           {/* 次级导出：ZIP 归档 */}
@@ -2163,25 +2114,19 @@ export default function ExportPage() {
                 <span className="bm-badge bm-badge-neutral">Word + PDF</span>
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                一次性打包双格式交付件，便于内部审阅与归档留存
+                含双格式交付件，便于审阅归档
               </div>
             </div>
-            <Tooltip
-              display="block"
-              title="打包下载 ZIP（Word + PDF 双格式）"
-              content="一次性把排好版的 Word 可编辑稿和 PDF 定稿打成一个压缩包下载，适合内部留档或发给领导审阅。"
+            <button
+              type="button"
+              onClick={() => handleExportProjectFile('zip')}
+              disabled={exportDisabled}
+              className="bm-btn bm-btn-secondary bm-btn-lg"
+              style={{ width: '100%' }}
             >
-              <button
-                type="button"
-                onClick={() => handleExportProjectFile('zip')}
-                disabled={exportDisabled}
-                className="bm-btn bm-btn-secondary bm-btn-lg"
-                style={{ width: '100%' }}
-              >
-                <Archive size={16} />
-                <span>{exportingType === 'zip' ? '打包导出中...' : '打包下载 ZIP'}</span>
-              </button>
-            </Tooltip>
+              <Archive size={16} />
+              <span>{exportingType === 'zip' ? '打包导出中...' : '打包下载 ZIP'}</span>
+            </button>
           </div>
         </div>
 
@@ -2470,7 +2415,7 @@ export default function ExportPage() {
               <span className="bm-badge bm-badge-neutral">不阻塞直接导出</span>
             </div>
             <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.5 }}>
-              可在递交前对照招标文件核查 ★/▲ 强制参数响应、废标红线、报价逻辑与跨章节一致性。
+              递交前核查强制参数响应、废标红线与跨章一致性
             </p>
           </div>
         </div>

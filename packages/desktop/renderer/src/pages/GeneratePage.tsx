@@ -58,6 +58,7 @@ import api, {
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { usePreferencesStore } from '../stores/preferencesStore';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip, { InfoTip } from '../components/common/Tooltip';
@@ -97,34 +98,12 @@ const PIPELINE_STAGE_GATE: Record<string, string> = {
 };
 
 const AI_ILLUSTRATION_PREFS_KEY = 'bidmaster_ai_illustration_prefs';
-const BATCH_CONCURRENCY_PREFS_KEY = 'bidmaster_batch_concurrency';
 
 interface BatchActiveChapterItem {
   chapter_id: string;
   title: string;
   chars: number;
   phase: 'content' | 'illustration' | string;
-}
-
-function readBatchConcurrency(): number {
-  try {
-    const raw = window.localStorage.getItem(BATCH_CONCURRENCY_PREFS_KEY);
-    if (!raw) return 3;
-    const parsed = Number.parseInt(raw, 10);
-    if (!Number.isFinite(parsed)) return 3;
-    return Math.max(1, Math.min(5, parsed));
-  } catch {
-    return 3;
-  }
-}
-
-function writeBatchConcurrency(val: number): void {
-  try {
-    const clamped = Math.max(1, Math.min(5, Math.round(val)));
-    window.localStorage.setItem(BATCH_CONCURRENCY_PREFS_KEY, String(clamped));
-  } catch {
-    // 忽略受限环境 localStorage 异常
-  }
 }
 
 function extractBatchActiveChapters(meta?: Record<string, unknown> | null): BatchActiveChapterItem[] {
@@ -514,7 +493,7 @@ function ScoreCoveragePanel({
         <Tooltip
           display="block"
           title="大纲评分覆盖率"
-          content="检查您当前的投标书目录有没有把招标书里的每一个打分点都安排进对应章节。达到 90% 以上最稳妥；过低说明评委看目录时找不到对应的得分章节，容易白白丢分。"
+          content="大纲章节对招标评分项的覆盖比例，建议达到 90% 以上。"
         >
           <div className={`bm-kpi-card ${rateAccent}`}>
             <div className="bm-kpi-head">
@@ -560,7 +539,7 @@ function ScoreCoveragePanel({
         <Tooltip
           display="block"
           title="已承接分值 / 总分值"
-          content="当前目录已经覆盖到的打分项合计多少分。如果存在「缺漏风险分」，说明还有这么多分的评分标准在目录里没有章节去回答。"
+          content="当前目录已覆盖评分项的累计分值。"
         >
           <div className="bm-kpi-card bm-kpi-accent-primary">
             <div className="bm-kpi-head">
@@ -588,7 +567,7 @@ function ScoreCoveragePanel({
         <Tooltip
           display="block"
           title="已覆盖评分项"
-          content="已经在当前标书大纲里找到对应章节来作答的评分细则条数。"
+          content="已匹配到对应章节的评分细则条数。"
         >
           <div className="bm-kpi-card bm-kpi-accent-success">
             <div className="bm-kpi-head">
@@ -600,14 +579,14 @@ function ScoreCoveragePanel({
                 / {totalItemsCount}
               </span>
             </div>
-            <div className="bm-kpi-meta">已在大纲中找到对应承接章节</div>
+            <div className="bm-kpi-meta">已有对应承接章节</div>
           </div>
         </Tooltip>
 
         <Tooltip
           display="block"
           title="未覆盖（漏分预警）"
-          content="还没有任何章节去承接的打分项数量。点下方「一键补齐全部缺失章节」，系统会自动帮您把缺的章节加进大纲。"
+          content="尚未分配章节的评分项数，可一键补齐到大纲。"
         >
           <div className={`bm-kpi-card ${uncoveredItemsCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
             <div className="bm-kpi-head">
@@ -620,7 +599,7 @@ function ScoreCoveragePanel({
               {uncoveredItemsCount}
             </div>
             <div className="bm-kpi-meta">
-              {uncoveredItemsCount > 0 ? '建议一键补齐至大纲避免漏分' : '全部评分细则均已覆盖'}
+              {uncoveredItemsCount > 0 ? '建议一键补齐至大纲' : '全部评分细则均已覆盖'}
             </div>
           </div>
         </Tooltip>
@@ -670,7 +649,7 @@ function ScoreCoveragePanel({
         {uncoveredRows.length > 0 && (
           <Tooltip
             title="一键补齐全部缺失章节"
-            content="把下面所有标为「未覆盖」的评分项自动转换成新章节插入大纲并保存，省去手工一条条添加目录的麻烦。"
+            content="将全部未覆盖评分项自动加入大纲并保存。"
           >
             <button
               type="button"
@@ -915,7 +894,9 @@ export default function GeneratePage() {
   const [chaptersError, setChaptersError] = useState<string>('');
   const chaptersReqSeqRef = useRef(0);
   const [selectedChapterId, setSelectedChapterId] = useState<string>('');
-  const [genMode, setGenMode] = useState<string>('A');
+  const [genMode, setGenMode] = useState<string>(
+    () => usePreferencesStore.getState().defaultGenMode,
+  );
   const genModeRef = useRef(genMode);
   genModeRef.current = genMode;
   const [chapterLoading, setChapterLoading] = useState(false);
@@ -980,7 +961,9 @@ export default function GeneratePage() {
   const [revisionInstruction, setRevisionInstruction] = useState<string>('');
   const [revisionHistory, setRevisionHistory] = useState<RevisionHistoryItem[]>([]);
   const [chapterVersions, setChapterVersions] = useState<ChapterVersionItem[]>([]);
-  const [applyRevisionHistory, setApplyRevisionHistory] = useState<boolean>(true);
+  const [applyRevisionHistory, setApplyRevisionHistory] = useState<boolean>(
+    () => usePreferencesStore.getState().defaultApplyRevisionHistory,
+  );
   const [showVersionDrawer, setShowVersionDrawer] = useState<boolean>(false);
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
   const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
@@ -1005,7 +988,6 @@ export default function GeneratePage() {
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchTaskId, setBatchTaskId] = useState<string | null>(null);
   const batchTaskIdRef = useRef<string | null>(null);
-  const [batchConcurrency, setBatchConcurrency] = useState<number>(() => readBatchConcurrency());
   const [batchCurrentChapterId, setBatchCurrentChapterId] = useState<string | null>(null);
   const [batchActiveChapters, setBatchActiveChapters] = useState<BatchActiveChapterItem[]>([]);
   const [batchProgress, setBatchProgress] = useState<{
@@ -1026,10 +1008,6 @@ export default function GeneratePage() {
     mode?: 'expand' | 'polish' | 'condense' | 'quantify';
   } | null>(null);
   const manualEditorRef = useRef<HTMLTextAreaElement | null>(null);
-
-  useEffect(() => {
-    writeBatchConcurrency(batchConcurrency);
-  }, [batchConcurrency]);
 
   const batchActiveChapterMap = useMemo(() => {
     const map = new Map<string, BatchActiveChapterItem>();
@@ -1108,7 +1086,7 @@ export default function GeneratePage() {
   const [aiImageProvidersLoading, setAiImageProvidersLoading] = useState(false);
   const aiImageDefaultsSyncedRef = useRef(false);
   const [aiImageSize, setAiImageSize] = useState(
-    () => initialIllustrationPrefsRef.current?.imageSize || 'landscape_16_9',
+    () => usePreferencesStore.getState().defaultIllustrationSize || 'landscape_16_9',
   );
   const [aiImageTasksByChapter, setAiImageTasksByChapter] = useState<
     Record<string, { taskId: string; progress: number; message: string; elapsed: number; prompt: string }>
@@ -1174,12 +1152,10 @@ export default function GeneratePage() {
   const aiImageResult = aiImageResultByChapter[currentAiImageKey] || '';
   const aiImageHistory = aiImageHistoryByChapter[currentAiImageKey] || [];
   const [enableIllustration, setEnableIllustration] = useState(
-    () => Boolean(initialIllustrationPrefsRef.current?.enableIllustration),
+    () => usePreferencesStore.getState().defaultEnableIllustration,
   );
-  const [removeWatermark, setRemoveWatermark] = useState(() =>
-    typeof initialIllustrationPrefsRef.current?.removeWatermark === 'boolean'
-      ? initialIllustrationPrefsRef.current.removeWatermark
-      : true,
+  const [removeWatermark, setRemoveWatermark] = useState(
+    () => usePreferencesStore.getState().defaultRemoveWatermark,
   );
 
   // 持久化 AI 配图开关与参数偏好，切页/刷新不丢失
@@ -1282,11 +1258,13 @@ export default function GeneratePage() {
       if (!aiImageDefaultsSyncedRef.current && active) {
         aiImageDefaultsSyncedRef.current = true;
         const savedPrefs = initialIllustrationPrefsRef.current;
-        if (active.default_size && !savedPrefs?.imageSize) {
+        const hasCustomRuntimePrefs = usePreferencesStore.getState().updatedAt > 0;
+        if (active.default_size && !hasCustomRuntimePrefs && !savedPrefs?.imageSize) {
           setAiImageSize(active.default_size);
         }
         if (
           typeof active.remove_watermark === 'boolean' &&
+          !hasCustomRuntimePrefs &&
           typeof savedPrefs?.removeWatermark !== 'boolean'
         ) {
           setRemoveWatermark(active.remove_watermark);
@@ -2042,7 +2020,7 @@ export default function GeneratePage() {
         title: initCurTitle,
         progress: initPct,
         concurrency: initConcurrency,
-        message: String(initialTask?.progress_message || '正在后台并发批量生成章节...'),
+        message: String(initialTask?.progress_message || '正在后台批量撰写章节...'),
       });
 
       useTaskStore.getState().notifyTaskStarted({
@@ -2051,7 +2029,7 @@ export default function GeneratePage() {
         project_id: projectId,
         status: initialTask?.status || 'running',
         progress: initialTask?.progress ?? 0,
-        progress_message: initialTask?.progress_message || '正在后台并发批量生成章节...',
+        progress_message: initialTask?.progress_message || '正在后台批量撰写章节...',
         meta: initMeta,
       });
 
@@ -3480,7 +3458,7 @@ export default function GeneratePage() {
     setRevisionInstruction('');
     setRevisionHistory([]);
     setChapterVersions([]);
-    setApplyRevisionHistory(true);
+    setApplyRevisionHistory(usePreferencesStore.getState().defaultApplyRevisionHistory);
     setShowVersionDrawer(false);
     setPreviewVersionId(null);
     setRestoringVersionId(null);
@@ -3509,6 +3487,7 @@ export default function GeneratePage() {
           aiImageProvider?: string;
           aiImageSize?: string;
           removeWatermark?: boolean;
+          prefsUpdatedAt?: number;
         }>(`generate:${selectedProjectId}`)
       : undefined;
 
@@ -3526,20 +3505,29 @@ export default function GeneratePage() {
     if (!requestedTab && snap?.activeSection) {
       setActiveSection(snap.activeSection);
     }
-    if (snap?.genMode) {
-      setGenMode(snap.genMode);
-    }
-    if (typeof snap?.enableIllustration === 'boolean') {
-      setEnableIllustration(snap.enableIllustration);
+    const latestPrefs = usePreferencesStore.getState();
+    const snapFreshForPrefs = Boolean(snap) && (snap?.prefsUpdatedAt ?? 0) >= latestPrefs.updatedAt;
+    if (snapFreshForPrefs) {
+      if (snap?.genMode) {
+        setGenMode(snap.genMode);
+      }
+      if (typeof snap?.enableIllustration === 'boolean') {
+        setEnableIllustration(snap.enableIllustration);
+      }
+      if (typeof snap?.aiImageSize === 'string' && snap.aiImageSize) {
+        setAiImageSize(snap.aiImageSize);
+      }
+      if (typeof snap?.removeWatermark === 'boolean') {
+        setRemoveWatermark(snap.removeWatermark);
+      }
+    } else {
+      setGenMode(latestPrefs.defaultGenMode);
+      setEnableIllustration(latestPrefs.defaultEnableIllustration);
+      setAiImageSize(latestPrefs.defaultIllustrationSize || 'landscape_16_9');
+      setRemoveWatermark(latestPrefs.defaultRemoveWatermark);
     }
     if (typeof snap?.aiImageProvider === 'string') {
       setAiImageProvider(snap.aiImageProvider);
-    }
-    if (typeof snap?.aiImageSize === 'string' && snap.aiImageSize) {
-      setAiImageSize(snap.aiImageSize);
-    }
-    if (typeof snap?.removeWatermark === 'boolean') {
-      setRemoveWatermark(snap.removeWatermark);
     }
     if (snap?.activeToolDrawer) {
       setActiveToolDrawer(snap.activeToolDrawer);
@@ -3573,6 +3561,7 @@ export default function GeneratePage() {
       aiImageProvider,
       aiImageSize,
       removeWatermark,
+      prefsUpdatedAt: usePreferencesStore.getState().updatedAt,
     });
   }, [
     selectedProjectId,
@@ -3780,7 +3769,7 @@ export default function GeneratePage() {
     setChapterIllustrationUrl('');
     setRevisionHistory([]);
     setChapterVersions([]);
-    setApplyRevisionHistory(true);
+    setApplyRevisionHistory(usePreferencesStore.getState().defaultApplyRevisionHistory);
     setShowVersionDrawer(false);
     setPreviewVersionId(null);
     setRestoringVersionId(null);
@@ -4973,10 +4962,11 @@ export default function GeneratePage() {
 
     setError('');
     try {
+      const configuredConcurrency = usePreferencesStore.getState().batchChapterConcurrency;
       const batchPayload = {
         force,
         mode: genMode,
-        concurrency: batchConcurrency,
+        concurrency: configuredConcurrency,
         enable_illustration: enableIllustration,
         ...(enableIllustration
           ? {
@@ -4994,7 +4984,7 @@ export default function GeneratePage() {
         return;
       }
       const totalChapters = res.data?.total_chapters || pending.length;
-      const effConcurrency = res.data?.concurrency || batchConcurrency;
+      const effConcurrency = res.data?.concurrency || configuredConcurrency;
       const initialActiveList: BatchActiveChapterItem[] = pending
         .slice(0, Math.min(effConcurrency, pending.length))
         .map((c) => ({
@@ -5008,7 +4998,7 @@ export default function GeneratePage() {
         task_type: 'batch_chapter_gen',
         status: (res.data?.status as BackgroundTaskResponse['status']) || 'pending',
         progress: 0,
-        progress_message: `已提交后台并发批量生成任务（共 ${totalChapters} 章 · ${effConcurrency} 章并发）...`,
+        progress_message: `已启动后台批量撰写任务（共 ${totalChapters} 章，正在后台同时编写 ${effConcurrency} 个章节）...`,
         meta: {
           total_chapters: totalChapters,
           completed_count: 0,
@@ -5578,6 +5568,7 @@ export default function GeneratePage() {
       const startRes = await generateApi.startPipeline(runProjectId, {
         start_stage: effectiveStartStage,
         skip_gates: pipelineSkipGates,
+        max_concurrent: usePreferencesStore.getState().pipelineConcurrency,
       });
       if (isStale()) return;
       const taskId = startRes.data?.task_id;
@@ -5871,7 +5862,7 @@ export default function GeneratePage() {
         <StepHeader
           step={2}
           title="投标生成"
-          subtitle="编排大纲并诊断评分覆盖，随后逐章生成、补充与精修标书正文"
+          subtitle="大纲编排、评分覆盖诊断与章节正文生成"
           color="#059669"
           nextPath="/export"
           nextLabel="下一步：标书导出"
@@ -5883,7 +5874,7 @@ export default function GeneratePage() {
       {!selectedProjectId && (
         <div className="bm-callout bm-callout-warning" style={{ alignItems: 'center' }}>
           <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-          <span>请先在最上方导航栏的「项目」下拉框中选择或新建一个投标项目，再编排标书大纲或生成章节正文。</span>
+          <span>请先在顶部选择或新建投标项目。</span>
         </div>
       )}
 
@@ -5891,8 +5882,8 @@ export default function GeneratePage() {
       <div className="bm-toolbar">
         <div className="bm-segmented" role="tablist" aria-label="投标生成工作阶段">
           <Tooltip
-            title="阶段 ①：大纲编排与评分覆盖"
-            content="先在这里生成或调整投标书章节目录，并检查目录是否 100% 对齐了招标评分项，确认不漏项后再去写正文。"
+            title="大纲编排与评分覆盖"
+            content="生成或调整标书目录，并核验评分项覆盖率。"
           >
             <button
               type="button"
@@ -5921,11 +5912,11 @@ export default function GeneratePage() {
           </Tooltip>
 
           <Tooltip
-            title="阶段 ②：章节正文生成与精修"
+            title="章节正文生成与精修"
             content={
               !chaptersLoading && chapters.length === 0 && activeSection !== 'generate'
-                ? '请先在左侧「① 大纲编排与评分覆盖」里生成或保存目录，有了章节后即可解锁写正文。'
-                : '按目录逐章或一键批量撰写投标正文，支持喂入公司真实参数、按修改意见重写、扩写润色与自动配图。'
+                ? '请先保存标书大纲后再生成正文。'
+                : '逐章或批量撰写、改写、精修正文并配图。'
             }
           >
             <button
@@ -5960,7 +5951,7 @@ export default function GeneratePage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <Tooltip
             title="一键智能流水线"
-            content="大白话解释：把「招标解读 → 生成目录 → 撰写全部章节 → 合规自检」串成一条自动化流水线自动跑完；每做完一步还可以停下来等您点确认，适合想省心挂机出初稿时用。"
+            content="串联执行解读、大纲、正文与自检，支持分阶段人工确认。"
           >
             <button
               type="button"
@@ -5978,8 +5969,8 @@ export default function GeneratePage() {
           </Tooltip>
 
           <Tooltip
-            title="阶段闸门确认（人工把关打卡）"
-            content="团队协作或重要项目里的「人工签字确认单」：记录解读、大纲、正文、终审 4 个节点是否已经过人工核对通过，个人快速写标时不是必填项。"
+            title="阶段闸门确认"
+            content="记录解读、大纲、正文、终审的人工确认状态（可选）。"
           >
             <button
               type="button"
@@ -6223,7 +6214,7 @@ export default function GeneratePage() {
               <div className="bm-filter-bar">
                 <Tooltip
                   title="大纲生成方式"
-                  content="「对齐评分项模式」会严格照着招标书里的打分表一节对一分排目录，让评委一眼找到得分点（强烈推荐）；「自由模式」适合招标书没有明确评分表时按行业常规结构生成。"
+                  content="对齐评分项模式按打分表编排目录（推荐）；自由模式按通用结构生成。"
                 >
                   <select
                     value={outlineMode}
@@ -6237,7 +6228,7 @@ export default function GeneratePage() {
                 </Tooltip>
                 <Tooltip
                   title="AI 生成大纲"
-                  content="根据第 1 步解读出的招标要求与评分标准，自动生成整本投标书的多级章节目录。"
+                  content="按招标解读结果自动生成多级目录。"
                 >
                   <button
                     type="button"
@@ -6253,7 +6244,7 @@ export default function GeneratePage() {
                 </Tooltip>
                 <Tooltip
                   title="标准章节目录库"
-                  content="内置投标函、资格审查、技术标、商务标、售后服务 5 套常用标准分册模板，可一键追加或覆盖到当前大纲中。"
+                  content="内置 5 套常用标书分册结构，可追加或替换。"
                 >
                   <button
                     type="button"
@@ -6268,7 +6259,7 @@ export default function GeneratePage() {
                     {showTemplateDrawer ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                   </button>
                 </Tooltip>
-                <Tooltip title="手动添加一级章节" content="在大纲末尾新增一个自定义一级章，您也可以在下方目录行里随时增删改子章节或拖拽排序。">
+                <Tooltip title="手动添加一级章节" content="在大纲末尾新增一级章节。">
                   <button
                     type="button"
                     onClick={handleAddRootOutlineNode}
@@ -6279,7 +6270,7 @@ export default function GeneratePage() {
                 </Tooltip>
                 <Tooltip
                   title="保存标书大纲"
-                  content="把当前修改好的章节目录正式保存，并同步更新「② 章节正文生成」里的章节列表与下方评分覆盖率诊断。"
+                  content="保存目录并同步更新正文列表与评分覆盖率。"
                 >
                   <button
                     type="button"
@@ -6397,30 +6388,18 @@ export default function GeneratePage() {
                     marginBottom: '12px',
                   }}
                 >
-                  <div>
-                    <div
-                      style={{
-                        fontSize: '14px',
-                        fontWeight: 600,
-                        color: 'var(--color-text)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                      }}
-                    >
-                      <Layers size={15} color="var(--color-primary)" />
-                      插入标准标书分册目录（原结构模板）
-                    </div>
-                    <p
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-text-secondary)',
-                        margin: '4px 0 0 0',
-                        lineHeight: 1.55,
-                      }}
-                    >
-                      用于快速补充投标函、资格审查材料清单、商务报价表、售后服务等通用标书章节骨架（Word 字体字号版式模板可在「标书导出」中选择）。
-                    </p>
+                  <div
+                    style={{
+                      fontSize: '14px',
+                      fontWeight: 600,
+                      color: 'var(--color-text)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Layers size={15} color="var(--color-primary)" />
+                    标准分册目录模板
                   </div>
                   <button
                     type="button"
@@ -6526,7 +6505,7 @@ export default function GeneratePage() {
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
                   <Info size={14} style={{ flexShrink: 0 }} />
-                  <span>大纲已调整，请重新评估覆盖率，确保所有评分项与 ★/▲ 条款均已承接。</span>
+                  <span>大纲已调整，请重新评估评分覆盖率。</span>
                 </div>
                 {selectedProjectId && (
                   <button
@@ -6609,10 +6588,10 @@ export default function GeneratePage() {
                 <ListTree size={28} color="var(--color-text-muted)" />
                 <div style={{ fontSize: '13px', maxWidth: '540px', lineHeight: 1.6 }}>
                   {outlineResult
-                    ? '大纲数据格式不匹配，请展开下方原始结果排查'
+                    ? '大纲格式异常，请展开下方原始结果排查'
                     : outlineDirty && (hasSavedOutline || chapters.length > 0)
-                      ? '当前编辑区大纲已清空（尚未保存）：可重新加载已存大纲，或手动添加章节、重新 AI 生成大纲'
-                      : '尚未创建标书大纲：点击「AI 生成大纲」按评分细则智能编排，或手动添加章节、展开「标准章节目录库」快速插入常用分册'}
+                      ? '编辑区大纲已清空（未保存），可重新加载或重新生成'
+                      : '暂无标书大纲，可 AI 生成、手动添加或从目录库插入'}
                 </div>
                 {selectedProjectId && (
                   <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
@@ -6753,28 +6732,20 @@ export default function GeneratePage() {
 
           {/* Card 2: 内置实时「大纲评分项覆盖诊断」 */}
           <div className="bm-card bm-card-pad">
-            <div className="bm-card-header" style={{ alignItems: 'flex-start' }}>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <h3 className="bm-section-title">
-                    <Target size={16} color="var(--color-success)" />
-                    大纲评分项覆盖诊断
-                  </h3>
-                  {coverageStatus === 'loading' && (
-                    <span
-                      className="bm-section-meta"
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                    >
-                      <Loader2 size={12} className="animate-spin" /> 实时诊断中...
-                    </span>
-                  )}
-                </div>
-                <p
-                  className="bm-section-meta"
-                  style={{ margin: '4px 0 0 0', lineHeight: 1.5 }}
-                >
-                  对照「Step 1 招标解读」提取的评分细则，核验当前大纲是否逐项承接全部得分点，防止因漏写章节而丢分。
-                </p>
+            <div className="bm-card-header" style={{ alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h3 className="bm-section-title">
+                  <Target size={16} color="var(--color-success)" />
+                  大纲评分项覆盖诊断
+                </h3>
+                {coverageStatus === 'loading' && (
+                  <span
+                    className="bm-section-meta"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                  >
+                    <Loader2 size={12} className="animate-spin" /> 诊断中...
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -6810,8 +6781,7 @@ export default function GeneratePage() {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 320px' }}>
                   <Info size={16} style={{ flexShrink: 0 }} />
                   <span>
-                    {coverageInfoMsg ||
-                      '当前项目暂未提取到评分细则：完成「Step 1 招标解读」后，系统将自动在此诊断大纲对各得分点的覆盖情况。'}
+                    {coverageInfoMsg || '暂未提取评分细则，完成「招标解读」后将自动诊断。'}
                   </span>
                 </div>
                 <button
@@ -6825,7 +6795,7 @@ export default function GeneratePage() {
             ) : coverageStatus === 'error' ? (
               <div className="bm-callout bm-callout-warning" style={{ alignItems: 'center' }}>
                 <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-                <span>{coverageInfoMsg || '覆盖率诊断暂时不可用，请稍后点击右上角重试'}</span>
+                <span>{coverageInfoMsg || '覆盖率诊断暂时不可用，请稍后重试'}</span>
               </div>
             ) : scoreCoverage ? (
               <ScoreCoveragePanel
@@ -6847,8 +6817,8 @@ export default function GeneratePage() {
               >
                 <span style={{ fontSize: '13px' }}>
                   {coverageStatus === 'loading'
-                    ? '正在对照招标评分细则诊断大纲覆盖率...'
-                    : '加载、生成或保存大纲后将自动在此展示实时评分覆盖诊断'}
+                    ? '正在诊断覆盖率...'
+                    : '生成或保存大纲后自动展示覆盖诊断'}
                 </span>
               </div>
             )}
@@ -6865,14 +6835,14 @@ export default function GeneratePage() {
             <div className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
               <BookOpen size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
               <div style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>
-                请先在顶部选择一个项目，再进行章节正文生成与精修
+                请先在顶部选择项目
               </div>
             </div>
           ) : chaptersLoading && chapters.length === 0 ? (
             <div className="bm-card bm-empty" style={{ padding: '56px 24px', gap: '10px' }}>
               <Loader2 size={28} className="animate-spin" color="var(--color-primary)" />
               <div style={{ fontSize: '14px', color: 'var(--color-text-secondary)' }}>
-                正在加载项目章节列表...
+                正在加载章节列表...
               </div>
             </div>
           ) : chaptersError && chapters.length === 0 ? (
@@ -6911,7 +6881,7 @@ export default function GeneratePage() {
                   marginBottom: '6px',
                 }}
               >
-                当前项目还没有章节列表
+                暂无章节列表
               </div>
               <p
                 style={{
@@ -6922,7 +6892,7 @@ export default function GeneratePage() {
                   lineHeight: 1.6,
                 }}
               >
-                章节来自已保存的标书大纲。请先在「① 大纲编排与评分覆盖」中 AI 生成大纲或插入标准目录并保存。
+                请先在「① 大纲编排与评分覆盖」中生成并保存标书大纲。
               </p>
               <button
                 type="button"
@@ -7049,75 +7019,24 @@ export default function GeneratePage() {
                           color: 'var(--color-text-secondary)',
                         }}
                       >
-                        AI 生成模式（单章与批量通用）
+                        章节编写方式
                       </label>
                       <InfoTip
-                        title="A / B / C / D 四种写标模式怎么选？"
-                        content="• A模式（最推荐）：优先引用您上传在「企业知识库」里的真实业绩资质 + 按大纲要求撰写；• B模式：严格只用知识库原文素材拼装，不自由发挥（适合资质/案例固定章节）；• C模式：还没传企业知识库时，纯按招标要求与大纲写标准行业方案；• D模式：不受模板限制自由发散构思创新亮点。"
-                      />
-                    </div>
-                    <Tooltip
-                      display="block"
-                      title="切换 AI 撰写模式"
-                      content="有企业知识库优先选 A 模式；严禁 AI 发挥的客观资质选 B 模式；没传企业资料选 C 模式；写创新亮点思路选 D 模式。"
-                    >
-                      <select
-                        id="bm-gen-mode-select"
-                        value={genMode}
-                        onChange={(e) => setGenMode(e.target.value)}
-                        disabled={isCurrentChapterStreaming || batchRunning}
-                        className="bm-select bm-select-sm"
-                      >
-                        <option value="A">A模式（知识库+大纲 · 推荐）</option>
-                        <option value="B">B模式（纯知识库 · 严谨）</option>
-                        <option value="C">C模式（纯大纲 · 无需知识库）</option>
-                        <option value="D">D模式（自由生成 · 开放构思）</option>
-                      </select>
-                    </Tooltip>
-                  </div>
-
-                  {/* 批量并发生成数选择器（持久化至 localStorage） */}
-                  <div>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        marginBottom: '4px',
-                      }}
-                    >
-                      <label
-                        htmlFor="bm-batch-concurrency-select"
-                        style={{
-                          fontSize: '11.5px',
-                          fontWeight: 500,
-                          color: 'var(--color-text-secondary)',
-                        }}
-                      >
-                        批量并发生成数
-                      </label>
-                      <InfoTip
-                        title="多章并发生成数怎么选？"
-                        content="同时并发生成多个章节可显著缩短整本标书撰写耗时。默认 3 章并发兼顾速度与接口限流稳定性；若模型接口并发配额较低可调为 1~2 章，配额充足可提至 4~5 章。"
+                        title="章节编写方式"
+                        content="结合知识库+大纲：引用企业素材并按大纲撰写；严格仅用知识库：仅整理原文不发挥；按大纲编写：无知识库时按行业方案生成；自由扩充：拓展亮点方案。"
                       />
                     </div>
                     <select
-                      id="bm-batch-concurrency-select"
-                      value={batchConcurrency}
-                      onChange={(e) => {
-                        const next = Number.parseInt(e.target.value, 10);
-                        if (Number.isFinite(next)) {
-                          setBatchConcurrency(Math.max(1, Math.min(5, next)));
-                        }
-                      }}
+                      id="bm-gen-mode-select"
+                      value={genMode}
+                      onChange={(e) => setGenMode(e.target.value)}
                       disabled={isCurrentChapterStreaming || batchRunning}
                       className="bm-select bm-select-sm"
                     >
-                      <option value={1}>1章顺序</option>
-                      <option value={2}>2章并发</option>
-                      <option value={3}>3章并发（推荐）</option>
-                      <option value={4}>4章并发</option>
-                      <option value={5}>5章并发</option>
+                      <option value="A">结合企业知识库 + 大纲编写（推荐）</option>
+                      <option value="B">严格仅用企业知识库（客观资质专用）</option>
+                      <option value="C">按招标要求与大纲编写（无需知识库）</option>
+                      <option value="D">自由发散扩充构思（亮点方案适用）</option>
                     </select>
                   </div>
 
@@ -7162,7 +7081,7 @@ export default function GeneratePage() {
                           cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
                         }}
                       />
-                      <span>自动生成 AI 配图（单章与批量全部章节通用）</span>
+                      <span>自动生成章节配图（全书通用）</span>
                     </label>
                     <div
                       style={{
@@ -7247,7 +7166,7 @@ export default function GeneratePage() {
                       <Tooltip
                         display="block"
                         title="一键生成未完成章节"
-                        content="在后台按顺序把所有还没写的章节自动写完。已写好的章节不会被覆盖；每写完一章就能立刻点开看，切到别的页面后台也会继续写。"
+                        content="后台批量撰写待生成章节，不覆盖已有正文。"
                       >
                         <button
                           type="button"
@@ -7273,7 +7192,7 @@ export default function GeneratePage() {
                         <Tooltip
                           display="block"
                           title="重新生成全部章节"
-                          content="把整本书所有章节重新写一遍。重写前会自动把旧正文备份进各章的「历史版本」，不满意随时可以一键退回原版。"
+                          content="重写全书章节，旧稿自动备份至历史版本。"
                         >
                           <button
                             type="button"
@@ -7337,8 +7256,8 @@ export default function GeneratePage() {
                     );
                     const chGeneratingLabel = isChBatchContent
                       ? batchActiveInfo!.chars > 0
-                        ? `生成中 ${batchActiveInfo!.chars.toLocaleString()}字`
-                        : '并发生成中...'
+                        ? `编写中 ${batchActiveInfo!.chars.toLocaleString()}字`
+                        : '编写中...'
                       : '生成中...';
                     const showSupplementTag =
                       Boolean(ch.has_supplement) || (isActive && Boolean(chapterSupplement.trim()));
@@ -7558,19 +7477,13 @@ export default function GeneratePage() {
                           已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
                           {batchActiveChapters.length > 0 ? (
                             <>
-                              {' '}· 正在同时生成 <strong>{batchActiveChapters.length}</strong> 章
+                              {' '}· 正在后台同时编写 <strong>{batchActiveChapters.length}</strong> 个章节
                             </>
                           ) : batchProgress.title ? (
                             <>
-                              {' '}· 正在生成《<strong>{batchProgress.title}</strong>》
+                              {' '}· 正在编写《<strong>{batchProgress.title}</strong>》
                             </>
                           ) : null}
-                        </span>
-                        <span
-                          className="bm-badge bm-badge-primary"
-                          style={{ height: '20px', fontSize: '11px', fontVariantNumeric: 'tabular-nums' }}
-                        >
-                          {batchProgress.concurrency || batchConcurrency}章并发
                         </span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
@@ -7656,9 +7569,6 @@ export default function GeneratePage() {
                         ))}
                       </div>
                     )}
-                    <div style={{ fontSize: '12px', opacity: 0.85 }}>
-                      多章并发生成期间，任意章节正文落库后即变绿可读，可随时点击左侧查看、编辑或复制，切换其他页面后台也会继续运行。
-                    </div>
                   </div>
                 )}
 
@@ -7731,8 +7641,8 @@ export default function GeneratePage() {
                           >
                             <Loader2 size={11} className="animate-spin" />
                             {(selectedBatchActiveChapter?.chars || 0) > 0
-                              ? `后台并发生成中（${selectedBatchActiveChapter!.chars.toLocaleString()} 字）`
-                              : '后台并发生成中...'}
+                              ? `后台撰写中（${selectedBatchActiveChapter!.chars.toLocaleString()} 字）`
+                              : '后台撰写中...'}
                           </span>
                         )}
                         {!isSelectedChapterStreaming &&
@@ -7784,7 +7694,7 @@ export default function GeneratePage() {
                       ) : (
                         <Tooltip
                           title={streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
-                          content="结合本章对应的招标打分点、★/▲ 必满足参数、您填入的补充素材与所选 A/B/C/D 模式撰写本章正文。重生成时旧正文会自动备份到历史版本。"
+                          content="结合招标要点与补充素材生成本章正文，重生成前自动备份旧稿。"
                         >
                           <button
                             type="button"
@@ -7819,8 +7729,8 @@ export default function GeneratePage() {
                   >
                     <div className="bm-tabs-underline" style={{ borderBottom: 'none' }}>
                       <Tooltip
-                        title="本章关联的招标要点"
-                        content="自动列出本章必须正面回答的招标评分细则与 ★/▲ 硬性参数要求，对照检查不跑题、不漏项。"
+                        title="招标要点"
+                        content="本章关联的评分细则与 ★/▲ 实质性要求。"
                       >
                         <button
                           type="button"
@@ -7853,8 +7763,8 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="章节补充素材（喂给 AI 的真实干货）"
-                        content="把贵司针对这一章的具体产品型号、设备实测数据、工期承诺或项目团队名单贴进来，AI 写正文时会优先把这些真实信息写进去，避免空话套话。"
+                        title="章节补充素材"
+                        content="录入产品型号、团队、承诺等自有素材，供 AI 优先采用。"
                       >
                         <button
                           type="button"
@@ -7888,7 +7798,7 @@ export default function GeneratePage() {
 
                       <Tooltip
                         title="按修改建议重写"
-                        content="对初稿不满意时，用大白话输入修改要求（比如“加一个 ★ 参数点对点响应表”、“补充应急预案细节”），AI 会在保留可用内容的基础上定向改写。"
+                        content="输入定向修改要求，AI 基于当前正文改写。"
                       >
                         <button
                           type="button"
@@ -7935,7 +7845,7 @@ export default function GeneratePage() {
 
                       <Tooltip
                         title="AI 精修（扩写 / 润色）"
-                        content="觉得字数太少不够厚实、或者语气不够像正式标书时，可一键扩写细节或润色公文措辞，并先对比新旧稿确认无误后再替换。"
+                        content="一键扩写、润色、精简或量化，支持对比确认。"
                       >
                         <button
                           type="button"
@@ -7964,7 +7874,7 @@ export default function GeneratePage() {
 
                       <Tooltip
                         title="AI 智能配图"
-                        content="根据本章方案内容自动绘制系统架构图、业务流程图或拓扑图插入正文中，让技术标图文并茂。"
+                        content="为章节生成架构图、流程图并自动嵌入导出文档。"
                       >
                         <button
                           type="button"
@@ -8044,7 +7954,7 @@ export default function GeneratePage() {
                         {chapterVersions.length > 0 && (
                           <Tooltip
                             title="历史版本回退"
-                            content="每次重生成或大改前，系统都会自动保留最近 5 版旧正文快照。改坏了随时点这里预览并一键恢复原版。"
+                            content="保留最近 5 版旧稿快照，支持预览与一键回退。"
                           >
                             <button
                               type="button"
@@ -8102,7 +8012,7 @@ export default function GeneratePage() {
                           <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
                             本章关联得分点与 ★/▲ 实质性要求
                           </span>
-                          <span className="bm-section-meta">已自动从招标解读同步并注入 AI</span>
+                          <span className="bm-section-meta">已自动注入 AI</span>
                           {scoringHintsCount > 0 && (
                             <span className="bm-badge bm-badge-warning">得分点 {scoringHintsCount}</span>
                           )}
@@ -8278,7 +8188,7 @@ export default function GeneratePage() {
                       ) : (
                         <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                           <Info size={15} style={{ flexShrink: 0 }} />
-                          <span>当前章节暂无单独映射的招标要点；撰写时系统仍会自动参考项目整体招标要求与评分标准。</span>
+                          <span>本章暂无单独映射要点，撰写时将参考项目整体招标要求。</span>
                         </div>
                       )}
                     </div>
@@ -8337,9 +8247,6 @@ export default function GeneratePage() {
                           </button>
                         </div>
                       </div>
-                      <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.55 }}>
-                        可输入本章拟投入的具体产品型号、企业独有优势、团队配置、核心承诺指标等补充信息；AI 生成或重写时将自动融合，也可单独保存。
-                      </p>
                       <textarea
                         rows={3}
                         value={chapterSupplement}
@@ -8348,7 +8255,7 @@ export default function GeneratePage() {
                           setChapterSupplement(e.target.value);
                           setSupplementDirty(true);
                         }}
-                        placeholder="例如：核心交换机拟采用华为 CE6885-48YS8CQ，配置双电源冗余；项目经理具备 10 年以上政务云交付经验，提供 7×24 小时本地驻场服务..."
+                        placeholder="输入产品型号、团队配置、承诺指标等自有素材（AI 生成时自动融合）..."
                         className="bm-textarea"
                       />
                     </div>
@@ -8611,23 +8518,7 @@ export default function GeneratePage() {
                             ))}
                           </div>
                         </div>
-                      ) : (
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            color: 'var(--color-text-secondary)',
-                            lineHeight: 1.5,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                          }}
-                        >
-                          <Info size={13} color="var(--color-primary)" style={{ flexShrink: 0 }} />
-                          <span>
-                            支持多轮连续精修：每次重写生效的建议会自动记入本章上下文，后续继续提新建议不会冲掉旧约束。
-                          </span>
-                        </div>
-                      )}
+                      ) : null}
 
                       {/* 快捷修改建议胶囊 */}
                       <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
@@ -8651,7 +8542,7 @@ export default function GeneratePage() {
                         value={revisionInstruction}
                         disabled={isCurrentChapterStreaming}
                         onChange={(e) => setRevisionInstruction(e.target.value)}
-                        placeholder="输入您的修改建议（例如：补充双活容灾架构切换流程，将售后响应时间明确为 30 分钟内响应、2 小时到场）..."
+                        placeholder="输入修改要求（如：补充双活容灾切换流程、明确售后响应时效）..."
                         className="bm-textarea"
                         style={{ minHeight: '68px' }}
                       />
@@ -8667,9 +8558,7 @@ export default function GeneratePage() {
                           }}
                         >
                           <Info size={12} style={{ flexShrink: 0 }} />
-                          <span>
-                            检测到有未保存的手动编辑：点击「按建议重新生成」时将自动备份原稿并基于最新编辑内容重写。
-                          </span>
+                          <span>有未保存编辑，重写前将自动备份原稿。</span>
                         </div>
                       )}
                     </div>
@@ -8689,7 +8578,7 @@ export default function GeneratePage() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                           <Wand2 size={15} color="var(--color-primary)" />
-                          <span style={{ fontSize: '13.5px', fontWeight: 600 }}>AI 章节精修（预览对比后确认应用，自动记入版本快照）</span>
+                          <span style={{ fontSize: '13.5px', fontWeight: 600 }}>AI 章节精修</span>
                         </div>
                         <button
                           type="button"
@@ -8746,7 +8635,7 @@ export default function GeneratePage() {
 
                       {!streamContent.trim() && (
                         <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-                          当前章节尚无正文，请先生成正文后再使用 AI 扩写 / 润色 / 精简 / 量化功能。
+                          请先生成本章正文后再使用精修功能。
                         </div>
                       )}
 
@@ -8815,9 +8704,6 @@ export default function GeneratePage() {
                                 transition: 'width 0.3s ease',
                               }}
                             />
-                          </div>
-                          <div style={{ fontSize: '11.5px', opacity: 0.85 }}>
-                            后台异步执行中，切换其他章节或页面不会中断，回来后自动展示精修对比预览。
                           </div>
                         </div>
                       )}
@@ -8952,7 +8838,7 @@ export default function GeneratePage() {
                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                                 <ImageIcon size={15} color="var(--color-primary)" />
                                 <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                                  AI 配图设置（导出 Word/PDF 自动嵌入插图）
+                                  AI 配图设置
                                 </span>
                                 <span className="bm-badge bm-badge-neutral">
                                   {aiImageProvidersLoading ? '读取默认配置...' : `默认：${activeSummary}`}
@@ -8983,7 +8869,7 @@ export default function GeneratePage() {
                                     onChange={(e) => setEnableIllustration(e.target.checked)}
                                     style={{ width: '15px', height: '15px', cursor: 'pointer' }}
                                   />
-                                  自动生成 AI 配图（全部章节通用）
+                                  自动生成章节配图（全书通用）
                                 </label>
                                 <button
                                   type="button"
@@ -8998,21 +8884,6 @@ export default function GeneratePage() {
 
                             <div
                               style={{
-                                fontSize: '12px',
-                                color: 'var(--color-text-secondary)',
-                                lineHeight: 1.55,
-                                padding: '8px 10px',
-                                borderRadius: '7px',
-                                background: 'var(--color-surface)',
-                                border: '1px solid var(--color-border)',
-                              }}
-                            >
-                              <strong>生效范围说明：</strong>
-                              勾选上方（或左侧批量区）「自动生成 AI 配图」后，对<strong>单章生成</strong>与<strong>一键批量生成全部章节</strong>均生效（系统会结合各章节标题自动出图并持久化保存配置）；下方自定义描述词与「{drawerPreviewUrl ? '替换本章配图' : '生成本章配图'}」仅针对<strong>当前选中章节</strong>单独定制或替换配图。
-                            </div>
-
-                            <div
-                              style={{
                                 display: 'grid',
                                 gridTemplateColumns: '1.3fr 1fr 1fr',
                                 gap: '12px',
@@ -9023,7 +8894,7 @@ export default function GeneratePage() {
                                   className="bm-label"
                                   style={{ fontSize: '12px', marginBottom: '4px' }}
                                 >
-                                  配图供应商（单章与批量共用）
+                                  配图供应商
                                 </label>
                                 <select
                                   value={aiImageProvider}
@@ -9105,7 +8976,7 @@ export default function GeneratePage() {
                                 value={aiImagePrompt}
                                 onChange={(e) => setAiImagePrompt(e.target.value)}
                                 disabled={aiImageLoading}
-                                placeholder="为当前章节定制配图描述词（仅针对本章单独生图/替换，留空则自动按标题生成）"
+                                placeholder="自定义本章配图描述词（留空则按章节标题生成）"
                                 className="bm-input bm-input-sm"
                                 style={{ flex: 1 }}
                               />
@@ -9192,9 +9063,6 @@ export default function GeneratePage() {
                                     }}
                                   />
                                 </div>
-                                <div style={{ fontSize: '11.5px', opacity: 0.85 }}>
-                                  后台异步生图中，切换其他章节或页面不会中断，完成后自动落盘绑定到本章。
-                                </div>
                               </div>
                             )}
 
@@ -9203,7 +9071,7 @@ export default function GeneratePage() {
                                 style={{
                                   display: 'flex',
                                   gap: '12px',
-                                  alignItems: 'flex-start',
+                                  alignItems: 'center',
                                   padding: '10px',
                                   background: 'var(--color-surface)',
                                   borderRadius: '8px',
@@ -9228,20 +9096,10 @@ export default function GeneratePage() {
                                       fontSize: '12.5px',
                                       color: 'var(--color-success)',
                                       fontWeight: 600,
-                                      marginBottom: '6px',
-                                    }}
-                                  >
-                                    当前章节已绑定 AI 配图（已自动落盘，导出 Word / PDF 时自动插入）
-                                  </div>
-                                  <div
-                                    style={{
-                                      fontSize: '12px',
-                                      color: 'var(--color-text-secondary)',
-                                      lineHeight: 1.5,
                                       marginBottom: aiImageHistory.length > 1 ? '8px' : 0,
                                     }}
                                   >
-                                    切换其他章节或页面不会丢失该配图；如需更换，可在上方输入新描述词点击「替换本章配图」。
+                                    已绑定本章配图（导出 Word / PDF 自动嵌入）
                                   </div>
                                   {aiImageHistory.length > 1 && (
                                     <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
@@ -9579,7 +9437,7 @@ export default function GeneratePage() {
                     </div>
                   )}
 
-                  {/* 4.7 批量任务后台配图非阻断温和状态条（正文已落库，可正常阅读、复制、编辑与保存） */}
+                  {/* 4.7 批量任务后台配图非阻断温和状态条 */}
                   {isSelectedChapterBatchIllustrating &&
                     !chapterIllustrationUrl &&
                     !isSelectedChapterBatchGenerating &&
@@ -9591,7 +9449,7 @@ export default function GeneratePage() {
                         >
                           <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                           <span style={{ fontSize: '12.5px' }}>
-                            本章正文已落库可读（支持直接阅读、复制、编辑与保存），正在后台并发生成 AI 配图，完成后将自动在此展示。
+                            正文已可读，后台正在生成本章 AI 配图...
                           </span>
                         </div>
                       </div>
@@ -9604,7 +9462,7 @@ export default function GeneratePage() {
                     !isSelectedChapterStreaming && (
                       <div
                         style={{
-                          padding: '14px 20px',
+                          padding: '12px 20px',
                           background: '#f8fbff',
                           borderBottom: '1px solid var(--color-border)',
                           display: 'flex',
@@ -9629,32 +9487,22 @@ export default function GeneratePage() {
                               cursor: 'pointer',
                             }}
                             onClick={() => setActiveToolDrawer('illustration')}
-                            title="点击展开 AI 配图设置与自定义替换"
+                            title="点击打开 AI 配图设置"
                           />
-                          <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '6px',
-                                fontSize: '13.5px',
-                                fontWeight: 600,
-                                color: 'var(--color-text)',
-                              }}
-                            >
-                              <ImageIcon size={14} color="var(--color-primary)" />
-                              <span>本章已绑定 AI 配图</span>
-                              <span className="bm-badge bm-badge-success">导出自动嵌入</span>
-                            </div>
-                            <div
-                              style={{
-                                fontSize: '12.5px',
-                                color: 'var(--color-text-secondary)',
-                                lineHeight: 1.55,
-                              }}
-                            >
-                              该插图已落盘绑定至当前章节，导出 Word / PDF 标书时将自动插入本章节；如需调整风格或内容，可自定义描述词重新生成替换。
-                            </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              flexWrap: 'wrap',
+                              fontSize: '13.5px',
+                              fontWeight: 600,
+                              color: 'var(--color-text)',
+                            }}
+                          >
+                            <ImageIcon size={14} color="var(--color-primary)" />
+                            <span>本章已绑定 AI 配图</span>
+                            <span className="bm-badge bm-badge-success">导出自动嵌入</span>
                           </div>
                         </div>
                         <button
@@ -9674,17 +9522,19 @@ export default function GeneratePage() {
                       <Loader2 size={24} className="animate-spin" color="var(--color-primary)" />
                       <div style={{ fontSize: '14.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                         {(selectedBatchActiveChapter?.chars || 0) > 0
-                          ? `后台并发生成中 · 本章已实时产出约 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字，落库后自动回显全文`
-                          : '后台并发生成中 · 正在撰写本章正文，落库后自动回显全文'}
+                          ? `后台撰写中 · 已产出 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字`
+                          : '后台撰写中...'}
                       </div>
-                      <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '500px', lineHeight: 1.6 }}>
-                        {batchProgress?.message || '生成完成后将自动展示正文内容，您也可以随时点击左侧查看、编辑或复制其他已完成章节。'}
-                      </span>
+                      {batchProgress?.message && (
+                        <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '500px', lineHeight: 1.6 }}>
+                          {batchProgress.message}
+                        </span>
+                      )}
                     </div>
                   ) : chapterLoading && !isSelectedChapterStreaming ? (
                     <div className="bm-empty" style={{ padding: '76px 24px', gap: '10px' }}>
                       <Loader2 size={22} className="animate-spin" color="var(--color-primary)" />
-                      <span style={{ fontSize: '13px' }}>正在加载本章正文与关联招标要点...</span>
+                      <span style={{ fontSize: '13px' }}>正在加载本章正文...</span>
                     </div>
                   ) : !isSelectedChapterStreaming && !streamContent && !manualEditMode ? (
                     <div className="bm-empty" style={{ padding: '72px 24px' }}>
@@ -9708,7 +9558,7 @@ export default function GeneratePage() {
                           lineHeight: 1.65,
                         }}
                       >
-                        可先在上方「章节补充素材」中录入专有产品、团队或承诺指标，再由 AI 结合招标要求撰写；也可以直接手动编写或粘贴已有文稿。
+                        点击下方由 AI 撰写初稿，或直接手动编写与粘贴。
                       </p>
                       <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                         <button
@@ -9826,7 +9676,7 @@ export default function GeneratePage() {
               lineHeight: 1.6,
             }}
           >
-            闸门为各阶段 AI 产出后的人工放行记录：核对大纲、正文等阶段成果后点击「确认通过」留痕归档。
+            人工核对各阶段成果后点击「确认通过」留痕。
           </p>
 
           {gates.length > 0 ? (

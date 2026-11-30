@@ -385,7 +385,7 @@ export default function DashboardPage() {
       accentClass: 'bm-kpi-accent-primary',
       iconColor: '#2563eb',
       iconBg: '#eff6ff',
-      hint: '查看全部投标项目',
+      hint: '全部投标项目',
     },
     {
       key: 'in_progress',
@@ -435,7 +435,7 @@ export default function DashboardPage() {
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">工作台</h2>
           <p className="bm-page-subtitle">
-            统一管理投标项目，按「招标解读 → 投标生成 → 标书导出」三步推进
+            管理投标项目与实时进度
           </p>
         </div>
         <div className="bm-page-header-actions">
@@ -578,7 +578,7 @@ export default function DashboardPage() {
                 <button
                   type="button"
                   onClick={() => navigate(taskMeta.route)}
-                  title={`${stageText}${pct > 0 ? ` · ${pct}%` : ''}（点击进入查看实时进度）`}
+                  title={`${stageText}${pct > 0 ? ` · ${pct}%` : ''}`}
                   style={{
                     width: '100%',
                     display: 'flex',
@@ -691,22 +691,13 @@ export default function DashboardPage() {
               const isCompleted = stepAccess.completed;
               const isLocked = !stepAccess.unlocked;
               const isActive = !isLocked && currentWorkflow.recommendedPath === step.path && currentStep < 3;
-              const stepTips = [
-                '第 1 步：上传招标书 Word/PDF，让 AI 自动挑出 ★/▲ 废标红线、打分标准与高风险条款。',
-                '第 2 步：对照评分点生成投标目录，逐章或一键批量撰写标书正文并精修配图。',
-                '第 3 步：填写封面信息、选择公文或暗标排版样式，一键导出正式 Word / PDF 成稿。',
-              ];
 
               return (
                 <Tooltip
                   key={step.path}
                   display="block"
-                  title={`第 ${idx + 1} 步：${step.label}`}
-                  content={
-                    isLocked
-                      ? `${stepAccess.disabledReason}（${stepTips[idx]}）`
-                      : stepTips[idx]
-                  }
+                  disabled={!isLocked}
+                  content={isLocked ? stepAccess.disabledReason : ''}
                 >
                   <button
                     type="button"
@@ -807,39 +798,32 @@ export default function DashboardPage() {
       <section aria-label="项目统计筛选" className="bm-kpi-grid">
         {kpiCards.map((stat) => {
           const isSelected = statusFilter === stat.key;
-          const kpiTips: Record<StatusFilter, string> = {
-            all: '点击显示全部未归档的投标项目',
-            in_progress: '点击只看正在执行招标解读或撰写投标书正文的项目',
-            pending: '点击只看刚创建好、还没有上传招标书开始解读的新项目',
-            completed: '点击只看已经定稿导出并标记为「已完成」的项目',
-          };
           return (
-            <Tooltip key={stat.key} display="block" title={stat.label} content={kpiTips[stat.key]}>
-              <button
-                type="button"
-                onClick={() =>
-                  setStatusFilter((prev) =>
-                    prev === stat.key && stat.key !== 'all' ? 'all' : stat.key
-                  )
-                }
-                className={`bm-kpi-card is-interactive ${stat.accentClass}${isSelected ? ' is-active' : ''}`}
-                style={{ width: '100%' }}
-              >
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">{stat.label}</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{ background: stat.iconBg, color: stat.iconColor }}
-                  >
-                    <stat.icon size={15} />
-                  </span>
-                </div>
-                <div className="bm-kpi-value">{stat.value}</div>
-                <div className="bm-kpi-meta">
-                  {isSelected && stat.key !== 'all' ? '已筛选此类项目（再次点击取消）' : stat.hint}
-                </div>
-              </button>
-            </Tooltip>
+            <button
+              key={stat.key}
+              type="button"
+              onClick={() =>
+                setStatusFilter((prev) =>
+                  prev === stat.key && stat.key !== 'all' ? 'all' : stat.key
+                )
+              }
+              className={`bm-kpi-card is-interactive ${stat.accentClass}${isSelected ? ' is-active' : ''}`}
+              style={{ width: '100%' }}
+            >
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">{stat.label}</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{ background: stat.iconBg, color: stat.iconColor }}
+                >
+                  <stat.icon size={15} />
+                </span>
+              </div>
+              <div className="bm-kpi-value">{stat.value}</div>
+              <div className="bm-kpi-meta">
+                {isSelected && stat.key !== 'all' ? '已筛选' : stat.hint}
+              </div>
+            </button>
           );
         })}
       </section>
@@ -1161,7 +1145,7 @@ export default function DashboardPage() {
                 type="text"
                 value={newProjectName}
                 onChange={(e) => setNewProjectName(e.target.value)}
-                placeholder="输入新投标项目名称，按回车确认..."
+                placeholder="输入项目名称..."
                 className="bm-input bm-input-sm"
                 style={{ flex: '1 1 240px', background: 'var(--color-surface)' }}
                 onKeyDown={(e) => {
@@ -1305,7 +1289,7 @@ export default function DashboardPage() {
               style={{ animation: 'spin 1s linear infinite', marginBottom: '10px' }}
             />
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
-              正在连接服务并加载项目列表...
+              加载项目列表中...
             </p>
           </div>
         ) : projects.length === 0 && !showCreate ? (
@@ -1329,7 +1313,7 @@ export default function DashboardPage() {
               还没有投标项目
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
-              创建一个项目后，即可开始上传招标文件并启动 AI 解读与标书撰写
+              新建项目后即可上传招标文件开始编标
             </p>
             <button
               type="button"
@@ -1347,7 +1331,7 @@ export default function DashboardPage() {
         ) : filteredProjects.length === 0 ? (
           <div className="bm-empty" style={{ padding: '36px 20px' }}>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '12px' }}>
-              未找到符合当前筛选条件的项目
+              无匹配项目
             </p>
             <button
               type="button"
@@ -1475,7 +1459,7 @@ export default function DashboardPage() {
                             setCurrentProject(project.id);
                             navigate(taskMeta.route);
                           }}
-                          title={`${taskStageText}${taskPct > 0 ? ` · ${taskPct}%` : ''}（点击前往查看实时进度）`}
+                          title={`${taskStageText}${taskPct > 0 ? ` · ${taskPct}%` : ''}`}
                           style={{
                             marginTop: '7px',
                             width: '100%',

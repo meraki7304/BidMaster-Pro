@@ -81,7 +81,10 @@ class MultiAgentPipelineSkill(Skill):
         project_id = ctx.parameters.get("project_id") or ctx.project_id or ""
         start_stage = ctx.parameters.get("start_stage", "interpret")
         skip_gates = ctx.parameters.get("skip_gates", False)
-        max_concurrent = ctx.parameters.get("max_concurrent", 3)
+        try:
+            max_concurrent = max(1, min(int(ctx.parameters.get("max_concurrent", 3) or 3), 5))
+        except (TypeError, ValueError):
+            max_concurrent = 3
 
         if not project_id:
             return SkillResult(success=False, error="缺少project_id")
@@ -468,7 +471,7 @@ class MultiAgentPipelineSkill(Skill):
                     raw_max_conc = int(ctx.parameters.get("max_concurrent", 3) or 3)
                 except (TypeError, ValueError):
                     raw_max_conc = 3
-                ch_concurrency = max(1, min(raw_max_conc, 3))
+                ch_concurrency = max(1, min(raw_max_conc, 5))
 
                 proj_obj = (
                     await ctx.db.execute(select(Project).where(Project.id == project_id))
@@ -567,7 +570,7 @@ class MultiAgentPipelineSkill(Skill):
                         if len(active_chapters) > 3:
                             active_titles += f"等{len(active_chapters)}章"
                         stage_name = (
-                            f"标书内容生成（已完成 {completed_chs}/{total_chs} 章 · 正在并发生成：{active_titles}）"
+                            f"标书内容生成（已完成 {completed_chs}/{total_chs} 章 · 正在同时编写：{active_titles}）"
                             if active_titles
                             else f"标书内容生成（已完成 {completed_chs}/{total_chs} 章）"
                         )

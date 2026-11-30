@@ -3060,7 +3060,7 @@ export default function InterpretPage() {
               暂无 15 维度全景数据
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
-              点击上方「重新全量解读」即可同步生成 15 维度结构化信息与 6 大类重点提炼。
+              运行全量解读后生成 15 维度结构化信息。
             </p>
           </div>
           {rawJsonSection}
@@ -3169,7 +3169,6 @@ export default function InterpretPage() {
   const renderSectionCard = (
     key: KpSectionKey,
     title: string,
-    subtitle: string,
     count: number,
     accentColor: string,
     badgeClass: string,
@@ -3235,7 +3234,6 @@ export default function InterpretPage() {
             <span className={badgeClass} style={{ fontVariantNumeric: 'tabular-nums' }}>
               {count} 条
             </span>
-            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>{subtitle}</span>
           </div>
           {extraHeader && (
             <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
@@ -3293,21 +3291,18 @@ export default function InterpretPage() {
             <Sparkles size={22} color="var(--color-primary)" />
           </div>
           <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', marginBottom: '8px' }}>
-            尚未生成「6 大类招标重点清单」
+            尚未生成 6 大类重点清单
           </h3>
           <p
             style={{
               fontSize: '13px',
               color: 'var(--color-text-secondary)',
-              maxWidth: '560px',
+              maxWidth: '520px',
               margin: '0 auto 20px',
-              lineHeight: 1.65,
+              lineHeight: 1.6,
             }}
           >
-            系统将逐页通读整本招标书，精准查找不漏提任何一条{' '}
-            <strong style={{ color: 'var(--color-danger)' }}>★ 实质性废标参数</strong>、
-            <strong style={{ color: 'var(--color-warning-hover)' }}>▲ 重要参数</strong>
-            、资格红线、评分细则、商务合同硬指标、签署递交要求与排他风险点。
+            提取 ★/▲ 技术参数、资格红线、评分细则、商务合同、签署递交要求与风险点。
           </p>
           <button
             type="button"
@@ -3320,13 +3315,8 @@ export default function InterpretPage() {
             ) : (
               <Sparkles size={16} />
             )}
-            <span>{kpLoading ? '正在全书提炼 6 大类具体要点（约需 30-90 秒）...' : '立即提炼 6 大类具体要点'}</span>
+            <span>{kpLoading ? '正在提炼 6 大类要点...' : '立即提炼 6 大类要点'}</span>
           </button>
-          {dimensions && (
-            <div style={{ marginTop: '14px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              您也可以先切换至「15类基础信息」查看历史已解读的基础维度信息
-            </div>
-          )}
         </div>
       );
     }
@@ -3390,8 +3380,7 @@ export default function InterpretPage() {
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
               <Tooltip
-                title="仅看需交证明材料"
-                content="打开后只显示招标书里明确要求附检测报告、资质证书扫描件、厂家授权函或同类业绩合同的条款，方便您提前盘点手头材料够不够。"
+                content="仅筛选要求附检测报告、资质证书、授权函或业绩合同的条款。"
               >
                 <button
                   type="button"
@@ -3476,57 +3465,48 @@ export default function InterpretPage() {
               {KP_SECTIONS.map((sec) => {
                 const cnt = kpSectionCounts[sec.key];
                 const active = kpCategoryFilter === sec.key;
-                const secTips: Record<KpSectionKey, string> = {
-                  mandatory_technical: '查看招标书里带 ★（不满足直接废标）和 ▲（不满足重点扣分）的技术与服务指标要求。',
-                  qualification_redlines: '查看营业执照、行业资质、业绩门槛、信誉查询等一票否决资格条件。',
-                  scoring_points: '查看商务、技术、价格每一项怎么打分、拿满分需要提供什么材料。',
-                  commercial_contract: '查看工期交付期、质保期、付款节点、违约金等商务合同硬性条款。',
-                  submission_format: '查看开标截止时间、保证金、签字盖章位置、正副本装订与密封要求。',
-                  risk_clarification: '查看疑似给特定厂家量身定做的排他参数、霸王条款及建议提答疑澄清的问题。',
-                };
                 return (
-                  <Tooltip key={sec.key} title={sec.shortLabel} content={secTips[sec.key]}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setKpCategoryFilter((prev) => (prev === sec.key ? 'all' : sec.key))}
-                      className="bm-quick-chip"
+                  <button
+                    key={sec.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setKpCategoryFilter((prev) => (prev === sec.key ? 'all' : sec.key))}
+                    className="bm-quick-chip"
+                    style={{
+                      height: '26px',
+                      padding: '0 9px',
+                      fontSize: '12px',
+                      gap: '6px',
+                      borderRadius: 'var(--radius-sm)',
+                      borderColor: active ? 'var(--color-primary)' : undefined,
+                      background: active ? 'var(--color-primary-light)' : undefined,
+                      color: active ? 'var(--color-primary)' : undefined,
+                      fontWeight: active ? 600 : 500,
+                      opacity: !active && cnt === 0 ? 0.6 : 1,
+                    }}
+                  >
+                    <span
                       style={{
-                        height: '26px',
-                        padding: '0 9px',
+                        width: '6px',
+                        height: '6px',
+                        borderRadius: '50%',
+                        background: sec.color,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span>{sec.shortLabel}</span>
+                    <span
+                      style={{
                         fontSize: '12px',
-                        gap: '6px',
-                        borderRadius: 'var(--radius-sm)',
-                        borderColor: active ? 'var(--color-primary)' : undefined,
-                        background: active ? 'var(--color-primary-light)' : undefined,
-                        color: active ? 'var(--color-primary)' : undefined,
-                        fontWeight: active ? 600 : 500,
-                        opacity: !active && cnt === 0 ? 0.6 : 1,
+                        color: active ? 'var(--color-primary)' : 'var(--color-text-secondary)',
+                        fontWeight: 600,
+                        fontVariantNumeric: 'tabular-nums',
                       }}
                     >
-                      <span
-                        style={{
-                          width: '6px',
-                          height: '6px',
-                          borderRadius: '50%',
-                          background: sec.color,
-                          flexShrink: 0,
-                        }}
-                      />
-                      <span>{sec.shortLabel}</span>
-                      <span
-                        style={{
-                          fontSize: '12px',
-                          color: active ? 'var(--color-primary)' : 'var(--color-text-secondary)',
-                          fontWeight: 600,
-                          fontVariantNumeric: 'tabular-nums',
-                        }}
-                      >
-                        {cnt}
-                      </span>
-                    </button>
-                  </Tooltip>
+                      {cnt}
+                    </span>
+                  </button>
                 );
               })}
             </div>
@@ -3555,7 +3535,7 @@ export default function InterpretPage() {
               未匹配到符合条件的要点条目
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
-              当前关键词或筛选条件下无记录，可重置筛选查看全部 {keyPoints.summary.total_points} 条要点。
+              当前筛选无结果（共 {keyPoints.summary.total_points} 条）。
             </p>
             <button
               type="button"
@@ -3576,7 +3556,6 @@ export default function InterpretPage() {
         {renderSectionCard(
           'mandatory_technical',
           '一、★/▲ 技术与服务具体参数',
-          '带 ★ 实质性要求负偏离将直接废标，▲ 重要指标需重点应答并备齐佐证',
           filteredKeyPoints.mandatory_technical.length,
           'var(--color-danger)',
           'bm-badge bm-badge-danger',
@@ -3610,13 +3589,12 @@ export default function InterpretPage() {
                       >
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
                           <Tooltip
-                            title={isStar ? '★ 实质性废标参数' : isTriangle ? '▲ 重要参数' : '一般技术参数'}
                             content={
                               isStar
-                                ? '一票否决硬指标：只要您的产品或方案达不到这一条（负偏离），或者漏交了它要求的检测报告，评委无需打分就会直接判废标出局。'
+                                ? '一票否决项，负偏离或漏交证明材料将直接废标。'
                                 : isTriangle
-                                  ? '重点扣分指标：达不到通常不会直接废标，但每偏离一项会扣除较高技术分，应尽量满足并附证明材料。'
-                                  : '常规技术要求：建议在技术偏离表和方案正文中逐条响应，减少无谓失分。'
+                                  ? '重要扣分项，负偏离将扣除较高技术分。'
+                                  : '常规技术要求，建议逐条响应。'
                             }
                           >
                             <span
@@ -3721,37 +3699,30 @@ export default function InterpretPage() {
             <div className="bm-segmented" role="tablist" aria-label="技术参数级别过滤">
               {(
                 [
-                  {
-                    key: 'all' as TechParamLevelFilter,
-                    label: '全部',
-                    tip: '显示本节全部技术与服务关键参数',
-                  },
+                  { key: 'all' as TechParamLevelFilter, label: '全部' },
                   {
                     key: 'star' as TechParamLevelFilter,
                     label: `★ 废标 (${keyPoints.summary.star_mandatory_count})`,
-                    tip: '只看带 ★ 号的实质性废标参数——有一条不满足就会直接判废标',
                   },
                   {
                     key: 'triangle' as TechParamLevelFilter,
                     label: `▲ 重要 (${keyPoints.summary.triangle_important_count})`,
-                    tip: '只看带 ▲ 号的重要参数——不满足虽不直接废标，但会重点扣技术分',
                   },
                 ]
               ).map((lv) => {
                 const active = kpTechLevelFilter === lv.key;
                 return (
-                  <Tooltip key={lv.key} content={lv.tip}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setKpTechLevelFilter(lv.key)}
-                      className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                      style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                    >
-                      {lv.label}
-                    </button>
-                  </Tooltip>
+                  <button
+                    key={lv.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setKpTechLevelFilter(lv.key)}
+                    className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                    style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                  >
+                    {lv.label}
+                  </button>
                 );
               })}
             </div>
@@ -3762,7 +3733,6 @@ export default function InterpretPage() {
         {renderSectionCard(
           'qualification_redlines',
           '二、废标红线与资格门槛',
-          '资格预审/符合性审查硬性条件，缺失或无效将直接导致资格不通过/废标',
           filteredKeyPoints.qualification_redlines.length,
           'var(--color-danger)',
           'bm-badge bm-badge-danger',
@@ -3880,7 +3850,6 @@ export default function InterpretPage() {
         {renderSectionCard(
           'scoring_points',
           '三、评分细则得分点拆解',
-          '逐项明确拿满分档位、得分抓手与建议应答章节',
           filteredKeyPoints.scoring_points.length,
           'var(--color-success)',
           'bm-badge bm-badge-success',
@@ -4035,7 +4004,6 @@ export default function InterpretPage() {
         {renderSectionCard(
           'commercial_contract',
           '四、商务报价与合同硬指标',
-          '最高限价、保证金、有效期、工期、质保期、付款与违约等商务底线',
           filteredKeyPoints.commercial_contract.length,
           'var(--color-warning)',
           'bm-badge bm-badge-warning',
@@ -4108,7 +4076,6 @@ export default function InterpretPage() {
         {renderSectionCard(
           'submission_format',
           '五、签署封装与递交硬性点',
-          '正副本、签章骑缝章、密封包装、CA电子标格式、答疑与开标截止',
           filteredKeyPoints.submission_format.length,
           'var(--color-primary)',
           'bm-badge bm-badge-primary',
@@ -4195,7 +4162,6 @@ export default function InterpretPage() {
         {renderSectionCard(
           'risk_clarification',
           '六、排他倾向风险与质疑澄清点',
-          '控标参数、倾向性评分、苛刻商务条款与前后矛盾的应对建议',
           filteredKeyPoints.risk_clarification.length,
           'var(--color-warning)',
           'bm-badge bm-badge-warning',
@@ -4330,39 +4296,6 @@ export default function InterpretPage() {
 
     return (
       <div>
-        {/* 下游衔接说明（渐进式披露） */}
-        <details
-          className="bm-callout bm-callout-info"
-          style={{ display: 'block', marginBottom: '14px', padding: '9px 14px' }}
-        >
-          <summary
-            style={{
-              cursor: 'pointer',
-              fontWeight: 600,
-              fontSize: '13px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              userSelect: 'none',
-            }}
-          >
-            <ShieldAlert size={15} style={{ flexShrink: 0 }} />
-            <span>与下游联动：本页汇总的 ★/▲ 参数与废标红线将自动推送至「Step 2 投标生成」</span>
-            <span style={{ marginLeft: 'auto', fontSize: '12px', fontWeight: 500, opacity: 0.85 }}>展开说明</span>
-          </summary>
-          <p
-            style={{
-              marginTop: '6px',
-              paddingLeft: '23px',
-              fontSize: '12.5px',
-              lineHeight: 1.6,
-              color: 'var(--color-text-body)',
-            }}
-          >
-            集中汇总本招标文件中所有不可偏离的 ★/▲ 技术参数、废标红线条款、硬性资格门槛与商务合同限额。进入下一步『投标生成』撰写各章正文时，系统会自动匹配并推送本章关联的实质性要求，辅助逐条正面响应。
-          </p>
-        </details>
-
         {/* 顶部操作栏 */}
         <div
           className="bm-toolbar"
@@ -4382,19 +4315,18 @@ export default function InterpretPage() {
             {view && (
               <>
                 <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-primary'}`}>
-                  {isDeepScanned ? '已完成全书 ★/▲ 深度扫描核验（已自动保存）' : '已从重点清单自动汇总'}
+                  {isDeepScanned ? '已完成深度扫描' : '来自重点清单汇总'}
                 </span>
                 <span className="bm-section-meta">
-                  共 {view.totalCount} 项实质性条目
-                  {!isDeepScanned ? '（建议运行全书深度扫描核验，防遗漏行级 ★/▲ 参数）' : ''}
+                  共 {view.totalCount} 项
+                  {!isDeepScanned ? ' · 建议深度扫描防遗漏' : ''}
                 </span>
               </>
             )}
           </div>
 
           <Tooltip
-            title="全书 ★/▲ 深度扫描核验"
-            content="大白话解释：先用程序把上百页招标书逐行搜索 ★、▲、「废标」、「无效标」等字眼，再让 AI 逐条核对上下文。适合页数特别多、技术表格很密的标书，防止漏掉藏在角落里的废标项。"
+            content="逐行检索全书 ★/▲、废标及无效标关键字并由 AI 复核，防止遗漏隐藏条款。"
           >
             <button
               type="button"
@@ -4437,7 +4369,7 @@ export default function InterpretPage() {
                 lineHeight: 1.65,
               }}
             >
-              点击下方按钮即可执行全书逐行精准查找 + AI 深度复核，完整挑出强制技术参数、废标红线、硬性资格门槛与商务合同限额。
+              执行全书逐行检索与 AI 复核，提取强制技术参数、废标红线与资格商务底线。
             </p>
             <button
               type="button"
@@ -4508,48 +4440,27 @@ export default function InterpretPage() {
                   <div className="bm-segmented" role="tablist" aria-label="按板块筛选">
                     {(
                       [
-                        { key: 'all', label: '全部', count: view.totalCount, tip: '显示本页汇总的全部硬性红线要求' },
-                        {
-                          key: 'params',
-                          label: '★/▲ 参数',
-                          count: view.mandatory_params.length,
-                          tip: '技术规格书里带 ★（不满足即废标）和 ▲（重要扣分）的具体参数指标',
-                        },
-                        {
-                          key: 'disqualification',
-                          label: '废标红线',
-                          count: view.disqualification_clauses.length,
-                          tip: '招标书里明确写着“按无效标/废标处理”或“一票否决”的禁止性条款',
-                        },
-                        {
-                          key: 'qualifications',
-                          label: '硬性资格',
-                          count: view.hard_qualifications.length,
-                          tip: '投标人必须具备的营业执照、特定资质等级、人员证书、同类业绩与无失信记录要求',
-                        },
-                        {
-                          key: 'commercial',
-                          label: '商务底线',
-                          count: view.commercial_redlines.length,
-                          tip: '不可突破的最高限价、最短质保期、最晚交货工期、付款方式等商务硬约束',
-                        },
-                      ] as Array<{ key: MandatorySectionFilter; label: string; count: number; tip: string }>
+                        { key: 'all', label: '全部', count: view.totalCount },
+                        { key: 'params', label: '★/▲ 参数', count: view.mandatory_params.length },
+                        { key: 'disqualification', label: '废标红线', count: view.disqualification_clauses.length },
+                        { key: 'qualifications', label: '硬性资格', count: view.hard_qualifications.length },
+                        { key: 'commercial', label: '商务底线', count: view.commercial_redlines.length },
+                      ] as Array<{ key: MandatorySectionFilter; label: string; count: number }>
                     ).map((opt) => {
                       const active = mandatorySectionFilter === opt.key;
                       return (
-                        <Tooltip key={opt.key} title={opt.label} content={opt.tip}>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={active}
-                            onClick={() => setMandatorySectionFilter(opt.key)}
-                            className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                          >
-                            <span>{opt.label}</span>
-                            <span className="bm-tab-count">{opt.count}</span>
-                          </button>
-                        </Tooltip>
+                        <button
+                          key={opt.key}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setMandatorySectionFilter(opt.key)}
+                          className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                          style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                        >
+                          <span>{opt.label}</span>
+                          <span className="bm-tab-count">{opt.count}</span>
+                        </button>
                       );
                     })}
                   </div>
@@ -4587,7 +4498,7 @@ export default function InterpretPage() {
                   未匹配到符合条件的实质性要求条目
                 </div>
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
-                  当前搜索关键词或筛选条件下无结果，可重置筛选查看全部 {view.totalCount} 项实质性要求。
+                  当前筛选无结果（共 {view.totalCount} 项）。
                 </p>
                 <button
                   type="button"
@@ -4626,9 +4537,6 @@ export default function InterpretPage() {
                     </span>
                     <span className="bm-badge bm-badge-danger" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.mandatory_params.length} 项
-                    </span>
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                      ★ 负偏离即废标 · ▲ 偏离重点扣分
                     </span>
                   </div>
                   {view.mandatory_params.length > 0 && (
@@ -4819,9 +4727,6 @@ export default function InterpretPage() {
                       {filteredMandatory.disqualification_clauses.length} 条
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    任何一条未满足或未按要求提供佐证，均可能触发否决投标
-                  </span>
                 </div>
 
                 <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -4913,9 +4818,6 @@ export default function InterpretPage() {
                       {filteredMandatory.hard_qualifications.length} 项
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    资格预审 / 符合性审查所需的资质、业绩、人员与财务证明材料
-                  </span>
                 </div>
 
                 <div
@@ -5023,9 +4925,6 @@ export default function InterpretPage() {
                       {filteredMandatory.commercial_redlines.length} 项
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    最高限价、投标保证金、工期/交货期、质保期、付款方式等商务底线
-                  </span>
                 </div>
 
                 <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
@@ -5174,8 +5073,7 @@ export default function InterpretPage() {
           </div>
 
           <Tooltip
-            title="AI 深度重构评分矩阵"
-            content="大白话解释：如果觉得当前评分表有缺项、小项分值加起来不对，点此按钮专门把招标书里的「评标办法/评分标准」章节重新精读拆解一遍，核准每一分的拿分条件和建议写入的投标章节。"
+            content="重新精读评标办法章节，核准各项分值、满分条件与建议应答章节。"
           >
             <button
               type="button"
@@ -5208,7 +5106,7 @@ export default function InterpretPage() {
               暂未生成评分矩阵
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px', lineHeight: 1.6 }}>
-              点击「立即构建评分矩阵」即可从全书评标办法提取完整分值构成与逐项评分标准。
+              从评标办法提取分值构成与逐项评分标准。
             </p>
             <button
               type="button"
@@ -5488,15 +5386,14 @@ export default function InterpretPage() {
                 <span className={overallMeta.badgeClass}>综合等级：{overallMeta.label}</span>
                 <span className="bm-section-meta">
                   共识别 {riskData.total_risks ?? allRisks.length} 条风险
-                  {isDerivedOnly ? '（来自重点提炼初筛，可运行深度扫描获取法律依据与质疑要点）' : ''}
+                  {isDerivedOnly ? '（初筛结果，可深度扫描补充法规依据）' : ''}
                 </span>
               </>
             )}
           </div>
 
           <Tooltip
-            title="全书深度风险扫描"
-            content="大白话解释：专门通读全书排查有没有“给某家内定厂商量身定制”的排他性指标、不合理的苛刻付款/违约霸王条款或高主观分，并直接给出法规依据和向业主提答疑澄清的话术建议。"
+            content="排查排他性指标、苛刻商务条款与高主观分，输出法规依据与澄清建议。"
           >
             <button
               type="button"
@@ -5539,7 +5436,7 @@ export default function InterpretPage() {
                 lineHeight: 1.65,
               }}
             >
-              系统将扫描排他性品牌参数、倾向性主观评分、苛刻履约/付款条款与法规冲突，输出质疑与应对要点。
+              排查排他性参数、倾向性评分及苛刻合同条款，输出应对建议。
             </p>
             <button
               type="button"
@@ -5563,10 +5460,10 @@ export default function InterpretPage() {
                 const meta = SEVERITY_META[card.key];
                 const active = severityFilter === card.key;
                 const sevTips: Record<Exclude<SeverityFilter, 'all'>, string> = {
-                  critical: '可能导致直接废标、无法参与投标或存在明显违法排他控标的严重问题，需第一时间决策或发函澄清。',
-                  high: '可能导致大幅丢分、履约亏损或严苛罚款的高风险条款，需重点评估与准备应对方案。',
-                  medium: '存在口径模糊、前后矛盾或常规商务不利条件，建议在答疑期确认或在标书中明确边界。',
-                  low: '轻微表述瑕疵或常规提醒事项，写标书时顺带留意即可。',
+                  critical: '可能导致直接废标或存在明显排他控标。',
+                  high: '可能导致大幅丢分、履约亏损或严苛罚款。',
+                  medium: '存在口径模糊、前后矛盾或商务不利条件。',
+                  low: '轻微表述瑕疵或常规提醒事项。',
                 };
                 const valueColor =
                   card.count > 0
@@ -5577,7 +5474,7 @@ export default function InterpretPage() {
                         : 'var(--color-text)'
                     : 'var(--color-text-muted)';
                 return (
-                  <Tooltip key={card.key} display="block" title={`点击只看「${card.label}」`} content={sevTips[card.key]}>
+                  <Tooltip key={card.key} display="block" title={card.label} content={sevTips[card.key]}>
                     <button
                       type="button"
                       onClick={() => setSeverityFilter((prev) => (prev === card.key ? 'all' : card.key))}
@@ -5598,11 +5495,11 @@ export default function InterpretPage() {
                             color: 'var(--color-text-secondary)',
                           }}
                         >
-                        条
-                      </span>
-                    </div>
-                    <div className="bm-kpi-meta">
-                      {active ? '再次点击取消筛选' : '点击筛选此级别风险'}
+                          条
+                        </span>
+                      </div>
+                      <div className="bm-kpi-meta">
+                        {active ? '已筛选' : '按等级筛选'}
                       </div>
                     </button>
                   </Tooltip>
@@ -5850,14 +5747,14 @@ export default function InterpretPage() {
       {
         key: 'key_points',
         label: '重点清单（6大类）',
-        desc: '按技术参数、资格红线、评分点、商务合同、签署递交、排他风险 6 大类别一站式查看具体条款。',
+        desc: '技术参数、资格红线、评分、商务、递交与风险 6 大类清单',
         icon: <ListChecks size={15} />,
         badge: keyPoints ? keyPoints.summary.total_points : '待提炼',
       },
       {
         key: 'mandatory',
         label: '必满足红线核验',
-        desc: '专门汇总不可偏离的 ★/▲ 参数、废标条款、硬性资格与商务底线（可点右侧按钮做全书逐行核验防漏）。',
+        desc: '汇总不可偏离的 ★/▲ 参数、废标条款、资格与商务底线',
         icon: <Shield size={15} />,
         badge:
           effectiveMandatory && effectiveMandatory.totalCount > 0
@@ -5869,27 +5766,25 @@ export default function InterpretPage() {
       {
         key: 'scoring_matrix',
         label: '评分细则表',
-        desc: '展示商务、技术、价格分值占比，以及每一个打分项的拿满分标准和建议写入的标书章节。',
+        desc: '分值占比、拿满分标准与建议应答章节',
         icon: <BarChart3 size={15} />,
         badge: effectiveScoringMatrix ? `${effectiveScoringMatrix.rows.length}项` : 0,
       },
       {
         key: 'risk_alert',
         label: '控标与风险预警',
-        desc: '排查疑似倾向某厂家的排他参数、苛刻付款/违约霸王条款，并给出答疑澄清与应对建议。',
+        desc: '排查排他性指标与苛刻条款，提供澄清建议',
         icon: <ShieldAlert size={15} />,
         badge: effectiveRiskData ? effectiveRiskData.total_risks ?? effectiveRiskData.risks?.length ?? 0 : 0,
       },
       {
         key: 'dimensions',
         label: '15类基础信息',
-        desc: '查看项目名称、预算限价、工期、保证金账户、开标时间地点、业主及代理机构联系方式等全景卡片。',
+        desc: '项目概况、预算、工期、保证金、开标信息等基础卡片',
         icon: <BookOpen size={15} />,
         badge: dimensionCount,
       },
     ];
-
-    const activeTabMeta = tabs.find((t) => t.key === activeTab) || tabs[0];
 
     return (
       <div>
@@ -5905,7 +5800,7 @@ export default function InterpretPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <CheckCircle2 size={17} color="var(--color-success)" />
             <h3 className="bm-section-title" style={{ fontSize: '15px' }}>
-              全量招标重点解读工作台
+              招标解读工作台
             </h3>
             {parseResult?.text_length ? (
               <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
@@ -5921,8 +5816,7 @@ export default function InterpretPage() {
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <Tooltip
-              title="重新全量解读"
-              content="从头完整分析整本招标书，一次性刷新「15类基础信息 + 6大类重点清单 + 评分细则 + 风险初筛」。适合刚补充上传了答疑补遗文件、或更换了招标书后使用。"
+              content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。"
             >
               <button
                 type="button"
@@ -5940,8 +5834,7 @@ export default function InterpretPage() {
             </Tooltip>
 
             <Tooltip
-              title="单独刷新重点提炼"
-              content="大白话解释：保留已提取好的「15类基础信息」（预算、开标时间、业主信息等不动），只单独重新跑一遍「重点清单（6大类）」。比重新全量解读快一半，适合只想刷新重点条款时点。"
+              content="保留 15 类基础信息，仅重新提炼 6 大类重点清单。"
             >
               <button
                 type="button"
@@ -5959,8 +5852,7 @@ export default function InterpretPage() {
             </Tooltip>
 
             <Tooltip
-              title="导出 Markdown"
-              content="把本页全部招标解读结果下载为 .md 纯文本笔记文件，方便发给同事或粘贴到飞书、钉钉、Notion 文档中。"
+              content="下载完整解读结果为 .md 文档。"
             >
               <button
                 type="button"
@@ -5978,8 +5870,7 @@ export default function InterpretPage() {
             </Tooltip>
 
             <Tooltip
-              title="导出 HTML 网页报告"
-              content="把解读结果下载为带排版的单文件网页报告，发给领导或销售同事后双击就能直接用浏览器打开查看，也可直接打印成 PDF。"
+              content="下载为可浏览器查看或打印 PDF 的单文件 HTML 报告。"
             >
               <button
                 type="button"
@@ -6071,39 +5962,32 @@ export default function InterpretPage() {
           </div>
         )}
 
-        {/* 4 格纯只读关键体检数字速览（悬浮可看通俗含义，不与下方标签页抢导航） */}
+        {/* 4 格纯只读关键指标速览 */}
         <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
-          <Tooltip
-            display="block"
-            title="重点条款总数"
-            content="AI 从整本招标书里挑出来的关键要求总条数（包含技术参数、资格红线、打分点、商务合同、装订递交和排他风险 6 大类），在下方「重点清单（6大类）」中可逐条查看。"
-          >
-            <div className="bm-kpi-card bm-kpi-accent-primary">
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">重点条款总数</span>
-                <span
-                  className="bm-kpi-icon"
-                  style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-                >
-                  <Layers size={14} />
-                </span>
-              </div>
-              <div
-                className="bm-kpi-value"
-                style={{
-                  color: kpiMetrics.totalPoints !== null ? 'var(--color-text)' : 'var(--color-text-muted)',
-                }}
+          <div className="bm-kpi-card bm-kpi-accent-primary">
+            <div className="bm-kpi-head">
+              <span className="bm-kpi-label">重点条款总数</span>
+              <span
+                className="bm-kpi-icon"
+                style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
               >
-                {kpiMetrics.totalPoints !== null ? kpiMetrics.totalPoints : '-'}
-              </div>
-              <div className="bm-kpi-meta">覆盖技术/资格/评分/商务/递交/风险</div>
+                <Layers size={14} />
+              </span>
             </div>
-          </Tooltip>
+            <div
+              className="bm-kpi-value"
+              style={{
+                color: kpiMetrics.totalPoints !== null ? 'var(--color-text)' : 'var(--color-text-muted)',
+              }}
+            >
+              {kpiMetrics.totalPoints !== null ? kpiMetrics.totalPoints : '-'}
+            </div>
+            <div className="bm-kpi-meta">覆盖技术/资格/评分/商务/递交/风险</div>
+          </div>
 
           <Tooltip
             display="block"
-            title="★ 实质性废标参数 / ▲ 重要参数"
-            content="招投标最关键的两个符号：带 ★ 号是硬性死命令，只要有一条达不到或漏交报告就会直接判废标；带 ▲ 号是重要打分指标，不满足虽不废标但会重点扣技术分。"
+            content="★ 负偏离直接废标；▲ 偏离将重点扣技术分。"
           >
             <div className="bm-kpi-card bm-kpi-accent-danger">
               <div className="bm-kpi-head">
@@ -6145,8 +6029,7 @@ export default function InterpretPage() {
 
           <Tooltip
             display="block"
-            title="资格与废标红线"
-            content="开标第一关（资格审查与符合性审查）的一票否决项数量，比如营业执照范围、特定行业资质证书、项目经理社保、保证金与未超最高限价等，写标书前必须先核对公司是否具备。"
+            content="资格审查与符合性审查的一票否决项。"
           >
             <div className="bm-kpi-card bm-kpi-accent-warning">
               <div className="bm-kpi-head">
@@ -6179,8 +6062,7 @@ export default function InterpretPage() {
 
           <Tooltip
             display="block"
-            title="评分细则 & 高风险预警"
-            content="展示评委打分的细则项数与总分值，以及疑似倾向特定厂家（控标）或苛刻合同风险的预警条数。评分项会直接用于下一步生成投标目录。"
+            content="评标打分项及总分，将自动带入下一步目录生成。"
           >
             <div className="bm-kpi-card bm-kpi-accent-success">
               <div className="bm-kpi-head">
@@ -6219,7 +6101,7 @@ export default function InterpretPage() {
           </Tooltip>
         </div>
 
-        {/* 全工作台唯一主视图导航：5 个清晰标签页 + 一句话当前视图说明 */}
+        {/* 全工作台主视图标签页 */}
         <div style={{ marginBottom: '14px' }}>
           <div
             className="bm-tabs-underline"
@@ -6229,7 +6111,7 @@ export default function InterpretPage() {
             {tabs.map((tab) => {
               const active = activeTab === tab.key;
               return (
-                <Tooltip key={tab.key} title={tab.label} content={tab.desc}>
+                <Tooltip key={tab.key} content={tab.desc}>
                   <button
                     type="button"
                     role="tab"
@@ -6244,16 +6126,6 @@ export default function InterpretPage() {
                 </Tooltip>
               );
             })}
-          </div>
-          <div
-            style={{
-              fontSize: '12.5px',
-              color: 'var(--color-text-secondary)',
-              padding: '8px 2px 0',
-              lineHeight: 1.5,
-            }}
-          >
-            {activeTabMeta.desc}
           </div>
         </div>
 
@@ -6283,9 +6155,6 @@ export default function InterpretPage() {
             <ChevronLeft size={14} />
             <span>返回上一步</span>
           </button>
-          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flex: '1 1 260px' }}>
-            解读出的重点清单、必满足红线与评分细则均已自动保存，下一步「投标生成」与「标书合规审查」将自动引用
-          </div>
           <button
             type="button"
             onClick={() => navigate('/generate')}
@@ -6306,7 +6175,7 @@ export default function InterpretPage() {
           <StepHeader
             step={1}
             title="招标解读"
-            subtitle="上传并深度解读招标文件，提炼实质性红线、评分矩阵与风险要点"
+            subtitle="提取实质性红线、评分细则与风险要点"
             color="#2563eb"
             nextPath="/generate"
             nextLabel="下一步：投标生成"
@@ -6325,11 +6194,11 @@ export default function InterpretPage() {
               fontSize: '13px',
               color: 'var(--color-text-secondary)',
               marginBottom: '18px',
-              maxWidth: '460px',
+              maxWidth: '420px',
               lineHeight: 1.6,
             }}
           >
-            招标文件必须归属到具体的投标项目下才能上传、解析与解读。请先前往工作台或顶部项目栏创建/选择项目。
+            请先在工作台或顶部栏创建或选择项目。
           </p>
           <button
             type="button"
@@ -6349,7 +6218,7 @@ export default function InterpretPage() {
         <StepHeader
           step={1}
           title="招标解读"
-          subtitle="上传并深度解读招标文件，提炼实质性红线、评分矩阵与风险要点"
+          subtitle="提取实质性红线、评分细则与风险要点"
           color="#2563eb"
           nextPath="/generate"
           nextLabel="下一步：投标生成"
@@ -6368,27 +6237,18 @@ export default function InterpretPage() {
             const isDone = isStepCompleted(step.key);
             const canClick = isReachable && !isCurrent;
             const Icon = step.icon;
-            const stepDescMap: Record<Step, string> = {
-              upload: '第 1 步：上传招标书主文件及答疑补遗附件（支持 Word / PDF）',
-              parse: '第 2 步：自动提取文档里的正文文字、表格与章节结构',
-              interpret: '第 3 步：让 AI 通读招标书，自动提炼废标红线、打分标准与关键要求',
-              done: '第 4 步：在解读工作台中按分类核对条款，或进入下一步投标生成',
-            };
+            const isDisabled = !isReachable && !isCurrent;
             return (
               <Tooltip
                 key={step.key}
-                title={step.label}
-                content={
-                  !isReachable && !isCurrent
-                    ? `${stepDescMap[step.key]}（请先完成前面的步骤）`
-                    : stepDescMap[step.key]
-                }
+                disabled={!isDisabled}
+                content={isDisabled ? '请先完成前置步骤' : ''}
               >
                 <button
                   type="button"
                   role="tab"
                   aria-selected={isCurrent}
-                  disabled={!isReachable && !isCurrent}
+                  disabled={isDisabled}
                   onClick={() => canClick && goToStep(step.key)}
                   className={`bm-segmented-item${isCurrent ? ' is-active' : ''}`}
                   style={{
@@ -6567,7 +6427,7 @@ export default function InterpretPage() {
                   点击或拖拽上传招标文件
                 </p>
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
-                  支持 PDF / DOCX / DOC / TXT 格式，可同时选择多个文件
+                  支持 PDF / Word / TXT，可多选上传
                 </p>
                 <input
                   id="file-input"
@@ -6862,7 +6722,7 @@ export default function InterpretPage() {
                   </div>
                 )}
                 <p style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '10px' }}>
-                  大文件解析可能需要几分钟，可离开本页，任务在后台继续执行
+                  后台持续解析，切换页面不中断
                 </p>
               </div>
             ) : parseResult ? (
@@ -6965,7 +6825,7 @@ export default function InterpretPage() {
               <div className="bm-empty" style={{ padding: '32px 20px' }}>
                 <FileText size={30} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
-                  文件已上传，点击下方按钮开始解析
+                  文件已上传，待解析
                 </p>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
@@ -7056,7 +6916,7 @@ export default function InterpretPage() {
                   style={{ animation: 'spin 1s linear infinite', marginBottom: '12px' }}
                 />
                 <p style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text)', margin: 0 }}>
-                  正在进行全量 AI 解读（15维度 + 6大类重点提炼），请稍候...
+                  正在进行全量 AI 解读...
                 </p>
                 {taskInfo && (
                   <div style={{ width: '100%', maxWidth: '420px', marginTop: '14px' }}>
@@ -7103,18 +6963,17 @@ export default function InterpretPage() {
                   </div>
                 )}
                 <p style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '10px' }}>
-                  此过程可能需要 1-3 分钟；{replaceInterpret ? '已勾选覆盖模式，将以新结果替换历史解读' : '重跑解读会非破坏合并，不会丢失已提取的关键信息'}
+                  预计 1-3 分钟 · {replaceInterpret ? '覆盖历史解读' : '与历史结果合并'}
                 </p>
               </div>
             ) : (
               <div className="bm-empty" style={{ padding: '28px 20px' }}>
                 <FileSearch size={30} color="var(--color-primary)" style={{ marginBottom: '10px' }} />
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
-                  文件解析完成，点击下方按钮执行全书深度 AI 重点解读
+                  文件已解析，可开始全量 AI 解读
                 </p>
                 <Tooltip
-                  title="覆盖历史解读结果"
-                  content="平时补传澄清补遗文件时不要勾选（系统会自动把新要求合并进已有结果）；只有当您把旧招标书删掉、彻底换了一本全新的招标文件时才勾选，用来清空旧数据。"
+                  content="默认与已有结果合并；更换全新招标书时勾选以清空旧数据。"
                 >
                   <label
                     style={{
@@ -7134,7 +6993,7 @@ export default function InterpretPage() {
                       onChange={(e) => setReplaceInterpret(e.target.checked)}
                       style={{ accentColor: 'var(--color-primary)' }}
                     />
-                    <span>覆盖历史解读结果（更换招标文件时勾选）</span>
+                    <span>覆盖历史解读结果（换标书时勾选）</span>
                   </label>
                 </Tooltip>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
@@ -7161,7 +7020,7 @@ export default function InterpretPage() {
                       className="bm-btn bm-btn-primary"
                     >
                       <CheckCircle2 size={15} />
-                      <span>返回完成页（查看解读结果）</span>
+                      <span>查看解读结果</span>
                     </button>
                   )}
                 </div>

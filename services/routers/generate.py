@@ -2694,11 +2694,11 @@ async def _do_batch_chapters(
             illustrating_cnt = sum(1 for item in active_items if item["phase"] == "illustration")
             if illustrating_cnt == len(active_items):
                 task.progress_message = (
-                    f"并发配图中（已完成 {completed_count}/{total} · 正在配图 {len(active_items)} 章：{titles_preview}）"
+                    f"正在同时配图（已完成 {completed_count}/{total} · 当前 {len(active_items)} 章：{titles_preview}）"
                 )
             else:
                 task.progress_message = (
-                    f"并发生成中（已完成 {completed_count}/{total} · 正在同时生成 {len(active_items)} 章：{titles_preview}）"
+                    f"正在同时编写（已完成 {completed_count}/{total} · 当前 {len(active_items)} 章：{titles_preview}）"
                 )
         elif last_completed_title:
             task.progress_message = f"已完成 {completed_count}/{total} 章（刚完成：{last_completed_title}）"
@@ -3522,6 +3522,7 @@ async def _do_run_pipeline(
     mode: str = "A",
     template: str = "",
     output_format: str = "docx",
+    max_concurrent: int = 3,
 ) -> dict:
     """后台运行 MultiAgentPipelineSkill：各阶段独立解析对应 Agent 网关并在落库后立即 commit。"""
     from services.database import async_session
@@ -3567,6 +3568,11 @@ async def _do_run_pipeline(
                             else f"一键流水线进行中（{done_display}/{total}）"
                         )
 
+            try:
+                eff_max_concurrent = max(1, min(int(max_concurrent or 3), 5))
+            except (TypeError, ValueError):
+                eff_max_concurrent = 3
+
             effective_template = _resolve_export_template(proj, template or None)
             skill = MultiAgentPipelineSkill()
             ctx = SkillContext(
@@ -3580,6 +3586,7 @@ async def _do_run_pipeline(
                     "mode": mode,
                     "template": effective_template,
                     "output_format": output_format,
+                    "max_concurrent": eff_max_concurrent,
                     "commit_each_stage": True,
                     "cancel_event": task.cancel_event,
                 },
@@ -3708,6 +3715,10 @@ async def run_generation_pipeline(
     mode = str(payload.get("mode") or "A").strip().upper() or "A"
     template = str(payload.get("template") or "").strip()
     output_format = str(payload.get("output_format") or "docx").strip().lower()
+    try:
+        max_concurrent = max(1, min(int(payload.get("max_concurrent", 3) or 3), 5))
+    except (TypeError, ValueError):
+        max_concurrent = 3
 
     running = _running_pipeline_task(project_id)
     if running:
@@ -3729,6 +3740,7 @@ async def run_generation_pipeline(
         mode,
         template,
         output_format,
+        max_concurrent,
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=str(project_id),

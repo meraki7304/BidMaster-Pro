@@ -1,10 +1,11 @@
 # Stage 1: 编译 Web 前端静态产物
-FROM node:20-alpine AS web-builder
+FROM node:26-alpine AS web-builder
 
 WORKDIR /web
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 
 COPY packages/desktop/package.json packages/desktop/package-lock.json ./
+COPY packages/desktop/scripts/ scripts/
 RUN npm ci
 
 COPY packages/desktop/tsconfig.json packages/desktop/vite.config.ts ./

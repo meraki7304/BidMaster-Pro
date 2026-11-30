@@ -202,7 +202,7 @@ BidMaster Pro 提供 **个人单机桌面版** 与 **团队服务端 + Web 端�
 
 ### 环境要求
 
-- **个人单机（源码运行/打包）**：Python 3.12+、Node.js 18+（无需 Docker / PostgreSQL）
+- **个人单机（源码运行/打包）**：Python 3.12+、Node.js 26+（无需 Docker / PostgreSQL）
 - **团队服务端 + Web 端**：Docker & Docker Compose（推荐），或手动部署 PostgreSQL 16+
 
 ---

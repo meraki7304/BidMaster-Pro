@@ -490,7 +490,7 @@ def check_desktop_environment(
     node_bin = _find_node_tool("node")
     npm_bin = _find_node_tool("npm")
     if not node_bin:
-        print("❌ 未检测到 Node.js（node 命令不可用），请先安装 Node.js 18+")
+        print("❌ 未检测到 Node.js（node 命令不可用），请先安装 Node.js 26+")
         return False
     if not npm_bin:
         print("❌ 未检测到 npm（npm 命令不可用），请检查 Node.js 安装")

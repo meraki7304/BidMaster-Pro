@@ -6712,11 +6712,11 @@ export default function SettingsPage() {
       : []),
     { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
     { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
-    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
     { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
     ...(isElectron
       ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server size={14} /> }]
       : []),
+    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
   ];
 
   return (
@@ -6764,9 +6764,9 @@ export default function SettingsPage() {
       {activeTab === 'rbac' && authRequired && renderRbacTab()}
       {activeTab === 'agents' && renderAgentsTab()}
       {activeTab === 'llm' && renderLLMTab()}
-      {activeTab === 'preferences' && renderPreferencesTab()}
       {activeTab === 'skills' && renderSkillsTab()}
       {activeTab === 'connection' && isElectron && renderConnectionTab()}
+      {activeTab === 'preferences' && renderPreferencesTab()}
     </div>
   );
 }

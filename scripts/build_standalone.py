@@ -680,7 +680,7 @@ def run_build(args: argparse.Namespace) -> int:
 
     node_exe = shutil.which("node")
     if not node_exe:
-        msg = "未检测到 Node.js，请先安装 Node.js 18+ 并加入 PATH"
+        msg = "未检测到 Node.js，请先安装 Node.js 26+ 并加入 PATH"
         if args.dry_run:
             print(f"  [dry-run][警告] {msg}")
         else:

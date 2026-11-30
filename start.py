@@ -135,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-pause",
         action="store_true",
-        help="供 start.bat 使用：退出时不暂停等待按键",
+        help="供 start.bat / start.sh / start.command 使用：退出时不暂停等待按键",
     )
     return parser
 
@@ -1029,15 +1029,20 @@ def launch_stack(
 
     atexit.register(cleanup)
 
-    prev_sigterm = None
-    if hasattr(signal, "SIGTERM"):
-        def _handle_sigterm(_signum, _frame):
-            raise KeyboardInterrupt
+    prev_handlers: list[tuple[int, object]] = []
 
+    def _handle_termination_signal(_signum, _frame):
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
         try:
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            prev_handler = signal.signal(sig, _handle_termination_signal)
+            prev_handlers.append((sig, prev_handler))
         except Exception:
-            prev_sigterm = None
+            pass
 
     exit_code = 0
     try:
@@ -1102,7 +1107,10 @@ def launch_stack(
             if "electron" in procs:
                 print("  桌面端:   Electron 窗口已启动（已注入 BMP_NO_AUTO_BACKEND=1）")
                 print("=" * 56)
-                print("\n关闭桌面客户端窗口或按 Ctrl+C 将自动停止全部服务\n")
+                if sys.platform == "darwin":
+                    print("\n退出桌面客户端（Cmd+Q）或按 Ctrl+C 将自动停止全部服务\n")
+                else:
+                    print("\n关闭桌面客户端窗口或按 Ctrl+C 将自动停止全部服务\n")
             else:
                 print("=" * 56)
                 print("\n按 Ctrl+C 停止全部服务\n")
@@ -1142,9 +1150,9 @@ def launch_stack(
     finally:
         cleanup()
         atexit.unregister(cleanup)
-        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+        for sig, prev_handler in prev_handlers:
             try:
-                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(sig, prev_handler)
             except Exception:
                 pass
         print("✅ 全部服务已停止，无残留进程")

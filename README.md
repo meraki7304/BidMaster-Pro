@@ -223,9 +223,11 @@ pip install -e .
 
 # 3. 启动开发全栈（默认同时启动本地 SQLite FastAPI + Vite + Electron）
 python start.py
-# Windows 也可直接双击 start.bat
-# 仅浏览器调试 Web 端：python start.py --web-only
-# 仅启动后端服务：      python start.py --backend-only
+# Windows：可直接双击 start.bat
+# macOS：  终端执行 ./start.sh，或在访达中直接双击 start.command（自动创建 venv 并安装依赖）
+#          若下载压缩包后无执行权限，可先运行：chmod +x start.sh start.command
+# 仅浏览器调试 Web 端：python start.py --web-only  （或 ./start.sh --web-only）
+# 仅启动后端服务：      python start.py --backend-only（或 ./start.sh --backend-only）
 ```
 
 > 个人单机版与源码开发模式均使用内置默认配置，**无需创建 `.env`**；桌面端默认处于 **本地单机模式**（免登录直进工作台），若本机已有后端运行会自动复用，未运行则自动拉起本地 SQLite 后端子进程。对话大模型、向量模型与 AI 配图均在启动后通过界面「平台设置 → 模型配置」统一管理并持久化到数据库。需要连接团队服务端时，可在「平台设置 → 服务连接」切换，切过去后会自动停掉本地后端。

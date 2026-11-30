@@ -45,6 +45,7 @@ from services.middleware.rbac_middleware import (
     require_permission,
 )
 from services.models import Chapter, CompanyAsset, CompanyProfile, User
+from services.assistant_service import AssistantChatRequest, chat_with_assistant
 from services.placement_advisor import ADVISOR_EXAMPLES, advise_placement
 
 logger = logging.getLogger(__name__)
@@ -844,6 +845,24 @@ async def placement_advise(
             file_ext=payload.file_ext,
             file_size=payload.file_size,
             is_scanned_hint=payload.is_scanned_hint,
+            use_llm=payload.use_llm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/assistant/chat")
+async def company_assistant_chat_alias(
+    payload: AssistantChatRequest,
+    _current_user: User = Depends(get_current_user),
+):
+    """通用 AI 助手兼容别名路由（委托至 /api/assistant/chat 同一服务实现）。"""
+    try:
+        return await chat_with_assistant(
+            message=payload.message,
+            history=payload.history,
+            current_route=payload.current_route,
+            current_tab=payload.current_tab,
             use_llm=payload.use_llm,
         )
     except ValueError as exc:

@@ -1,0 +1,1749 @@
+"""BidMaster-Pro 通用智能问答助手服务（确定性 9 模块知识引擎 + 规则文件归类 + 可选脱敏 LLM 增强）。
+
+核心设计约束：
+1. 纯文本 + 页面上下文（current_route / current_tab / history），绝不接收文件字节流或本地文件探针参数。
+2. 离线确定性规则引擎覆盖全部 9 大模块与文件归类问答（<5ms），以简洁清晰的中文纯文本/轻量分点作答，不返回专用卡片结构。
+3. 文件归类类问题内部复用 `advise_placement_rules(query=message)`，并严格保留 `forbidden_or_redact` 不可降级安全红线（严禁为底价表、透明公章、CA 私钥、全员身份证/薪资花名册生成任何上传路由）。
+4. 可选 LLM 模式在调用外部模型前强制经 `redact_pii_for_llm()` 脱敏 `message`、`history` 与规则草稿；严格白名单校验所有返回 `actions[].route`；超时或失败自动静默回退规则引擎。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any, Literal
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
+
+from pydantic import BaseModel, Field
+
+from services.company_vault import is_valid_slot_key
+from services.placement_advisor import advise_placement_rules, redact_pii_for_llm
+
+logger = logging.getLogger(__name__)
+
+# ── 输入裁切与安全限制 ────────────────────────────────────────────────
+MAX_MESSAGE_CHARS = 2000
+MAX_HISTORY_TURNS = 8
+MAX_HISTORY_ITEM_CHARS = 1200
+MAX_ACTIONS = 4
+MAX_SUGGESTIONS = 3
+DEFAULT_LLM_TIMEOUT = 10.0
+
+# ── 严格前端路由白名单 ────────────────────────────────────────────────
+ALLOWED_ASSISTANT_PATHS: frozenset[str] = frozenset({
+    "/dashboard",
+    "/news",
+    "/interpret",
+    "/generate",
+    "/export",
+    "/check",
+    "/format",
+    "/knowledge",
+    "/settings",
+})
+
+ALLOWED_QUERY_KEYS_BY_PATH: dict[str, frozenset[str]] = {
+    "/dashboard": frozenset(),
+    "/news": frozenset({"tab", "view"}),
+    "/interpret": frozenset({"tab", "view"}),
+    "/generate": frozenset({"tab", "drawer", "view"}),
+    "/export": frozenset({"tab", "view"}),
+    "/check": frozenset({"mode", "tab", "view"}),
+    "/format": frozenset({"tab", "mode", "view"}),
+    "/knowledge": frozenset({"tab", "section", "slot", "suggest_kb"}),
+    "/settings": frozenset({"tab", "view", "section"}),
+}
+
+_ALLOWED_QUERY_VALUES: dict[tuple[str, str], frozenset[str]] = {
+    ("/knowledge", "tab"): frozenset({"kb", "profile", "assets"}),
+    ("/knowledge", "section"): frozenset({"sensitive", "basic", "bank", "reps"}),
+    ("/generate", "tab"): frozenset({"outline", "generate"}),
+    ("/generate", "drawer"): frozenset({"supplement"}),
+    ("/check", "mode"): frozenset({"project", "upload"}),
+    ("/format", "tab"): frozenset({"format", "check", "diff", "revision"}),
+    ("/format", "mode"): frozenset({"format", "pdf", "check", "diff", "beautify"}),
+    ("/settings", "tab"): frozenset({
+        "llm", "agents", "skills", "templates", "preferences",
+        "rbac", "users", "usage", "connection",
+    }),
+    ("/settings", "view"): frozenset({"agents", "skills"}),
+}
+
+_SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+_FORBIDDEN_URL_TOKENS: tuple[str, ...] = (
+    "http:",
+    "https:",
+    "javascript:",
+    "data:",
+    "vbscript:",
+    "file:",
+    "//",
+    "\\",
+    "..",
+    "<",
+    ">",
+)
+
+# ── Pydantic 请求模型（纯文本 + 路由上下文，严禁含文件上传/探针参数） ──
+
+class AssistantHistoryItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = ""
+
+
+class AssistantChatRequest(BaseModel):
+    message: str
+    history: list[AssistantHistoryItem] = Field(default_factory=list)
+    current_route: str = ""
+    current_tab: str = ""
+    use_llm: bool = True
+
+
+# ── 路由白名单校验与净化 ──────────────────────────────────────────────
+
+def _contains_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _has_forbidden_url_token(raw: str) -> bool:
+    if not raw or _contains_control_chars(raw):
+        return True
+    low = raw.lower()
+    if any(tok in low for tok in _FORBIDDEN_URL_TOKENS):
+        return True
+    # 同时检查 URL 解码后的内容，防止 %2e%2e / %5c / javascript%3a 等绕过
+    decoded = unquote(raw)
+    if _contains_control_chars(decoded):
+        return True
+    decoded_low = decoded.lower()
+    return any(tok in decoded_low for tok in _FORBIDDEN_URL_TOKENS)
+
+
+def sanitize_assistant_route(route: str | None) -> str:
+    """严格按前端路由白名单净化跳转路径；非法/外链/越权路径返回空串。"""
+    if not isinstance(route, str):
+        return ""
+    raw = route.strip()
+    if not raw or not raw.startswith("/"):
+        return ""
+    if _has_forbidden_url_token(raw):
+        return ""
+
+    parsed = urlsplit(raw)
+    if parsed.scheme or parsed.netloc or parsed.fragment:
+        return ""
+
+    raw_path = parsed.path
+    if ":" in raw_path:
+        return ""
+    if raw_path == "/":
+        pathname = "/dashboard"
+    else:
+        pathname = raw_path.rstrip("/")
+        if not pathname:
+            pathname = "/dashboard"
+
+    if pathname not in ALLOWED_ASSISTANT_PATHS:
+        return ""
+
+    if not parsed.query:
+        return pathname
+
+    allowed_keys = ALLOWED_QUERY_KEYS_BY_PATH.get(pathname, frozenset())
+    if not allowed_keys:
+        return pathname
+
+    clean_pairs: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for key, val in parse_qsl(parsed.query, keep_blank_values=False):
+        k = key.strip()
+        v = val.strip()
+        if not k or not v or k not in allowed_keys or k in seen_keys:
+            continue
+        if len(v) > 120 or _has_forbidden_url_token(v):
+            continue
+
+        enum_allowed = _ALLOWED_QUERY_VALUES.get((pathname, k))
+        if enum_allowed is not None:
+            v_norm = v.lower()
+            if v_norm not in enum_allowed:
+                continue
+            v = v_norm
+        elif pathname == "/knowledge" and k == "slot":
+            v_norm = v.lower()
+            if not is_valid_slot_key(v_norm):
+                continue
+            v = v_norm
+        elif pathname == "/knowledge" and k == "suggest_kb":
+            if len(v) > 64 or "/" in v or "\\" in v:
+                continue
+        else:
+            if not _SAFE_SLUG_RE.match(v):
+                continue
+
+        seen_keys.add(k)
+        clean_pairs.append((k, v))
+
+    if not clean_pairs:
+        return pathname
+    return f"{pathname}?{urlencode(clean_pairs, quote_via=quote)}"
+
+
+def _sanitize_actions(
+    raw_actions: Any,
+    *,
+    allowed_routes_subset: set[str] | None = None,
+    max_items: int = MAX_ACTIONS,
+) -> list[dict[str, str]]:
+    """校验、净化并去重助手返回的快捷跳转动作。"""
+    if not isinstance(raw_actions, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen_routes: set[str] = set()
+    for entry in raw_actions:
+        if not isinstance(entry, dict):
+            continue
+        safe_route = sanitize_assistant_route(entry.get("route"))
+        if not safe_route or safe_route in seen_routes:
+            continue
+        if allowed_routes_subset is not None and safe_route not in allowed_routes_subset:
+            continue
+        label = str(entry.get("label") or "").strip()
+        if not label:
+            label = _default_action_label(safe_route)
+        label = label[:40]
+        seen_routes.add(safe_route)
+        result.append({"label": label, "route": safe_route})
+        if len(result) >= max_items:
+            break
+    return result
+
+
+def _default_action_label(route: str) -> str:
+    path = route.split("?", 1)[0]
+    labels = {
+        "/dashboard": "返回工作台",
+        "/news": "前往标讯中心",
+        "/interpret": "前往招标解读",
+        "/generate": "前往投标生成",
+        "/export": "前往标书导出",
+        "/check": "前往标书合规审查",
+        "/format": "前往 Word 排版",
+        "/knowledge": "前往企业资料与知识库",
+        "/settings": "前往平台设置",
+    }
+    return labels.get(path, "前往对应页面")
+
+
+def _sanitize_suggestions(raw_suggestions: Any, fallback: list[str]) -> list[str]:
+    if not isinstance(raw_suggestions, list):
+        return list(fallback[:MAX_SUGGESTIONS])
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_suggestions:
+        if not isinstance(item, str):
+            continue
+        s = item.strip()
+        if len(s) < 3 or len(s) > 64 or s in seen:
+            continue
+        seen.add(s)
+        cleaned.append(s)
+        if len(cleaned) >= MAX_SUGGESTIONS:
+            break
+    return cleaned or list(fallback[:MAX_SUGGESTIONS])
+
+
+# ── 页面上下文与历史裁切 ──────────────────────────────────────────────
+
+def _normalize_context(current_route: str, current_tab: str) -> tuple[str, str]:
+    raw_route = (current_route or "").strip()
+    raw_tab = (current_tab or "").strip().lower()
+    if not raw_route:
+        return ("", raw_tab)
+
+    parsed = urlsplit(raw_route)
+    path = parsed.path.strip()
+    if path == "/":
+        path = "/dashboard"
+    else:
+        path = path.rstrip("/")
+        if not path:
+            path = "/dashboard"
+    if path not in ALLOWED_ASSISTANT_PATHS:
+        path = ""
+
+    if not raw_tab and parsed.query:
+        q = dict(parse_qsl(parsed.query, keep_blank_values=False))
+        raw_tab = (q.get("tab") or q.get("mode") or q.get("view") or "").strip().lower()
+    if raw_tab and not _SAFE_SLUG_RE.match(raw_tab):
+        raw_tab = ""
+    return (path, raw_tab)
+
+
+def _normalize_history(history: list[Any] | None) -> list[dict[str, str]]:
+    if not history:
+        return []
+    items: list[dict[str, str]] = []
+    for entry in history:
+        if isinstance(entry, AssistantHistoryItem):
+            role = entry.role
+            content = entry.content
+        elif isinstance(entry, dict):
+            role = str(entry.get("role") or "").strip()
+            content = str(entry.get("content") or "")
+        else:
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        trimmed = content.strip()[:MAX_HISTORY_ITEM_CHARS]
+        if not trimmed:
+            continue
+        items.append({"role": role, "content": trimmed})
+    return items[-MAX_HISTORY_TURNS:]
+
+
+# ── 文件归类意图识别（与操作/教程类问题严格区分） ───────────────────────
+
+_FORBIDDEN_STRICT_KEYWORDS: tuple[str, ...] = (
+    "底价", "成本价", "成本核算", "毛利", "利润率", "折扣底线", "内部核价", "采购底价", "报价底价",
+    "电子公章", "透明底公章", "透明底章", "公章原图", "签名透明", "私章", "法人章", "财务章",
+    "私钥", "ca密码", "ca 密码", "ca密钥", "ca 密钥", "u盾", "u 盾", "密钥文件", ".pfx", ".p12", ".key",
+    "工资表", "薪资", "薪酬", "全员花名册", "员工花名册", "人员花名册",
+)
+
+_FORBIDDEN_CONTEXTUAL_KEYWORDS: tuple[str, ...] = (
+    "公章", "电子章", "印章", "口令", "账号密码", "登录密码",
+)
+
+_PLACEMENT_LOCATION_PHRASES: tuple[str, ...] = (
+    "放哪", "放在哪", "放到哪", "放什么地方", "放哪个",
+    "传哪", "传到哪", "传哪个", "上传到哪", "上传哪", "传到哪里",
+    "存哪", "存在哪", "存到哪", "存哪个", "保存在哪", "保存到哪",
+    "填在哪", "填到哪", "填哪", "填哪里",
+    "导入到哪", "导入哪", "归类到哪", "归类", "属于哪个",
+    "应该放", "该放哪", "文件放哪", "资料放哪", "应该传到", "适合放",
+    "放知识库还是", "传知识库还是", "放证照库还是", "传证照库还是", "放档案还是", "传档案还是",
+    "放企业档案还是", "传证照原件库还是",
+)
+
+_PLACEMENT_UPLOAD_PERMISSION_PHRASES: tuple[str, ...] = (
+    "能传知识库", "可以传知识库", "能不能传知识库", "能传到知识库", "可以传到知识库",
+    "能放知识库", "可以放知识库", "能上传到知识库", "可以上传到知识库",
+    "能上传吗", "可以上传吗", "能不能上传", "能不能传", "能传吗", "可以传吗",
+    "能入库吗", "可以入库吗", "能不能入库", "能存吗", "可以存吗", "能放吗", "可以放吗",
+    "要不要传", "需要上传到", "该传知识库", "该传证照",
+)
+
+_HOWTO_NON_PLACEMENT_PHRASES: tuple[str, ...] = (
+    "水印", "暗标", "盲评", "防泄密", "防泄露",
+    "过期", "临期", "拦截",
+    "目录没页码", "没有页码", "更新目录", "f9", "页码没变", "导出pdf", "导出失败", "一正多副",
+    "怎么贴", "自动贴图", "怎么插", "占位符", "[[证照", "{{", "插图位置", "原位配图",
+    "能检索吗", "能搜索吗", "检索不到", "搜不到", "没引用", "查不到",
+    "向量模型", "embedding", "换向量",
+    "company.sensitive", "角色权限", "打码", "脱敏显示", "看不到身份证",
+    "清空上次", "重新提取评分表", "防编造", "严格仅用",
+    "双重编号", "深度美化", "修订对比", "双版本", ".wps",
+    "源头直采", "采集关键词", "智能挑标", "访问受限",
+    "小锁", "点不开", "解锁", "并发", "限速", "批准通过",
+    "废标自查", "骑缝章", "漏盖", "双文件对比", "站内项目体检", "外部标书",
+)
+
+_THREE_ZONE_NAMES: tuple[str, ...] = ("知识库", "企业档案", "基础档案", "证照原件库", "证照库")
+_DIFF_KEYWORDS: tuple[str, ...] = ("区别", "不同", "对比", "啥区别", "有什么用", "干什么用", "分不清", "各自")
+
+
+def _is_three_zone_comparison(text_low: str) -> bool:
+    if not any(k in text_low for k in _DIFF_KEYWORDS):
+        return False
+    hits = sum(1 for name in _THREE_ZONE_NAMES if name in text_low)
+    return hits >= 2
+
+
+def _is_file_placement_question(message: str) -> bool:
+    """区分「这个文件/信息放哪儿 / 能不能上传」与操作/原理问答，避免误判。"""
+    low = message.strip().lower()
+    if not low:
+        return False
+
+    # 1. 红牌禁传物料最高优先级保护（排除线下盖章/骑缝章自查问法）
+    if any(kw in low for kw in _FORBIDDEN_STRICT_KEYWORDS):
+        if not any(k in low for k in ("骑缝章", "漏盖", "废标自查")):
+            return True
+    if any(kw in low for kw in ("花名册", "员工表", "人员表")) and any(
+        kw in low for kw in ("身份证", "手机号", "银行卡", "薪资", "工资")
+    ):
+        return True
+    if any(kw in low for kw in _FORBIDDEN_CONTEXTUAL_KEYWORDS):
+        if any(k in low for k in ("放", "传", "存", "入库", "上传", "png", "原图", "扫描", "能吗", "可以吗", "能不能")):
+            if not any(k in low for k in ("骑缝章", "漏盖", "废标自查")):
+                return True
+
+    # 2. 明确的三库区别问答或操作/排障教程问答 -> 交由 9 模块知识引擎
+    if _is_three_zone_comparison(low):
+        return False
+    if any(phrase in low for phrase in _HOWTO_NON_PLACEMENT_PHRASES):
+        return False
+    if re.search(r"(?:怎么|如何|怎样).*(?:插入|贴入|贴图|加水印|防泄密|引用|防止|编造|更新|排查|处理)", low):
+        return False
+
+    # 3. 明确的「放哪儿 / 传哪儿 / 填在哪儿 / 能不能上传」归类问法
+    if any(phrase in low for phrase in _PLACEMENT_LOCATION_PHRASES):
+        return True
+    if any(phrase in low for phrase in _PLACEMENT_UPLOAD_PERMISSION_PHRASES):
+        # 排除「老 .doc 能上传排版吗」这类格式页问题
+        if any(k in low for k in ("排版", "格式检查", "修订对比", "word 排版", "word排版")):
+            return False
+        return True
+
+    return False
+
+
+# ── 将 advise_placement_rules 转为轻量自然语言对话答复 ────────────────
+
+def _enforce_extra_forbidden_guards(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """对存在空格、拆句或变体写法的禁传高敏资料（如「全员身份证」「工资花名册」「CA 密码」）补齐红牌兜底。"""
+    guarded: list[dict[str, Any]] = []
+    for item in items:
+        it = dict(item)
+        if it.get("target_zone") != "forbidden_or_redact":
+            subj_low = str(it.get("subject") or "").lower()
+            is_staff_pii = (
+                (
+                    any(k in subj_low for k in ("花名册", "员工表", "人员表", "全员", "员工", "人员"))
+                    and any(k in subj_low for k in ("身份证", "手机号", "银行卡", "薪资", "工资"))
+                )
+                or any(k in subj_low for k in ("工资", "薪资", "薪酬"))
+            )
+            is_ca_secret = bool(re.search(r"(?:ca\s*(?:密码|密钥|口令)|u\s*盾)", subj_low))
+            if is_staff_pii:
+                it["target_zone"] = "forbidden_or_redact"
+                it["target_label"] = "严禁入库 / 需先脱敏"
+                it["risk_level"] = "forbidden"
+                it["action_route"] = ""
+                it["reasons"] = {
+                    "ocr_embedding": "含大量员工个人敏感 PII，绝不可切块写入向量库。",
+                    "privacy": "严禁将含全员身份证号、手机号或薪资的原始花名册上传至知识库或发往外部 LLM。",
+                    "dark_bid": "技术标暗标禁止出现真实姓名与个人敏感信息，请仅用岗位角色+资历年限表述。",
+                }
+                it["dual_track_tip"] = "脱敏替代方案：剔除身份证号、手机号与薪资，仅保留核心项目人员的「岗位、职称、证书等级与脱敏项目经历」文字台账后再入知识库。"
+            elif is_ca_secret:
+                it["target_zone"] = "forbidden_or_redact"
+                it["target_label"] = "严禁入库 / 需先脱敏"
+                it["risk_level"] = "forbidden"
+                it["action_route"] = ""
+                it["reasons"] = {
+                    "ocr_embedding": "CA 密码、密钥与 U 盾凭证严禁做任何索引或存储。",
+                    "privacy": "属于高危认证凭证，绝对禁止上传到平台任何模块或发往 AI 模型。",
+                    "dark_bid": "与标书内容无关，严禁出现在任何投标文件中。",
+                }
+                it["dual_track_tip"] = "请使用企业级密码管理器或硬件 CA 介质离线保管。"
+        guarded.append(it)
+    return guarded
+
+
+def _format_placement_reply(
+    placement: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    items: list[dict[str, Any]] = _enforce_extra_forbidden_guards(placement.get("items") or [])
+    forbidden_items = [it for it in items if it.get("target_zone") == "forbidden_or_redact"]
+    safe_items = [it for it in items if it.get("target_zone") != "forbidden_or_redact"]
+    has_forbidden = len(forbidden_items) > 0
+    all_forbidden = len(items) > 0 and len(safe_items) == 0
+
+    lines: list[str] = []
+    raw_actions: list[dict[str, str]] = []
+
+    if len(items) == 1:
+        it = items[0]
+        subj = str(it.get("subject") or "该资料").strip()
+        zone = str(it.get("target_zone") or "")
+        reasons = it.get("reasons") if isinstance(it.get("reasons"), dict) else {}
+        ocr_r = str(reasons.get("ocr_embedding") or "").strip()
+        priv_r = str(reasons.get("privacy") or "").strip()
+        dark_r = str(reasons.get("dark_bid") or "").strip()
+        dual_tip = str(it.get("dual_track_tip") or "").strip()
+
+        if zone == "forbidden_or_redact":
+            lines.append(f"**严禁直接上传「{subj}」**（属于高敏机密或高危凭证，请勿入知识库、证照库或发往外部模型）：")
+            if priv_r:
+                lines.append(f"- **合规风险**：{priv_r}")
+            if ocr_r:
+                lines.append(f"- **入库后果**：{ocr_r}")
+            if dark_r:
+                lines.append(f"- **暗标提醒**：{dark_r}")
+            if dual_tip:
+                lines.append(f"- **安全替代做法**：{dual_tip}")
+        elif zone == "company_assets":
+            slot_key = str(it.get("slot_key") or "other_cert")
+            slot_label = str(it.get("slot_label") or slot_key)
+            tag_hint = f"`[[证照:{slot_key}]]`"
+            if slot_key in ("legal_rep_id_front", "legal_rep_id_back"):
+                tag_hint = "`[[证照:legal_rep_id_card]]`（自动正反面同页配对）或分别使用 `[[证照:legal_rep_id_front]]` / `[[证照:legal_rep_id_back]]`"
+            elif slot_key in ("authorized_rep_id_front", "authorized_rep_id_back"):
+                tag_hint = "`[[证照:authorized_rep_id_card]]`（自动正反面同页配对）"
+            lines.append(f"建议将「{subj}」上传到 **企业证照原件库 → {slot_label}**（槽位 `{slot_key}`）：")
+            lines.append(f"- **存储与引用**：纯本地保存、不走向量化；正文写 {tag_hint} 即可在导出 Word 时原样高清贴图，并自动叠加防盗水印。")
+            if priv_r:
+                lines.append(f"- **隐私与暗标**：{priv_r}；选「技术标暗标」导出时会自动屏蔽全部证照图片。")
+            if dual_tip:
+                lines.append(f"- **补充建议**：{dual_tip}")
+            raw_actions.append({"label": str(it.get("action_label") or f"前往证照库（{slot_label}）"), "route": str(it.get("action_route") or "")})
+        elif zone == "company_profile":
+            target_label = str(it.get("target_label") or "企业基础档案")
+            lines.append(f"建议将「{subj}」维护在 **{target_label}**：")
+            if ocr_r:
+                lines.append(f"- **原因与用法**：{ocr_r}")
+            if priv_r:
+                lines.append(f"- **隐私与暗标**：{priv_r}；暗标导出会自动替换/剥离企业与个人标识占位符。")
+            if dual_tip:
+                lines.append(f"- **补充建议**：{dual_tip}")
+            raw_actions.append({"label": str(it.get("action_label") or "前往企业基础档案"), "route": str(it.get("action_route") or "")})
+        elif zone == "knowledge_base":
+            kb_name = str(it.get("recommended_kb_name") or "企业综合文档知识库")
+            lines.append(f"建议将「{subj}」上传到 **文档知识库（RAG）**（推荐分库：**{kb_name}**）：")
+            if ocr_r:
+                lines.append(f"- **原因与效果**：{ocr_r}")
+            if priv_r:
+                lines.append(f"- **脱敏提醒**：{priv_r}")
+            if dual_tip:
+                lines.append(f"- **补充建议**：{dual_tip}")
+            raw_actions.append({"label": str(it.get("action_label") or f"前往知识库「{kb_name}」"), "route": str(it.get("action_route") or "")})
+        else:
+            target_label = str(it.get("target_label") or "单项目专属素材")
+            lines.append(f"建议将「{subj}」放在 **{target_label}**：")
+            if ocr_r:
+                lines.append(f"- **原因**：{ocr_r}")
+            if dual_tip:
+                lines.append(f"- **补充建议**：{dual_tip}")
+            raw_actions.append({"label": str(it.get("action_label") or "前往对应页面"), "route": str(it.get("action_route") or "")})
+    else:
+        lines.append(f"这 {len(items)} 项资料性质不同，建议按以下位置分别存放：")
+        for idx, it in enumerate(items, start=1):
+            subj = str(it.get("subject") or f"资料{idx}").strip()
+            zone = str(it.get("target_zone") or "")
+            reasons = it.get("reasons") if isinstance(it.get("reasons"), dict) else {}
+            priv_r = str(reasons.get("privacy") or "").strip()
+            dual_tip = str(it.get("dual_track_tip") or "").strip()
+
+            if zone == "forbidden_or_redact":
+                tip_part = f" {dual_tip}" if dual_tip else ""
+                lines.append(f"{idx}. **「{subj}」→ 严禁直接上传（{it.get('target_label') or '高敏禁传'}）**：{priv_r}{tip_part}")
+            elif zone == "company_assets":
+                slot_key = str(it.get("slot_key") or "other_cert")
+                slot_label = str(it.get("slot_label") or slot_key)
+                sens_note = "（严格本地保存，不入向量库/LLM）" if it.get("risk_level") == "sensitive_local" else "（本地保存不入向量库）"
+                lines.append(
+                    f"{idx}. **「{subj}」→ 企业证照原件库 · {slot_label}**{sens_note}：正文用 `[[证照:{slot_key}]]` 贴图，导出自动加水印，暗标自动屏蔽。"
+                )
+                raw_actions.append({"label": str(it.get("action_label") or f"上传「{slot_label}」"), "route": str(it.get("action_route") or "")})
+            elif zone == "company_profile":
+                target_label = str(it.get("target_label") or "企业基础档案")
+                lines.append(
+                    f"{idx}. **「{subj}」→ {target_label}**：结构化精确维护，正文用 `{{{{company.*}}}}` / `{{{{legal_rep.id_no}}}}` / `{{{{shareholders.table}}}}` 本地精准回填，敏感项绝不发外部模型。"
+                )
+                raw_actions.append({"label": str(it.get("action_label") or "前往企业基础档案"), "route": str(it.get("action_route") or "")})
+            elif zone == "knowledge_base":
+                kb_name = str(it.get("recommended_kb_name") or "企业综合文档知识库")
+                lines.append(
+                    f"{idx}. **「{subj}」→ 文档知识库（推荐「{kb_name}」）**：供 AI 写标书按章节语义召回；请使用可提取文字的 Word/文字 PDF 且先剔除敏感 PII。"
+                )
+                raw_actions.append({"label": str(it.get("action_label") or f"前往「{kb_name}」"), "route": str(it.get("action_route") or "")})
+            else:
+                target_label = str(it.get("target_label") or "单项目专属素材")
+                lines.append(f"{idx}. **「{subj}」→ {target_label}**：仅用于当前单项目，不混入全局知识库污染其他项目。")
+                raw_actions.append({"label": str(it.get("action_label") or "前往对应页面"), "route": str(it.get("action_route") or "")})
+
+    # 绝不为 forbidden_or_redact 项生成任何上传动作
+    safe_actions = [] if all_forbidden else _sanitize_actions(raw_actions)
+
+    if all_forbidden:
+        suggestions = [
+            "文档知识库、企业档案、证照原件库有啥区别？",
+            "技术标暗标怎么防泄密？",
+            "资质业绩章怎么防止 AI 编造假数据？",
+        ]
+    elif any(it.get("target_zone") == "company_assets" for it in items):
+        suggestions = [
+            "上传证照后怎么在正文里自动贴图？",
+            "怎么给证照自动加投标水印？",
+            "技术标暗标怎么防泄密？",
+        ]
+    elif any(it.get("target_zone") == "company_profile" for it in items):
+        suggestions = [
+            "怎么引用知识库和企业占位符？",
+            "团队模式下没有敏感权限看不到身份证号怎么办？",
+            "技术标暗标怎么防泄密？",
+        ]
+    else:
+        suggestions = [
+            "文档知识库、企业档案、证照原件库有啥区别？",
+            "纯图片扫描件 PDF 传知识库能检索吗？",
+            "资质业绩章怎么防止 AI 编造假数据？",
+        ]
+
+    resp = {
+        "success": True,
+        "reply": "\n".join(lines).strip(),
+        "engine_mode": "rule",
+        "llm_used": False,
+        "actions": safe_actions,
+        "suggested_questions": suggestions[:MAX_SUGGESTIONS],
+    }
+    meta = {
+        "has_forbidden": has_forbidden,
+        "all_forbidden": all_forbidden,
+        "forbidden_subjects": [str(it.get("subject") or "") for it in forbidden_items],
+        "safe_routes": {a["route"] for a in safe_actions},
+        "topic": "file_placement",
+    }
+    return resp, meta
+
+
+# ── 9 大模块确定性产品与招投标知识库（<5ms 离线） ──────────────────────
+
+def _build_rule_response(
+    reply: str,
+    actions: list[dict[str, str]],
+    suggestions: list[str],
+    *,
+    topic: str = "general",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    safe_actions = _sanitize_actions(actions)
+    resp = {
+        "success": True,
+        "reply": reply.strip(),
+        "engine_mode": "rule",
+        "llm_used": False,
+        "actions": safe_actions,
+        "suggested_questions": list(suggestions[:MAX_SUGGESTIONS]),
+    }
+    meta = {
+        "has_forbidden": False,
+        "all_forbidden": False,
+        "forbidden_subjects": [],
+        "safe_routes": {a["route"] for a in safe_actions},
+        "topic": topic,
+    }
+    return resp, meta
+
+
+def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+    """按当前页面路径与页签生成精准的模块操作指引。"""
+    if path == "/news":
+        return _build_rule_response(
+            reply=(
+                "**标讯中心**用于抓取、筛选与跟踪招采商机，推荐操作流程：\n"
+                "1. **源头直采**：选好地区范围与时间段，**采集关键词只填 2～4 字核心短词**（如“算力”“弱电”“安防”），填太长容易漏标；广泛浏览可直接留空。\n"
+                "2. **AI 智能挑标**：先维护企业主营画像（主营产品、核心资质、意向地区及明确不做的业务），挑标打分会更准。\n"
+                "3. **自动化监控 & 一键立项**：为长期关注方向配置巡检周期；看中项目点「一键立项解读」直接建项，若正式招标书需 CA 锁下载，下载后拖入「招标解读」即可。\n"
+                "- 提示：官网提示“访问受限冷却”时，可把采集节奏调为「稳健」稍后再试，或直接用「粘贴网页公告导入」。"
+            ),
+            actions=[
+                {"label": "前往标讯中心", "route": "/news"},
+                {"label": "前往招标解读", "route": "/interpret"},
+            ],
+            suggestions=[
+                "采集关键词为什么填太长容易漏标？",
+                "官网提示访问受限冷却怎么办？",
+                "一键立项后没有完整招标书怎么处理？",
+            ],
+            topic="news",
+        )
+
+    if path == "/interpret":
+        return _build_rule_response(
+            reply=(
+                "**招标解读**负责把招标书与补遗拆解为结构化评分标准与废标红线：\n"
+                "1. **上传与解析**：上传招标书及全部补遗/答疑/更正文件，点「开始解析」核对提取字数是否完整。\n"
+                "2. **全量 AI 解读**：自动提取核心要点、★/▲ 实质性条款、废标红线与评分细则表。\n"
+                "3. **重点复核**：切到「废标红线核验」核查合同条款与参数注脚中的隐蔽废标项；若仅评分表总分不对，可在「评分细则表」单独点 **「重新提取评分表」**。\n"
+                "- **补遗重跑注意**：增补上传补遗后务必勾选 **「清空上次解读记录并重新分析」**，避免沿用旧限价或旧评分项。"
+            ),
+            actions=[
+                {"label": "前往招标解读", "route": "/interpret"},
+                {"label": "下一步：投标生成", "route": "/generate"},
+            ],
+            suggestions=[
+                "中途收到补遗或答疑怎么重跑招标解读？",
+                "评分细则表总分不对或扫描件字数很少怎么办？",
+                "★ 和 ▲ 实质性红线怎么重点核验？",
+            ],
+            topic="interpret",
+        )
+
+    if path == "/generate":
+        if tab == "outline":
+            return _build_rule_response(
+                reply=(
+                    "**投标生成 · 编排标书目录**核心用法：\n"
+                    "1. 推荐选 **「按招标评分项生成目录」**，确保每一条评分点都有章节承接。\n"
+                    "2. 支持拖拽调序、用「常用章节模板」补全商务/资格分册、对照「评分项漏项核对」一键补章，或点「按意见重写」定向调整大纲。\n"
+                    "3. **务必点击「保存目录修改」** 锁定结构并同步到正文撰写页。\n"
+                    "- 保护说明：重命名、调序、补章**不会丢失已写正文**；但删除章节并保存会清除该章正文。"
+                ),
+                actions=[
+                    {"label": "编排标书目录", "route": "/generate?tab=outline"},
+                    {"label": "前往撰写章节正文", "route": "/generate?tab=generate"},
+                ],
+                suggestions=[
+                    "改章节标题或拖动顺序，已写好的正文会丢吗？",
+                    "资质业绩章怎么防止 AI 编造假数据？",
+                    "怎么引用知识库和企业占位符？",
+                ],
+                topic="generate_outline",
+            )
+        return _build_rule_response(
+            reply=(
+                "**投标生成**分「编排目录」和「撰写正文」两步：\n"
+                "1. **防编造写作设置**：撰写资质、业绩、财务、人员证书章节时，选 **「严格仅用企业知识库」**，缺省事实会标为 `【待补：...】` 绝不虚构。\n"
+                "2. **补充素材抽屉**：重点技术章先点开顶部 **「补充素材」** 填入产品型号、工期与承诺指标，再生成或「按意见重写」可显著减少套话。\n"
+                "3. **企业占位符与证照贴图**：正文支持 `{{company.name}}`、`{{legal_rep.id_no}}`、`{{shareholders.table}}` 等精准占位符，以及 `[[证照:business_license]]`、`[[证照:legal_rep_id_card]]` 等原件贴图。\n"
+                "- 提示：批量生成遇限速超时时，已写完章节会自动保留，去「平台设置 → 运行参数设置」把并发调低为 `1～2` 继续即可。"
+            ),
+            actions=[
+                {"label": "打开章节补充素材", "route": "/generate?tab=generate&drawer=supplement"},
+                {"label": "管理企业档案", "route": "/knowledge?tab=profile"},
+                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+            ],
+            suggestions=[
+                "怎么引用知识库和企业占位符？",
+                "资质业绩章怎么防止 AI 编造假数据？",
+                "正文怎么插入营业执照和法人身份证贴图？",
+            ],
+            topic="generate",
+        )
+
+    if path == "/export":
+        return _build_rule_response(
+            reply=(
+                "**标书导出**用于组装交付级 Word / PDF / 完整投标包：\n"
+                "1. **核对章节与封面**：确认全书章节均为「已生成」，填写封面投标人全称、项目编号、标段与「正本 / 副本」（印制一正多副可先后切换导出）。\n"
+                "2. **企业档案绑定与防盗水印**：导出时本地自动填充 `{{company.*}}` / `{{legal_rep.id_no}}` / `{{shareholders.table}}` 并贴入 `[[证照:*]]`，默认叠加 `仅供《项目名》投标使用，他用无效` 斜向水印（不改原图）。\n"
+                "3. **导出前检与暗标保护**：导出前自动校验过期证照（已过期将强制拦截）与 `【待补】` 残留；选 **「技术标暗标」** 自动去封面页眉元数据、屏蔽全部企业占位符且 **0 张证照入文档**。\n"
+                "- 提示：导出 `.docx` 后在 Word/WPS 中全选按 **`F9`**（或右键目录「更新域」）即可刷新准确页码。"
+            ),
+            actions=[
+                {"label": "前往标书导出", "route": "/export"},
+                {"label": "维护企业档案", "route": "/knowledge?tab=profile"},
+                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+            ],
+            suggestions=[
+                "怎么给证照自动加投标水印？",
+                "技术标暗标怎么防泄密？",
+                "证照过期被拦截怎么办？",
+            ],
+            topic="export",
+        )
+
+    if path == "/check":
+        return _build_rule_response(
+            reply=(
+                "**标书合规审查**提供两种审查模式，交标前必跑：\n"
+                "1. **站内项目体检**：自动读取当前项目的招标解读与全书正文，一键执行全面检查或专项核查。\n"
+                "2. **外部标书对比**：线下写好的 Word/PDF 无需新建项目直接上传审查；**要查废标红线、★/▲ 偏离与评分漏项，请务必同时上传招标文件与投标文件（双文件对比）**。\n"
+                "3. **废标自查线下核销**：公章、骑缝章、亲笔签字、密封包装与保证金基本户到账等实物项，切到 **「废标自查」** 逐条打勾核销。\n"
+                "- 提示：标书里以图片形式贴入的证书与检测报告，高风险提示请翻页人工核对原图有效期与印章。"
+            ),
+            actions=[
+                {"label": "站内项目体检", "route": "/check?mode=project"},
+                {"label": "外部标书对比", "route": "/check?mode=upload"},
+            ],
+            suggestions=[
+                "外部标书对比只传投标文件为什么查不出废标红线？",
+                "盖章、骑缝章和保证金怎么用废标自查核销？",
+                "标书里的扫描图片证书自动检查能识别吗？",
+            ],
+            topic="check",
+        )
+
+    if path == "/format":
+        if tab == "revision":
+            return _build_rule_response(
+                reply=(
+                    "**Word 排版 · 双版本修订对比**用法：\n"
+                    "1. 固定 **左侧上传旧稿 `.docx`，右侧上传新稿 `.docx`**，一键生成带红蓝增删批注的修订对比稿。\n"
+                    "2. 如果生成的红蓝增删方向反了，把左右两份文件互换位置重跑即可。\n"
+                    "- 提示：仅支持未加密的标准 `.docx`，老 `.doc` 或 `.wps` 请先在 Word/WPS 中另存为 `.docx`。"
+                ),
+                actions=[
+                    {"label": "前往双版本修订对比", "route": "/format?tab=revision"},
+                    {"label": "前往一键排版", "route": "/format"},
+                ],
+                suggestions=[
+                    "老 .doc 或 .wps 文档提示无法处理怎么办？",
+                    "排版后出现双重编号怎么办？",
+                    "招标书有特殊行距和装订线要求怎么设？",
+                ],
+                topic="format_revision",
+            )
+        return _build_rule_response(
+            reply=(
+                "**Word 排版**可独立处理任意线下标准 `.docx` 标书（无需新建项目，输出独立新稿不改原件）：\n"
+                "1. **一键排版 / 深度美化**：按所选模板统一字体字号、行距边距与多级标题；若原稿带手打序号导致 **双重编号**，勾选 **「深度美化」** 即可自动清理。\n"
+                "2. **格式检查 / 前后对比**：逐条定位字体、行距、缩进与标题层级偏差。\n"
+                "3. **双版本修订对比**：左侧传旧稿、右侧传新稿，生成红蓝增删修订稿。\n"
+                "- 注意：仅支持未加密的标准 `.docx`，老 `.doc`、`.wps` 或带密码保护文档请先另存为 `.docx`。"
+            ),
+            actions=[
+                {"label": "前往 Word 排版", "route": "/format"},
+                {"label": "双版本修订对比", "route": "/format?tab=revision"},
+                {"label": "管理样式模板", "route": "/settings?tab=templates"},
+            ],
+            suggestions=[
+                "老 .doc 或 .wps 文档提示无法处理怎么办？",
+                "排版后出现双重编号怎么处理？",
+                "双版本修订对比增删方向反了怎么办？",
+            ],
+            topic="format",
+        )
+
+    if path == "/knowledge":
+        if tab == "profile":
+            return _build_rule_response(
+                reply=(
+                    "**企业基础档案**用于维护高频复用的精准结构化企业字段（无需向量检索）：\n"
+                    "1. **公开基础信息**：企业全称、统一社会信用代码、注册资本、地址、开户行、法人/授权代表姓名与职务，正文用 `{{company.name}}`、`{{company.credit_code}}` 等占位符 100% 精准回填。\n"
+                    "2. **本地敏感身份信息区**：法人/授权代表身份证号、股东名单与持股比例严格留存本地，**永不入 ChromaDB、永不发往外部 LLM**，导出时通过 `{{legal_rep.id_no}}`、`{{shareholders.table}}` 本地回填。\n"
+                    "3. **暗标与团队权限**：选「技术标暗标」会自动剥离企业标识占位符；团队模式下查看/修改敏感项需具备 `company.sensitive` 权限。"
+                ),
+                actions=[
+                    {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
+                    {"label": "前往敏感身份信息区", "route": "/knowledge?tab=profile&section=sensitive"},
+                    {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                ],
+                suggestions=[
+                    "文档知识库、企业档案、证照原件库有啥区别？",
+                    "怎么引用知识库和企业占位符？",
+                    "没有 company.sensitive 权限看不到身份证号怎么办？",
+                ],
+                topic="knowledge_profile",
+            )
+        if tab == "assets":
+            return _build_rule_response(
+                reply=(
+                    "**企业证照原件库**用于本地保存营业执照、身份证扫描件、ISO/CMMI/行业资质、审计关键页（≤20 页）与信用/完税截图：\n"
+                    "1. **不走 OCR 与向量化**：纯本地落盘保存高清页图，支持自动 EXIF 纠偏，敏感证件绝不入 ChromaDB 或外发 LLM。\n"
+                    "2. **正文一键贴图**：在标书正文写 `[[证照:slot_key]]`（如 `[[证照:business_license]]`、`[[证照:legal_rep_id_card]]`），导出 Word 时自动原样贴图并叠加项目专用防盗水印。\n"
+                    "3. **有效期门禁与暗标隔离**：填写有效期后到期前 30 天预警、已过期导出拦截；暗标导出自动屏蔽全部证照（0 张贴图）。"
+                ),
+                actions=[
+                    {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                    {"label": "前往标书导出", "route": "/export"},
+                ],
+                suggestions=[
+                    "营业执照和股东身份证放哪儿？",
+                    "上传证照后怎么在正文里自动贴图？",
+                    "怎么给证照自动加投标水印？",
+                ],
+                topic="knowledge_assets",
+            )
+        return _build_rule_response(
+            reply=(
+                "**企业资料与知识库**包含三大专区，各司其职：\n"
+                "1. **文档知识库（RAG）**：上传可提取文字的历史标书、产品白皮书、技术方案与脱敏业绩/人员台账，供 AI 写标书按语义召回。\n"
+                "2. **企业基础档案**：维护公司全称、信用代码、开户行及本地敏感身份区（法人身份证号、股东表），用 `{{company.*}}` / `{{shareholders.table}}` 精准填充。\n"
+                "3. **证照原件库**：本地存放营业执照、身份证与资质扫描件，用 `[[证照:slot_key]]` 原样贴图并自动加水印。\n"
+                "- 提示：纯图片扫描 PDF 传文档知识库检索不到文字；严禁把内部底价表、透明公章或全员工资花名册传入知识库。"
+            ),
+            actions=[
+                {"label": "文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "企业基础档案", "route": "/knowledge?tab=profile"},
+                {"label": "证照原件库", "route": "/knowledge?tab=assets"},
+            ],
+            suggestions=[
+                "营业执照和股东身份证放哪儿？",
+                "文档知识库、企业档案、证照原件库有啥区别？",
+                "纯图片扫描件 PDF 传知识库能检索吗？",
+            ],
+            topic="knowledge",
+        )
+
+    if path == "/settings":
+        if tab in ("rbac", "users"):
+            return _build_rule_response(
+                reply=(
+                    "**平台设置 · 团队账号与角色权限（RBAC）**说明：\n"
+                    "1. 单机免登录模式默认拥有全部权限；团队服务端鉴权模式下按角色分配权限码。\n"
+                    "2. 查看/维护企业档案中的法人与授权代表身份证号、股东列表及预览敏感身份证原件，需要为角色开启 **`company.sensitive`** 权限。\n"
+                    "3. 无 `company.sensitive` 权限成员看到的敏感值会显示为 `****` 打码串，保存其他公开字段时后端会自动保留原真实值不被覆盖。"
+                ),
+                actions=[
+                    {"label": "前往角色权限管理", "route": "/settings?tab=rbac"},
+                    {"label": "前往用户管理", "route": "/settings?tab=users"},
+                ],
+                suggestions=[
+                    "没有 company.sensitive 权限看不到身份证号怎么办？",
+                    "怎么配置对话 LLM 和向量 Embedding 模型？",
+                    "更换向量模型后知识库报错怎么办？",
+                ],
+                topic="settings_rbac",
+            )
+        if tab == "templates":
+            return _build_rule_response(
+                reply=(
+                    "**平台设置 · 样式模板**用于统一管理标书装帧规范：\n"
+                    "1. 内置通用标准标书、政府采购、工程建设与技术标暗标模板。\n"
+                    "2. 招标书对字号、固定磅值行距、页边距或装订线有特殊要求时，点 **「复制为自定义模板」** 修改保存，即可在「标书导出」与「Word 排版」直接选用。"
+                ),
+                actions=[
+                    {"label": "管理样式模板", "route": "/settings?tab=templates"},
+                    {"label": "前往标书导出", "route": "/export"},
+                ],
+                suggestions=[
+                    "技术标暗标怎么防泄密？",
+                    "导出的 Word 目录没页码怎么更新？",
+                    "排版后出现双重编号怎么处理？",
+                ],
+                topic="settings_templates",
+            )
+        return _build_rule_response(
+            reply=(
+                "**平台设置**集中管理模型能力、样式模板、并发参数与团队权限：\n"
+                "1. **模型配置**：添加供应商 API 后，分别绑定 **对话（LLM）**、**向量（Embedding）** 与 **AI 配图（文生图）** 三项能力。\n"
+                "2. **样式模板**：复制并自定义字体、行距、页边距与装订线，供导出和排版复用。\n"
+                "3. **运行参数设置**：批量生成遇模型限速时，可把并发数调低到 `1～2`。\n"
+                "4. **角色权限（RBAC）**：团队模式可精细控制 `company.sensitive` 等敏感身份查看/编辑权限。\n"
+                "- 注意：中途更换 **向量（Embedding）模型** 会导致旧知识库向量维度不兼容，需新建知识库重传文档或切回原模型。"
+            ),
+            actions=[
+                {"label": "前往模型配置", "route": "/settings?tab=llm"},
+                {"label": "管理样式模板", "route": "/settings?tab=templates"},
+                {"label": "调整运行参数", "route": "/settings?tab=preferences"},
+                {"label": "角色权限管理", "route": "/settings?tab=rbac"},
+            ],
+            suggestions=[
+                "更换向量模型后知识库报错怎么办？",
+                "批量生成报错限速或超时怎么调并发？",
+                "没有 company.sensitive 权限看不到身份证号怎么办？",
+            ],
+            topic="settings",
+        )
+
+    # 默认：/dashboard 工作台与全流程
+    return _build_rule_response(
+        reply=(
+            "**工作台（BidMaster-Pro 全流程导航）**：\n"
+            "1. **新建/选中项目**：点右上角「新建项目」，或从「标讯中心」一键立项。\n"
+            "2. **流程逐步解锁**：完成「招标解读」→ 自动解锁「投标生成」；至少写完 1 章正文 → 自动解锁「标书导出」。\n"
+            "3. **独立快用工具**：手头已有线下标书想查废标项或调版式，无需新建项目，直接打开 **「标书合规审查（外部标书对比）」** 或 **「Word 排版」** 即可处理。\n"
+            "4. **多项目并行**：切换工作项目不会打断后台正在运行的解读或写标任务。"
+        ),
+        actions=[
+            {"label": "返回工作台", "route": "/dashboard"},
+            {"label": "前往招标解读", "route": "/interpret"},
+            {"label": "外部标书对比", "route": "/check?mode=upload"},
+            {"label": "前往 Word 排版", "route": "/format"},
+        ],
+        suggestions=[
+            "为什么投标生成或标书导出带小锁点不开？",
+            "营业执照和股东身份证放哪儿？",
+            "文档知识库、企业档案、证照原件库有啥区别？",
+        ],
+        topic="dashboard",
+    )
+
+
+def _match_specific_topic(
+    text_low: str,
+    current_path: str,
+    current_tab: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """高精准匹配 9 大模块的具体高频问答。"""
+
+    # ── 1. 三库区别（文档知识库 vs 企业基础档案 vs 证照原件库） ─────────
+    if _is_three_zone_comparison(text_low):
+        return _build_rule_response(
+            reply=(
+                "这三个专区定位完全不同，按资料形态分工最省心、最安全：\n"
+                "1. **文档知识库（RAG）**：放**可提取文字的长文档**（历史优秀标书、产品白皮书、技术方案、脱敏业绩/人员台账），经切块向量化后供 AI 写标书按章节语义检索；片段会发给模型，**切勿上传底价或敏感 PII**。\n"
+                "2. **企业基础档案**：存**高频精准结构化字段**（公司全称、信用代码、开户行、法人/授权代表等）及**本地敏感身份信息区**（法人/授权代表身份证号、股东名单与持股比例）；敏感区永不入向量库、永不发外部模型，正文用 `{{company.*}}` / `{{legal_rep.id_no}}` / `{{shareholders.table}}` 导出时 100% 精准回填。\n"
+                "3. **证照原件库**：存**盖章原件图片或扫描 PDF（≤20 页）**（营业执照、身份证扫描件、ISO/CMMI/行业资质、审计关键页、信用/完税证明），不走向量化、纯本地保存，支持有效期预警与过期拦截，正文写 `[[证照:slot_key]]` 自动高清贴图并加投标防盗水印。"
+            ),
+            actions=[
+                {"label": "文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "企业基础档案", "route": "/knowledge?tab=profile"},
+                {"label": "证照原件库", "route": "/knowledge?tab=assets"},
+            ],
+            suggestions=[
+                "营业执照和股东身份证放哪儿？",
+                "纯图片扫描件 PDF 传知识库能检索吗？",
+                "怎么引用知识库和企业占位符？",
+            ],
+            topic="knowledge_3zones",
+        )
+
+    # ── 2. 标书导出：证照动态防盗水印 ───────────────────────────────────
+    if "水印" in text_low:
+        return _build_rule_response(
+            reply=(
+                "给证照原件自动加投标防盗水印只需两步：\n"
+                "1. **上传原件到证照原件库**：在「企业资料与知识库 → 证照原件库」上传营业执照、身份证、资质证书等原件，正文用 `[[证照:slot_key]]`（如 `[[证照:business_license]]`）引用。\n"
+                "2. **导出时自动合成水印**：在「标书导出」的企业档案绑定区保持「证照动态水印」为开启状态（默认开启），默认文案为 `仅供《项目名》投标使用，他用无效`，也可按项目自定义。\n"
+                "- **安全保障**：水印在本地使用 Pillow 实时斜向平铺合成，**绝不修改原始证照文件**；若选择「技术标暗标」模板，全部证照图片会被直接拦截屏蔽。"
+            ),
+            actions=[
+                {"label": "前往标书导出", "route": "/export"},
+                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+            ],
+            suggestions=[
+                "上传证照后怎么在正文里自动贴图？",
+                "技术标暗标怎么防泄密？",
+                "证照过期被拦截怎么办？",
+            ],
+            topic="export_watermark",
+        )
+
+    # ── 3. 标书导出：技术标暗标防泄密 ───────────────────────────────────
+    if any(k in text_low for k in ("暗标", "盲评", "防泄密", "防泄露")):
+        return _build_rule_response(
+            reply=(
+                "导出 **「技术标暗标」** 时，系统会自动做四重防泄密保护，同时需配合一项人工复核：\n"
+                "1. **版面与元数据剥离**：自动去掉封面、页眉页脚、页码以及 Word 文档作者等属性信息。\n"
+                "2. **企业占位符自动脱敏**：`{{company.name}}` 自动替换为「投标人」，其余企业信用代码、地址、开户行、`{{legal_rep.id_no}}`、`{{shareholders.table}}` 全部剥离清空。\n"
+                "3. **0 张证照贴图**：强制拦截所有 `[[证照:*]]` 标签，营业执照、身份证与资质扫描件绝不会被写入暗标文档。\n"
+                "4. **导出前防泄露体检**：自动扫描正文是否残留公司全称/简称。\n"
+                "- **人工必查提醒**：系统不会改写你在普通段落、表格或配图画面里手写的文字。定稿前请务必在 Word 里全文搜索 **公司全称/简称、商标品牌、专利软著号与人员真实姓名**，确认零残留。"
+            ),
+            actions=[
+                {"label": "前往标书导出", "route": "/export"},
+                {"label": "查看企业基础档案", "route": "/knowledge?tab=profile"},
+            ],
+            suggestions=[
+                "怎么给证照自动加投标水印？",
+                "导出的 Word 目录没页码怎么更新？",
+                "导出前证照过期被拦截怎么办？",
+            ],
+            topic="export_darkbid",
+        )
+
+    # ── 4. 标书导出：证照过期拦截与导出前检 ──────────────────────────────
+    if any(k in text_low for k in ("过期", "临期")) or ("拦截" in text_low and any(k in text_low for k in ("证照", "证书", "导出", "体检"))):
+        return _build_rule_response(
+            reply=(
+                "导出前检触发 **过期证照拦截** 是为了防止提交失效证书导致废标，处理步骤如下：\n"
+                "1. **查看拦截明细**：在「标书导出」前检报告中定位标记为「已过期」的具体证照槽位（临期 ≤30 天会给出黄色预警，已过期会强制拦截）。\n"
+                "2. **更新有效原件**：前往「企业资料与知识库 → 证照原件库」，点击对应槽位上传最新有效扫描件并更新「有效期截止日」（单实例槽位如营业执照、ISO 证书上传后会自动替换旧版）。\n"
+                "3. **重新预检导出**：返回「标书导出」刷新体检，确认无过期项与残留 `【待补】` 后即可顺利导出。"
+            ),
+            actions=[
+                {"label": "前往证照原件库更新", "route": "/knowledge?tab=assets"},
+                {"label": "返回标书导出", "route": "/export"},
+            ],
+            suggestions=[
+                "怎么给证照自动加投标水印？",
+                "导出的 Word 目录没页码怎么更新？",
+                "营业执照和股东身份证放哪儿？",
+            ],
+            topic="export_expiry",
+        )
+
+    # ── 5. 标书导出：Word 目录更新(F9) / PDF 导出失败 / 一正多副 ─────────
+    if any(k in text_low for k in ("目录没页码", "没有页码", "更新目录", "f9", "页码没变", "导出pdf", "导出 pdf", "跑版", "一正多副", "正本", "副本", "封面信息")):
+        return _build_rule_response(
+            reply=(
+                "标书导出高频排版与交付问题处理方式：\n"
+                "1. **Word 目录没页码 / 改完内容页码没变**：用 Microsoft Word 或 WPS 打开导出的 `.docx`，右键目录选 **「更新域 → 更新整个目录」**（Windows 按 `Ctrl + A` 再按 `F9`；macOS 全选后右键目录更新域）即可立即生成准确页码。\n"
+                "2. **直出 PDF 失败或跨页表跑版**：直出 PDF 依赖本机安装的 Word 或 LibreOffice（及仿宋等字体）。若报错或跑版，建议先 **「导出 Word (.docx)」**，在本地打开按 `F9` 核对无误后再「另存为 PDF」。\n"
+                "3. **制作纸质“一正多副”**：在「二、投标封面信息配置」先选 **「正本」** 保存导出，再切为 **「副本」** 重新导出一份即可。"
+            ),
+            actions=[
+                {"label": "前往标书导出", "route": "/export"},
+                {"label": "管理样式模板", "route": "/settings?tab=templates"},
+            ],
+            suggestions=[
+                "技术标暗标怎么防泄密？",
+                "怎么给证照自动加投标水印？",
+                "招标书有特殊行距和装订线要求怎么设？",
+            ],
+            topic="export_toc_pdf",
+        )
+
+    # ── 6. 投标生成：知识库引用、占位符语法 & 正文自动贴证照 ────────────
+    if (
+        any(k in text_low for k in ("占位符", "[[证照", "{{", "自动贴图", "怎么贴"))
+        or (
+            any(k in text_low for k in ("贴图", "插入", "附上", "引用"))
+            and any(k in text_low for k in ("证照", "营业执照", "身份证", "证书", "股东表", "企业信息", "企业档案"))
+        )
+    ):
+        mentions_kb = "知识库" in text_low
+        if mentions_kb:
+            reply_text = (
+                "撰写正文时同时联动 **文档知识库（RAG）**、**企业结构化占位符** 与 **证照原件贴图** 的标准做法：\n"
+                "1. **文档知识库（RAG）引用**：在「投标生成 → ② 撰写章节正文」左侧展开 **「写作设置」**，选择 **「结合企业知识库 + 大纲编写（推荐）」** 或 **「严格仅用企业知识库」**（防编造，缺项标 `【待补：...】`），生成时自动按章节语义召回历史标书、产品方案与脱敏台账。\n"
+                "2. **企业公开字段占位符**：写入 `{{company.name}}`（企业全称）、`{{company.credit_code}}`（统一社会信用代码）、`{{company.registered_capital}}`、`{{company.address}}`、`{{company.bank_name}}`、`{{company.bank_account}}`、`{{legal_rep.name}}`、`{{authorized_rep.name}}` 等。\n"
+                "3. **本地敏感专属占位符（永不发外部模型）**：`{{legal_rep.id_no}}`（法人身份证号）、`{{authorized_rep.id_no}}`（授权代表身份证号）、`{{shareholders.table}}`（自动生成标准 Word 股东及出资结构表）。\n"
+                "4. **证照原件贴图标签**：独立成行写 `[[证照:business_license]]`、`[[证照:iso_9001]]`、`[[证照:legal_rep_id_card]]`（法人身份证正反面自动同页配对）、`[[证照:shareholder_id]]` 等，导出 Word 时本地高清贴图并自动加水印。"
+            )
+            placeholder_actions = [
+                {"label": "前往投标生成", "route": "/generate"},
+                {"label": "管理文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
+                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+            ]
+        else:
+            reply_text = (
+                "正文引用企业档案字段与自动贴证照图的标准语法如下（仅需先维护档案/上传原件，导出 Word 时本地自动替换）：\n"
+                "1. **企业公开字段占位符**：`{{company.name}}`（企业全称）、`{{company.credit_code}}`（统一社会信用代码）、`{{company.registered_capital}}`、`{{company.address}}`、`{{company.bank_name}}`、`{{company.bank_account}}`、`{{legal_rep.name}}`、`{{authorized_rep.name}}` 等。\n"
+                "2. **本地敏感专属占位符（永不发外部模型）**：`{{legal_rep.id_no}}`（法人身份证号）、`{{authorized_rep.id_no}}`（授权代表身份证号）、`{{shareholders.table}}`（自动生成标准 Word 股东及出资结构表）。\n"
+                "3. **证照原件贴图标签**：独立成行写入 `[[证照:business_license]]`（营业执照）、`[[证照:iso_9001]]`、`[[证照:legal_rep_id_card]]`（法人身份证正反面自动同页配对）、`[[证照:authorized_rep_id_card]]`、`[[证照:shareholder_id]]`、`[[证照:qualification_cert]]`；也可带图题如 `[[证照:business_license|营业执照副本]]`。\n"
+                "- 提示：正文中的 `[插图位置：图名]` 用于 AI 章节配图，若某章不配图无需手删，导出会自动清理。"
+            )
+            placeholder_actions = [
+                {"label": "前往投标生成", "route": "/generate"},
+                {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
+                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+            ]
+        return _build_rule_response(
+            reply=reply_text,
+            actions=placeholder_actions,
+            suggestions=[
+                "怎么给证照自动加投标水印？",
+                "技术标暗标怎么防泄密？",
+                "资质业绩章怎么防止 AI 编造假数据？",
+            ],
+            topic="generate_placeholders",
+        )
+
+    # ── 7. 投标生成：防编造（严格仅用企业知识库）& 补充素材 & 【待补】 ───
+    if any(k in text_low for k in ("防编造", "防止编造", "编造假", "虚构", "严格仅用", "待补", "补充素材", "套话多", "怎么引用知识库", "引用知识库")):
+        return _build_rule_response(
+            reply=(
+                "防止 AI 编造资质/业绩并把正文写实，建议配合使用三招：\n"
+                "1. **商务/资质/业绩/人员章选「严格仅用企业知识库」**：在「投标生成 → ② 撰写章节正文」左侧展开「写作设置」，勾选该模式；知识库未查到的证书编号、合同金额或人员信息会自动标为 `【待补：...】` 提醒人工核填，绝不编造。\n"
+                "2. **重点技术章先填「补充素材」抽屉**：点开顶部「补充素材」录入我方产品型号、核心参数、工期节点、驻场名单与 SLA 承诺并保存，再生成正文即可大幅减少泛泛套话。\n"
+                "3. **按意见重写与终稿核清**：对不满意的章节用「按意见重写」或「扩写/润色」微调；导出前务必跑一次版式预检，确认所有 `【待补】` 已替换为真实数据。"
+            ),
+            actions=[
+                {"label": "打开章节补充素材", "route": "/generate?tab=generate&drawer=supplement"},
+                {"label": "管理文档知识库", "route": "/knowledge?tab=kb"},
+            ],
+            suggestions=[
+                "正文怎么插入营业执照和法人身份证贴图？",
+                "纯图片扫描件 PDF 传知识库能检索吗？",
+                "批量生成报错限速或超时怎么调并发？",
+            ],
+            topic="generate_strict_kb",
+        )
+
+    # ── 8. 投标生成：目录编排与调序（会不会丢正文） ─────────────────────
+    if any(k in text_low for k in ("编排目录", "目录编排", "标书目录", "投标目录", "生成目录", "目录调序", "拖动顺序", "改章节标题", "正文会丢", "漏项核对", "保存目录", "重写大纲", "修改大纲")):
+        return _build_rule_response(
+            reply=(
+                "在「投标生成 → ① 编排标书目录」调整目录时的关键规则：\n"
+                "1. **优先按评分项建目录**：选「按招标评分项生成目录（推荐）」，并用顶部「评分项漏项核对」一键补齐缺漏章节，也可从「常用章节模板」快速补册。\n"
+                "2. **哪些操作不会丢正文**：重命名章节标题、按手柄上下拖动调序、一键新增缺漏章节，**已写正文、配图与历史版本都会完整保留**。\n"
+                "3. **注意风险与保存**：**删除目录章节并保存**会同步清除该章正文；每次改完目录务必点右上角 **「保存目录修改」**，正文撰写页才会同步最新目录。"
+            ),
+            actions=[
+                {"label": "前往编排标书目录", "route": "/generate?tab=outline"},
+                {"label": "前往撰写章节正文", "route": "/generate?tab=generate"},
+            ],
+            suggestions=[
+                "资质业绩章怎么防止 AI 编造假数据？",
+                "怎么引用知识库和企业占位符？",
+                "批量生成报错限速或超时怎么调并发？",
+            ],
+            topic="generate_outline",
+        )
+
+    # ── 8.5 平台设置：样式模板 + 默认生成并发数合并咨询 ─────────────────
+    if any(k in text_low for k in ("样式模板", "自定义模板")) and any(
+        k in text_low for k in ("并发", "运行参数", "偏好设置")
+    ):
+        return _build_rule_response(
+            reply=(
+                "这两项都在 **「平台设置」** 的对应页签中统一调整：\n"
+                "1. **样式模板（字体/行距/页边距/装订线）**：前往 **「平台设置 → 样式模板」**，可基于通用标准标书、政府采购、工程建设等内置模板点 **「复制为自定义模板」** 修改保存，保存后在「标书导出」和「Word 排版」均可直接选用。\n"
+                "2. **默认生成并发数与运行参数**：前往 **「平台设置 → 运行参数设置」**，可调整默认生成方式与章节批量生成并发数；如果批量写标书遇到模型平台限速或超时，建议将并发数调低到 **`1～2`**。"
+            ),
+            actions=[
+                {"label": "管理样式模板", "route": "/settings?tab=templates"},
+                {"label": "调整运行参数与并发", "route": "/settings?tab=preferences"},
+                {"label": "前往投标生成", "route": "/generate"},
+            ],
+            suggestions=[
+                "批量生成报错限速或超时怎么处理？",
+                "导出的 Word 目录没页码怎么更新？",
+                "技术标暗标怎么防泄密？",
+            ],
+            topic="settings_templates_and_preferences",
+        )
+
+    # ── 9. 投标生成 & 平台设置：并发限速调优 / 全流程自动生成暂停 ────────
+    if any(k in text_low for k in ("并发", "限速", "请求频繁", "全流程自动生成", "批准通过", "阶段暂停")) or (
+        "超时" in text_low and any(k in text_low for k in ("批量", "生成", "写标", "章节"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "批量写标书遇到限速/超时或全流程任务暂停的处理办法：\n"
+                "1. **调低并发数防限速**：批量生成中断时，**已写完的章节会自动保留**不会白跑。前往「平台设置 → 运行参数设置」把章节生成并发数调低到 **`1～2`**，再回来点「一键生成未完成章节」继续补写剩余章节即可。\n"
+                "2. **「全流程自动生成」停在待审核**：如果勾选了阶段暂停，每跑完一个阶段（解读/大纲/正文）需在进度面板内点击 **「批准通过」** 才会继续执行下一步。"
+            ),
+            actions=[
+                {"label": "前往运行参数设置", "route": "/settings?tab=preferences"},
+                {"label": "返回投标生成", "route": "/generate"},
+            ],
+            suggestions=[
+                "资质业绩章怎么防止 AI 编造假数据？",
+                "怎么配置对话 LLM 和向量 Embedding 模型？",
+                "改章节标题或拖动顺序，已写好的正文会丢吗？",
+            ],
+            topic="generate_concurrency",
+        )
+
+    # ── 10. 知识库：纯图片扫描件 PDF 检索问题 ───────────────────────────
+    if (
+        (
+            any(k in text_low for k in ("能检索吗", "能搜索吗", "检索不到", "搜不到", "没引用到", "查不到"))
+            and not any(k in text_low for k in ("源头直采", "标讯", "商机", "招标公告"))
+        )
+        or (any(k in text_low for k in ("扫描件", "纯图片", "扫描版")) and "知识库" in text_low)
+    ):
+        return _build_rule_response(
+            reply=(
+                "**纯图片扫描件 PDF 传到「文档知识库」无法有效检索**（打开后鼠标选不中文字的扫描件提取不到证号、金额与日期，即使显示入库完成，AI 写标书时也召回不到内容）。\n"
+                "推荐采用 **「双轨存放」**：\n"
+                "1. **需要原样贴图**：营业执照、身份证、ISO/资质证书、审计关键页（≤20 页）等扫描件，上传到 **「企业证照原件库」**，正文用 `[[证照:slot_key]]` 原样高清贴图并自动加水印。\n"
+                "2. **需要 AI 检索引用**：将资质清单、同类业绩合同要点、核心团队简历与产品参数整理成可编辑的 **Word / 文字版 PDF 台账** 后上传到 **「文档知识库」**，并用页面下方「资料检索效果测试」确认能精准命中。"
+            ),
+            actions=[
+                {"label": "前往证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "前往文档知识库", "route": "/knowledge?tab=kb"},
+            ],
+            suggestions=[
+                "文档知识库、企业档案、证照原件库有啥区别？",
+                "营业执照和股东身份证放哪儿？",
+                "更换向量模型后知识库报错怎么办？",
+            ],
+            topic="knowledge_scanned_pdf",
+        )
+
+    # ── 11. 平台设置：更换向量模型（Embedding）后知识库报错 ──────────────
+    if (
+        any(k in text_low for k in ("向量模型", "embedding", "向量"))
+        and any(k in text_low for k in ("更换", "换", "切换", "报错", "出错", "失败", "维度", "不兼容"))
+    ) or (
+        "知识库" in text_low and any(k in text_low for k in ("报错", "维度", "出错", "失败"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "更换 **向量（Embedding）模型** 后旧知识库报错的原因与解决方法：\n"
+                "1. **原因**：不同向量模型生成的向量维度与语义空间互不兼容，旧 ChromaDB 索引无法用新模型直接检索或追加切块。\n"
+                "2. **解决方式（二选一）**：\n"
+                "   - **使用新模型（推荐）**：在「文档知识库」新建知识库，重新上传文字版企业资料以按新模型重建索引。\n"
+                "   - **继续沿用旧库**：回到「平台设置 → 模型配置」将向量（Embedding）绑定切回原模型。\n"
+                "- 提示：知识库入库与检索必须先配置可用的 Embedding API Key；企业基础档案与证照原件库不走向量化，不受更换向量模型影响。"
+            ),
+            actions=[
+                {"label": "前往模型配置", "route": "/settings?tab=llm"},
+                {"label": "前往文档知识库", "route": "/knowledge?tab=kb"},
+            ],
+            suggestions=[
+                "怎么配置对话 LLM、向量和 AI 配图模型？",
+                "纯图片扫描件 PDF 传知识库能检索吗？",
+                "文档知识库、企业档案、证照原件库有啥区别？",
+            ],
+            topic="settings_embedding",
+        )
+
+    # ── 12. 平台设置：RBAC 与 company.sensitive 敏感权限 ────────────────
+    if any(k in text_low for k in ("company.sensitive", "敏感权限", "角色权限", "权限管理", "看不到身份证", "打码", "脱敏显示", "rbac", "团队权限")) or (
+        "团队模式" in text_low and any(k in text_low for k in ("敏感", "身份证", "股东", "权限", "谁能查看"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "团队模式下的 **`company.sensitive` 敏感身份权限** 机制：\n"
+                "1. **受控范围**：查看/编辑企业基础档案里的法人与授权代表身份证号、股东名单，以及预览/管理敏感身份证原件扫描图，均需具备 `company.sensitive` 权限。\n"
+                "2. **如何开通**：单机免登录模式默认全部放行；团队服务端模式下，请由管理员前往「平台设置 → 角色权限」为目标角色勾选 **`company.sensitive`**。\n"
+                "3. **防误覆盖保护**：无敏感权限成员看到的敏感值会显示为 `****` 打码串，修改公司电话、地址等公开字段保存时，后端会自动保留数据库里的真实身份证号，绝不会被掩码覆盖。"
+            ),
+            actions=[
+                {"label": "前往角色权限管理", "route": "/settings?tab=rbac"},
+                {"label": "查看企业敏感档案区", "route": "/knowledge?tab=profile&section=sensitive"},
+            ],
+            suggestions=[
+                "企业基础档案里的敏感信息会发给外部 AI 吗？",
+                "文档知识库、企业档案、证照原件库有啥区别？",
+                "怎么配置对话 LLM、向量和 AI 配图模型？",
+            ],
+            topic="settings_rbac",
+        )
+
+    # ── 13. 平台设置：模型配置（LLM / Embedding / AI 配图） ─────────────
+    if any(k in text_low for k in ("模型配置", "api key", "apikey", "配图模型", "文生图", "配置模型", "哪些模型", "供应商", "对话模型")) or (
+        ("llm" in text_low or "模型" in text_low) and any(k in text_low for k in ("配置", "设置", "绑定"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "在「平台设置 → 模型配置」完成三类模型绑定即可解锁全部 AI 能力：\n"
+                "1. **添加供应商**：填好 API Base、API Key 与协议（支持 OpenAI Chat / Responses、Anthropic 等兼容接口）。\n"
+                "2. **分别绑定三项能力**：\n"
+                "   - **对话（LLM）**：驱动招标解读、大纲与正文生成、合规审查及 AI 助手增强。\n"
+                "   - **向量（Embedding）**：驱动「文档知识库」切片入库与语义召回。\n"
+                "   - **AI 配图（文生图）**：驱动正文 `[插图位置]` 一键生成架构图/流程图。\n"
+                "- 提示：未配置外部 LLM 时，AI 助手的本地规则问答、企业档案占位符填充、证照贴图水印与 Word 排版仍可离线使用。"
+            ),
+            actions=[
+                {"label": "前往模型配置", "route": "/settings?tab=llm"},
+            ],
+            suggestions=[
+                "更换向量模型后知识库报错怎么办？",
+                "批量生成报错限速或超时怎么调并发？",
+                "没有 company.sensitive 权限看不到身份证号怎么办？",
+            ],
+            topic="settings_llm",
+        )
+
+    # ── 14. 平台设置：样式模板自定义 ────────────────────────────────────
+    if any(k in text_low for k in ("样式模板", "自定义模板", "装订线", "页边距", "固定磅值", "行距")) and "暗标" not in text_low:
+        return _build_rule_response(
+            reply=(
+                "招标书对字体、字号、固定磅值行距、页边距或装订线有特殊要求时：\n"
+                "1. 前往 **「平台设置 → 样式模板」**，在最接近的内置模板（通用标准标书、政府采购、工程建设等）上点 **「复制为自定义模板」**。\n"
+                "2. 按招标文件装帧条款修改各级标题、正文字体字号、行距、页边距与页眉页脚后保存。\n"
+                "3. 保存后在 **「标书导出」** 和 **「Word 排版」** 的模板下拉框中均可直接选用。"
+            ),
+            actions=[
+                {"label": "管理样式模板", "route": "/settings?tab=templates"},
+                {"label": "前往 Word 排版", "route": "/format"},
+                {"label": "前往标书导出", "route": "/export"},
+            ],
+            suggestions=[
+                "导出的 Word 目录没页码怎么更新？",
+                "排版后出现双重编号怎么处理？",
+                "技术标暗标怎么防泄密？",
+            ],
+            topic="settings_templates",
+        )
+
+    # ── 15. 招标解读：补遗 / 答疑 / 更正清空重跑 ────────────────────────
+    if any(k in text_low for k in ("补遗", "答疑", "更正公告", "澄清文件", "清空上次", "重跑解读", "重新解读")):
+        return _build_rule_response(
+            reply=(
+                "中途收到 **补遗通知、答疑纪要或更正公告** 时，请按以下顺序重跑解读以防沿用旧口径：\n"
+                "1. 在「招标解读」增补上传最新补遗/更正文件，重新点击 **「开始解析」**。\n"
+                "2. 启动解读前，**务必勾选「清空上次解读记录并重新分析」**；否则默认保留合并旧记录，变更后的最高限价、开标时间或评分权重可能无法替换旧要求。\n"
+                "3. 解读完成后复核「废标红线核验」与「评分细则表」，再同步调整目录或正文。"
+            ),
+            actions=[
+                {"label": "前往招标解读", "route": "/interpret"},
+            ],
+            suggestions=[
+                "评分细则表总分不对或扫描件字数很少怎么办？",
+                "★ 和 ▲ 实质性红线怎么重点核验？",
+                "为什么重传招标书后投标生成被重新锁上了？",
+            ],
+            topic="interpret_addendum",
+        )
+
+    # ── 16. 标书合规审查：站内体检 vs 外部双文件对比 & 废标自查 ──────────
+    if any(k in text_low for k in ("外部标书", "双文件", "站内项目体检", "站内体检", "废标自查", "骑缝章", "漏盖", "保证金", "合规审查", "合规检查", "标书查重", "只传了投标文件", "漏分项", "自动检查")):
+        return _build_rule_response(
+            reply=(
+                "**标书合规审查**使用要点：\n"
+                "1. **站内项目体检 vs 外部标书对比**：\n"
+                "   - 系统内在编项目选 **「站内项目体检」**，自动关联招标解读与全书正文。\n"
+                "   - 线下写好的 Word/PDF 选 **「外部标书对比」**（免新建项目）；注意**只传投标文件只能查错别字、前后金额矛盾与查重**，要查废标红线、★/▲ 偏离和评分漏项，必须**同时上传招标文件 + 投标文件**。\n"
+                "2. **全面检查与原图核对**：初次交标先跑「全面检查（推荐）」；标书里以图片形式贴入的营业执照/检测报告，自动审查可能读不出有效期，高风险条目请翻页对照原图。\n"
+                "3. **线下实物核销**：公章、骑缝章、法定代表人/授权代表签字、密封封装及保证金从基本户按时转出，请切到 **「废标自查」** 逐条打勾核销。"
+            ),
+            actions=[
+                {"label": "外部标书对比", "route": "/check?mode=upload"},
+                {"label": "站内项目体检", "route": "/check?mode=project"},
+            ],
+            suggestions=[
+                "老 .doc 或 .wps 文档怎么转成标准 .docx 排版？",
+                "技术标暗标怎么防泄密？",
+                "导出的 Word 目录没页码怎么更新？",
+            ],
+            topic="check_modes",
+        )
+
+    # ── 17. 招标解读：扫描件字数少 / 重新提取评分表 / ★▲ 红线 ──────────
+    if any(k in text_low for k in ("重新提取评分表", "评分细则", "评分表", "总分不对", "废标红线", "实质性条款", "★", "▲", "控标")) or (
+        any(k in text_low for k in ("解析", "解读")) and any(k in text_low for k in ("扫描件", "字数少", "漏字", "错行", "红线"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "招标解读遇到解析漏字、评分表缺漏或核查 ★/▲ 红线的实用技巧：\n"
+                "1. **扫描件字数偏少 / 跨页表错行**：纯图片扫描 PDF 容易漏字，建议优先换传招采平台下载的 **Word 原稿或可复制文字版 PDF** 重新解析。\n"
+                "2. **评分细则表总分不对**：无需全量重跑，切到 **「评分细则表」** 页签单独点击 **「重新提取评分表」** 即可定向修复。\n"
+                "3. **★/▲ 实质性条款与隐蔽废标点**：切到 **「废标红线核验」** 跑专项深度扫描，并对照原文出处二次复核合同专用条款/参数注脚中的原厂授权、检测报告、负偏离上限、最高限价与保证金到账时间。"
+            ),
+            actions=[
+                {"label": "前往招标解读", "route": "/interpret"},
+                {"label": "下一步：投标生成", "route": "/generate"},
+            ],
+            suggestions=[
+                "中途收到补遗或答疑怎么重跑招标解读？",
+                "怎么按招标评分项编排标书目录？",
+                "交标前怎么做全面合规审查？",
+            ],
+            topic="interpret_scoring_redline",
+        )
+
+    # ── 18. Word 排版：.doc/.wps 转换、深度美化去双重编号、双版本修订 ────
+    if any(k in text_low for k in ("双重编号", "深度美化", "修订对比", "双版本", ".wps", "老 .doc", "老.doc", "格式检查", "前后对比", "word排版", "word 排版")) or (
+        ".doc" in text_low and any(k in text_low for k in ("无法处理", "不支持", "排版", "转换", "另存"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "**Word 排版**常见操作与排障指南（均生成独立新稿，不修改原文件）：\n"
+                "1. **老 `.doc` / `.wps` / 加密文档无法处理**：本页仅支持未加密的标准 `.docx`。请先在本地 Word 或 WPS 打开解除编辑保护，执行 **「另存为 .docx」** 后再上传。\n"
+                "2. **排版后出现“双重编号”或普通句误判为标题**：原稿段首含手打序号/多余空格时，勾选 **「深度美化」** 重新排版即可自动清理；若含十几列超宽表，下载后请抽查换行效果。\n"
+                "3. **双版本修订对比方向反了**：切到「双版本修订对比」，固定 **左侧传旧稿、右侧传新稿**；若红蓝增删方向相反，互换左右文档重跑即可。"
+            ),
+            actions=[
+                {"label": "前往 Word 排版", "route": "/format"},
+                {"label": "双版本修订对比", "route": "/format?tab=revision"},
+                {"label": "管理样式模板", "route": "/settings?tab=templates"},
+            ],
+            suggestions=[
+                "招标书有特殊行距和装订线要求怎么设？",
+                "导出的 Word 目录没页码怎么更新？",
+                "线下现成标书怎么直接做合规审查？",
+            ],
+            topic="format_tips",
+        )
+
+    # ── 19. 标讯中心：源头直采短词技巧 / AI 挑标 / 监控 / 一键立项 ───────
+    if any(k in text_low for k in ("源头直采", "采集关键词", "短词", "智能挑标", "挑标", "标讯", "自动化监控", "访问受限", "一键立项", "粘贴网页公告", "漏标")) or (
+        "招标公告" in text_low and any(k in text_low for k in ("采集", "转成", "立项", "项目"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "**标讯中心**高效找标与避坑技巧：\n"
+                "1. **源头直采短词技巧**：「采集关键词（必含过滤）」默认严格过滤，填太长太细的项目名容易把目标标讯全滤掉；建议只填 **2～4 字核心词**（如“算力”“弱电”“医疗”），想广泛浏览则留空关键词。\n"
+                "2. **AI 智能挑标更准的方法**：在企业画像里写清主营产品、核心资质、意向地区以及**明确不做的业务**（如“做软件平台，有 CMMI5，不做土建和纯硬件”）。\n"
+                "3. **访问受限冷却 & 一键立项**：触发官网防刷时把采集节奏切为 **「稳健」** 稍后再试，或用 **「粘贴网页公告导入」**；锁定项目点 **「一键立项解读」** 建项，若正式招标书需 CA 锁报名下载，下载后拖入「招标解读」即可。\n"
+                "- 提示：单机版「自动化监控」在软件开启（含最小化）期间自动巡检，关闭软件后暂停，下次打开采集会自动去重补齐。"
+            ),
+            actions=[
+                {"label": "前往标讯中心", "route": "/news"},
+                {"label": "前往招标解读", "route": "/interpret"},
+            ],
+            suggestions=[
+                "中途收到补遗或答疑怎么重跑招标解读？",
+                "为什么投标生成或标书导出带小锁点不开？",
+                "营业执照和股东身份证放哪儿？",
+            ],
+            topic="news_tips",
+        )
+
+    # ── 20. 工作台：流程解锁门禁（小锁点不开）与多项目并行 ──────────────
+    if any(k in text_low for k in ("小锁", "点不开", "解锁", "门禁", "锁住", "锁上", "锁定", "切换项目", "打断", "先新建项目", "标准流程", "从新建项目")):
+        return _build_rule_response(
+            reply=(
+                "工作台项目流程门禁与并行机制说明：\n"
+                "1. **为什么「投标生成」或「标书导出」带小锁点不开？** 项目按产出逐步开放：完成 **「招标解读」** → 解锁「投标生成」；至少写完 **1 章正文** → 解锁「标书导出」。如果中途清空重传了招标书，或把目录删空保存，后续步骤会自动重新上锁，防止误拿旧版内容编标。\n"
+                "2. **线下现成标书无需新建项目**：想直接查废标项或调版式，点左侧「标书合规审查（外部标书对比）」或「Word 排版」上传即可。\n"
+                "3. **切换项目不打断后台任务**：同时跟进多个项目时切换当前工作项目，原项目运行中的解析、解读或批量写标会在后台继续执行。"
+            ),
+            actions=[
+                {"label": "返回工作台", "route": "/dashboard"},
+                {"label": "前往招标解读", "route": "/interpret"},
+                {"label": "外部标书对比", "route": "/check?mode=upload"},
+            ],
+            suggestions=[
+                "中途收到补遗或答疑怎么重跑招标解读？",
+                "线下现成标书怎么直接做合规审查？",
+                "营业执照和股东身份证放哪儿？",
+            ],
+            topic="dashboard_gates",
+        )
+
+    # ── 21. 隐私边界专项问答（企业档案/身份证会不会发给外部 AI） ─────────
+    if any(k in text_low for k in ("会发给", "外发", "泄露给", "传给外部", "发给外部", "隐私")) and any(
+        k in text_low for k in ("身份证", "股东", "银行账号", "企业档案", "证照", "敏感", "大模型", "ai", "llm")
+    ):
+        return _build_rule_response(
+            reply=(
+                "BidMaster-Pro 对企业敏感信息执行严格的 **本地隔离边界**：\n"
+                "1. **永不入向量库、永不发外部 LLM**：企业基础档案中的法人/授权代表身份证号、股东名单、银行账号，以及证照原件库中的全部图片/敏感证件备注，绝不写入 ChromaDB，也不会出现在发送给外部大模型的上下文中。\n"
+                "2. **本地导出回填**：正文里仅写占位符（如 `{{legal_rep.id_no}}`、`{{shareholders.table}}`、`[[证照:shareholder_id]]`），直到本机导出 Word 时才由本地引擎填入真实内容并叠加防盗水印。\n"
+                "3. **对话脱敏保护**：在 AI 助手中提问时，若误输入身份证号、手机号、统一社会信用代码、银行账号或邮箱，发往外部模型前会自动经 `redact_pii_for_llm` 脱敏替换。"
+            ),
+            actions=[
+                {"label": "查看本地敏感档案区", "route": "/knowledge?tab=profile&section=sensitive"},
+                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+            ],
+            suggestions=[
+                "没有 company.sensitive 权限看不到身份证号怎么办？",
+                "技术标暗标怎么防泄密？",
+                "内部底价表能传知识库吗？",
+            ],
+            topic="privacy_boundary",
+        )
+
+    return None
+
+
+# ── 上下文指代与历史延续解析 ──────────────────────────────────────────
+
+_DEICTIC_PHRASES: tuple[str, ...] = (
+    "当前页", "这页", "这一页", "这个页面", "本页", "当前模块", "这个模块",
+    "这一步", "这步", "下一步", "这里怎么", "这里注意", "怎么用", "怎么操作",
+    "操作步骤", "注意事项", "注意什么", "有什么注意", "新手", "教我用", "怎么上手",
+)
+
+_FOLLOWUP_SHORT_PHRASES: tuple[str, ...] = (
+    "怎么设", "在哪改", "去哪", "具体怎么", "详细说说", "还有吗", "还有什么", "有快捷入口", "怎么解决", "怎么办",
+)
+
+_MODULE_NAME_MATCHERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("/news", ("标讯中心", "找标", "招采公告")),
+    ("/interpret", ("招标解读", "解读招标", "解析招标")),
+    ("/generate", ("投标生成", "写标书", "编写标书", "正文生成")),
+    ("/export", ("标书导出", "导出标书", "导出word")),
+    ("/check", ("合规审查", "标书检查", "标书审查", "查废标")),
+    ("/format", ("word排版", "word 排版", "文档排版", "排版工具")),
+    ("/knowledge", ("企业知识库", "文档知识库", "企业档案", "证照原件库", "证照库", "知识库")),
+    ("/settings", ("平台设置", "系统设置", "设置页")),
+    ("/dashboard", ("工作台", "首页", "全流程")),
+)
+
+
+def _infer_route_from_history(history: list[dict[str, str]]) -> str:
+    """从最近 2 轮对话中推断延续讨论的模块路由。"""
+    recent_blob = " ".join(item["content"] for item in history[-4:]).lower()
+    if not recent_blob:
+        return ""
+    for path, keywords in _MODULE_NAME_MATCHERS:
+        if any(kw in recent_blob for kw in keywords):
+            return path
+    return ""
+
+
+def _answer_rule_engine(
+    message: str,
+    *,
+    history: list[dict[str, str]],
+    current_path: str,
+    current_tab: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """离线确定性规则引擎（<5ms）：文件归类 + 9 模块精准 FAQ + 上下文指代解析。"""
+    # 1. 文件归类类问题（内部复用 advise_placement_rules，转自然语言且保留红牌安全）
+    if _is_file_placement_question(message):
+        placement = advise_placement_rules(query=message)
+        return _format_placement_reply(placement)
+
+    text_low = message.lower()
+
+    # 2. 高精准 9 模块专题 FAQ
+    specific = _match_specific_topic(text_low, current_path, current_tab)
+    if specific is not None:
+        return specific
+
+    # 3. 明确提到某个模块名称的概览问法
+    for mod_path, keywords in _MODULE_NAME_MATCHERS:
+        if any(kw in text_low for kw in keywords):
+            use_tab = current_tab if mod_path == current_path else ""
+            if mod_path == "/knowledge":
+                if "企业档案" in text_low or "基础档案" in text_low:
+                    use_tab = "profile"
+                elif "证照" in text_low:
+                    use_tab = "assets"
+                elif "文档知识库" in text_low:
+                    use_tab = "kb"
+            return _answer_module_overview(mod_path, use_tab)
+
+    # 4. 指代性/上下文问法（如「当前页怎么用？」「这一步注意什么？」）
+    explicit_here = any(k in text_low for k in ("当前页", "这页", "这一页", "这个页面", "本页", "当前模块", "这一步", "这步", "这里"))
+    if explicit_here and current_path:
+        return _answer_module_overview(current_path, current_tab)
+
+    if any(k in text_low for k in _FOLLOWUP_SHORT_PHRASES) and len(message) <= 30 and history:
+        inferred = _infer_route_from_history(history)
+        if inferred:
+            return _answer_module_overview(inferred, current_tab if inferred == current_path else "")
+
+    if any(k in text_low for k in _DEICTIC_PHRASES):
+        target_path = current_path or _infer_route_from_history(history) or "/dashboard"
+        return _answer_module_overview(target_path, current_tab if target_path == current_path else "")
+
+    # 5. 通用问候或宽泛咨询兜底（带当前页面快捷入口）
+    ctx_path = current_path or "/dashboard"
+    ctx_actions = [
+        {"label": _default_action_label(ctx_path), "route": ctx_path},
+        {"label": "前往企业资料与知识库", "route": "/knowledge?tab=kb"},
+        {"label": "前往标书导出", "route": "/export"},
+    ]
+    return _build_rule_response(
+        reply=(
+            "我是 **BidMaster-Pro AI 助手**，可以随时帮你解答全流程操作与招投标资料整理问题：\n"
+            "- **资料归类与隐私**：营业执照、身份证扫描件、历史标书、白皮书、底价表分别放哪儿，以及文档知识库 / 企业档案 / 证照原件库的区别。\n"
+            "- **写标与占位符**：如何防 AI 编造假资质、`{{company.*}}` / `{{shareholders.table}}` 与 `[[证照:slot_key]]` 贴图语法、补充素材与并发限速调优。\n"
+            "- **导出与暗标防废标**：证照动态防盗水印、技术标暗标防泄密、过期证照拦截与 Word 按 `F9` 更新目录。\n"
+            "- **解读 / 审查 / 排版 / 标讯 / 设置**：补遗清空重跑、外部双文件对比、Word 深度美化去双重编号、标讯短词直采及模型/权限配置。\n"
+            "你可以直接说具体场景，或点击下方推荐问题开始。"
+        ),
+        actions=ctx_actions,
+        suggestions=[
+            "营业执照和股东身份证放哪儿？",
+            "怎么引用知识库和企业占位符？",
+            "技术标暗标怎么防泄密？",
+        ],
+        topic="welcome_fallback",
+    )
+
+
+# ── 可选脱敏 LLM 增强层 ───────────────────────────────────────────────
+
+_REFUSAL_SAFETY_TOKENS: tuple[str, ...] = (
+    "严禁", "禁止", "不要", "不可", "不能", "切勿", "切忌", "请勿", "脱敏", "离线", "机密", "高危", "不建议上传", "不宜上传",
+)
+
+_CONCISE_PRODUCT_MANUAL = """你是 BidMaster-Pro（全流程智能招投标平台）内置的「AI 助手」。
+请用简洁、自然、准确的简体中文分点解答（仅用纯文本、轻量列表、**加粗**与行内 `代码`，不要返回特殊卡片结构）。
+
+【BidMaster-Pro 9 大模块核心事实】
+1. 工作台(/dashboard): 建项→招标解读(解锁投标生成)→至少写完1章(解锁标书导出)；线下现成标书可直接去合规审查或Word排版，无需新建项目；切换项目不打断后台任务。
+2. 标讯中心(/news): 源头直采关键词建议2~4字核心短词(填太长易漏标)；AI智能挑标需完善企业主营与不做业务画像；防刷冷却可切稳健节奏或粘贴网页公告导入；一键立项后如正式招标书需CA锁，官网下载再拖入招标解读。
+3. 招标解读(/interpret): 收到补遗/答疑/更正文件重解析后，务必勾选「清空上次解读记录并重新分析」；扫描PDF漏字建议换Word或可复制文字PDF；评分表总分不对可在评分细则表单独点「重新提取评分表」；废标红线核验重点查★/▲实质性条款与隐蔽注脚。
+4. 投标生成(/generate): ①编排目录(/generate?tab=outline)按评分项生成，调序/改名/补章不丢已写正文，删章并保存会清正文，改完务必点「保存目录修改」；②写正文防编造选「严格仅用企业知识库」(缺项标【待补】)；重点技术章先填「补充素材」(/generate?tab=generate&drawer=supplement)；占位符支持 `{{company.*}}`、本地敏感 `{{legal_rep.id_no}}`/`{{authorized_rep.id_no}}`/`{{shareholders.table}}` 及证照贴图 `[[证照:slot_key]]`/`[[证照:legal_rep_id_card]]`；批量限速去运行参数调并发为1~2。
+5. 标书导出(/export): 封面正/副本(一正多副先后切换导)；导出自动本地填充占位符与贴图，并本地Pillow合成斜向防盗水印(不改原图)；「技术标暗标」自动去封面页眉元数据、替换/剥离企业占位符且0张证照贴图，但仍需Word全文手查自由段落/图片中的公司名与人名；过期证照强制拦截；导出.docx后在Word按Ctrl+A再F9(或右键更新域)更新目录页码；直出PDF失败可先导.docx再另存PDF。
+6. 标书合规审查(/check): 站内项目体检(/check?mode=project) vs 外部标书对比(/check?mode=upload，查废标红线与漏分须同时上传招标+投标双文件)；盖章/骑缝章/签字/密封/保证金用「废标自查」线下核销。
+7. Word排版(/format): 仅支持未加密标准.docx(老.doc/.wps需先另存.docx)；双重编号勾选「深度美化」；双版本修订对比(/format?tab=revision)固定左旧右新。
+8. 企业资料与知识库(/knowledge): 三者分工——文档知识库(/knowledge?tab=kb，RAG检索可提取文字的方案/历史标书/脱敏台账，纯图片扫描PDF无法检索)、企业基础档案(/knowledge?tab=profile，结构化字段+本地敏感区section=sensitive永不入向量库/LLM)、证照原件库(/knowledge?tab=assets，高清图片/<=20页PDF本地保存供[[证照:*]]贴图与有效期预警)。
+9. 平台设置(/settings): 模型配置(/settings?tab=llm，绑定对话LLM/向量Embedding/AI配图，换向量模型需新建知识库重传或切回原模型)、样式模板(/settings?tab=templates)、运行参数(/settings?tab=preferences)、团队RBAC(/settings?tab=rbac，`company.sensitive`控制敏感身份证与股东信息查看/维护，无权限见****打码且保存公开字段时不覆盖原值)。
+
+【隐私与红牌禁传铁律】
+- 严禁上传内部报价底价表/成本毛利核算表、透明底电子公章/私章原图、CA私钥/U盾密码、含全员身份证/薪资花名册到任何库；若用户询问此类资料，必须明确拒绝并给脱敏替代建议，且绝不提供上传跳转路由。
+
+【严格输出格式（仅返回 JSON）】
+{"reply":"简洁清晰的中文解答","actions":[{"label":"按钮文案","route":"/allowed_path"}],"suggested_questions":["追问1","追问2"]}
+- `actions[].route` 仅允许白名单站内路径：/dashboard, /news, /interpret, /generate, /export, /check, /format, /knowledge, /settings（可带合法 tab/section/slot/suggest_kb/drawer/mode/view 参数），严禁输出外部 URL。"""
+
+
+def _merge_llm_response(
+    llm_raw: Any,
+    rule_response: dict[str, Any],
+    rule_meta: dict[str, Any],
+) -> dict[str, Any] | None:
+    """校验 LLM JSON 输出，强制执行路由白名单与 forbidden_or_redact 不可降级保护。"""
+    if not isinstance(llm_raw, dict):
+        return None
+    reply = str(llm_raw.get("reply") or "").strip()
+    if len(reply) < 4:
+        return None
+
+    has_forbidden = bool(rule_meta.get("has_forbidden"))
+    all_forbidden = bool(rule_meta.get("all_forbidden"))
+    safe_rule_routes: set[str] = set(rule_meta.get("safe_routes") or set())
+
+    # 安全铁律：规则判定含禁传高敏物料时，LLM 答复必须保留明确拒绝/脱敏提醒，绝不允许降级放行
+    if has_forbidden and not any(tok in reply for tok in _REFUSAL_SAFETY_TOKENS):
+        logger.warning("[Assistant] LLM 回复未包含禁传安全提醒，自动回退确定性规则答复")
+        return None
+
+    if all_forbidden:
+        # 全禁传问题：无论 LLM 返回什么 actions，强制清空，绝不给上传入口
+        final_actions: list[dict[str, str]] = []
+    else:
+        allowed_subset = safe_rule_routes if has_forbidden else None
+        raw_actions = llm_raw.get("actions")
+        sanitized = _sanitize_actions(raw_actions, allowed_routes_subset=allowed_subset)
+        if sanitized:
+            final_actions = sanitized
+        else:
+            # LLM 未提供合法路由或全部路由被白名单剔除时，安全回退到规则引擎动作
+            final_actions = list(rule_response.get("actions") or [])
+
+    final_suggestions = _sanitize_suggestions(
+        llm_raw.get("suggested_questions"),
+        rule_response.get("suggested_questions") or [],
+    )
+
+    return {
+        "success": True,
+        "reply": reply,
+        "engine_mode": "llm",
+        "llm_used": True,
+        "actions": final_actions,
+        "suggested_questions": final_suggestions,
+    }
+
+
+async def chat_with_assistant(
+    *,
+    message: str,
+    history: list[Any] | None = None,
+    current_route: str = "",
+    current_tab: str = "",
+    use_llm: bool = True,
+    llm_timeout: float = DEFAULT_LLM_TIMEOUT,
+) -> dict[str, Any]:
+    """BidMaster-Pro 通用 AI 助手主入口（规则引擎优先 + 可选脱敏 LLM 增强 + 无缝回退）。"""
+    clean_message = (message or "").strip()
+    if not clean_message:
+        raise ValueError("请输入您想咨询的问题")
+    clean_message = clean_message[:MAX_MESSAGE_CHARS]
+
+    clean_history = _normalize_history(history)
+    norm_path, norm_tab = _normalize_context(current_route, current_tab)
+
+    rule_response, rule_meta = _answer_rule_engine(
+        clean_message,
+        history=clean_history,
+        current_path=norm_path,
+        current_tab=norm_tab,
+    )
+
+    if not use_llm:
+        return rule_response
+
+    try:
+        from services.model_hub import resolve_capability
+
+        llm_cfg = resolve_capability("llm")
+        if not getattr(llm_cfg, "configured", False):
+            return rule_response
+    except Exception:
+        return rule_response
+
+    # 外发 LLM 前强制对 message、全部 history 轮次及规则草稿执行 PII 脱敏
+    safe_message = redact_pii_for_llm(clean_message)
+    safe_history = [
+        {"role": h["role"], "content": redact_pii_for_llm(h["content"])}
+        for h in clean_history
+    ]
+    safe_rule_draft = redact_pii_for_llm(rule_response["reply"])
+
+    user_context_payload = {
+        "question": safe_message,
+        "current_route": norm_path or "/dashboard",
+        "current_tab": norm_tab,
+        "forbidden_redline_triggered": bool(rule_meta.get("has_forbidden")),
+        "rule_draft": safe_rule_draft,
+        "rule_actions": rule_response.get("actions") or [],
+    }
+    safe_user_content = redact_pii_for_llm(json.dumps(user_context_payload, ensure_ascii=False))
+
+    llm_messages: list[dict[str, str]] = [
+        {"role": "system", "content": _CONCISE_PRODUCT_MANUAL},
+        *safe_history,
+        {"role": "user", "content": safe_user_content},
+    ]
+
+    try:
+        from services.llm_factory import get_llm_gateway
+
+        gateway = get_llm_gateway()
+        llm_raw = await asyncio.wait_for(
+            gateway.collect_json(
+                messages=llm_messages,
+                temperature=0.2,
+                max_tokens=1000,
+            ),
+            timeout=llm_timeout,
+        )
+        merged = _merge_llm_response(llm_raw, rule_response, rule_meta)
+        if merged is not None:
+            return merged
+    except Exception as exc:
+        logger.warning("[Assistant] LLM 增强调用失败或超时，自动回退本地规则引擎: %s", exc)
+
+    return rule_response

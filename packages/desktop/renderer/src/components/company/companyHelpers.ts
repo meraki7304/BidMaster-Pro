@@ -1,4 +1,4 @@
-export type KnowledgeTab = 'kb' | 'profile' | 'assets' | 'advisor';
+export type KnowledgeTab = 'kb' | 'profile' | 'assets';
 
 export type ExpiryStatus = 'valid' | 'expiring_soon' | 'expired' | 'permanent';
 
@@ -193,18 +193,55 @@ export interface PlacementAdviseResponse {
   items: PlacementAdviseItem[];
 }
 
-export interface LocalFileProbeMeta {
-  filename: string;
-  file_ext: string;
-  file_size: number;
-  is_scanned_hint: boolean | null;
+export interface AssistantHistoryItem {
+  role: 'user' | 'assistant';
+  content: string;
 }
+
+export interface AssistantActionItem {
+  label: string;
+  route: string;
+}
+
+export interface AssistantChatRequest {
+  message: string;
+  history?: AssistantHistoryItem[];
+  current_route?: string;
+  current_tab?: string;
+  use_llm?: boolean;
+}
+
+export interface AssistantChatResponse {
+  success: boolean;
+  reply: string;
+  engine_mode: 'rule' | 'llm' | string;
+  llm_used: boolean;
+  actions: AssistantActionItem[];
+  suggested_questions: string[];
+}
+
+export interface AssistantPageContext {
+  route: string;
+  tab: string;
+  label: string;
+}
+
+export interface AssistantInlineToken {
+  type: 'text' | 'bold' | 'code';
+  value: string;
+}
+
+export type AssistantTextBlock =
+  | { type: 'paragraph'; lines: AssistantInlineToken[][] }
+  | { type: 'ul'; items: AssistantInlineToken[][] }
+  | { type: 'ol'; items: AssistantInlineToken[][] };
 
 export interface ParsedKnowledgeQuery {
   tab: KnowledgeTab;
   slot: string;
   section: string;
   suggestKb: string;
+  openAdvisor: boolean;
 }
 
 export interface PermissionUserLike {
@@ -418,7 +455,9 @@ export const FALLBACK_ADVISOR_EXAMPLES: AdvisorExampleItem[] = [
   { label: '本次招标文件与补遗', query: '这次项目的招标文件、答疑补遗和项目专属驻场名单应该放哪里？' },
 ];
 
-const VALID_KNOWLEDGE_TABS = new Set<KnowledgeTab>(['kb', 'profile', 'assets', 'advisor']);
+const VALID_KNOWLEDGE_TABS = new Set<KnowledgeTab>(['kb', 'profile', 'assets']);
+
+const TRUTHY_ADVISOR_FLAGS = new Set(['1', 'true', 'open', 'yes']);
 
 export function parseKnowledgeSearchParams(
   input: URLSearchParams | string | null | undefined,
@@ -435,22 +474,128 @@ export function parseKnowledgeSearchParams(
     ? (rawTab as KnowledgeTab)
     : 'kb';
 
+  const rawAdvisor = (params.get('advisor') || '').trim().toLowerCase();
+  const rawAssistant = (params.get('assistant') || '').trim().toLowerCase();
+  const openAdvisor =
+    TRUTHY_ADVISOR_FLAGS.has(rawAdvisor) ||
+    TRUTHY_ADVISOR_FLAGS.has(rawAssistant) ||
+    rawTab === 'advisor';
+
   return {
     tab,
     slot: (params.get('slot') || '').trim(),
     section: (params.get('section') || '').trim().toLowerCase(),
     suggestKb: (params.get('suggest_kb') || '').trim(),
+    openAdvisor,
   };
 }
 
+export const OPEN_GLOBAL_ASSISTANT_EVENT = 'bidmaster:open-global-assistant';
+export const OPEN_PLACEMENT_ADVISOR_EVENT = 'bidmaster:open-placement-advisor';
+export const FLOATING_ADVISOR_DOCKED_STORAGE_KEY = 'bidmaster_floating_advisor_docked';
+
+export interface OpenGlobalAssistantDetail {
+  prefill?: string;
+  query?: string;
+}
+
+export interface AdvisorUrlTriggerResult {
+  shouldOpen: boolean;
+  cleanedSearch: string | null;
+}
+
+export function openGlobalAssistant(detail?: OpenGlobalAssistantDetail): void {
+  if (typeof window === 'undefined') return;
+  const normalizedDetail = detail
+    ? { prefill: detail.prefill ?? detail.query ?? '', query: detail.query ?? detail.prefill ?? '' }
+    : undefined;
+  window.dispatchEvent(new CustomEvent(OPEN_GLOBAL_ASSISTANT_EVENT, { detail: normalizedDetail }));
+}
+
+export function openFloatingPlacementAdvisor(detail?: { query?: string; prefill?: string }): void {
+  if (typeof window === 'undefined') return;
+  const normalizedDetail = detail
+    ? { prefill: detail.prefill ?? detail.query ?? '', query: detail.query ?? detail.prefill ?? '' }
+    : undefined;
+  window.dispatchEvent(new CustomEvent(OPEN_PLACEMENT_ADVISOR_EVENT, { detail: normalizedDetail }));
+}
+
+export function parseAdvisorUrlTrigger(
+  pathname: string,
+  search: string | URLSearchParams | null | undefined,
+): AdvisorUrlTriggerResult {
+  const params =
+    typeof search === 'string'
+      ? new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
+      : search instanceof URLSearchParams
+        ? new URLSearchParams(search.toString())
+        : new URLSearchParams();
+
+  const rawAdvisor = (params.get('advisor') || '').trim().toLowerCase();
+  const rawAssistant = (params.get('assistant') || '').trim().toLowerCase();
+  const hasAdvisorFlag = TRUTHY_ADVISOR_FLAGS.has(rawAdvisor);
+  const hasAssistantFlag = TRUTHY_ADVISOR_FLAGS.has(rawAssistant);
+  const isKnowledgePath = pathname === '/knowledge' || pathname.startsWith('/knowledge/');
+  const rawTab = (params.get('tab') || '').trim().toLowerCase();
+  const hasLegacyAdvisorTab = isKnowledgePath && rawTab === 'advisor';
+
+  if (!hasAdvisorFlag && !hasAssistantFlag && !hasLegacyAdvisorTab) {
+    return { shouldOpen: false, cleanedSearch: null };
+  }
+
+  const next = new URLSearchParams(params.toString());
+  if (hasAdvisorFlag) {
+    next.delete('advisor');
+  }
+  if (hasAssistantFlag) {
+    next.delete('assistant');
+  }
+  if (hasLegacyAdvisorTab) {
+    next.set('tab', 'kb');
+  }
+  const qs = next.toString();
+  return {
+    shouldOpen: true,
+    cleanedSearch: qs ? `?${qs}` : '',
+  };
+}
+
+export const parseAssistantUrlTrigger = parseAdvisorUrlTrigger;
+
+export function readFloatingAdvisorDocked(
+  storage?: Pick<Storage, 'getItem'> | null,
+): boolean {
+  try {
+    const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    return target?.getItem(FLOATING_ADVISOR_DOCKED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeFloatingAdvisorDocked(
+  docked: boolean,
+  storage?: Pick<Storage, 'setItem'> | null,
+): void {
+  try {
+    const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    target?.setItem(FLOATING_ADVISOR_DOCKED_STORAGE_KEY, docked ? '1' : '0');
+  } catch {
+    // 忽略本地存储写入异常
+  }
+}
+
 export function buildKnowledgeUrl(options: {
-  tab: KnowledgeTab;
+  tab?: KnowledgeTab;
   slot?: string;
   section?: string;
   suggestKb?: string;
+  advisor?: boolean;
 }): string {
   const params = new URLSearchParams();
-  params.set('tab', options.tab);
+  if (options.tab) {
+    params.set('tab', options.tab);
+  }
   if (options.slot?.trim()) {
     params.set('slot', options.slot.trim());
   }
@@ -460,51 +605,183 @@ export function buildKnowledgeUrl(options: {
   if (options.suggestKb?.trim()) {
     params.set('suggest_kb', options.suggestKb.trim());
   }
-  return `/knowledge?${params.toString()}`;
+  if (options.advisor) {
+    params.set('advisor', '1');
+  }
+  const qs = params.toString();
+  return qs ? `/knowledge?${qs}` : '/knowledge';
 }
 
-const IMAGE_PROBE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.heic']);
-const EDITABLE_DOC_EXTS = new Set(['.docx', '.doc', '.txt', '.md', '.markdown', '.html', '.htm', '.xlsx', '.xls', '.csv', '.pptx', '.ppt']);
-const SCAN_FILENAME_RE = /(扫描|复印|复印件|拍照|照片|原件|正反面|人像面|国徽面|截图|彩扫|盖章版|盖章件)/i;
+const ALLOWED_ROUTE_PREFIXES = [
+  '/dashboard',
+  '/news',
+  '/knowledge',
+  '/interpret',
+  '/generate',
+  '/export',
+  '/check',
+  '/format',
+  '/settings',
+];
 
-/**
- * 仅从本地 File 对象提取文件名、扩展名与大小等元数据，绝不读取文件内容字节。
- */
-export function extractLocalFileProbeMeta(file: {
-  name: string;
-  size?: number;
-  type?: string;
-}): LocalFileProbeMeta {
-  const filename = String(file.name || '').trim();
-  const dotIdx = filename.lastIndexOf('.');
-  const file_ext = dotIdx > 0 ? filename.slice(dotIdx).toLowerCase() : '';
-  const rawSize = typeof file.size === 'number' && Number.isFinite(file.size) ? Math.max(0, Math.floor(file.size)) : 0;
+const ALLOWED_ASSISTANT_PATHNAMES = new Set<string>(ALLOWED_ROUTE_PREFIXES);
 
-  let is_scanned_hint: boolean | null = null;
-  if (IMAGE_PROBE_EXTS.has(file_ext)) {
-    is_scanned_hint = true;
-  } else if (EDITABLE_DOC_EXTS.has(file_ext)) {
-    is_scanned_hint = false;
-  } else if (SCAN_FILENAME_RE.test(filename)) {
-    is_scanned_hint = true;
+const ALLOWED_ASSISTANT_QUERY_KEYS_BY_PATH: Record<string, Set<string>> = {
+  '/dashboard': new Set(),
+  '/news': new Set(['tab', 'view']),
+  '/interpret': new Set(['tab', 'view']),
+  '/generate': new Set(['tab', 'drawer', 'view']),
+  '/export': new Set(['tab', 'view']),
+  '/check': new Set(['mode', 'tab', 'view']),
+  '/format': new Set(['tab', 'mode', 'view']),
+  '/knowledge': new Set(['tab', 'section', 'slot', 'suggest_kb']),
+  '/settings': new Set(['tab', 'view', 'section']),
+};
+
+const ALLOWED_ASSISTANT_QUERY_VALUES: Record<string, Set<string>> = {
+  '/knowledge:tab': new Set(['kb', 'profile', 'assets']),
+  '/knowledge:section': new Set(['sensitive', 'basic', 'bank', 'reps']),
+  '/generate:tab': new Set(['outline', 'generate']),
+  '/generate:drawer': new Set(['supplement']),
+  '/check:mode': new Set(['project', 'upload']),
+  '/format:tab': new Set(['format', 'check', 'diff', 'revision']),
+  '/format:mode': new Set(['format', 'pdf', 'check', 'diff', 'beautify']),
+  '/settings:tab': new Set([
+    'llm',
+    'agents',
+    'skills',
+    'templates',
+    'preferences',
+    'rbac',
+    'users',
+    'usage',
+    'connection',
+  ]),
+  '/settings:view': new Set(['agents', 'skills']),
+};
+
+const SAFE_ASSISTANT_SLUG_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const FORBIDDEN_ASSISTANT_URL_TOKENS = [
+  'http:',
+  'https:',
+  'javascript:',
+  'data:',
+  'vbscript:',
+  'file:',
+  '//',
+  '\\',
+  '..',
+  '<',
+  '>',
+];
+
+function containsControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function hasForbiddenTokenPlain(text: string): boolean {
+  if (!text || containsControlChars(text)) return true;
+  const lower = text.toLowerCase();
+  return FORBIDDEN_ASSISTANT_URL_TOKENS.some((tok) => lower.includes(tok));
+}
+
+function hasForbiddenRawUrlToken(raw: string): boolean {
+  if (hasForbiddenTokenPlain(raw)) return true;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return true;
+  }
+  return hasForbiddenTokenPlain(decoded);
+}
+
+function hasForbiddenDecodedValueToken(val: string): boolean {
+  if (hasForbiddenTokenPlain(val)) return true;
+  try {
+    const decodedAgain = decodeURIComponent(val);
+    if (hasForbiddenTokenPlain(decodedAgain)) return true;
+  } catch {
+    // 已解码文本中的普通百分号按字面保留（非 suggest_kb 字段会被白名单正则拦截）
+  }
+  return false;
+}
+
+export function normalizeAssistantActionRoute(rawRoute?: string | null): string {
+  const raw = (rawRoute || '').trim();
+  if (!raw || !raw.startsWith('/')) return '';
+  if (raw.includes('#')) return '';
+  if (hasForbiddenRawUrlToken(raw)) return '';
+
+  const qIdx = raw.indexOf('?');
+  const rawPath = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? '' : raw.slice(qIdx + 1);
+
+  if (rawPath.includes(':')) return '';
+
+  const pathname = rawPath === '/' ? '/dashboard' : rawPath.replace(/\/+$/, '') || '/dashboard';
+  if (!ALLOWED_ASSISTANT_PATHNAMES.has(pathname)) {
+    return '';
   }
 
-  return {
-    filename,
-    file_ext,
-    file_size: rawSize,
-    is_scanned_hint,
-  };
-}
+  if (!rawQuery) {
+    return pathname;
+  }
 
-const ALLOWED_ROUTE_PREFIXES = ['/knowledge', '/interpret', '/generate', '/export', '/check', '/format', '/settings'];
+  const allowedKeys = ALLOWED_ASSISTANT_QUERY_KEYS_BY_PATH[pathname];
+  if (!allowedKeys || allowedKeys.size === 0) {
+    return pathname;
+  }
+
+  const params = new URLSearchParams(rawQuery);
+  const seenKeys = new Set<string>();
+  const cleanPairs: Array<[string, string]> = [];
+
+  for (const [rawKey, rawVal] of params.entries()) {
+    const k = rawKey.trim();
+    let v = rawVal.trim();
+    if (!k || !v || !allowedKeys.has(k) || seenKeys.has(k)) continue;
+    if (v.length > 120 || hasForbiddenDecodedValueToken(v)) continue;
+
+    const enumAllowed = ALLOWED_ASSISTANT_QUERY_VALUES[`${pathname}:${k}`];
+    if (enumAllowed) {
+      const vNorm = v.toLowerCase();
+      if (!enumAllowed.has(vNorm)) continue;
+      v = vNorm;
+    } else if (pathname === '/knowledge' && k === 'slot') {
+      const slotCheck = validateCustomSlotKey(v);
+      if (!slotCheck.valid) continue;
+      v = slotCheck.normalized;
+    } else if (pathname === '/knowledge' && k === 'suggest_kb') {
+      if (v.length > 64 || v.includes('/') || v.includes('\\')) continue;
+    } else {
+      if (!SAFE_ASSISTANT_SLUG_RE.test(v)) continue;
+    }
+
+    seenKeys.add(k);
+    cleanPairs.push([k, v]);
+  }
+
+  if (cleanPairs.length === 0) {
+    return pathname;
+  }
+
+  const qs = cleanPairs
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+  return `${pathname}?${qs}`;
+}
 
 export function normalizeAdvisorActionRoute(
   rawRoute?: string | null,
   item?: Partial<Pick<PlacementAdviseItem, 'target_zone' | 'slot_key' | 'recommended_kb_name' | 'subject'>>,
 ): string {
   const trimmed = (rawRoute || '').trim();
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('..') && !/[\\\r\n\0]/.test(trimmed)) {
     const pathname = trimmed.split('?')[0];
     if (ALLOWED_ROUTE_PREFIXES.includes(pathname)) {
       return trimmed;
@@ -540,6 +817,315 @@ export function normalizeAdvisorActionRoute(
     return '/generate?tab=generate&drawer=supplement';
   }
   return '';
+}
+
+function toSearchParams(search?: string | URLSearchParams | null): URLSearchParams {
+  if (typeof search === 'string') {
+    return new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  }
+  if (search instanceof URLSearchParams) {
+    return new URLSearchParams(search.toString());
+  }
+  return new URLSearchParams();
+}
+
+const SETTINGS_TAB_LABELS: Record<string, string> = {
+  llm: '模型配置',
+  agents: '智能体配置',
+  skills: '技能库',
+  templates: '样式模板',
+  preferences: '偏好设置',
+  users: '用户管理',
+  rbac: '角色权限',
+  usage: '用量统计',
+  connection: '服务连接',
+};
+
+const FORMAT_TAB_LABELS: Record<string, string> = {
+  format: '文档排版',
+  check: '格式检查',
+  diff: '差异对比',
+  revision: '修订对比',
+};
+
+const GENERATE_TAB_LABELS: Record<string, string> = {
+  outline: '目录编排',
+  generate: '章节生成',
+  gate: '质量门禁',
+};
+
+export function getAssistantPageContext(
+  pathname: string,
+  search?: string | URLSearchParams | null,
+): AssistantPageContext {
+  const cleanPath = (pathname || '/').trim().replace(/\/+$/, '') || '/';
+  const route = cleanPath === '/' ? '/dashboard' : cleanPath;
+  const params = toSearchParams(search);
+  const rawTab = (params.get('tab') || '').trim().toLowerCase();
+  const rawMode = (params.get('mode') || '').trim().toLowerCase();
+  const rawDrawer = (params.get('drawer') || '').trim().toLowerCase();
+  const rawSection = (params.get('section') || '').trim().toLowerCase();
+  const rawView = (params.get('view') || '').trim().toLowerCase();
+
+  if (route === '/knowledge') {
+    const tab: KnowledgeTab = VALID_KNOWLEDGE_TABS.has(rawTab as KnowledgeTab)
+      ? (rawTab as KnowledgeTab)
+      : 'kb';
+    if (tab === 'profile') {
+      return {
+        route,
+        tab,
+        label:
+          rawSection === 'sensitive'
+            ? '企业资料与知识库 · 企业敏感档案'
+            : '企业资料与知识库 · 企业档案',
+      };
+    }
+    if (tab === 'assets') {
+      return {
+        route,
+        tab,
+        label: '企业资料与知识库 · 证照原件库',
+      };
+    }
+    return {
+      route,
+      tab: 'kb',
+      label: '企业资料与知识库 · 文档知识库',
+    };
+  }
+
+  if (route === '/export') {
+    return { route, tab: '', label: '标书导出' };
+  }
+
+  if (route === '/generate') {
+    if (rawDrawer === 'supplement') {
+      return { route, tab: 'supplement', label: '投标生成 · 补充素材' };
+    }
+    if (rawTab && GENERATE_TAB_LABELS[rawTab]) {
+      return { route, tab: rawTab, label: `投标生成 · ${GENERATE_TAB_LABELS[rawTab]}` };
+    }
+    return { route, tab: '', label: '投标生成' };
+  }
+
+  if (route === '/interpret') {
+    return { route, tab: '', label: '招标解读' };
+  }
+
+  if (route === '/check') {
+    if (rawMode === 'project') {
+      return { route, tab: 'project', label: '标书合规审查 · 站内项目体检' };
+    }
+    if (rawMode === 'upload') {
+      return { route, tab: 'upload', label: '标书合规审查 · 外部双文件对比' };
+    }
+    return { route, tab: '', label: '标书合规审查' };
+  }
+
+  if (route === '/format') {
+    if (rawTab && FORMAT_TAB_LABELS[rawTab]) {
+      return { route, tab: rawTab, label: `Word 排版 · ${FORMAT_TAB_LABELS[rawTab]}` };
+    }
+    return { route, tab: '', label: 'Word 排版' };
+  }
+
+  if (route === '/news') {
+    return { route, tab: '', label: '资讯中心' };
+  }
+
+  if (route === '/settings') {
+    if (rawTab === 'agents' && rawView === 'skills') {
+      return { route, tab: 'skills', label: '平台设置 · 技能库' };
+    }
+    if (rawTab && SETTINGS_TAB_LABELS[rawTab]) {
+      return { route, tab: rawTab, label: `平台设置 · ${SETTINGS_TAB_LABELS[rawTab]}` };
+    }
+    return { route, tab: '', label: '平台设置' };
+  }
+
+  if (route === '/dashboard') {
+    return { route: '/dashboard', tab: '', label: '工作台' };
+  }
+
+  return { route: '/dashboard', tab: '', label: '工作台' };
+}
+
+export function getRouteStarterQuestions(
+  pathname: string,
+  search?: string | URLSearchParams | null,
+): string[] {
+  const ctx = getAssistantPageContext(pathname, search);
+
+  if (ctx.route === '/knowledge') {
+    const base = [
+      '营业执照和股东身份证放哪儿？',
+      '文档知识库、企业档案、证照原件库有啥区别？',
+      '纯图片扫描件 PDF 传知识库能检索吗？',
+    ];
+    if (ctx.tab === 'profile') {
+      return [...base, '企业档案里的身份证号和股东表会发给大模型吗？'];
+    }
+    if (ctx.tab === 'assets') {
+      return [...base, '上传证照后怎么在正文里自动贴图？'];
+    }
+    return [...base, '历史中标标书和内部报价底价表都能传知识库吗？'];
+  }
+
+  if (ctx.route === '/export') {
+    return [
+      '怎么给证照自动加投标水印？',
+      '技术标暗标怎么防泄密？',
+      '证照过期被拦截怎么办？',
+      '导出的 Word 目录没页码怎么更新？',
+    ];
+  }
+
+  if (ctx.route === '/generate') {
+    const fourth =
+      ctx.tab === 'outline'
+        ? '评分表里的加分项怎么对应到投标目录？'
+        : '本次项目专属的驻场名单和参数偏离表放哪儿？';
+    return [
+      '怎么引用知识库和企业占位符？',
+      '资质业绩章怎么防止 AI 编造假数据？',
+      '正文怎么插入营业执照和法人身份证贴图？',
+      fourth,
+    ];
+  }
+
+  if (ctx.route === '/interpret') {
+    return [
+      '招标文件解析后收到答疑补遗怎么重跑？',
+      '纯扫描件 PDF 招标文件或评分表提取不全怎么办？',
+      '招标解读里的 ★ 和 ▲ 红线条款分别怎么处理？',
+      '解读完成后怎么进入目录编排与正文生成？',
+    ];
+  }
+
+  if (ctx.route === '/check') {
+    return [
+      '站内项目体检和外部双文件对比有什么区别？',
+      '废标自查里的线下人工核销项怎么确认通过？',
+      '合规检查发现偏离或漏项怎么快速定位修改？',
+    ];
+  }
+
+  if (ctx.route === '/format') {
+    return [
+      '老旧 .doc 或外部 Word 怎么转成标准 .docx 排版？',
+      '深度美化能自动去掉标题双重编号和空行吗？',
+      '双版本标书修订对比怎么保留批注和修改痕迹？',
+    ];
+  }
+
+  if (ctx.route === '/news') {
+    return [
+      '源头直采搜不到商机，关键词怎么写更准？',
+      'AI 挑标筛选出的高匹配商机怎么一键立项？',
+      '怎么把采集到的招标公告快速转成投标项目？',
+    ];
+  }
+
+  if (ctx.route === '/settings') {
+    return [
+      '对话 LLM、向量 Embedding 和 AI 配图分别在哪里配置？',
+      '更换向量模型后知识库检索报错怎么办？',
+      '团队模式下谁能查看法人身份证号和股东敏感信息？',
+      '样式模板和默认生成并发数在哪里调整？',
+    ];
+  }
+
+  return [
+    '从新建项目到导出标书的标准流程是什么？',
+    '为什么投标生成和标书导出菜单现在是锁定状态？',
+    '营业执照、历史标书和项目补遗分别放哪儿？',
+    '第一次使用 BidMaster Pro 需要先配置哪些模型？',
+  ];
+}
+
+export function parseAssistantInline(text: string): AssistantInlineToken[] {
+  const input = text || '';
+  if (!input) return [];
+
+  const tokens: AssistantInlineToken[] = [];
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+?\*\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push({ type: 'text', value: input.slice(lastIndex, match.index) });
+    }
+    const raw = match[0];
+    if (raw.startsWith('`') && raw.endsWith('`') && raw.length >= 2) {
+      tokens.push({ type: 'code', value: raw.slice(1, -1) });
+    } else if (raw.startsWith('**') && raw.endsWith('**') && raw.length >= 4) {
+      tokens.push({ type: 'bold', value: raw.slice(2, -2) });
+    } else {
+      tokens.push({ type: 'text', value: raw });
+    }
+    lastIndex = match.index + raw.length;
+  }
+
+  if (lastIndex < input.length) {
+    tokens.push({ type: 'text', value: input.slice(lastIndex) });
+  }
+  return tokens;
+}
+
+const UL_LINE_RE = /^\s*[-*•]\s+(.+)$/;
+const OL_LINE_RE = /^\s*(?:\d+[.)]\s+|\d+、\s*)(.+)$/;
+
+export function parseAssistantBlocks(text: string): AssistantTextBlock[] {
+  const normalized = (text || '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+
+  const lines = normalized.split('\n');
+  const blocks: AssistantTextBlock[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      // 空行作为段落分隔：下一次推送内容时不再并入前一个 paragraph
+      if (blocks.length > 0 && blocks[blocks.length - 1].type === 'paragraph') {
+        blocks.push({ type: 'paragraph', lines: [] });
+      }
+      continue;
+    }
+
+    const ulMatch = UL_LINE_RE.exec(rawLine);
+    if (ulMatch) {
+      const last = blocks[blocks.length - 1];
+      if (last && last.type === 'ul') {
+        last.items.push(parseAssistantInline(ulMatch[1].trim()));
+      } else {
+        blocks.push({ type: 'ul', items: [parseAssistantInline(ulMatch[1].trim())] });
+      }
+      continue;
+    }
+
+    const olMatch = OL_LINE_RE.exec(rawLine);
+    if (olMatch) {
+      const last = blocks[blocks.length - 1];
+      if (last && last.type === 'ol') {
+        last.items.push(parseAssistantInline(olMatch[1].trim()));
+      } else {
+        blocks.push({ type: 'ol', items: [parseAssistantInline(olMatch[1].trim())] });
+      }
+      continue;
+    }
+
+    const parsedLine = parseAssistantInline(trimmed);
+    const last = blocks[blocks.length - 1];
+    if (last && last.type === 'paragraph') {
+      last.lines.push(parsedLine);
+    } else {
+      blocks.push({ type: 'paragraph', lines: [parsedLine] });
+    }
+  }
+
+  return blocks.filter((b) => (b.type === 'paragraph' ? b.lines.length > 0 : b.items.length > 0));
 }
 
 export function buildAssetPageUrl(

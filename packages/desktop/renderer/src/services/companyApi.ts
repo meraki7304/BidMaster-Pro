@@ -9,6 +9,8 @@ import {
   normalizePlaceholderSpec,
   type AdvisorExampleItem,
   type AssetSlotMeta,
+  type AssistantChatRequest,
+  type AssistantChatResponse,
   type CompanyAsset,
   type CompanyAssetUpdate,
   type CompanyProfile,
@@ -173,6 +175,18 @@ export const companyApi = {
       file_ext: payload.file_ext ?? '',
       file_size: payload.file_size ?? null,
       is_scanned_hint: payload.is_scanned_hint ?? null,
+      use_llm: payload.use_llm ?? true,
+    }),
+
+  /**
+   * 全局 BidMaster AI 帮助助手（纯文本 + 当前页面/页签上下文，严禁上传文件）。
+   */
+  assistantChat: (payload: AssistantChatRequest) =>
+    api.post<AssistantChatResponse>('/assistant/chat', {
+      message: payload.message,
+      history: payload.history ?? [],
+      current_route: payload.current_route ?? '',
+      current_tab: payload.current_tab ?? '',
       use_llm: payload.use_llm ?? true,
     }),
 };

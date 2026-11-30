@@ -33,7 +33,7 @@ from services.database import init_db, close_db, get_db, is_db_ready
 from services.llm_factory import AgentDisabledError
 from services.middleware.rbac_middleware import get_current_user
 from services.models import User
-from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime, company
+from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime, company, assistant
 
 
 @asynccontextmanager
@@ -214,6 +214,7 @@ app.include_router(llm_config.router, prefix="/api/llm", tags=["LLM配置"])
 app.include_router(news.router, prefix="/api/news", tags=["资讯中心"])
 app.include_router(knowledge.router, prefix="/api/knowledge", tags=["知识库"])
 app.include_router(company.router, prefix="/api/company", tags=["企业档案与证照"])
+app.include_router(assistant.router, prefix="/api/assistant", tags=["AI助手"])
 app.include_router(rbac.router, prefix="/api/rbac", tags=["权限管理"])
 app.include_router(ai_image.router, prefix="/api/ai-image", tags=["AI配图"])
 app.include_router(agent_runtime.router, prefix="/api/agent", tags=["多Agent编排"])

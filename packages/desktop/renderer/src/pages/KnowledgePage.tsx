@@ -38,11 +38,9 @@ import {
 } from '../services/api';
 import {
   companyApi,
-  FALLBACK_ADVISOR_EXAMPLES,
   FALLBACK_PLACEHOLDER_SPECS,
   FALLBACK_STANDARD_ASSET_SLOTS,
   parseKnowledgeSearchParams,
-  type AdvisorExampleItem,
   type AssetSlotMeta,
   type CompanyProfile,
   type KnowledgeTab,
@@ -55,7 +53,6 @@ import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 import CompanyProfilePanel from '../components/company/CompanyProfilePanel';
 import CompanyAssetsPanel from '../components/company/CompanyAssetsPanel';
-import PlacementAdvisorPanel from '../components/company/PlacementAdvisorPanel';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.md', '.html'];
 
@@ -256,9 +253,6 @@ export default function KnowledgePage() {
   const [companyPlaceholders, setCompanyPlaceholders] = useState<PlaceholderSpec[]>(
     FALLBACK_PLACEHOLDER_SPECS,
   );
-  const [advisorExamples, setAdvisorExamples] = useState<AdvisorExampleItem[]>(
-    FALLBACK_ADVISOR_EXAMPLES,
-  );
 
   const [embeddingConfig, setEmbeddingConfig] = useState<EmbeddingConfigResponse | null>(null);
 
@@ -371,9 +365,8 @@ export default function KnowledgePage() {
       const meta = await companyApi.getMeta();
       if (meta.slots.length > 0) setCompanySlots(meta.slots);
       if (meta.placeholders.length > 0) setCompanyPlaceholders(meta.placeholders);
-      if (meta.advisor_examples.length > 0) setAdvisorExamples(meta.advisor_examples);
     } catch {
-      // 回退到内置标准槽位与示例配置
+      // 回退到内置标准槽位与占位符配置
     }
   }, []);
 
@@ -866,7 +859,7 @@ export default function KnowledgePage() {
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">企业资料与知识库</h2>
           <p className="bm-page-subtitle">
-            统一管理企业基础档案、证照原件库、RAG 文档知识库，或通过归类助手秒查文件存放位置
+            统一管理文档知识库、企业基础档案与证照原件库，拿不准存放位置可随时点击右下角悬浮助手一键判定
           </p>
         </div>
 
@@ -926,22 +919,12 @@ export default function KnowledgePage() {
                   <span>{totalExpiredAssets} 份证照已过期</span>
                 </button>
               )}
-              {activeTab !== 'advisor' && (
-                <button
-                  type="button"
-                  onClick={() => handleTabChange('advisor')}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
-                >
-                  <Compass size={13} />
-                  <span>文件放哪儿？</span>
-                </button>
-              )}
             </>
           )}
         </div>
       </div>
 
-      {/* 顶部四功能分区页签（与 URL ?tab=kb|profile|assets|advisor 双向同步） */}
+      {/* 顶部三功能分区页签（与 URL ?tab=kb|profile|assets 双向同步） */}
       <div className="bm-tabs-underline" role="tablist" aria-label="企业资料与知识库功能切换">
         <button
           type="button"
@@ -990,23 +973,6 @@ export default function KnowledgePage() {
             />
           )}
         </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'advisor'}
-          onClick={() => handleTabChange('advisor')}
-          className={`bm-tab-underline${activeTab === 'advisor' ? ' is-active' : ''}`}
-        >
-          <Compass size={14} />
-          <span>文件放哪儿？</span>
-          <span
-            className="bm-badge bm-badge-primary"
-            style={{ height: '18px', fontSize: '10.5px', padding: '0 6px' }}
-          >
-            智能归类
-          </span>
-        </button>
       </div>
 
       {activeTab === 'profile' && (
@@ -1019,7 +985,6 @@ export default function KnowledgePage() {
           onSelectProfile={setSelectedCompanyProfileId}
           onProfilesChanged={loadCompanyProfiles}
           onSwitchToAssets={() => handleTabChange('assets')}
-          onOpenAdvisor={() => handleTabChange('advisor')}
         />
       )}
 
@@ -1032,14 +997,6 @@ export default function KnowledgePage() {
           onSelectProfile={setSelectedCompanyProfileId}
           onProfilesChanged={loadCompanyProfiles}
           onSwitchToProfile={() => handleTabChange('profile')}
-          onOpenAdvisor={() => handleTabChange('advisor')}
-        />
-      )}
-
-      {activeTab === 'advisor' && (
-        <PlacementAdvisorPanel
-          examples={advisorExamples}
-          onNavigateRoute={(route) => navigate(route)}
         />
       )}
 

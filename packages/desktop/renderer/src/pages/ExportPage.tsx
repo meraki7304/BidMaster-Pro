@@ -22,7 +22,6 @@ import {
   ChevronDown,
   ChevronRight,
   Building2,
-  HelpCircle,
   Sparkles,
   EyeOff,
   Lock,
@@ -2100,21 +2099,16 @@ export default function ExportPage() {
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 <Building2 size={12} />
-                <span>维护企业档案与证照</span>
+                <span>维护企业档案</span>
               </button>
-              <Tooltip
-                title="文件放哪儿？智能归类助手"
-                content="拿不准营业执照、身份证、历史标书或报价表应存放在哪里？点此获取隐私与暗标安全归类建议"
+              <button
+                type="button"
+                onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <button
-                  type="button"
-                  onClick={() => navigate(buildKnowledgeJumpRoute('advisor'))}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
-                >
-                  <HelpCircle size={12} />
-                  <span>文件放哪儿？</span>
-                </button>
-              </Tooltip>
+                <Upload size={12} />
+                <span>去上传证照</span>
+              </button>
             </div>
           </div>
 

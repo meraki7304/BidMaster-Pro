@@ -228,7 +228,7 @@ describe('Export helpers: watermark, query string, cover autofill, jump routes &
       buildKnowledgeJumpRoute('profile_sensitive'),
       '/knowledge?tab=profile&section=sensitive',
     );
-    assert.strictEqual(buildKnowledgeJumpRoute('advisor'), '/knowledge?tab=advisor');
+    assert.strictEqual(buildKnowledgeJumpRoute('advisor'), '/knowledge?advisor=1');
 
     assert.strictEqual(isSensitivePlaceholderKey('{{legal_rep.id_no}}'), true);
     assert.strictEqual(isSensitivePlaceholderKey('{{shareholders.table}}'), true);

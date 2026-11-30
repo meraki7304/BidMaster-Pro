@@ -3,6 +3,7 @@ import { Outlet, Navigate, useNavigate } from 'react-router-dom';
 import { AlertTriangle, Settings, X } from 'lucide-react';
 import Sidebar from './Sidebar';
 import Header from './Header';
+import FloatingAssistant from '../company/FloatingAssistant';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
 import { getValidStoredToken, subscribeAgentDisabled, type AgentDisabledNotice } from '../../services/api';
@@ -120,7 +121,7 @@ export default function AppLayout() {
           style={{
             flex: 1,
             overflow: 'auto',
-            padding: '20px 28px',
+            padding: '20px 28px 64px',
             background: 'var(--color-bg)',
           }}
         >
@@ -167,6 +168,7 @@ export default function AppLayout() {
           </div>
         </main>
       </div>
+      <FloatingAssistant />
     </div>
   );
 }

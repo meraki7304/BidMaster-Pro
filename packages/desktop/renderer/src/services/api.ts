@@ -3252,7 +3252,7 @@ export function buildKnowledgeJumpRoute(
 ): string {
   if (kind === 'profile_sensitive') return '/knowledge?tab=profile&section=sensitive';
   if (kind === 'profile') return '/knowledge?tab=profile';
-  if (kind === 'advisor') return '/knowledge?tab=advisor';
+  if (kind === 'advisor') return '/knowledge?advisor=1';
   const resolved = slotKey ? resolveCertSlotJumpKey(slotKey) : '';
   return resolved ? `/knowledge?tab=assets&slot=${encodeURIComponent(resolved)}` : '/knowledge?tab=assets';
 }

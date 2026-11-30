@@ -44,6 +44,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [feishuLoading, setFeishuLoading] = useState(false);
+  const [feishuExchanging, setFeishuExchanging] = useState(false);
   const [switchingLocal, setSwitchingLocal] = useState(false);
   const [error, setError] = useState('');
 
@@ -58,6 +59,14 @@ export default function LoginPage() {
     authorizeUrl: string;
   } | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -124,29 +133,27 @@ export default function LoginPage() {
       }
       consumedFeishuTickets.add(feishuTicket);
 
-      // 立即从地址栏移除一次性票据，避免滞留浏览器历史记录
+      // 立即从地址栏移除一次性票据，避免滞留浏览器历史记录；
+      // 注意：不能在当前 effect 的 cleanup 里取消异步兑换，因为 setSearchParams 会立刻触发本 effect 重跑
       const next = new URLSearchParams(searchParams);
       next.delete('feishu_ticket');
       setSearchParams(next, { replace: true });
 
-      let cancelled = false;
       setError('');
       setFeishuLoading(true);
+      setFeishuExchanging(true);
       authApi
         .exchangeFeishuTicket(feishuTicket)
         .then((res) => {
-          if (cancelled) return;
+          if (!isMountedRef.current) return;
           completeLogin(res.data.token, res.data.user);
         })
         .catch((err: unknown) => {
-          if (cancelled) return;
+          if (!isMountedRef.current) return;
           setError(getApiErrorMessage(err, '飞书登录验证失败，请重试'));
           setFeishuLoading(false);
+          setFeishuExchanging(false);
         });
-
-      return () => {
-        cancelled = true;
-      };
     }
   }, [completeLogin, searchParams, setSearchParams]);
 
@@ -406,6 +413,22 @@ export default function LoginPage() {
           <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
             <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
             <span>{error}</span>
+          </div>
+        )}
+
+        {feishuExchanging && (
+          <div
+            className="bm-callout"
+            style={{
+              marginBottom: '16px',
+              background: '#eff6ff',
+              borderColor: '#bfdbfe',
+              color: '#1d4ed8',
+              alignItems: 'center',
+            }}
+          >
+            <Loader2 size={15} style={{ flexShrink: 0, animation: 'spin 1s linear infinite' }} />
+            <span>飞书授权成功，正在验证并进入工作台...</span>
           </div>
         )}
 

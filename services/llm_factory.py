@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import copy
+import importlib
 import inspect
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable
 
 from sqlalchemy import select
@@ -17,6 +19,21 @@ logger = logging.getLogger(__name__)
 _gateway: LLMGateway | None = None
 _provider_gateways: dict[tuple[str, str], LLMGateway] = {}
 
+MIN_MAX_TOKENS = 256
+MAX_MAX_TOKENS = 200000
+MIN_TOP_P = 0.05
+MAX_TOP_P = 1.0
+MIN_CONTEXT_WINDOW = 4096
+MAX_CONTEXT_WINDOW = 1000000
+MIN_MEMORY_WINDOW = 0
+MAX_MEMORY_WINDOW = 50
+MIN_MAX_ITERATIONS = 1
+MAX_MAX_ITERATIONS = 30
+MAX_CUSTOM_INSTRUCTIONS_LEN = 4000
+
+CUSTOM_INSTRUCTIONS_HEADER = "【本环节附加指令约束】"
+CONTEXT_TRIM_MARKER = "\n\n...[已按智能体上下文窗口预算自动精简中间长文本]...\n\n"
+
 AGENT_KEYS: tuple[str, ...] = (
     "interpret",
     "outline",
@@ -27,6 +44,16 @@ AGENT_KEYS: tuple[str, ...] = (
     "export",
 )
 
+_AGENT_CLASS_IMPORTS: dict[str, tuple[str, str]] = {
+    "interpret": ("services.agents.tender_interpret_agent", "TenderInterpretAgent"),
+    "outline": ("services.agents.outline_agent", "OutlineAgent"),
+    "content": ("services.agents.content_agent", "ContentAgent"),
+    "check": ("services.agents.compliance_check_agent", "ComplianceCheckAgent"),
+    "final_check": ("services.agents.final_check_agent", "FinalCheckAgent"),
+    "format": ("services.agents.format_agent", "FormatAgent"),
+    "export": ("services.agents.export_agent", "ExportAgent"),
+}
+
 DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     {
         "name": "interpret",
@@ -35,7 +62,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.3,
+        "top_p": None,
         "max_tokens": 8192,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 10,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
     {
@@ -45,7 +79,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.2,
+        "top_p": None,
         "max_tokens": 8192,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 8,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
     {
@@ -55,7 +96,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.7,
+        "top_p": None,
         "max_tokens": 8192,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 15,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
     {
@@ -65,7 +113,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.2,
+        "top_p": None,
         "max_tokens": 8192,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 10,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
     {
@@ -75,7 +130,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.1,
+        "top_p": None,
         "max_tokens": 4096,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 6,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
     {
@@ -85,7 +147,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.1,
+        "top_p": None,
         "max_tokens": 8192,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 8,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
     {
@@ -95,7 +164,14 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
         "provider_id": "",
         "model": "",
         "temperature": 0.0,
+        "top_p": None,
         "max_tokens": 4096,
+        "context_window": 0,
+        "memory_window": 10,
+        "max_iterations": 5,
+        "enable_project_context": True,
+        "custom_instructions": "",
+        "system_prompt": "",
         "enabled": True,
     },
 ]
@@ -103,6 +179,234 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
 _DEFAULT_AGENT_MAP: dict[str, dict[str, Any]] = {
     item["name"]: item for item in DEFAULT_AGENT_SPECS
 }
+
+
+def normalize_skill_names(raw: Any) -> list[str]:
+    """清洗技能名称列表：去除空白、非字符串与重复项，保持原有顺序。"""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    return cleaned
+
+
+def get_default_agent_system_prompt(agent_key: str) -> str:
+    """读取内置 Agent 子类定义的原始 system_prompt 常量。"""
+    spec = _AGENT_CLASS_IMPORTS.get((agent_key or "").strip())
+    if not spec:
+        return ""
+    mod_name, cls_name = spec
+    try:
+        mod = importlib.import_module(mod_name)
+        cls = getattr(mod, cls_name, None)
+        if cls is None:
+            return ""
+        return str(getattr(cls, "system_prompt", "") or "")
+    except Exception as exc:
+        logger.warning("读取 Agent(%s) 默认 system_prompt 失败: %s", agent_key, exc)
+        return ""
+
+
+def get_default_agent_skills(agent_key: str) -> list[str]:
+    """基于 SkillRegistry 与技能归属规则，按确定性注册顺序返回指定 Agent 默认 Skill 列表。"""
+    key = (agent_key or "").strip()
+    if key not in AGENT_KEYS:
+        return []
+    from core.skill_engine.registry import SkillRegistry
+    from services.routers.skills import _resolve_skill_agent_key
+
+    registry = SkillRegistry.instance()
+    skills_list = registry.list_all()
+    if not skills_list:
+        try:
+            from services.skill_bootstrap import register_builtin_skills
+
+            register_builtin_skills()
+            skills_list = registry.list_all()
+        except Exception as exc:
+            logger.warning("按需注册内置技能失败: %s", exc)
+            skills_list = []
+
+    return [
+        info["name"]
+        for info in skills_list
+        if _resolve_skill_agent_key(info["name"], info.get("category", "")) == key
+    ]
+
+
+def resolve_effective_agent_skills(
+    agent_key: str,
+    row: Any | None,
+) -> tuple[list[str], list[str], bool]:
+    """解析指定 Agent 的 (当前生效 skills, 默认 default_skills, skills_customized)。"""
+    default_skills = get_default_agent_skills(agent_key)
+    if row is None:
+        return list(default_skills), default_skills, False
+
+    cfg = row.config if isinstance(getattr(row, "config", None), dict) else {}
+    raw_skills = getattr(row, "skills", None)
+    if "skills_customized" in cfg:
+        skills_customized = bool(cfg.get("skills_customized"))
+        if skills_customized:
+            return normalize_skill_names(raw_skills), default_skills, True
+        return list(default_skills), default_skills, False
+
+    if isinstance(raw_skills, list) and len(raw_skills) > 0:
+        cleaned = normalize_skill_names(raw_skills)
+        if cleaned != default_skills:
+            return cleaned, default_skills, True
+    return list(default_skills), default_skills, False
+
+
+def _message_text_contains(content: Any, needle: str) -> bool:
+    if isinstance(content, str):
+        return needle in content
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, str) and needle in part:
+                return True
+            if isinstance(part, dict):
+                txt = part.get("text") or part.get("input_text") or ""
+                if isinstance(txt, str) and needle in txt:
+                    return True
+    return False
+
+
+def apply_custom_instructions_to_messages(
+    messages: list[dict],
+    custom_instructions: str,
+) -> list[dict]:
+    """非破坏地将本环节附加指令注入消息列表首条 system 消息（无则头部插入），并防止重复追加。"""
+    prepared: list[dict] = [
+        copy.deepcopy(m) if isinstance(m, dict) else m for m in messages
+    ]
+    ci = (custom_instructions or "").strip()
+    if not ci:
+        return prepared
+
+    block = f"{CUSTOM_INSTRUCTIONS_HEADER}\n{ci}"
+    for msg in prepared:
+        if isinstance(msg, dict) and str(msg.get("role") or "").strip().lower() == "system":
+            content = msg.get("content")
+            if _message_text_contains(content, block):
+                return prepared
+            if isinstance(content, str):
+                msg["content"] = f"{content}\n\n{block}" if content.strip() else block
+            elif isinstance(content, list):
+                content.append({"type": "text", "text": f"\n\n{block}"})
+            elif content is None:
+                msg["content"] = block
+            else:
+                text = str(content)
+                msg["content"] = f"{text}\n\n{block}" if text.strip() else block
+            return prepared
+
+    prepared.insert(0, {"role": "system", "content": block})
+    return prepared
+
+
+def _head_tail_trim(text: str, keep_chars: int) -> str:
+    """按头 65 : 尾 25 比例做头尾保留裁剪（keep_chars == 0.9*len 时精确保留前 65% + 后 25%）。"""
+    text_len = len(text)
+    if keep_chars >= text_len or text_len <= 80:
+        return text
+    head_len = max(40, int(keep_chars * 65 / 90))
+    tail_len = max(20, keep_chars - head_len)
+    if head_len + tail_len >= text_len:
+        target_keep = max(60, int(text_len * 0.9))
+        if target_keep >= text_len:
+            return text
+        head_len = max(30, int(target_keep * 65 / 90))
+        tail_len = max(15, target_keep - head_len)
+    if head_len + tail_len >= text_len:
+        return text
+    return f"{text[:head_len]}{CONTEXT_TRIM_MARKER}{text[-tail_len:]}"
+
+
+def trim_messages_to_context_window(
+    messages: list[dict],
+    context_window: int,
+    max_tokens: int = 8192,
+) -> list[dict]:
+    """按智能体上下文窗口预算对超长非 system 消息做头尾保留裁剪（不修改调用方原始列表）。"""
+    prepared: list[dict] = [
+        copy.deepcopy(m) if isinstance(m, dict) else m for m in messages
+    ]
+    if not context_window or context_window < MIN_CONTEXT_WINDOW:
+        return prepared
+
+    from core.usage_tracker import estimate_messages_tokens, estimate_tokens_from_text
+
+    eff_max_tokens = max(0, int(max_tokens or 0))
+    input_budget = max(2048, int(context_window) - min(eff_max_tokens, int(context_window) // 3))
+    current_tokens = estimate_messages_tokens(prepared)
+    if current_tokens <= input_budget:
+        return prepared
+
+    marker_tokens = estimate_tokens_from_text(CONTEXT_TRIM_MARKER)
+    min_keep_chars = 160
+    orig_texts: dict[int, str] = {}
+    keep_budget_chars: dict[int, int] = {}
+
+    for _ in range(32):
+        current_tokens = estimate_messages_tokens(prepared)
+        if current_tokens <= input_budget:
+            break
+        excess_tokens = current_tokens - input_budget
+
+        # 优先挑选当前最长且仍可继续精简的非 system 文本消息（保护首条 system 指令）
+        best_idx: int | None = None
+        best_len = 0
+        for idx, msg in enumerate(prepared):
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role == "system":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str):
+                continue
+            cur_keep = keep_budget_chars.get(idx, len(content))
+            if cur_keep <= min_keep_chars or len(content) <= min_keep_chars + len(CONTEXT_TRIM_MARKER):
+                continue
+            if len(content) > best_len:
+                best_len = len(content)
+                best_idx = idx
+
+        if best_idx is None:
+            break
+
+        msg = prepared[best_idx]
+        if best_idx not in orig_texts:
+            orig_texts[best_idx] = msg["content"]
+        orig_text = orig_texts[best_idx]
+        cur_text = msg["content"]
+        cur_msg_tokens = max(1, estimate_tokens_from_text(cur_text))
+        target_msg_tokens = max(128, cur_msg_tokens - excess_tokens - marker_tokens)
+
+        prev_keep = keep_budget_chars.get(best_idx, len(orig_text))
+        ratio = min(0.9, target_msg_tokens / cur_msg_tokens)
+        next_keep = max(min_keep_chars, int(prev_keep * ratio))
+        if next_keep >= prev_keep:
+            next_keep = max(min_keep_chars, int(prev_keep * 0.85))
+        if next_keep >= prev_keep:
+            break
+
+        trimmed = _head_tail_trim(orig_text, next_keep)
+        if trimmed == cur_text:
+            break
+        msg["content"] = trimmed
+        keep_budget_chars[best_idx] = next_keep
+
+    return prepared
 
 
 class AgentDisabledError(Exception):
@@ -113,7 +417,7 @@ class AgentDisabledError(Exception):
         self.display_name = display_name or _DEFAULT_AGENT_MAP.get(agent_key, {}).get(
             "display_name", agent_key
         )
-        msg = detail or f"「{self.display_name}」已被停用，请在平台设置 → Agent 模型配置中重新启用"
+        msg = detail or f"「{self.display_name}」已被停用，请在平台设置 → 智能体模型配置中重新启用"
         super().__init__(msg)
 
 
@@ -126,6 +430,15 @@ class AgentLLMConfig:
     temperature: float = 0.7
     max_tokens: int = 8192
     enabled: bool = True
+    top_p: float | None = None
+    context_window: int = 0
+    memory_window: int = 10
+    max_iterations: int = 10
+    enable_project_context: bool = True
+    custom_instructions: str = ""
+    system_prompt: str = ""
+    skills: list[str] = field(default_factory=list)
+    skills_customized: bool = False
 
 
 def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
@@ -139,10 +452,20 @@ def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     return False
 
 
+def _callable_declares_kwarg(fn: Any, kwarg: str) -> bool:
+    """仅当目标函数显式声明了指定参数名时返回 True（避免向不支持未知参数的网关透传 top_p）。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters
+
+
 class AgentScopedLLM:
     """按 Agent 配置封装底层 LLMGateway 的鸭子类型代理。
 
     参数合并规则：显式传入的值优先，未显式传入（None）时自动使用 Agent 配置。
+    自动按 Agent 配置注入 custom_instructions 并按 context_window 预算裁剪超长消息。
     其余属性与方法通过 __getattr__ 透传到底层 gateway。
     """
 
@@ -164,6 +487,29 @@ class AgentScopedLLM:
     def _merge_max_tokens(self, max_tokens: int | None) -> int | None:
         return self.config.max_tokens if max_tokens is None else max_tokens
 
+    def _merge_top_p(self, top_p: float | None) -> float | None:
+        return self.config.top_p if top_p is None else top_p
+
+    def _prepare_messages(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int | None = None,
+    ) -> list[dict]:
+        """复制并预处理消息列表：注入附加业务指令 + 按 context_window 预算裁剪长文本。"""
+        prepared = apply_custom_instructions_to_messages(
+            messages,
+            self.config.custom_instructions,
+        )
+        if self.config.context_window >= MIN_CONTEXT_WINDOW:
+            eff_max = self._merge_max_tokens(max_tokens) or self.config.max_tokens or 8192
+            prepared = trim_messages_to_context_window(
+                prepared,
+                context_window=self.config.context_window,
+                max_tokens=eff_max,
+            )
+        return prepared
+
     async def chat(
         self,
         messages: list[dict],
@@ -174,8 +520,11 @@ class AgentScopedLLM:
         max_tokens: int | None = None,
         **kwargs: Any,
     ) -> str | AsyncGenerator[str, None]:
+        req_top_p = kwargs.pop("top_p", None)
+        merged_max = self._merge_max_tokens(max_tokens)
+        prepared_messages = self._prepare_messages(messages, max_tokens=merged_max)
         call_kwargs: dict[str, Any] = {
-            "messages": messages,
+            "messages": prepared_messages,
             "temperature": self._merge_temperature(temperature),
             **kwargs,
         }
@@ -186,9 +535,11 @@ class AgentScopedLLM:
             call_kwargs["stream"] = stream
         if _callable_accepts_kwarg(self._gateway.chat, "response_format"):
             call_kwargs["response_format"] = response_format
-        merged_max = self._merge_max_tokens(max_tokens)
         if merged_max is not None and _callable_accepts_kwarg(self._gateway.chat, "max_tokens"):
             call_kwargs["max_tokens"] = merged_max
+        merged_top_p = self._merge_top_p(req_top_p)
+        if merged_top_p is not None and _callable_declares_kwarg(self._gateway.chat, "top_p"):
+            call_kwargs["top_p"] = merged_top_p
         return await self._gateway.chat(**call_kwargs)
 
     async def collect_json(
@@ -202,8 +553,11 @@ class AgentScopedLLM:
         max_tokens: int | None = None,
         **kwargs: Any,
     ) -> dict:
+        req_top_p = kwargs.pop("top_p", None)
+        merged_max = self._merge_max_tokens(max_tokens)
+        prepared_messages = self._prepare_messages(messages, max_tokens=merged_max)
         call_kwargs: dict[str, Any] = {
-            "messages": messages,
+            "messages": prepared_messages,
             "temperature": self._merge_temperature(temperature),
             **kwargs,
         }
@@ -215,11 +569,15 @@ class AgentScopedLLM:
             call_kwargs["model"] = self._merge_model(model)
         if _callable_accepts_kwarg(self._gateway.collect_json, "max_repair_attempts"):
             call_kwargs["max_repair_attempts"] = max_repair_attempts
-        merged_max = self._merge_max_tokens(max_tokens)
         if merged_max is not None and _callable_accepts_kwarg(
             self._gateway.collect_json, "max_tokens"
         ):
             call_kwargs["max_tokens"] = merged_max
+        merged_top_p = self._merge_top_p(req_top_p)
+        if merged_top_p is not None and _callable_declares_kwarg(
+            self._gateway.collect_json, "top_p"
+        ):
+            call_kwargs["top_p"] = merged_top_p
         return await self._gateway.collect_json(**call_kwargs)
 
     async def stream_chat(
@@ -230,18 +588,25 @@ class AgentScopedLLM:
         max_tokens: int | None = None,
         **kwargs: Any,
     ) -> AsyncGenerator[str, None]:
+        req_top_p = kwargs.pop("top_p", None)
+        merged_max = self._merge_max_tokens(max_tokens)
+        prepared_messages = self._prepare_messages(messages, max_tokens=merged_max)
         call_kwargs: dict[str, Any] = {
-            "messages": messages,
+            "messages": prepared_messages,
             "temperature": self._merge_temperature(temperature),
             **kwargs,
         }
         if _callable_accepts_kwarg(self._gateway.stream_chat, "model"):
             call_kwargs["model"] = self._merge_model(model)
-        merged_max = self._merge_max_tokens(max_tokens)
         if merged_max is not None and _callable_accepts_kwarg(
             self._gateway.stream_chat, "max_tokens"
         ):
             call_kwargs["max_tokens"] = merged_max
+        merged_top_p = self._merge_top_p(req_top_p)
+        if merged_top_p is not None and _callable_declares_kwarg(
+            self._gateway.stream_chat, "top_p"
+        ):
+            call_kwargs["top_p"] = merged_top_p
         async for chunk in self._gateway.stream_chat(**call_kwargs):
             yield chunk
 
@@ -255,19 +620,26 @@ class AgentScopedLLM:
         max_tokens: int | None = None,
         **kwargs: Any,
     ) -> Any:
+        req_top_p = kwargs.pop("top_p", None)
+        merged_max = self._merge_max_tokens(max_tokens)
+        prepared_messages = self._prepare_messages(messages, max_tokens=merged_max)
         call_kwargs: dict[str, Any] = {
-            "messages": messages,
+            "messages": prepared_messages,
             "tools": tools,
             "tool_choice": tool_choice,
             "model": self._merge_model(model),
             "temperature": self._merge_temperature(temperature),
             **kwargs,
         }
-        merged_max = self._merge_max_tokens(max_tokens)
         if merged_max is not None and _callable_accepts_kwarg(
             self._gateway.chat_with_tools, "max_tokens"
         ):
             call_kwargs["max_tokens"] = merged_max
+        merged_top_p = self._merge_top_p(req_top_p)
+        if merged_top_p is not None and _callable_declares_kwarg(
+            self._gateway.chat_with_tools, "top_p"
+        ):
+            call_kwargs["top_p"] = merged_top_p
         return await self._gateway.chat_with_tools(**call_kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -409,10 +781,41 @@ async def resolve_agent_config(
     temperature = (
         float(raw_temp) if raw_temp is not None else float(default["temperature"])
     )
+    raw_top_p = cfg.get("top_p")
+    top_p = float(raw_top_p) if raw_top_p is not None else default.get("top_p")
     raw_max_tokens = cfg.get("max_tokens")
     max_tokens = (
         int(raw_max_tokens) if raw_max_tokens is not None else int(default["max_tokens"])
     )
+    raw_context_window = cfg.get("context_window")
+    context_window = (
+        int(raw_context_window)
+        if raw_context_window is not None
+        else int(default["context_window"])
+    )
+    raw_memory_window = cfg.get("memory_window")
+    memory_window = (
+        int(raw_memory_window)
+        if raw_memory_window is not None
+        else int(default["memory_window"])
+    )
+    raw_max_iterations = cfg.get("max_iterations")
+    max_iterations = (
+        int(raw_max_iterations)
+        if raw_max_iterations is not None
+        else int(default["max_iterations"])
+    )
+    raw_enable_ctx = cfg.get("enable_project_context")
+    enable_project_context = (
+        bool(raw_enable_ctx)
+        if raw_enable_ctx is not None
+        else bool(default["enable_project_context"])
+    )
+    custom_instructions = str(cfg.get("custom_instructions") or "")
+    default_sys_prompt = get_default_agent_system_prompt(key)
+    raw_sys_prompt = str(cfg.get("system_prompt") or "")
+    system_prompt = raw_sys_prompt if raw_sys_prompt.strip() else default_sys_prompt
+    skills, _, skills_customized = resolve_effective_agent_skills(key, row)
     enabled = bool(row.enabled) if row is not None else bool(default["enabled"])
 
     return AgentLLMConfig(
@@ -421,7 +824,16 @@ async def resolve_agent_config(
         provider_id=provider_id,
         model=model,
         temperature=temperature,
+        top_p=top_p,
         max_tokens=max_tokens,
+        context_window=context_window,
+        memory_window=memory_window,
+        max_iterations=max_iterations,
+        enable_project_context=enable_project_context,
+        custom_instructions=custom_instructions,
+        system_prompt=system_prompt,
+        skills=skills,
+        skills_customized=skills_customized,
         enabled=enabled,
     )
 

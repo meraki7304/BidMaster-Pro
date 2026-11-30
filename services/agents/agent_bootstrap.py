@@ -135,6 +135,247 @@ async def _persist_full_check(ctx: AgentContext, params: dict[str, Any], data: A
 
 
 # ─────────────────────────────────────────────
+# Skill → Tool 名称映射与基础工具定义
+# ─────────────────────────────────────────────
+
+SKILL_NAME_TO_TOOL_NAMES: dict[str, list[str]] = {
+    "tender_interpret": ["dimension_extract"],
+    "scoring_matrix": ["scoring_matrix_build"],
+    "risk_alert": ["risk_identify"],
+    "outline_gen": ["outline_generate"],
+    "score_coverage": ["score_alignment"],
+    "structure_template": ["structure_template"],
+    "content_gen": ["chapter_generate"],
+    "content_expand": ["content_expand"],
+    "ai_image": ["image_generate"],
+    "knowledge_assist": ["search_knowledge_base"],
+    "compliance_check": ["compliance_check"],
+    "mandatory_req_check": ["mandatory_check"],
+    "consistency_check": ["consistency_check"],
+    "full_check": ["full_check"],
+    "selfcheck_list": ["selfcheck_list"],
+    "risk_score": ["risk_score"],
+    "docx_format": ["docx_format"],
+    "pdf_export": ["pdf_export"],
+    "bid_docx_export": ["docx_export"],
+    "revision": ["revision_diff"],
+    "bid_package": ["package_bundle"],
+}
+
+# 各 Agent 始终保留的基础工具（DB 查询 / Agent 通信 / 知识库检索等，不因自定义 skills 被剥离）
+AGENT_BASE_TOOLS: dict[str, list[str]] = {
+    "tender_interpret_agent": [
+        "search_knowledge_base",
+        "query_tender_doc_db",
+        "query_analysis_db",
+    ],
+    "outline_agent": [
+        "query_tender_doc_db",
+        "query_analysis_db",
+        "ask_interpret_agent",
+    ],
+    "content_agent": [
+        "query_tender_doc_db",
+        "query_analysis_db",
+        "query_outline_db",
+        "query_chapter_db",
+        "ask_outline_agent",
+    ],
+    "compliance_check_agent": [
+        "query_tender_doc_db",
+        "query_analysis_db",
+        "query_outline_db",
+        "query_chapter_db",
+        "query_check_report_db",
+        "ask_interpret_agent",
+    ],
+    "final_check_agent": [
+        "query_tender_doc_db",
+        "query_chapter_db",
+        "query_check_report_db",
+    ],
+    "format_agent": [],
+    "export_agent": [],
+}
+
+_GENERIC_SKILL_SKIP_PARAMS: frozenset[str] = frozenset({
+    "cancel_event",
+    "progress_callback",
+})
+
+
+def _build_generic_skill_param_schema(skill_cls: type) -> dict[str, Any]:
+    """为未单独编写定制 Schema 的已注册 Skill 生成合法的 Function Calling 参数 Schema。"""
+    try:
+        from services.routers.skills import _extract_skill_parameters
+
+        raw_params = _extract_skill_parameters(skill_cls)
+    except Exception:
+        raw_params = []
+
+    props: dict[str, Any] = {}
+    for param in raw_params:
+        if param in _GENERIC_SKILL_SKIP_PARAMS:
+            continue
+        if param.startswith((
+            "enable_", "use_", "is_", "has_", "return_", "strict_",
+            "skip_", "include_", "persist_", "fresh_", "auto_",
+            "remove_", "allow_", "deterministic_",
+        )):
+            p_type = "boolean"
+        elif param.startswith(("max_", "top_", "lookback_")) or param in (
+            "concurrency", "word_count", "target_words",
+        ):
+            p_type = "integer"
+        elif param in (
+            "items", "sites", "channels", "biz_nets", "outline_sections",
+            "score_items", "star_items", "mandatory_requirements", "revision_history",
+        ) or param.endswith((
+            "_texts", "_phrases", "_clauses", "_signatures",
+            "_ids", "_fingerprints", "_list",
+        )):
+            p_type = "array"
+        elif param.endswith(("_data", "_results", "_context", "_matrix")) or param in (
+            "config", "cover", "company_profile",
+        ):
+            p_type = "object"
+        else:
+            p_type = "string"
+
+        entry: dict[str, Any] = {"type": p_type, "description": f"技能参数 {param}"}
+        if p_type == "array":
+            entry["items"] = {"type": "string"}
+        props[param] = entry
+
+    return {
+        "type": "object",
+        "properties": props,
+        "additionalProperties": True,
+    }
+
+
+def register_generic_skill_tools(registry: ToolRegistry) -> None:
+    """将 SkillRegistry 中未单独包装的其余已注册 Skill 兜底注册为通用 ToolDef。"""
+    from core.skill_engine.registry import SkillRegistry
+
+    skill_reg = SkillRegistry.instance()
+    if not skill_reg.list_all():
+        try:
+            from services.skill_bootstrap import register_builtin_skills
+
+            register_builtin_skills()
+        except Exception:
+            return
+
+    for info in skill_reg.list_all():
+        sname = info["name"]
+        if sname in SKILL_NAME_TO_TOOL_NAMES:
+            continue
+        if registry.get_global(sname) is not None:
+            continue
+        skill_cls = skill_reg.get(sname)
+        registry.register_global(
+            wrap_skill_for_agent(
+                skill_cls,
+                sname,
+                description=getattr(skill_cls, "description", "") or f"执行技能 {sname}",
+                param_schema=_build_generic_skill_param_schema(skill_cls),
+            )
+        )
+
+
+def ensure_skill_tools_for_name(registry: ToolRegistry, skill_name: str) -> list[str]:
+    """解析 skill_name 对应的 ToolDef 名称列表；若未注册则按需兜底包装注册。"""
+    name = (skill_name or "").strip()
+    if not name:
+        return []
+
+    if name in SKILL_NAME_TO_TOOL_NAMES:
+        mapped = list(SKILL_NAME_TO_TOOL_NAMES[name])
+        missing = [t for t in mapped if registry.get_global(t) is None]
+        if missing:
+            from core.skill_engine.registry import SkillRegistry
+
+            skill_reg = SkillRegistry.instance()
+            if skill_reg.has(name):
+                skill_cls = skill_reg.get(name)
+                for t in missing:
+                    registry.register_global(
+                        wrap_skill_for_agent(
+                            skill_cls,
+                            t,
+                            description=getattr(skill_cls, "description", "") or f"执行技能 {name}",
+                            param_schema=_build_generic_skill_param_schema(skill_cls),
+                        )
+                    )
+        return mapped
+
+    if registry.get_global(name) is not None:
+        return [name]
+
+    from core.skill_engine.registry import SkillRegistry
+
+    skill_reg = SkillRegistry.instance()
+    if not skill_reg.list_all():
+        try:
+            from services.skill_bootstrap import register_builtin_skills
+
+            register_builtin_skills()
+        except Exception:
+            pass
+    if skill_reg.has(name):
+        skill_cls = skill_reg.get(name)
+        registry.register_global(
+            wrap_skill_for_agent(
+                skill_cls,
+                name,
+                description=getattr(skill_cls, "description", "") or f"执行技能 {name}",
+                param_schema=_build_generic_skill_param_schema(skill_cls),
+            )
+        )
+        return [name]
+    return []
+
+
+def sync_agent_skill_tools(
+    registry: ToolRegistry,
+    agent_name: str,
+    skills: list[str],
+    *,
+    skills_customized: bool = False,
+) -> list[str]:
+    """按 Agent 的 skills 配置动态同步 ToolRegistry 授权工具集合。
+
+    - 始终保留该 Agent 的基础工具（query_*_db、ask_*_agent、search_knowledge_base 等）；
+    - skills_customized=True 时严格按 skills 映射结果授予技能工具（支持增删与清空）；
+    - skills_customized=False 时在保留内置默认授权范围的基础上补充默认归属技能工具。
+    """
+    granted: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tool_name: str) -> None:
+        if tool_name and tool_name not in seen:
+            seen.add(tool_name)
+            granted.append(tool_name)
+
+    if not skills_customized:
+        existing_scope = getattr(registry, "_agent_scopes", {}).get(agent_name)
+        if existing_scope:
+            for t in sorted(existing_scope):
+                _add(t)
+
+    for base_tool in AGENT_BASE_TOOLS.get(agent_name, []):
+        _add(base_tool)
+
+    for skill_name in skills:
+        for tool_name in ensure_skill_tools_for_name(registry, skill_name):
+            _add(tool_name)
+
+    registry.grant_tools(agent_name, granted)
+    return granted
+
+
+# ─────────────────────────────────────────────
 # 工具权限分配
 # ─────────────────────────────────────────────
 
@@ -609,6 +850,9 @@ def register_all_skill_tools(registry: ToolRegistry):
             },
         },
     ))
+
+    # 将其余未单独编写 Schema 的已注册 Skill 全部兜底包装注册，支持用户任意绑定至任意 Agent
+    register_generic_skill_tools(registry)
 
 
 # ─────────────────────────────────────────────

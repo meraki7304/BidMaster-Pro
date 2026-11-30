@@ -1,0 +1,57 @@
+# BidMaster Pro - 1Panel + 已有 PostgreSQL 部署编排
+#
+# 使用步骤：
+#   1. 在现有 PostgreSQL 中创建空库（如 bidmaster）与账号密码；
+#   2. 复制 .env.example 为 .env，配置：
+#        BMP_DEBUG=false
+#        BMP_DB_TYPE=postgresql
+#        BMP_DATABASE_URL=postgresql+asyncpg://<用户>:<密码>@<PG主机或容器名>:5432/bidmaster
+#        BMP_ADMIN_EMAIL=<管理员邮箱>
+#        BMP_ADMIN_PASSWORD=<管理员强密码>
+#   3. 首次构建并启动：
+#        docker compose -f docker-compose.1panel.yml up -d --build
+#   4. 后续仅修改后端代码（未新增依赖）：
+#        git pull && docker compose -f docker-compose.1panel.yml restart api
+#   5. 1Panel 网站 → 创建反向代理：
+#        代理地址填 http://127.0.0.1:8000（若 OpenResty 为非 host 网络报 502，改为 http://bidmaster-api:8000）
+
+services:
+  api:
+    container_name: bidmaster-api
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    ports:
+      # 仅监听宿主机回环地址，交由 1Panel OpenResty 反代与 HTTPS 终止
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      BMP_CHROMA_DIR: /app/chroma_db
+      BMP_PROJECTS_ROOT: /app/projects
+      BMP_UPLOADS_DIR: /app/uploads
+      BMP_EXPORTS_DIR: /app/exports
+      BMP_CHECKPOINTS_DIR: /app/checkpoints
+      # 可选：若希望改前端也不用重建镜像，可在宿主机/本地编好前端后同步到 ./packages/desktop/dist，
+      # 然后取消下方注释，刷新浏览器即可直接生效（默认使用镜像内置的 /opt/web_dist）：
+      # BMP_WEB_DIST_DIR: /app/packages/desktop/dist
+    extra_hosts:
+      # 宿主机原生安装的 PostgreSQL 可通过 host.docker.internal 访问
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 整目录挂载：容器的 Python 依赖在 /opt/venv、默认前端在 /opt/web_dist，均不会被覆盖
+      - .:/app
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/health | grep -q '\"status\":\"ok\"'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - 1panel-network
+
+# 如服务器未创建 1panel-network（可用 docker network ls 确认），删除下方 networks 及上方引用即可
+networks:
+  1panel-network:
+    external: true

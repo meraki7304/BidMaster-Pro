@@ -124,7 +124,7 @@ const pipelineSteps = [
 
 const standaloneTools = [
   { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '本地标书对比 / 站内项目体检' },
-  { path: '/format', icon: Wand2, label: 'Word排版与模板', desc: '本地文档排版 / 样式模板配置' },
+  { path: '/format', icon: Wand2, label: 'Word 排版', desc: '本地文档排版 / 格式检查' },
 ];
 
 export default function Sidebar() {
@@ -190,7 +190,7 @@ export default function Sidebar() {
       path: '/settings',
       icon: Settings,
       label: '平台设置',
-      desc: authRequired ? '模型/权限/运行参数' : '模型/运行参数/连接',
+      desc: authRequired ? '模型/样式模板/Skill/权限' : '模型/样式模板/Skill/参数',
     },
   ];
 

@@ -9,10 +9,12 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -334,13 +336,37 @@ async def get_task_status(
 
 
 # ─────────────────────────────────────────────
-# 大纲生成（异步任务模式）
+# 大纲生成（异步任务模式，支持按修改意见重写）
 # ─────────────────────────────────────────────
 
-async def _do_generate_outline(task, project_id: str, mode: str):
-    """大纲生成的实际执行逻辑（在后台任务中运行，支持取消检查防落库争写）"""
+class OutlineGenerateRequest(BaseModel):
+    """大纲生成 / 按意见重写请求体（全部字段可选，兼容无 body 的旧调用）。"""
+
+    feedback: str | None = Field(default="", description="用户的修改意见或重写要求")
+    current_outline: list[dict[str, Any]] | dict[str, Any] | None = Field(
+        default=None,
+        description="当前已有大纲章节列表或大纲树（未传且存在 feedback 时自动读取项目已保存大纲）",
+    )
+    mode: str | None = Field(
+        default=None,
+        description="可选覆盖大纲生成模式（aligned / free）",
+    )
+
+
+async def _do_generate_outline(
+    task,
+    project_id: str,
+    mode: str,
+    feedback: str = "",
+    current_outline: list[dict[str, Any]] | dict[str, Any] | None = None,
+):
+    """大纲生成 / 按意见重写的实际执行逻辑（在后台任务中运行，支持取消检查防落库争写）"""
     from services.database import async_session
     from services.interpret.persistence import has_valid_interpret_analysis
+
+    clean_feedback = (feedback or "").strip()
+    is_rewrite = bool(clean_feedback)
+    action_label = "大纲按意见重写" if is_rewrite else "大纲生成"
 
     session_factory = async_session()
     async with session_factory() as db:
@@ -349,10 +375,16 @@ async def _do_generate_outline(task, project_id: str, mode: str):
                 return {"success": False, "error": "任务已取消"}
 
             t0 = time.monotonic()
-            logger.info(f"[大纲生成] 开始 project_id={project_id}, mode={mode}")
+            logger.info(
+                f"[{action_label}] 开始 project_id={project_id}, mode={mode}, has_feedback={is_rewrite}"
+            )
             if task is not None:
                 task.progress = 0.1
-                task.progress_message = "正在读取招标文件与解读结果..."
+                task.progress_message = (
+                    "正在读取招标文件、解读结果与当前目录结构..."
+                    if is_rewrite
+                    else "正在读取招标文件与解读结果..."
+                )
 
             result = await db.execute(select(Project).where(Project.id == project_id))
             project = result.scalar_one_or_none()
@@ -369,8 +401,18 @@ async def _do_generate_outline(task, project_id: str, mode: str):
             if not tender_text.strip() and not (analysis and has_valid_interpret_analysis(analysis.dimensions)):
                 return {"success": False, "error": "请先解析招标文件"}
 
-            logger.info(f"[大纲生成] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
-                        f"文档长度={len(tender_text)}字符")
+            resolved_current_outline = current_outline
+            if is_rewrite and not resolved_current_outline:
+                existing_outline_row = (
+                    await db.execute(select(Outline).where(Outline.project_id == project.id))
+                ).scalar_one_or_none()
+                if existing_outline_row and existing_outline_row.tree:
+                    resolved_current_outline = existing_outline_row.tree
+
+            logger.info(
+                f"[{action_label}] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
+                f"文档长度={len(tender_text)}字符, has_baseline={bool(resolved_current_outline)}"
+            )
 
             from services.check.skills._passage_matcher import (
                 build_matrix_from_scoring_points,
@@ -393,29 +435,41 @@ async def _do_generate_outline(task, project_id: str, mode: str):
 
             if task is not None:
                 task.progress = 0.35
-                task.progress_message = "评分矩阵构建完成，正在调用 AI 编排标书大纲..."
+                task.progress_message = (
+                    "原目录基线与评分矩阵已就绪，正在按修改意见重写标书大纲..."
+                    if is_rewrite
+                    else "评分矩阵构建完成，正在调用 AI 编排标书大纲..."
+                )
 
             from services.generate.skills.outline_gen_skill import OutlineGenSkill
 
             gateway = await get_agent_llm("outline", db, fallback_gateway=get_llm_gateway())
             skill = OutlineGenSkill()
+            skill_params: dict[str, Any] = {
+                "mode": mode,
+                "document_text": tender_text,
+                "scoring_matrix": scoring_matrix,
+                "analysis_context": actx,
+            }
+            if is_rewrite:
+                skill_params["feedback"] = clean_feedback
+                if resolved_current_outline is not None:
+                    skill_params["current_outline"] = resolved_current_outline
+
             ctx = SkillContext(
                 project_id=project_id,
                 db=db,
                 llm=gateway,
-                parameters={
-                    "mode": mode,
-                    "document_text": tender_text,
-                    "scoring_matrix": scoring_matrix,
-                    "analysis_context": actx,
-                },
+                parameters=skill_params,
             )
 
-            logger.info(f"[大纲生成] 调用Skill, model={gateway.default_model}")
+            logger.info(f"[{action_label}] 调用Skill, model={gateway.default_model}")
             skill_result = await skill.safe_execute(ctx)
 
-            logger.info(f"[大纲生成] Skill完成, 耗时={time.monotonic()-t0:.1f}s, "
-                        f"success={skill_result.success}")
+            logger.info(
+                f"[{action_label}] Skill完成, 耗时={time.monotonic()-t0:.1f}s, "
+                f"success={skill_result.success}"
+            )
 
             if task is not None and task.cancel_event.is_set():
                 await db.rollback()
@@ -435,7 +489,11 @@ async def _do_generate_outline(task, project_id: str, mode: str):
 
                 if task is not None:
                     task.progress = 0.85
-                    task.progress_message = f"大纲结构已生成（共 {len(chapters)} 章），正在写入章节目录..."
+                    task.progress_message = (
+                        f"大纲已按意见重写（共 {len(chapters)} 章），正在写入章节目录..."
+                        if is_rewrite
+                        else f"大纲结构已生成（共 {len(chapters)} 章），正在写入章节目录..."
+                    )
 
                 await upsert_outline(
                     db,
@@ -447,7 +505,11 @@ async def _do_generate_outline(task, project_id: str, mode: str):
                 await db.commit()
                 if task is not None:
                     task.progress = 1.0
-                    task.progress_message = f"大纲生成完成（共 {len(chapters)} 章）"
+                    task.progress_message = (
+                        f"大纲按意见重写完成（共 {len(chapters)} 章）"
+                        if is_rewrite
+                        else f"大纲生成完成（共 {len(chapters)} 章）"
+                    )
 
             return {
                 "success": skill_result.success,
@@ -460,7 +522,7 @@ async def _do_generate_outline(task, project_id: str, mode: str):
             raise
         except Exception as e:
             await db.rollback()
-            logger.error(f"[大纲生成] 异常: {e}")
+            logger.error(f"[{action_label}] 异常: {e}")
             return {"success": False, "error": str(e)}
 
 
@@ -593,10 +655,11 @@ async def save_outline(
 async def generate_outline(
     project_id: str,
     mode: str = "aligned",
+    body: OutlineGenerateRequest | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """大纲生成（异步任务模式）。立即返回 task_id，轮询 GET /generate/task/{task_id}。"""
+    """大纲生成 / 按意见重写（异步任务模式）。立即返回 task_id，轮询 GET /generate/task/{task_id}。"""
     project = await load_project_with_access(db, project_id, current_user)
 
     # 前置校验 outline Agent 启用状态（若已停用立即返回 409）
@@ -624,17 +687,33 @@ async def generate_outline(
             "task_id": running.task_id,
             "status": running.status.value,
             "already_running": True,
+            "rewritten": bool((running.meta or {}).get("rewritten")),
         }
+
+    feedback = (body.feedback or "").strip() if body else ""
+    current_outline = body.current_outline if body else None
+    effective_mode = ((body.mode or "").strip() if body and body.mode else "") or mode
+    is_rewrite = bool(feedback)
+
+    task_meta: dict[str, Any] = {
+        "mode": effective_mode,
+        "rewritten": is_rewrite,
+    }
+    if is_rewrite:
+        task_meta["feedback_preview"] = feedback[:120]
 
     tm = TaskManager.instance()
     task = await tm.submit(
         "outline_gen",
         _do_generate_outline,
         project_id,
-        mode,
+        effective_mode,
+        feedback=feedback,
+        current_outline=current_outline,
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=str(project_id),
+        meta=task_meta,
     )
     # 覆盖前清理终态旧记录，避免字典只增不减
     old_tid = _OUTLINE_TASKS.get(project_id)
@@ -649,7 +728,12 @@ async def generate_outline(
     return {
         "task_id": task.task_id,
         "status": "pending",
-        "message": "大纲生成任务已提交，请通过 GET /generate/task/{task_id} 查询进度",
+        "rewritten": is_rewrite,
+        "message": (
+            "大纲按意见重写任务已提交，请通过 GET /generate/task/{task_id} 查询进度"
+            if is_rewrite
+            else "大纲生成任务已提交，请通过 GET /generate/task/{task_id} 查询进度"
+        ),
     }
 
 

@@ -40,8 +40,10 @@ from services.news.catalog import (
     get_net,
     get_source,
     list_nets,
+    list_regions,
     list_sources,
     resolve_source_by_url_or_id,
+    select_default_source_ids,
 )
 from services.news.extractor import SPAN_CHOICES, build_structured_notice
 from services.news.guard import GLOBAL_BREAKER, is_browser_available
@@ -74,6 +76,7 @@ class MonitorTaskCreate(BaseModel):
     must_contain_keywords: str = ""
     sites: list[str] = Field(default_factory=list)
     biz_nets: list[str] = Field(default_factory=list)
+    regions: list[str] = Field(default_factory=list)
     lookback_hours: int = 72
     max_pages: int = 2
     interval_minutes: int = 60
@@ -88,6 +91,7 @@ class MonitorTaskUpdate(BaseModel):
     must_contain_keywords: str | None = None
     sites: list[str] | None = None
     biz_nets: list[str] | None = None
+    regions: list[str] | None = None
     lookback_hours: int | None = None
     max_pages: int | None = None
     interval_minutes: int | None = None
@@ -118,6 +122,7 @@ class BreakerResetRequest(BaseModel):
 class DirectCrawlRequest(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     biz_nets: list[str] = Field(default_factory=list)
+    regions: list[str] = Field(default_factory=list)
     channels: list[str] = Field(default_factory=list)
     keywords: str = ""
     exclude_keywords: str = ""
@@ -126,7 +131,7 @@ class DirectCrawlRequest(BaseModel):
     max_pages: int = 2
     pace: str = "fast"
     task_id: str | None = None
-    strict_filter: bool = False
+    strict_filter: bool = True
 
 
 class ManualNoticeCreate(BaseModel):
@@ -238,21 +243,64 @@ def _extract_row_budget_wan(row: CrawlResult) -> float | None:
     return _parse_budget_str_to_wan(row.budget)
 
 
-_DEFAULT_CRAWL_SOURCE_IDS = (
-    "ccgp_gov",
-    "ggzy_gov",
-    "csg_supply",
-    "chnenergy_bid",
-    "sinochem_ebid",
-    "chinapost_11185",
-)
+_REGION_TOKEN_PREFIX = "region:"
 
 
-def _resolve_crawl_targets(source_ids: list[str], biz_nets: list[str]) -> list[str]:
+def _split_task_nets_and_regions(raw_biz_nets: list[str] | None) -> tuple[list[str], list[str]]:
+    """从 MonitoringTask.biz_nets 中拆分旧业务网 ID 与 region:<地区> 标签，保持向后兼容。"""
+    plain_nets: list[str] = []
+    regions: list[str] = []
+    for raw in raw_biz_nets or []:
+        val = str(raw or "").strip()
+        if not val:
+            continue
+        if val.startswith(_REGION_TOKEN_PREFIX):
+            reg = val[len(_REGION_TOKEN_PREFIX):].strip()
+            if reg and reg not in regions:
+                regions.append(reg)
+        elif val not in plain_nets:
+            plain_nets.append(val)
+    return plain_nets, regions
+
+
+def _merge_task_nets_and_regions(
+    biz_nets: list[str] | None,
+    regions: list[str] | None,
+) -> list[str]:
+    merged: list[str] = []
+    for raw in biz_nets or []:
+        val = str(raw or "").strip()
+        if val and not val.startswith(_REGION_TOKEN_PREFIX) and val not in merged:
+            merged.append(val)
+    for raw_r in regions or []:
+        reg = str(raw_r or "").strip()
+        if reg and reg != "all":
+            tok = f"{_REGION_TOKEN_PREFIX}{reg}"
+            if tok not in merged:
+                merged.append(tok)
+    return merged
+
+
+def _resolve_crawl_targets(
+    source_ids: list[str],
+    biz_nets: list[str],
+    regions: list[str] | None = None,
+    keywords: str = "",
+    must_contain_keywords: str = "",
+) -> list[str]:
     """解析本次多源采集的实际目标列表（标准 source_id + 最多 5 个自定义 URL）。"""
     ordered_specs: list[str] = []
     seen_spec_ids: set[str] = set()
     extra_urls: list[str] = []
+
+    for region in regions or []:
+        cleaned_r = (region or "").strip()
+        if not cleaned_r or cleaned_r == "all":
+            continue
+        for s in list_sources(region=cleaned_r):
+            if s.id not in seen_spec_ids:
+                seen_spec_ids.add(s.id)
+                ordered_specs.append(s.id)
 
     for net_id in biz_nets or []:
         for s in list_sources(net_id):
@@ -271,16 +319,41 @@ def _resolve_crawl_targets(source_ids: list[str], biz_nets: list[str]) -> list[s
             if url_str not in extra_urls:
                 extra_urls.append(url_str)
 
+    has_kw = bool((keywords or "").strip() or (must_contain_keywords or "").strip())
     if not ordered_specs and not extra_urls:
-        for default_id in _DEFAULT_CRAWL_SOURCE_IDS:
-            if get_source(default_id) is not None:
+        for default_id in select_default_source_ids(
+            keywords=keywords,
+            must_contain_keywords=must_contain_keywords,
+        ):
+            if get_source(default_id) is not None and default_id not in seen_spec_ids:
+                seen_spec_ids.add(default_id)
                 ordered_specs.append(default_id)
+    elif has_kw and len(ordered_specs) > 1:
+        def _kw_sort_key(sid: str) -> tuple[int, int]:
+            spec = get_source(sid)
+            if spec is None:
+                return (2, 2)
+            return (0 if spec.supports_keyword_search else 1, 0 if spec.engine_mode == "http" else 1)
+
+        ordered_specs.sort(key=_kw_sort_key)
 
     return ordered_specs + extra_urls[:5]
 
 
-def _estimate_crawl_total_sources(source_ids: list[str], biz_nets: list[str]) -> int:
-    targets = _resolve_crawl_targets(source_ids, biz_nets)
+def _estimate_crawl_total_sources(
+    source_ids: list[str],
+    biz_nets: list[str],
+    regions: list[str] | None = None,
+    keywords: str = "",
+    must_contain_keywords: str = "",
+) -> int:
+    targets = _resolve_crawl_targets(
+        source_ids,
+        biz_nets,
+        regions=regions,
+        keywords=keywords,
+        must_contain_keywords=must_contain_keywords,
+    )
     return len(targets) if targets else 6
 
 
@@ -637,6 +710,26 @@ def _is_html_intercept(data: bytes, content_type: str) -> bool:
 # ==================== 监控任务管理端点（向后兼容 + 扩展字段） ====================
 
 
+def _serialize_monitor_task(t: MonitoringTask) -> dict[str, Any]:
+    plain_nets, regions = _split_task_nets_and_regions(t.biz_nets)
+    return {
+        "id": str(t.id),
+        "name": t.name,
+        "keywords": t.keywords,
+        "exclude_keywords": t.exclude_keywords,
+        "must_contain_keywords": t.must_contain_keywords,
+        "sites": t.sites or [],
+        "biz_nets": plain_nets,
+        "regions": regions,
+        "lookback_hours": t.lookback_hours if t.lookback_hours is not None else 72,
+        "max_pages": t.max_pages if t.max_pages is not None else 2,
+        "interval_minutes": t.interval_minutes,
+        "webhook_url": getattr(t, "webhook_url", None) or "",
+        "enabled": t.enabled,
+        "last_run_at": t.last_run_at.isoformat() if t.last_run_at else None,
+    }
+
+
 @router.get("/tasks")
 async def list_monitor_tasks(
     db: AsyncSession = Depends(get_db),
@@ -649,24 +742,7 @@ async def list_monitor_tasks(
     )
     tasks = result.scalars().all()
     return {
-        "tasks": [
-            {
-                "id": str(t.id),
-                "name": t.name,
-                "keywords": t.keywords,
-                "exclude_keywords": t.exclude_keywords,
-                "must_contain_keywords": t.must_contain_keywords,
-                "sites": t.sites or [],
-                "biz_nets": t.biz_nets or [],
-                "lookback_hours": t.lookback_hours if t.lookback_hours is not None else 72,
-                "max_pages": t.max_pages if t.max_pages is not None else 2,
-                "interval_minutes": t.interval_minutes,
-                "webhook_url": getattr(t, "webhook_url", None) or "",
-                "enabled": t.enabled,
-                "last_run_at": t.last_run_at.isoformat() if t.last_run_at else None,
-            }
-            for t in tasks
-        ]
+        "tasks": [_serialize_monitor_task(t) for t in tasks]
     }
 
 
@@ -676,6 +752,7 @@ async def create_monitor_task(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    stored_biz_nets = _merge_task_nets_and_regions(task.biz_nets, task.regions)
     new_task = MonitoringTask(
         user_id=current_user.id,
         name=task.name,
@@ -683,7 +760,7 @@ async def create_monitor_task(
         exclude_keywords=task.exclude_keywords,
         must_contain_keywords=task.must_contain_keywords,
         sites=task.sites,
-        biz_nets=task.biz_nets,
+        biz_nets=stored_biz_nets,
         lookback_hours=max(1, int(task.lookback_hours or 72)),
         max_pages=max(1, min(int(task.max_pages or 2), 10)),
         interval_minutes=max(5, int(task.interval_minutes or 60)),
@@ -691,20 +768,7 @@ async def create_monitor_task(
     )
     db.add(new_task)
     await db.flush()
-    return {
-        "id": str(new_task.id),
-        "name": new_task.name,
-        "keywords": new_task.keywords,
-        "exclude_keywords": new_task.exclude_keywords,
-        "must_contain_keywords": new_task.must_contain_keywords,
-        "sites": new_task.sites or [],
-        "biz_nets": new_task.biz_nets or [],
-        "lookback_hours": new_task.lookback_hours,
-        "max_pages": new_task.max_pages,
-        "interval_minutes": new_task.interval_minutes,
-        "webhook_url": new_task.webhook_url or "",
-        "enabled": new_task.enabled,
-    }
+    return _serialize_monitor_task(new_task)
 
 
 @router.patch("/tasks/{task_id}")
@@ -714,7 +778,7 @@ async def update_monitor_task(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """更新监控任务（启停/改名/改关键词/源头与六张网配置）。前端以 JSON body 提交。"""
+    """更新监控任务（启停/改名/改关键词/地区与站点配置）。前端以 JSON body 提交。"""
     result = await db.execute(
         select(MonitoringTask).where(
             MonitoringTask.id == task_id,
@@ -737,8 +801,11 @@ async def update_monitor_task(
         task.must_contain_keywords = update.must_contain_keywords
     if update.sites is not None:
         task.sites = update.sites
-    if update.biz_nets is not None:
-        task.biz_nets = update.biz_nets
+    if update.biz_nets is not None or update.regions is not None:
+        cur_nets, cur_regions = _split_task_nets_and_regions(task.biz_nets)
+        next_nets = update.biz_nets if update.biz_nets is not None else cur_nets
+        next_regions = update.regions if update.regions is not None else cur_regions
+        task.biz_nets = _merge_task_nets_and_regions(next_nets, next_regions)
     if update.lookback_hours is not None:
         task.lookback_hours = max(1, int(update.lookback_hours))
     if update.max_pages is not None:
@@ -749,20 +816,7 @@ async def update_monitor_task(
         task.webhook_url = update.webhook_url.strip()[:500]
     await db.flush()
 
-    return {
-        "id": str(task.id),
-        "name": task.name,
-        "keywords": task.keywords,
-        "exclude_keywords": task.exclude_keywords,
-        "must_contain_keywords": task.must_contain_keywords,
-        "sites": task.sites or [],
-        "biz_nets": task.biz_nets or [],
-        "lookback_hours": task.lookback_hours,
-        "max_pages": task.max_pages,
-        "interval_minutes": task.interval_minutes,
-        "webhook_url": getattr(task, "webhook_url", None) or "",
-        "enabled": task.enabled,
-    }
+    return _serialize_monitor_task(task)
 
 
 @router.delete("/tasks/{task_id}")
@@ -825,7 +879,12 @@ async def _do_monitor_task_run(
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
 
-    targets = _resolve_crawl_targets(sites, biz_nets)
+    targets = _resolve_crawl_targets(
+        sites,
+        biz_nets,
+        keywords=keywords,
+        must_contain_keywords=must_contain_keywords,
+    )
     total_sources = max(1, len(targets))
     task.progress = 0.10
     task.progress_message = f"正在准备任务「{task_name}」的采集源（共 {len(targets)} 个站点）..."
@@ -1723,7 +1782,12 @@ async def _do_refresh_hot_task(
         }
 
     targets_per_task = [
-        _resolve_crawl_targets(snap["sites"], snap["biz_nets"])
+        _resolve_crawl_targets(
+            snap["sites"],
+            snap["biz_nets"],
+            keywords=snap["keywords"],
+            must_contain_keywords=snap["must_contain_keywords"],
+        )
         for snap in task_snapshots
     ]
     grand_total_sources = max(1, sum(len(t) for t in targets_per_task))
@@ -1930,6 +1994,7 @@ async def refresh_today_hot(
 async def get_tender_catalog():
     return {
         "nets": list_nets(),
+        "regions": list_regions(),
         "sources": [
             {**s.to_dict(), "breaker": GLOBAL_BREAKER.status_of(s.id)}
             for s in list_sources()
@@ -2062,7 +2127,13 @@ async def _run_incremental_crawl(
     """按源并发采集并在每个源完成后立即增量落库，避免中断或断连导致已采数据丢失。"""
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
-    targets = _resolve_crawl_targets(req.source_ids, req.biz_nets)
+    targets = _resolve_crawl_targets(
+        req.source_ids,
+        req.biz_nets,
+        regions=req.regions,
+        keywords=req.keywords,
+        must_contain_keywords=req.must_contain_keywords,
+    )
     total_sources = len(targets)
     lookback_hours = max(1, min(int(req.lookback_hours or 72), 24 * 90))
     max_pages = max(1, min(int(req.max_pages or 2), 10))
@@ -2259,11 +2330,20 @@ async def _run_incremental_crawl(
 
             done_payload: dict[str, Any]
             if captured_done is not None:
+                done_msg = str(captured_done.get("message") or "")
+                raw_cnt = int(captured_done.get("crawled_count") or 0)
+                if captured_done.get("status") == "ok" and raw_cnt > 0 and len(deduped_items) != raw_cnt:
+                    if len(deduped_items) > 0:
+                        done_msg = f"命中 {len(deduped_items)} 条（扫描 {raw_cnt} 条）"
+                    else:
+                        done_msg = f"扫描 {raw_cnt} 条，0 条命中关键词"
                 done_payload = {
                     **captured_done,
                     "completed": cur_completed,
                     "total_sources": total_sources,
+                    "crawled_count": len(deduped_items),
                     "saved_count": batch_saved,
+                    "message": done_msg,
                 }
             else:
                 status_val = "error" if source_error_text else "ok"
@@ -2351,7 +2431,13 @@ async def _do_async_crawl(
     existing_fps: set[str],
 ) -> dict[str, Any]:
     """后台异步多源直采任务：每完成一个源增量写库并同步更新 TaskManager 进度与元信息。"""
-    targets = _resolve_crawl_targets(req.source_ids, req.biz_nets)
+    targets = _resolve_crawl_targets(
+        req.source_ids,
+        req.biz_nets,
+        regions=req.regions,
+        keywords=req.keywords,
+        must_contain_keywords=req.must_contain_keywords,
+    )
     total_sources = max(1, len(targets))
     source_statuses: list[dict[str, Any]] = []
     crawled_acc = 0
@@ -2472,7 +2558,13 @@ async def start_async_direct_crawl(
     existing_fps = await _get_user_fingerprints(db, owner_user_id)
     await db.commit()
 
-    targets = _resolve_crawl_targets(req.source_ids, req.biz_nets)
+    targets = _resolve_crawl_targets(
+        req.source_ids,
+        req.biz_nets,
+        regions=req.regions,
+        keywords=req.keywords,
+        must_contain_keywords=req.must_contain_keywords,
+    )
     bg_task = await tm.submit(
         "news_crawl",
         _do_async_crawl,
@@ -2525,7 +2617,13 @@ async def stream_direct_crawl_notices(
     existing_fps = await _get_user_fingerprints(db, owner_user_id)
     await db.commit()
 
-    total_sources = _estimate_crawl_total_sources(req.source_ids, req.biz_nets)
+    total_sources = _estimate_crawl_total_sources(
+        req.source_ids,
+        req.biz_nets,
+        regions=req.regions,
+        keywords=req.keywords,
+        must_contain_keywords=req.must_contain_keywords,
+    )
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'init', 'total_sources': total_sources}, ensure_ascii=False)}\n\n"
@@ -2603,6 +2701,13 @@ async def direct_crawl_notices(
 
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
+    resolved_targets = _resolve_crawl_targets(
+        req.source_ids,
+        req.biz_nets,
+        regions=req.regions,
+        keywords=req.keywords,
+        must_contain_keywords=req.must_contain_keywords,
+    )
     gateway = _get_news_llm_gateway()
     skill = NewsCrawlerSkill()
     ctx = SkillContext(
@@ -2611,8 +2716,8 @@ async def direct_crawl_notices(
         llm=gateway,
         parameters={
             "task_id": used_task_id,
-            "sites": req.source_ids,
-            "biz_nets": req.biz_nets,
+            "sites": resolved_targets,
+            "biz_nets": [],
             "channels": req.channels,
             "keywords": req.keywords,
             "exclude_keywords": req.exclude_keywords,
@@ -2724,7 +2829,7 @@ async def _query_notices_filtered(
     area_clean = (area or "").strip()
     if area_clean and area_clean != "all":
         escaped_area = _escape_like(area_clean)
-        conditions.append(CrawlResult.area.ilike(f"{escaped_area}%", escape="\\"))
+        conditions.append(CrawlResult.area.ilike(f"%{escaped_area}%", escape="\\"))
 
     if has_annex is not None:
         file_urls_txt = func.trim(func.coalesce(cast(CrawlResult.file_urls, Text), ""))
@@ -3370,6 +3475,7 @@ async def create_manual_notice(
         pub_date=(body.pub_date or "").strip(),
         detail_text=raw_content,
         project_code_hint=(body.project_code or "").strip(),
+        source_region=spec.region if spec else "",
     )
 
     dup_conds: list[Any] = [CrawlResult.url == structured["url"]]

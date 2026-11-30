@@ -24,6 +24,7 @@ class ContentAgent(Agent):
 - 优先通过DB获取大纲和解读信息，减少Agent间通信开销
 - 先生成文字内容，再根据需求决定是否配图"""
     default_temperature: float = 0.6
+    default_max_iterations: int = 15
     available_tools: list[str] = [
         "chapter_generate", "content_expand", "image_generate",
         "query_tender_doc_db", "query_analysis_db", "query_outline_db",
@@ -35,13 +36,16 @@ class ContentAgent(Agent):
         project_id = kwargs.get("project_id", "")
 
         # DB恢复记忆上下文
-        if project_id and self.ctx.db:
-            try:
-                await self._memory.restore_from_db(project_id)
-            except Exception:
-                pass
+        if self.enable_project_context:
+            if project_id and self.ctx.db:
+                try:
+                    await self._memory.restore_from_db(project_id)
+                except Exception:
+                    pass
+        else:
+            self._memory._static_context.clear()
 
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 15),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

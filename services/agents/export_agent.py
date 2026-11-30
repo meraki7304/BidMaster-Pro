@@ -22,12 +22,15 @@ class ExportAgent(Agent):
 - 打包时包含所有必要的附件和签章"""
     default_temperature: float = 0.0
     default_max_tokens: int | None = 4096
+    default_max_iterations: int = 5
     available_tools: list[str] = [
         "pdf_export", "docx_export", "package_bundle",
     ]
 
     async def run(self, task: str, **kwargs) -> AgentResult:
         self.ensure_enabled()
+        if not self.enable_project_context:
+            self._memory._static_context.clear()
         project_id = kwargs.get("project_id") or self.ctx.project_id or ""
         template = str(kwargs.get("template") or "通用标准标书")
 
@@ -64,5 +67,5 @@ class ExportAgent(Agent):
 
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 3),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

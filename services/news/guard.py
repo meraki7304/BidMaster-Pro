@@ -24,17 +24,31 @@ _CAPTCHA_OR_GATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("需配置合法供应商登录会话", re.compile(r"(supplierLogin|请先登录供应商账号|登录后查看公告详情)", re.I)),
 )
 
+_SCRIPT_STYLE_COMMENT_RE = re.compile(
+    r"<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<!--.*?-->",
+    re.I | re.S,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LISTING_FEATURE_RE = re.compile(r"(公告|招标|采购|公示|磋商|中标)")
+
 
 def detect_compliance_gate(html_or_text: str | None, final_url: str = "") -> str | None:
     """检测目标响应是否处于验证码、人机挑战或登录门禁保护下。"""
     if "supplierlogin" in (final_url or "").lower():
         return "需配置合法供应商登录会话"
-    sample = (html_or_text or "")[:15000]
-    if not sample:
+    raw = (html_or_text or "")[:120000]
+    if not raw:
         return None
-    # 正文已经很长时通常不是纯拦截页（避免公告正文中出现“验证码”字样误判）
-    if len(sample) > 3500 and ("采购人" in sample or "招标人" in sample or "预算" in sample):
-        return None
+    # 先剥离 <script>、<style> 和 HTML 注释，避免 <head> 中脚本名（如 geetest.js）误伤正常公开页
+    cleaned = _SCRIPT_STYLE_COMMENT_RE.sub(" ", raw)
+    plain_text = " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
+    # 正常公开详情页或公开列表页纯文本充足时，不因页头隐藏登录弹窗误报门禁
+    if len(plain_text) > 1500:
+        if "采购人" in plain_text or "招标人" in plain_text or "预算" in plain_text:
+            return None
+        if len(_LISTING_FEATURE_RE.findall(plain_text)) >= 5:
+            return None
+    sample = cleaned[:25000]
     for reason, pat in _CAPTCHA_OR_GATE_PATTERNS:
         if pat.search(sample):
             return reason
@@ -142,29 +156,40 @@ def _infer_browser_type(path: str) -> str:
 
 
 def find_browser_binary() -> tuple[str, str]:
-    """探测本机可用的 Chrome 或 Windows 自带 Edge 浏览器，返回 (browser_type, path)。"""
+    """探测本机可用的 Chrome/Chromium 或 Edge 浏览器（兼容 macOS、Windows 与 Linux），返回 (browser_type, path)。"""
     for env_name in ("BROWSER_PATH", "CHROME_PATH"):
         env_path = os.environ.get(env_name, "").strip()
         if env_path and os.path.isfile(env_path):
             return _infer_browser_type(env_path), env_path
 
     chrome_candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        os.path.expanduser("~/Applications/Chromium.app/Contents/MacOS/Chromium"),
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
         "/usr/bin/google-chrome",
         "/usr/bin/chromium-browser",
         "/usr/bin/chromium",
+        shutil.which("google-chrome") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
     ]
     for path in chrome_candidates:
         if path and os.path.isfile(path):
             return "chrome", path
 
     edge_candidates = [
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        os.path.expanduser("~/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
         "/usr/bin/microsoft-edge",
+        shutil.which("microsoft-edge") or "",
+        shutil.which("msedge") or "",
     ]
     for path in edge_candidates:
         if path and os.path.isfile(path):

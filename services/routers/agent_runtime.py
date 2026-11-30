@@ -21,13 +21,16 @@ from core.task_manager import AsyncTask, TaskManager, ensure_task_access
 from services.agents.agent_bootstrap import (
     create_agent_registry,
     register_all_tools,
+    sync_agent_skill_tools,
 )
 from services.database import async_session, get_db
 from services.llm_factory import (
     AgentDisabledError,
+    CUSTOM_INSTRUCTIONS_HEADER,
     DEFAULT_AGENT_SPECS,
     get_llm_gateway,
     get_llm_gateway_for_provider,
+    resolve_effective_agent_skills,
 )
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access
 from services.models import User
@@ -100,11 +103,13 @@ _ALL_AGENT_NAMES = list(_AGENT_CONFIG_NAME_MAP.keys())
 
 
 async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
-    """把 agent_configs 表的按 Agent 供应商/模型/参数/启用状态配置应用到实例。
+    """把 agent_configs 表的按 Agent 模型/上下文/记忆/提示词/技能/启用状态配置应用到实例。
 
     - provider_id 非空时切换到独立供应商 LLMGateway；
     - provider_id == "" 时保持 agent.ctx.llm 原对象引用不变（保障全局默认网关与单测注入兼容）；
-    - 始终写入 default_model、default_temperature、default_max_tokens、enabled、config_key。
+    - 同步应用 default_model、default_temperature、default_top_p、default_max_tokens、
+      context_window、memory_window、default_max_iterations、enable_project_context、
+      system_prompt、custom_instructions、enabled、config_key 与 tool_registry 技能授权。
     """
     from services.models import AgentConfig
 
@@ -117,14 +122,10 @@ async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
         agent.config_key = cfg_name
         default_spec = _DEFAULT_SPECS_MAP.get(cfg_name, {})
         row = rows.get(cfg_name)
-        if row is None:
-            agent.enabled = True
-            if default_spec.get("max_tokens") is not None and agent.default_max_tokens is None:
-                agent.default_max_tokens = int(default_spec["max_tokens"])
-            continue
+        cfg = row.config if (row is not None and isinstance(row.config, dict)) else {}
 
-        agent.enabled = bool(row.enabled)
-        cfg = row.config if isinstance(row.config, dict) else {}
+        agent.enabled = bool(row.enabled) if row is not None else bool(default_spec.get("enabled", True))
+
         provider_id = str(cfg.get("provider_id") or "").strip()
         if provider_id.lower() == "default":
             provider_id = ""
@@ -145,10 +146,71 @@ async def _apply_agent_model_overrides(agents: list, db: AsyncSession):
         if cfg.get("temperature") is not None:
             agent.default_temperature = float(cfg["temperature"])
 
+        agent.default_top_p = (
+            float(cfg["top_p"]) if cfg.get("top_p") is not None else default_spec.get("top_p")
+        )
+
         if cfg.get("max_tokens") is not None:
             agent.default_max_tokens = int(cfg["max_tokens"])
         elif default_spec.get("max_tokens") is not None and agent.default_max_tokens is None:
             agent.default_max_tokens = int(default_spec["max_tokens"])
+
+        agent.context_window = (
+            int(cfg["context_window"])
+            if cfg.get("context_window") is not None
+            else int(default_spec.get("context_window", 0))
+        )
+
+        mem_win = (
+            int(cfg["memory_window"])
+            if cfg.get("memory_window") is not None
+            else int(default_spec.get("memory_window", 10))
+        )
+        if hasattr(agent, "set_memory_window"):
+            agent.set_memory_window(mem_win)
+
+        agent.default_max_iterations = (
+            int(cfg["max_iterations"])
+            if cfg.get("max_iterations") is not None
+            else int(
+                default_spec.get(
+                    "max_iterations",
+                    getattr(type(agent), "default_max_iterations", 10),
+                )
+            )
+        )
+
+        agent.enable_project_context = (
+            bool(cfg["enable_project_context"])
+            if cfg.get("enable_project_context") is not None
+            else bool(default_spec.get("enable_project_context", True))
+        )
+
+        base_sys_prompt = str(cfg.get("system_prompt") or "").strip() or (
+            str(getattr(type(agent), "system_prompt", "") or "")
+        )
+        ci = str(cfg.get("custom_instructions") or "").strip()
+        agent.custom_instructions = ci
+        if ci:
+            block = f"{CUSTOM_INSTRUCTIONS_HEADER}\n{ci}"
+            if block not in base_sys_prompt:
+                agent.system_prompt = (
+                    f"{base_sys_prompt}\n\n{block}" if base_sys_prompt.strip() else block
+                )
+            else:
+                agent.system_prompt = base_sys_prompt
+        else:
+            agent.system_prompt = base_sys_prompt
+
+        effective_skills, _, skills_customized = resolve_effective_agent_skills(cfg_name, row)
+        if getattr(agent, "ctx", None) is not None and agent.ctx.tool_registry is not None:
+            granted_tools = sync_agent_skill_tools(
+                agent.ctx.tool_registry,
+                agent.name,
+                effective_skills,
+                skills_customized=skills_customized,
+            )
+            agent.available_tools = granted_tools
 
 
 async def _build_runtime_swarm(project_id: str, db: AsyncSession):

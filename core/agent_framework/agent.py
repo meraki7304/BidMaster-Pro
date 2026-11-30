@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import inspect
 import json
 from abc import ABC, abstractmethod
@@ -21,6 +22,14 @@ def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     return False
 
 
+def _declares_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters
+
+
 class Agent(ABC):
     name: str = ""
     description: str = ""
@@ -28,7 +37,12 @@ class Agent(ABC):
     system_prompt: str = ""
     default_model: str | None = None
     default_temperature: float = 0.3
+    default_top_p: float | None = None
     default_max_tokens: int | None = None
+    default_max_iterations: int = 10
+    enable_project_context: bool = True
+    context_window: int = 0
+    custom_instructions: str = ""
     enabled: bool = True
     config_key: str = ""
 
@@ -41,10 +55,28 @@ class Agent(ABC):
             from core.agent_framework.circuit_breaker import CircuitBreaker
 
             ctx.circuit_breaker = CircuitBreaker()
+        raw_window = ctx.parameters.get("memory_window", 10)
+        try:
+            init_window = max(0, min(50, int(raw_window)))
+        except (TypeError, ValueError):
+            init_window = 10
         self._memory = AgentMemory(
-            window_size=ctx.parameters.get("memory_window", 10),
+            window_size=init_window,
             db=ctx.db,
         )
+
+    def set_memory_window(self, window_size: int) -> None:
+        """动态更新多轮滑动记忆窗口条数（0 表示单轮无跨轮工作记忆），保留现有静态上下文。"""
+        size = max(0, min(50, int(window_size)))
+        old_memory = getattr(self, "_memory", None)
+        if old_memory is None:
+            self._memory = AgentMemory(window_size=size, db=self.ctx.db)
+            return
+        old_memory.window_size = size
+        if size == 0:
+            old_memory._working_memory = deque(maxlen=0)
+        else:
+            old_memory._working_memory = deque(old_memory._working_memory, maxlen=size)
 
     def ensure_enabled(self) -> None:
         """若该 Agent 已在平台设置中停用，立即抛出 AgentDisabledError。"""
@@ -58,19 +90,43 @@ class Agent(ABC):
     async def run(self, task: str, **kwargs) -> AgentResult:
         ...
 
-    async def think_and_act(self, task: str, max_iterations: int = 10) -> AgentResult:
+    async def think_and_act(self, task: str, max_iterations: int | None = None) -> AgentResult:
         self.ensure_enabled()
+        effective_max_iterations = (
+            self.default_max_iterations
+            if max_iterations is None
+            else int(max_iterations)
+        )
+        effective_max_iterations = max(1, effective_max_iterations)
+
+        sys_content = self.system_prompt or ""
+        ci = (self.custom_instructions or "").strip()
+        if ci:
+            block = f"【本环节附加指令约束】\n{ci}"
+            if block not in sys_content:
+                sys_content = f"{sys_content}\n\n{block}" if sys_content.strip() else block
 
         messages = [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": sys_content},
             *self._memory.get_context(),
             {"role": "user", "content": task},
         ]
         tool_calls_log: list[dict] = []
 
-        for _ in range(max_iterations):
+        for _ in range(effective_max_iterations):
+            if self.context_window >= 4096:
+                from services.llm_factory import trim_messages_to_context_window
+
+                send_messages = trim_messages_to_context_window(
+                    messages,
+                    context_window=self.context_window,
+                    max_tokens=self.default_max_tokens or 8192,
+                )
+            else:
+                send_messages = messages
+
             call_kwargs: dict[str, Any] = {
-                "messages": messages,
+                "messages": send_messages,
                 "tools": self.ctx.tool_registry.list_schemas(self.name) if self.ctx.tool_registry else None,
                 "tool_choice": "auto",
                 "model": self.default_model,
@@ -80,6 +136,10 @@ class Agent(ABC):
                 self.ctx.llm.chat_with_tools, "max_tokens"
             ):
                 call_kwargs["max_tokens"] = self.default_max_tokens
+            if self.default_top_p is not None and _declares_kwarg(
+                self.ctx.llm.chat_with_tools, "top_p"
+            ):
+                call_kwargs["top_p"] = self.default_top_p
 
             response = await self.ctx.llm.chat_with_tools(**call_kwargs)
 

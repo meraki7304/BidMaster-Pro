@@ -24,6 +24,7 @@ class FormatAgent(Agent):
 - 表格、图片排版符合规范"""
     default_temperature: float = 0.1
     default_max_tokens: int | None = 4096
+    default_max_iterations: int = 6
     available_tools: list[str] = [
         "docx_export", "docx_format", "pdf_export", "revision_diff",
     ]
@@ -67,6 +68,8 @@ class FormatAgent(Agent):
 
     async def run(self, task: str, **kwargs) -> AgentResult:
         self.ensure_enabled()
+        if not self.enable_project_context:
+            self._memory._static_context.clear()
         project_id = kwargs.get("project_id") or self.ctx.project_id or ""
         template = str(kwargs.get("template") or "通用标准标书")
         mode = str(kwargs.get("mode") or ("check" if "检查" in (task or "") else "format"))
@@ -137,5 +140,5 @@ class FormatAgent(Agent):
         # 无可用项目/文件上下文时回退 ReAct
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 3),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

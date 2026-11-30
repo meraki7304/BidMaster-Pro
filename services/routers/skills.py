@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_bundle_root
@@ -12,8 +13,8 @@ from core.skill_engine.registry import SkillRegistry
 from core.skill_engine.base import SkillContext
 from services.database import get_db
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access, require_permission
-from services.llm_factory import get_agent_llm, get_llm_gateway
-from services.models import User
+from services.llm_factory import get_agent_llm, get_llm_gateway, normalize_skill_names
+from services.models import AgentConfig, User
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -146,7 +147,16 @@ def _extract_skill_docstring(cls: type) -> str:
 @router.get("/")
 async def list_skills():
     registry = SkillRegistry.instance()
-    return {"skills": registry.list_all()}
+    skills_list = []
+    for info in registry.list_all():
+        name = info["name"]
+        category = info.get("category", "")
+        skills_list.append({
+            **info,
+            "agent_key": _resolve_skill_agent_key(name, category),
+            "requires_llm": bool(name not in _NON_LLM_SKILLS),
+        })
+    return {"skills": skills_list}
 
 
 @router.get("/{skill_name}")
@@ -203,9 +213,45 @@ async def execute_skill(
 
     skill_cls = registry.get(skill_name)
     agent_key = _resolve_skill_agent_key(skill_name, getattr(skill_cls, "category", ""))
-    if agent_key:
+    effective_agent_key = agent_key
+    if agent_key and db is not None:
+        rows = {
+            row.name: row
+            for row in (await db.execute(select(AgentConfig))).scalars().all()
+        }
+        owner_row = rows.get(agent_key)
+        owner_cfg = (
+            owner_row.config
+            if (owner_row is not None and isinstance(owner_row.config, dict))
+            else {}
+        )
+        if owner_row is not None and bool(owner_cfg.get("skills_customized", False)):
+            owner_skills = normalize_skill_names(owner_row.skills)
+            if skill_name not in owner_skills:
+                bound_agent_key: str | None = None
+                for other_name, other_row in rows.items():
+                    if other_name == agent_key or not bool(other_row.enabled):
+                        continue
+                    other_cfg = (
+                        other_row.config
+                        if isinstance(other_row.config, dict)
+                        else {}
+                    )
+                    if bool(other_cfg.get("skills_customized", False)) and (
+                        skill_name in normalize_skill_names(other_row.skills)
+                    ):
+                        bound_agent_key = other_name
+                        break
+                if bound_agent_key is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"技能「{skill_name}」已在「智能体模型配置」中停用，请先重新启用后再执行",
+                    )
+                effective_agent_key = bound_agent_key
+
+    if effective_agent_key:
         gateway = await get_agent_llm(
-            agent_key,
+            effective_agent_key,
             db,
             require_enabled=(skill_name not in _NON_LLM_SKILLS),
             fallback_gateway=get_llm_gateway(),

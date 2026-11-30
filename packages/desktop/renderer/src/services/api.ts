@@ -859,8 +859,14 @@ export interface ChapterHints {
 }
 
 export const generateApi = {
-  generateOutline: (projectId: string, mode: string = 'aligned') =>
-    api.post(`/generate/${projectId}/outline?mode=${mode}`),
+  generateOutline: (
+    projectId: string,
+    mode: string = 'aligned',
+    payload?: { feedback?: string; current_outline?: OutlineNode[] },
+  ) =>
+    payload
+      ? api.post(`/generate/${projectId}/outline?mode=${mode}`, payload)
+      : api.post(`/generate/${projectId}/outline?mode=${mode}`),
   // 保存用户在编辑器中修改后的大纲（增删改/重命名/调整属性）
   saveOutline: (projectId: string, nodes: OutlineNode[]) =>
     api.put(`/generate/${projectId}/outline`, { nodes }),
@@ -1608,7 +1614,7 @@ export const formatApi = {
   },
 };
 
-export interface SkillDetail {
+export interface SkillSummary {
   name: string;
   description: string;
   category: string;
@@ -1616,6 +1622,9 @@ export interface SkillDetail {
   triggers?: string[];
   agent_key?: string | null;
   requires_llm?: boolean;
+}
+
+export interface SkillDetail extends SkillSummary {
   class_name?: string;
   module?: string;
   source_file?: string;
@@ -1626,7 +1635,7 @@ export interface SkillDetail {
 }
 
 export const skillApi = {
-  list: () => api.get('/skills/'),
+  list: () => api.get<{ skills: SkillSummary[] }>('/skills/'),
   get: (name: string) => api.get<SkillDetail>(`/skills/${encodeURIComponent(name)}`),
   execute: (name: string, parameters: Record<string, unknown>, projectId: string = '') =>
     api.post(`/skills/${encodeURIComponent(name)}/execute?project_id=${projectId}`, parameters),
@@ -1816,7 +1825,18 @@ export interface AgentModelConfig {
   provider_id?: string;
   model: string;
   temperature: number;
+  top_p?: number | null;
   max_tokens: number;
+  context_window?: number;
+  memory_window?: number;
+  max_iterations?: number;
+  enable_project_context?: boolean;
+  custom_instructions?: string;
+  system_prompt?: string;
+  default_system_prompt?: string;
+  skills?: string[];
+  default_skills?: string[];
+  skills_customized?: boolean;
   enabled: boolean;
 }
 
@@ -2132,9 +2152,17 @@ export interface TenderBreakerStatus {
   last_error: string;
 }
 
+export interface TenderRegionSpec {
+  region: string;
+  source_ids: string[];
+  source_count: number;
+  searchable_count?: number;
+}
+
 export interface TenderSourceSpec {
   id: string;
   name: string;
+  region: string;
   net_id: string;
   net_name: string;
   industry: string;
@@ -2163,6 +2191,7 @@ export interface TenderBrowserInfo {
 
 export interface TenderCatalogResponse {
   nets: TenderNetSpec[];
+  regions?: TenderRegionSpec[];
   sources: TenderSourceSpec[];
   spans: TenderSpanSpec[];
   notice_types: string[];
@@ -2241,6 +2270,7 @@ export interface TenderNoticeSearchResponse {
 export interface DirectCrawlRequest {
   source_ids?: string[];
   biz_nets?: string[];
+  regions?: string[];
   channels?: string[];
   keywords?: string;
   exclude_keywords?: string;
@@ -2256,6 +2286,7 @@ export interface DirectCrawlSiteNotice {
   source_id?: string;
   site?: string;
   home_url?: string;
+  search_url?: string;
   reason?: string;
   error?: string;
 }
@@ -2368,6 +2399,7 @@ export interface MonitorTaskItem {
   must_contain_keywords?: string;
   sites: string[];
   biz_nets?: string[];
+  regions?: string[];
   lookback_hours?: number;
   max_pages?: number;
   interval_minutes?: number;
@@ -2384,6 +2416,7 @@ export interface MonitorTaskCreateRequest {
   must_contain_keywords?: string;
   sites?: string[];
   biz_nets?: string[];
+  regions?: string[];
   lookback_hours?: number;
   max_pages?: number;
   interval_minutes?: number;
@@ -2398,6 +2431,7 @@ export interface MonitorTaskUpdateRequest {
   must_contain_keywords?: string;
   sites?: string[];
   biz_nets?: string[];
+  regions?: string[];
   lookback_hours?: number;
   max_pages?: number;
   interval_minutes?: number;

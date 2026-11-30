@@ -66,3 +66,8 @@ select = ["E", "F", "I", "N", "W"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[[tool.uv.index]]
+name = "huawei"
+url = "https://repo.huaweicloud.com/repository/pypi/simple/"
+default = true

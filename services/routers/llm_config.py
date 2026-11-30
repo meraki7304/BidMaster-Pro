@@ -26,7 +26,22 @@ from services.database import async_session, get_db, is_db_ready
 from services.llm_factory import (
     AGENT_KEYS,
     DEFAULT_AGENT_SPECS,
+    MAX_CONTEXT_WINDOW,
+    MAX_CUSTOM_INSTRUCTIONS_LEN,
+    MAX_MAX_ITERATIONS,
+    MAX_MAX_TOKENS,
+    MAX_MEMORY_WINDOW,
+    MAX_TOP_P,
+    MIN_CONTEXT_WINDOW,
+    MIN_MAX_ITERATIONS,
+    MIN_MAX_TOKENS,
+    MIN_MEMORY_WINDOW,
+    MIN_TOP_P,
+    get_default_agent_skills,
+    get_default_agent_system_prompt,
     get_llm_gateway,
+    normalize_skill_names,
+    resolve_effective_agent_skills,
 )
 from services.middleware.rbac_middleware import get_current_user
 from services.model_hub import (
@@ -55,18 +70,93 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 # ==================== Agent 模型配置 ====================
 
 class AgentModelConfig(BaseModel):
-    name: str
-    display_name: str = ""
-    description: str = ""
-    provider_id: str = ""
-    model: str = ""
-    temperature: float = 0.7
-    max_tokens: int = 4096
-    enabled: bool = True
+    name: str = ""
+    display_name: str | None = None
+    description: str | None = None
+    provider_id: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    max_tokens: int | None = None
+    context_window: int | None = None
+    memory_window: int | None = None
+    max_iterations: int | None = None
+    enable_project_context: bool | None = None
+    custom_instructions: str | None = None
+    system_prompt: str | None = None
+    skills: list[str] | None = None
+    enabled: bool | None = None
 
 
 DEFAULT_AGENTS = [dict(item) for item in DEFAULT_AGENT_SPECS]
 _DEFAULT_AGENTS_MAP = {item["name"]: item for item in DEFAULT_AGENTS}
+
+
+def _serialize_agent_model(
+    agent_name: str,
+    row: AgentConfig | None,
+) -> dict[str, Any]:
+    default = _DEFAULT_AGENTS_MAP[agent_name]
+    cfg = row.config if (row is not None and isinstance(row.config, dict)) else {}
+    default_sys_prompt = get_default_agent_system_prompt(agent_name)
+    raw_sys_prompt = str(cfg.get("system_prompt") or "")
+    effective_sys_prompt = raw_sys_prompt if raw_sys_prompt.strip() else default_sys_prompt
+    skills, default_skills, skills_customized = resolve_effective_agent_skills(agent_name, row)
+
+    raw_top_p = cfg.get("top_p")
+    top_p = float(raw_top_p) if raw_top_p is not None else default.get("top_p")
+    raw_temp = cfg.get("temperature")
+    temperature = float(raw_temp) if raw_temp is not None else float(default["temperature"])
+    raw_max_tokens = cfg.get("max_tokens")
+    max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else int(default["max_tokens"])
+    raw_context_window = cfg.get("context_window")
+    context_window = (
+        int(raw_context_window)
+        if raw_context_window is not None
+        else int(default["context_window"])
+    )
+    raw_memory_window = cfg.get("memory_window")
+    memory_window = (
+        int(raw_memory_window)
+        if raw_memory_window is not None
+        else int(default["memory_window"])
+    )
+    raw_max_iterations = cfg.get("max_iterations")
+    max_iterations = (
+        int(raw_max_iterations)
+        if raw_max_iterations is not None
+        else int(default["max_iterations"])
+    )
+    raw_enable_ctx = cfg.get("enable_project_context")
+    enable_project_context = (
+        bool(raw_enable_ctx)
+        if raw_enable_ctx is not None
+        else bool(default["enable_project_context"])
+    )
+    custom_instructions = str(cfg.get("custom_instructions") or "")
+    enabled = bool(row.enabled) if row is not None else bool(default["enabled"])
+
+    return {
+        "name": agent_name,
+        "display_name": (cfg.get("display_name") or "").strip() or default["display_name"],
+        "description": (cfg.get("description") or "").strip() or default["description"],
+        "provider_id": str(cfg.get("provider_id") or "").strip(),
+        "model": str(cfg.get("model") or "").strip(),
+        "temperature": temperature,
+        "top_p": top_p,
+        "max_tokens": max_tokens,
+        "context_window": context_window,
+        "memory_window": memory_window,
+        "max_iterations": max_iterations,
+        "enable_project_context": enable_project_context,
+        "custom_instructions": custom_instructions,
+        "system_prompt": effective_sys_prompt,
+        "default_system_prompt": default_sys_prompt,
+        "skills": skills,
+        "default_skills": default_skills,
+        "skills_customized": skills_customized,
+        "enabled": enabled,
+    }
 
 
 @router.get("/agent-models")
@@ -75,25 +165,7 @@ async def list_agent_models(db: AsyncSession = Depends(get_db)):
     db_agents = result.scalars().all()
 
     db_map = {a.name: a for a in db_agents}
-
-    agents = []
-    for default in DEFAULT_AGENTS:
-        agent_name = default["name"]
-        if agent_name in db_map:
-            cfg = db_map[agent_name].config or {}
-            agents.append({
-                "name": agent_name,
-                "display_name": cfg.get("display_name") or default["display_name"],
-                "description": cfg.get("description") or default["description"],
-                "provider_id": cfg.get("provider_id", ""),
-                "model": cfg.get("model", ""),
-                "temperature": cfg.get("temperature", default["temperature"]),
-                "max_tokens": cfg.get("max_tokens", default["max_tokens"]),
-                "enabled": db_map[agent_name].enabled,
-            })
-        else:
-            agents.append(dict(default))
-
+    agents = [_serialize_agent_model(default["name"], db_map.get(default["name"])) for default in DEFAULT_AGENTS]
     return {"agents": agents}
 
 
@@ -108,20 +180,121 @@ async def update_agent_model(
             status_code=400,
             detail=f"不支持的 Agent 名称: {agent_name}（合法值: {', '.join(AGENT_KEYS)}）",
         )
-    if not (0.0 <= config.temperature <= 2.0):
-        raise HTTPException(
-            status_code=400,
-            detail="temperature 必须在 0 到 2 之间",
-        )
-    if not (256 <= config.max_tokens <= 65536):
-        raise HTTPException(
-            status_code=400,
-            detail="max_tokens 必须在 256 到 65536 之间",
+
+    result = await db.execute(
+        select(AgentConfig).where(AgentConfig.name == agent_name)
+    )
+    agent = result.scalar_one_or_none()
+    existing_cfg = dict(agent.config) if (agent is not None and isinstance(agent.config, dict)) else {}
+    default_spec = _DEFAULT_AGENTS_MAP[agent_name]
+    fields_set = config.model_fields_set
+
+    # 解析并校验各参数（可选字段未传入时保留数据库已有值或回退默认）
+    if config.temperature is not None:
+        if not (0.0 <= config.temperature <= 2.0):
+            raise HTTPException(status_code=400, detail="temperature 必须在 0 到 2 之间")
+        temperature = float(config.temperature)
+    else:
+        raw_t = existing_cfg.get("temperature")
+        temperature = float(raw_t) if raw_t is not None else float(default_spec["temperature"])
+
+    if "top_p" in fields_set:
+        if config.top_p is not None:
+            if not (MIN_TOP_P <= config.top_p <= MAX_TOP_P):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"top_p 必须在 {MIN_TOP_P} 到 {MAX_TOP_P} 之间",
+                )
+            top_p: float | None = float(config.top_p)
+        else:
+            top_p = None
+    else:
+        raw_tp = existing_cfg.get("top_p")
+        top_p = float(raw_tp) if raw_tp is not None else default_spec.get("top_p")
+
+    if config.max_tokens is not None:
+        if not (MIN_MAX_TOKENS <= config.max_tokens <= MAX_MAX_TOKENS):
+            raise HTTPException(
+                status_code=400,
+                detail=f"max_tokens 必须在 {MIN_MAX_TOKENS} 到 {MAX_MAX_TOKENS} 之间",
+            )
+        max_tokens = int(config.max_tokens)
+    else:
+        raw_mt = existing_cfg.get("max_tokens")
+        max_tokens = int(raw_mt) if raw_mt is not None else int(default_spec["max_tokens"])
+
+    if config.context_window is not None:
+        if config.context_window != 0 and not (
+            MIN_CONTEXT_WINDOW <= config.context_window <= MAX_CONTEXT_WINDOW
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"context_window 必须为 0 或在 {MIN_CONTEXT_WINDOW} 到 {MAX_CONTEXT_WINDOW} 之间",
+            )
+        context_window = int(config.context_window)
+    else:
+        raw_cw = existing_cfg.get("context_window")
+        context_window = int(raw_cw) if raw_cw is not None else int(default_spec["context_window"])
+
+    if config.memory_window is not None:
+        if not (MIN_MEMORY_WINDOW <= config.memory_window <= MAX_MEMORY_WINDOW):
+            raise HTTPException(
+                status_code=400,
+                detail=f"memory_window 必须在 {MIN_MEMORY_WINDOW} 到 {MAX_MEMORY_WINDOW} 之间",
+            )
+        memory_window = int(config.memory_window)
+    else:
+        raw_mw = existing_cfg.get("memory_window")
+        memory_window = int(raw_mw) if raw_mw is not None else int(default_spec["memory_window"])
+
+    if config.max_iterations is not None:
+        if not (MIN_MAX_ITERATIONS <= config.max_iterations <= MAX_MAX_ITERATIONS):
+            raise HTTPException(
+                status_code=400,
+                detail=f"max_iterations 必须在 {MIN_MAX_ITERATIONS} 到 {MAX_MAX_ITERATIONS} 之间",
+            )
+        max_iterations = int(config.max_iterations)
+    else:
+        raw_mi = existing_cfg.get("max_iterations")
+        max_iterations = int(raw_mi) if raw_mi is not None else int(default_spec["max_iterations"])
+
+    if config.enable_project_context is not None:
+        enable_project_context = bool(config.enable_project_context)
+    else:
+        raw_ec = existing_cfg.get("enable_project_context")
+        enable_project_context = (
+            bool(raw_ec) if raw_ec is not None else bool(default_spec["enable_project_context"])
         )
 
-    pid = (config.provider_id or "").strip()
-    if pid.lower() == "default":
-        pid = ""
+    if config.custom_instructions is not None:
+        if len(config.custom_instructions) > MAX_CUSTOM_INSTRUCTIONS_LEN:
+            raise HTTPException(
+                status_code=400,
+                detail=f"custom_instructions 不能超过 {MAX_CUSTOM_INSTRUCTIONS_LEN} 字符",
+            )
+        custom_instructions = config.custom_instructions
+    else:
+        custom_instructions = str(existing_cfg.get("custom_instructions") or "")
+
+    default_sys_prompt = get_default_agent_system_prompt(agent_name)
+    if config.system_prompt is not None:
+        sp_stripped = config.system_prompt.strip()
+        if not sp_stripped or sp_stripped == default_sys_prompt.strip():
+            stored_system_prompt = ""
+        else:
+            stored_system_prompt = sp_stripped
+    else:
+        stored_system_prompt = str(existing_cfg.get("system_prompt") or "")
+
+    if config.provider_id is not None:
+        pid = config.provider_id.strip()
+        if pid.lower() == "default":
+            pid = ""
+    else:
+        pid = str(existing_cfg.get("provider_id") or "").strip()
+        if pid.lower() == "default":
+            pid = ""
+
     if pid:
         await _ensure_hub_seeded(db)
         provider = (
@@ -130,37 +303,87 @@ async def update_agent_model(
         if provider is None:
             raise HTTPException(status_code=400, detail=f"指定的供应商不存在: {pid}")
 
-    result = await db.execute(
-        select(AgentConfig).where(AgentConfig.name == agent_name)
-    )
-    agent = result.scalar_one_or_none()
-    default_spec = _DEFAULT_AGENTS_MAP[agent_name]
+    if config.model is not None:
+        model_val = config.model.strip()
+    else:
+        model_val = str(existing_cfg.get("model") or "").strip()
+
+    if config.display_name is not None:
+        display_name = config.display_name.strip() or default_spec["display_name"]
+    else:
+        display_name = str(existing_cfg.get("display_name") or "").strip() or default_spec["display_name"]
+
+    if config.description is not None:
+        description = config.description.strip() or default_spec["description"]
+    else:
+        description = str(existing_cfg.get("description") or "").strip() or default_spec["description"]
+
+    if config.enabled is not None:
+        enabled_val = bool(config.enabled)
+    elif agent is not None:
+        enabled_val = bool(agent.enabled)
+    else:
+        enabled_val = bool(default_spec["enabled"])
+
+    if config.skills is not None:
+        from core.skill_engine.registry import SkillRegistry
+
+        skill_reg = SkillRegistry.instance()
+        if not skill_reg.list_all():
+            try:
+                from services.skill_bootstrap import register_builtin_skills
+
+                register_builtin_skills()
+            except Exception:
+                pass
+        cleaned_skills = normalize_skill_names(config.skills)
+        if skill_reg.list_all():
+            cleaned_skills = [s for s in cleaned_skills if skill_reg.has(s)]
+        default_skills = get_default_agent_skills(agent_name)
+        skills_customized = bool(cleaned_skills != default_skills)
+        stored_skills = list(cleaned_skills)
+    else:
+        stored_skills = list(agent.skills) if (agent is not None and isinstance(agent.skills, list)) else []
+        skills_customized = bool(existing_cfg.get("skills_customized", False))
 
     config_dict = {
-        "display_name": (config.display_name or "").strip() or default_spec["display_name"],
-        "description": (config.description or "").strip() or default_spec["description"],
+        "display_name": display_name,
+        "description": description,
         "provider_id": pid,
-        "model": (config.model or "").strip(),
-        "temperature": config.temperature,
-        "max_tokens": config.max_tokens,
+        "model": model_val,
+        "temperature": temperature,
+        "top_p": top_p,
+        "max_tokens": max_tokens,
+        "context_window": context_window,
+        "memory_window": memory_window,
+        "max_iterations": max_iterations,
+        "enable_project_context": enable_project_context,
+        "custom_instructions": custom_instructions,
+        "system_prompt": stored_system_prompt,
+        "skills_customized": skills_customized,
     }
 
     if agent:
         agent.config = config_dict
-        agent.enabled = config.enabled
+        agent.skills = stored_skills
+        agent.enabled = enabled_val
     else:
         agent = AgentConfig(
             name=agent_name,
             workflow_dsl={},
-            skills=[],
+            skills=stored_skills,
             config=config_dict,
-            enabled=config.enabled,
+            enabled=enabled_val,
         )
         db.add(agent)
 
     await db.flush()
 
-    return {"success": True, "name": agent_name}
+    return {
+        "success": True,
+        "name": agent_name,
+        "agent": _serialize_agent_model(agent_name, agent),
+    }
 
 
 @router.post("/agent-models/reset")
@@ -169,6 +392,7 @@ async def reset_agent_models(db: AsyncSession = Depends(get_db)):
     agents = result.scalars().all()
     for agent in agents:
         agent.config = {}
+        agent.skills = []
         agent.enabled = True
     await db.flush()
 

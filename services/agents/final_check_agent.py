@@ -22,6 +22,7 @@ class FinalCheckAgent(Agent):
 - 明确给出 can_submit 与高风险/一票否决阻断原因"""
     default_temperature: float = 0.1
     default_max_tokens: int | None = 8192
+    default_max_iterations: int = 8
     available_tools: list[str] = [
         "full_check",
         "selfcheck_list",
@@ -64,11 +65,14 @@ class FinalCheckAgent(Agent):
         self.ensure_enabled()
         project_id = kwargs.get("project_id") or self.ctx.project_id or ""
 
-        if project_id and self.ctx.db:
-            try:
-                await self._memory.restore_from_db(project_id)
-            except Exception:
-                pass
+        if self.enable_project_context:
+            if project_id and self.ctx.db:
+                try:
+                    await self._memory.restore_from_db(project_id)
+                except Exception:
+                    pass
+        else:
+            self._memory._static_context.clear()
 
         # 确定性执行：直接调用 full_check / selfcheck_list / risk_score 工具，避免 ReAct 漂移
         if self.ctx.tool_registry:
@@ -160,5 +164,5 @@ class FinalCheckAgent(Agent):
 
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 6),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

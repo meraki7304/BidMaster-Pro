@@ -1,7 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Settings,
   Loader2,
   CheckCircle2,
   XCircle,
@@ -44,6 +43,7 @@ import {
 import {
   llmApi,
   skillApi,
+  formatApi,
   rbacApi,
   authApi,
   checkHealth,
@@ -69,7 +69,7 @@ import {
   type ModelUsageModelItem,
   type ModelUsageRecentCallItem,
   type ModelUsageReportResponse,
-  type SkillDetail,
+  type SkillSummary,
   type UpdateModelProviderRequest,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
@@ -79,8 +79,12 @@ import {
 } from '../stores/preferencesStore';
 import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
 import Tooltip from '../components/common/Tooltip';
+import StyleTemplateSettingsPanel from '../components/settings/StyleTemplateSettingsPanel';
+import AgentSkillSettingsPanel, {
+  type AgentSkillPanelView,
+} from '../components/settings/AgentSkillSettingsPanel';
 
-type SettingsTab = 'users' | 'rbac' | 'agents' | 'preferences' | 'llm' | 'usage' | 'skills' | 'connection';
+type SettingsTab = 'users' | 'rbac' | 'agents' | 'preferences' | 'templates' | 'llm' | 'usage' | 'connection';
 
 const DEFAULT_LLM_PROTOCOLS: LlmProtocolInfo[] = [
   {
@@ -506,8 +510,17 @@ function createDraftFromProvider(p: ModelProviderItem): ProviderEditorDraft {
 }
 
 function resolveTabParam(param: string | null, authRequired: boolean, isElectron: boolean): SettingsTab | null {
-  if (param === 'agents' || param === 'preferences' || param === 'llm' || param === 'usage' || param === 'skills') {
+  if (
+    param === 'agents' ||
+    param === 'preferences' ||
+    param === 'templates' ||
+    param === 'llm' ||
+    param === 'usage'
+  ) {
     return param;
+  }
+  if (param === 'skills') {
+    return 'agents';
   }
   if (param === 'users') {
     return authRequired ? 'users' : 'llm';
@@ -566,6 +579,9 @@ export default function SettingsPage() {
   const isElectron = isElectronApp();
   const [activeTab, setActiveTab] = useState<SettingsTab>(
     () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || 'llm'
+  );
+  const [agentsInitialView, setAgentsInitialView] = useState<AgentSkillPanelView>(() =>
+    searchParams.get('tab') === 'skills' || searchParams.get('view') === 'skills' ? 'skills' : 'agents'
   );
   const {
     batchChapterConcurrency,
@@ -720,17 +736,8 @@ export default function SettingsPage() {
   const [quickBindingKey, setQuickBindingKey] = useState('');
 
   const [agents, setAgents] = useState<AgentModel[]>([]);
-  const [agentsLoading, setAgentsLoading] = useState(false);
-  const [agentsSaving, setAgentsSaving] = useState<string>('');
-  const [agentsMessage, setAgentsMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [expandedAgent, setExpandedAgent] = useState<string>('');
-
-  const [skills, setSkills] = useState<Array<Record<string, unknown>>>([]);
-  const [skillFilter, setSkillFilter] = useState('');
-  const [viewingSkillSummary, setViewingSkillSummary] = useState<Record<string, unknown> | null>(null);
-  const [viewingSkillDetail, setViewingSkillDetail] = useState<SkillDetail | null>(null);
-  const [viewingSkillLoading, setViewingSkillLoading] = useState(false);
-  const [viewingSkillError, setViewingSkillError] = useState<string | null>(null);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [templateCount, setTemplateCount] = useState<number>(0);
 
   const [rbacRoles, setRbacRoles] = useState<RbacRole[]>([]);
   const [rbacPermissions, setRbacPermissions] = useState<RbacPermission[]>([]);
@@ -1029,11 +1036,12 @@ export default function SettingsPage() {
 
   const loadData = useCallback(async (forceSync = false) => {
     try {
-      const [, skillsRes, usageRes, agentsRes] = await Promise.allSettled([
+      const [, skillsRes, usageRes, agentsRes, templatesRes] = await Promise.allSettled([
         loadModelHub({ forceSyncBindings: forceSync, syncEditorDraft: forceSync }),
         skillApi.list(),
         llmApi.getUsage(),
         llmApi.listAgentModels(),
+        formatApi.listTemplates(),
       ]);
 
       if (skillsRes.status === 'fulfilled') {
@@ -1048,14 +1056,35 @@ export default function SettingsPage() {
           provider_id: a.provider_id || '',
         }));
         setAgents(loadedAgents);
-        if (loadedAgents.length > 0) {
-          setExpandedAgent((prev) => prev || loadedAgents[0].name);
+      }
+      if (templatesRes.status === 'fulfilled') {
+        const loadedTemplates = templatesRes.value.data?.templates;
+        if (Array.isArray(loadedTemplates)) {
+          setTemplateCount(loadedTemplates.length);
         }
       }
     } catch (e) {
       console.error('加载配置失败', e);
     }
   }, [loadModelHub]);
+
+  const refreshAgentsAndSkills = useCallback(async () => {
+    const [agentsRes, skillsRes] = await Promise.allSettled([
+      llmApi.listAgentModels(),
+      skillApi.list(),
+    ]);
+    if (agentsRes.status === 'fulfilled') {
+      setAgents(
+        (agentsRes.value.data.agents || []).map((a) => ({
+          ...a,
+          provider_id: a.provider_id || '',
+        })),
+      );
+    }
+    if (skillsRes.status === 'fulfilled') {
+      setSkills(skillsRes.value.data?.skills || []);
+    }
+  }, []);
 
   const loadRbacData = useCallback(async () => {
     setRbacLoading(true);
@@ -1110,11 +1139,24 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    const requested = resolveTabParam(searchParams.get('tab'), authRequired, isElectron);
+    const rawTab = searchParams.get('tab');
+    const requested = resolveTabParam(rawTab, authRequired, isElectron);
     if (requested) {
       setActiveTab(requested);
     }
-  }, [searchParams, authRequired, isElectron]);
+    if (rawTab === 'skills') {
+      setAgentsInitialView('skills');
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('tab', 'agents');
+      nextParams.set('view', 'skills');
+      setSearchParams(nextParams, { replace: true });
+    } else if (rawTab === 'agents') {
+      const rawView = searchParams.get('view');
+      if (rawView === 'skills' || rawView === 'agents') {
+        setAgentsInitialView(rawView);
+      }
+    }
+  }, [searchParams, authRequired, isElectron, setSearchParams]);
 
   useEffect(() => {
     if (
@@ -1136,23 +1178,16 @@ export default function SettingsPage() {
   }, [activeTab, refreshTokenUsage]);
 
   useEffect(() => {
+    if (activeTab === 'agents') {
+      void refreshAgentsAndSkills();
+    }
+  }, [activeTab, refreshAgentsAndSkills]);
+
+  useEffect(() => {
     if ((activeTab === 'users' || activeTab === 'rbac') && authRequired) {
       void loadRbacData();
     }
   }, [activeTab, authRequired, loadRbacData]);
-
-  useEffect(() => {
-    if (!viewingSkillSummary) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setViewingSkillSummary(null);
-        setViewingSkillDetail(null);
-        setViewingSkillError(null);
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [viewingSkillSummary]);
 
   useEffect(() => {
     if (isElectron && activeTab === 'connection') {
@@ -1165,7 +1200,19 @@ export default function SettingsPage() {
 
   const handleSelectTab = (tab: SettingsTab) => {
     setActiveTab(tab);
+    if (tab === 'agents') {
+      setAgentsInitialView('agents');
+    }
     setSearchParams({ tab }, { replace: true });
+  };
+
+  const handleAgentSkillViewChange = (view: AgentSkillPanelView) => {
+    setAgentsInitialView(view);
+    if (activeTab === 'agents') {
+      setSearchParams(view === 'skills' ? { tab: 'agents', view: 'skills' } : { tab: 'agents' }, {
+        replace: true,
+      });
+    }
   };
 
   const computeConnDraftTarget = (): { ok: true; base: string; port: number } | { ok: false; error: string } => {
@@ -2039,68 +2086,6 @@ export default function SettingsPage() {
     }
   };
 
-  const handleAgentChange = (name: string, field: string, value: unknown) => {
-    setAgents(prev => prev.map(a => a.name === name ? { ...a, [field]: value } : a));
-  };
-
-  const handleAgentProviderChange = (agent: AgentModel, nextProviderId: string) => {
-    const targetProviderId = nextProviderId || hubBindings.llm.provider_id;
-    const targetProvider = hubProviders.find((p) => p.id === targetProviderId);
-    const candidateModels = targetProvider?.models?.llm || [];
-    const keepModel = !agent.model || candidateModels.includes(agent.model);
-    setAgents((prev) =>
-      prev.map((a) =>
-        a.name === agent.name
-          ? { ...a, provider_id: nextProviderId, model: keepModel ? a.model : '' }
-          : a,
-      ),
-    );
-    if (!keepModel && agentUseCustom === agent.name) {
-      setAgentUseCustom('');
-      setAgentCustomModel('');
-    }
-  };
-
-  const handleSaveAgent = async (agent: AgentModel) => {
-    setAgentsSaving(agent.name);
-    setAgentsMessage(null);
-    try {
-      await llmApi.updateAgentModel(agent.name, {
-        name: agent.name,
-        display_name: agent.display_name,
-        description: agent.description,
-        provider_id: agent.provider_id || '',
-        model: agent.model,
-        temperature: agent.temperature,
-        max_tokens: agent.max_tokens,
-        enabled: agent.enabled,
-      });
-      setAgentsMessage({ type: 'success', text: `${agent.display_name} 配置已保存` });
-    } catch (e: unknown) {
-      setAgentsMessage({ type: 'error', text: getApiErrorMessage(e, '保存失败') });
-    } finally {
-      setAgentsSaving('');
-    }
-  };
-
-  const handleResetAgents = async () => {
-    setAgentsLoading(true);
-    setAgentsMessage(null);
-    try {
-      await llmApi.resetAgentModels();
-      const res = await llmApi.listAgentModels();
-      setAgents((res.data.agents || []).map((a) => ({ ...a, provider_id: a.provider_id || '' })));
-      setAgentsMessage({ type: 'success', text: '已重置所有Agent配置为默认值' });
-    } catch (e: unknown) {
-      setAgentsMessage({ type: 'error', text: getApiErrorMessage(e, '重置失败') });
-    } finally {
-      setAgentsLoading(false);
-    }
-  };
-
-  const [agentCustomModel, setAgentCustomModel] = useState('');
-  const [agentUseCustom, setAgentUseCustom] = useState<string>('');
-
   const handleCreateRole = async () => {
     if (!newRoleName.trim() || !newRoleDisplayName.trim()) return;
     try {
@@ -2255,29 +2240,6 @@ export default function SettingsPage() {
     } catch (e: unknown) {
       setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '初始化失败') });
     }
-  };
-
-  const handleViewSkillDetail = async (skill: Record<string, unknown>) => {
-    const skillName = String(skill.name || '').trim();
-    if (!skillName) return;
-    setViewingSkillSummary(skill);
-    setViewingSkillDetail(null);
-    setViewingSkillError(null);
-    setViewingSkillLoading(true);
-    try {
-      const res = await skillApi.get(skillName);
-      setViewingSkillDetail(res.data);
-    } catch (e: unknown) {
-      setViewingSkillError(getApiErrorMessage(e, '加载 Skill 详情失败'));
-    } finally {
-      setViewingSkillLoading(false);
-    }
-  };
-
-  const closeSkillDetailModal = () => {
-    setViewingSkillSummary(null);
-    setViewingSkillDetail(null);
-    setViewingSkillError(null);
   };
 
   const toggleCategory = (category: string) => {
@@ -2651,7 +2613,7 @@ export default function SettingsPage() {
                     style={{ padding: '0 8px', color: 'var(--color-primary)' }}
                   >
                     <Bot size={12} />
-                    <span>分环节模型（高级）</span>
+                    <span>智能体模型配置</span>
                     <ArrowRight size={11} />
                   </button>
                 </div>
@@ -4760,548 +4722,6 @@ export default function SettingsPage() {
           );
   };
 
-  const renderAgentsTab = () => {
-    const defaultLlmProvider = hubProviders.find((p) => p.id === hubBindings.llm.provider_id) || null;
-    const defaultLlmModel = hubBindings.llm.model || '';
-    const llmProviders = hubProviders.filter((p) => p.enabled && p.capabilities.includes('llm'));
-
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title">
-              <Bot size={15} color="var(--color-primary)" />
-              <span>多智能体模型配置</span>
-            </h3>
-            <span className="bm-section-meta">
-              按环节单独指定模型，留空跟随全局默认
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={handleResetAgents}
-            disabled={agentsLoading}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            <RotateCcw size={13} />
-            <span>恢复默认</span>
-          </button>
-        </div>
-
-        {agentsMessage && (
-          <div
-            className={`bm-callout ${
-              agentsMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
-            }`}
-          >
-            {agentsMessage.type === 'success' ? (
-              <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            ) : (
-              <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            )}
-            <span>{agentsMessage.text}</span>
-          </div>
-        )}
-
-        <div style={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
-          <div className="bm-card bm-card-pad-sm">
-            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                <span>Agent 列表</span>
-                <span className="bm-tab-count">{agents.length}</span>
-              </h4>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              {agents.map((agent) => {
-                const isSelected = expandedAgent === agent.name;
-                const agentProvider = agent.provider_id
-                  ? hubProviders.find((p) => p.id === agent.provider_id)
-                  : null;
-                return (
-                  <div
-                    key={agent.name}
-                    onClick={() => setExpandedAgent(agent.name)}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 'var(--radius-md)',
-                      cursor: 'pointer',
-                      border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                      borderLeft: isSelected
-                        ? '3px solid var(--color-primary)'
-                        : '1px solid var(--color-border)',
-                      background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                      opacity: agent.enabled ? 1 : 0.6,
-                      transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '6px',
-                      }}
-                    >
-                      <div
-                        style={{
-                          fontSize: '13px',
-                          fontWeight: 600,
-                          color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          minWidth: 0,
-                        }}
-                      >
-                        <Bot
-                          size={14}
-                          color={agent.enabled ? 'var(--color-primary)' : 'var(--color-text-muted)'}
-                          style={{ flexShrink: 0 }}
-                        />
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {agent.display_name}
-                        </span>
-                      </div>
-                      {!agent.enabled && (
-                        <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
-                          停用
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-text-secondary)',
-                        marginTop: '4px',
-                        paddingLeft: '20px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {agentProvider ? `${agentProvider.name} · ` : ''}
-                      {agent.model || '跟随全局默认模型'}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-            {agents.filter((a) => a.name === expandedAgent).map((agent) => {
-              const selectedAgentProviderId = agent.provider_id || '';
-              const effectiveProvider = selectedAgentProviderId
-                ? hubProviders.find((p) => p.id === selectedAgentProviderId) || null
-                : defaultLlmProvider;
-              const providerModels = effectiveProvider?.models?.llm || [];
-              const agentModelInList = !agent.model || providerModels.includes(agent.model);
-              const providerOptions =
-                selectedAgentProviderId && !llmProviders.some((p) => p.id === selectedAgentProviderId)
-                  ? [...llmProviders, ...(effectiveProvider ? [effectiveProvider] : [])]
-                  : llmProviders;
-
-              return (
-                <div key={agent.name} style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'flex-start',
-                      gap: '12px',
-                      flexWrap: 'wrap',
-                      paddingBottom: '14px',
-                      borderBottom: '1px solid var(--color-border)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
-                      <div
-                        style={{
-                          width: '34px',
-                          height: '34px',
-                          borderRadius: 'var(--radius-md)',
-                          background: 'var(--color-primary-light)',
-                          border: '1px solid var(--color-primary-border)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Bot size={18} color="var(--color-primary)" />
-                      </div>
-                      <div style={{ minWidth: 0 }}>
-                        <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
-                          {agent.display_name}
-                        </h3>
-                        <p className="bm-section-meta" style={{ marginTop: '2px' }}>
-                          {agent.description}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexShrink: 0 }}>
-                      <label
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          cursor: 'pointer',
-                          fontSize: '12px',
-                          height: 'var(--control-height-sm)',
-                          padding: '0 10px',
-                          borderRadius: 'var(--radius-sm)',
-                          border: `1px solid ${
-                            agent.enabled ? 'var(--color-success-border)' : 'var(--color-border)'
-                          }`,
-                          background: agent.enabled
-                            ? 'var(--color-success-light)'
-                            : 'var(--color-surface-subtle)',
-                          color: agent.enabled ? 'var(--color-success)' : 'var(--color-text-secondary)',
-                          fontWeight: 500,
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={agent.enabled}
-                          onChange={(e) => handleAgentChange(agent.name, 'enabled', e.target.checked)}
-                          style={{ width: '14px', height: '14px', cursor: 'pointer' }}
-                        />
-                        {agent.enabled ? '已启用' : '已停用'}
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => handleSaveAgent(agent)}
-                        disabled={agentsSaving === agent.name}
-                        className="bm-btn bm-btn-primary bm-btn-sm"
-                      >
-                        {agentsSaving === agent.name ? (
-                          <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                        ) : (
-                          <Save size={13} />
-                        )}
-                        <span>{agentsSaving === agent.name ? '保存中...' : '保存配置'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
-                    <div>
-                      <label className="bm-label">供应商</label>
-                      <select
-                        value={selectedAgentProviderId}
-                        onChange={(e) => handleAgentProviderChange(agent, e.target.value)}
-                        className="bm-select"
-                      >
-                        <option value="">
-                          跟随全局默认对话供应商{defaultLlmProvider ? `（${defaultLlmProvider.name}）` : ''}
-                        </option>
-                        {providerOptions.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}{p.configured ? '' : '（未配置 Key）'}
-                          </option>
-                        ))}
-                      </select>
-                      <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                        {selectedAgentProviderId
-                          ? `使用「${effectiveProvider?.name || selectedAgentProviderId}」接口与密钥`
-                          : '留空则跟随默认对话供应商'}
-                      </div>
-                    </div>
-
-                    <div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          marginBottom: '6px',
-                          gap: '8px',
-                        }}
-                      >
-                        <label className="bm-label" style={{ marginBottom: 0 }}>
-                          使用模型
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (agentUseCustom === agent.name) {
-                              setAgentUseCustom('');
-                            } else {
-                              setAgentUseCustom(agent.name);
-                              setAgentCustomModel(agent.model || '');
-                            }
-                          }}
-                          style={{
-                            fontSize: '12px',
-                            color: 'var(--color-primary)',
-                            background: 'none',
-                            border: 'none',
-                            cursor: 'pointer',
-                            padding: 0,
-                          }}
-                        >
-                          {agentUseCustom === agent.name ? '返回下拉选择' : '手动填写模型 ID'}
-                        </button>
-                      </div>
-
-                      {agentUseCustom === agent.name ? (
-                        <div style={{ display: 'flex', gap: '8px' }}>
-                          <input
-                            type="text"
-                            value={agentCustomModel}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setAgentCustomModel(val);
-                              handleAgentChange(agent.name, 'model', val.trim());
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                handleAgentChange(agent.name, 'model', agentCustomModel.trim());
-                                setAgentUseCustom('');
-                              }
-                            }}
-                            placeholder="输入该供应商支持的完整模型 ID（留空则跟随默认）"
-                            className="bm-input"
-                            style={{ flex: 1 }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleAgentChange(agent.name, 'model', agentCustomModel.trim());
-                              setAgentUseCustom('');
-                            }}
-                            className="bm-btn bm-btn-soft"
-                          >
-                            确认
-                          </button>
-                        </div>
-                      ) : (
-                        <select
-                          value={agent.model}
-                          onChange={(e) => handleAgentChange(agent.name, 'model', e.target.value)}
-                          className="bm-select"
-                        >
-                          <option value="">
-                            {selectedAgentProviderId
-                              ? `使用该供应商默认模型${providerModels[0] ? `（${providerModels[0]}）` : ''}`
-                              : `跟随全局默认模型（推荐${defaultLlmModel ? `：${defaultLlmModel}` : ''}）`}
-                          </option>
-                          {!agentModelInList && agent.model && (
-                            <option value={agent.model}>{agent.model}（当前自定义）</option>
-                          )}
-                          {providerModels.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-
-                      <div
-                        style={{
-                          fontSize: '12px',
-                          color: 'var(--color-text-muted)',
-                          marginTop: '5px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          flexWrap: 'wrap',
-                          gap: '8px',
-                        }}
-                      >
-                        <span>
-                          当前：
-                          <code
-                            style={{
-                              background: 'var(--color-surface-muted)',
-                              padding: '1px 5px',
-                              borderRadius: '4px',
-                              color: 'var(--color-text-body)',
-                              fontFamily: 'var(--font-mono)',
-                            }}
-                          >
-                            {agent.model || '跟随默认'}
-                          </code>
-                        </span>
-                        {agent.model && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleAgentChange(agent.name, 'model', '');
-                              if (agentUseCustom === agent.name) setAgentCustomModel('');
-                            }}
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--color-danger)',
-                              background: 'none',
-                              border: 'none',
-                              cursor: 'pointer',
-                              padding: 0,
-                            }}
-                          >
-                            清除
-                          </button>
-                        )}
-                        {providerModels.length === 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleSelectTab('llm')}
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--color-primary)',
-                              background: 'none',
-                              border: 'none',
-                              cursor: 'pointer',
-                              padding: 0,
-                              textDecoration: 'underline',
-                            }}
-                          >
-                            前往「模型配置」拉取该供应商模型
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <details
-                      style={{
-                        gridColumn: '1 / -1',
-                        border: '1px solid var(--color-border)',
-                        borderRadius: 'var(--radius-md)',
-                        background: 'var(--color-surface-subtle)',
-                        padding: '10px 12px',
-                      }}
-                    >
-                      <summary
-                        style={{
-                          fontSize: '12.5px',
-                          fontWeight: 600,
-                          color: 'var(--color-text-secondary)',
-                          cursor: 'pointer',
-                          userSelect: 'none',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <SlidersHorizontal size={13} color="var(--color-primary)" />
-                        <span>高级生成参数（Temperature / 最大 Token）</span>
-                        <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px', fontVariantNumeric: 'tabular-nums' }}>
-                          Temperature {agent.temperature} · 上限 {agent.max_tokens.toLocaleString()} Tokens
-                        </span>
-                      </summary>
-
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                          gap: '14px',
-                          marginTop: '12px',
-                        }}
-                      >
-                        <div>
-                          <label className="bm-label">生成灵活度 (Temperature)</label>
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '10px',
-                              height: 'var(--control-height)',
-                              padding: '0 12px',
-                              border: '1px solid var(--color-border-strong)',
-                              borderRadius: 'var(--radius-md)',
-                              background: 'var(--color-surface)',
-                            }}
-                          >
-                            <input
-                              type="range"
-                              min="0"
-                              max="1"
-                              step="0.1"
-                              value={agent.temperature}
-                              onChange={(e) => handleAgentChange(agent.name, 'temperature', parseFloat(e.target.value))}
-                              style={{ flex: 1, cursor: 'pointer' }}
-                            />
-                            <span
-                              className="bm-badge bm-badge-neutral"
-                              style={{ minWidth: '38px', justifyContent: 'center', fontVariantNumeric: 'tabular-nums' }}
-                            >
-                              {agent.temperature}
-                            </span>
-                          </div>
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                            低值严谨稳定，高值更具创意
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="bm-label">最大 Token 数</label>
-                          <div style={{ display: 'flex', gap: '8px' }}>
-                            <select
-                              value={
-                                [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens)
-                                  ? agent.max_tokens
-                                  : 'custom'
-                              }
-                              onChange={(e) => {
-                                if (e.target.value !== 'custom') {
-                                  handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value));
-                                }
-                              }}
-                              className="bm-select"
-                              style={{ flex: 1 }}
-                            >
-                              <option value={1024}>1,024</option>
-                              <option value={2048}>2,048</option>
-                              <option value={4096}>4,096</option>
-                              <option value={8192}>8,192</option>
-                              <option value={16384}>16,384</option>
-                              <option value={32768}>32,768</option>
-                              <option value={65536}>65,536</option>
-                              <option value={131072}>131,072</option>
-                              <option value="custom">自定义...</option>
-                            </select>
-                            {![1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens) && (
-                              <input
-                                type="number"
-                                value={agent.max_tokens}
-                                onChange={(e) => handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value) || 4096)}
-                                min={256}
-                                max={200000}
-                                className="bm-input"
-                                style={{ width: '110px' }}
-                              />
-                            )}
-                          </div>
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                            超出模型上限时自动截断
-                          </div>
-                        </div>
-                      </div>
-                    </details>
-                  </div>
-
-                  <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '8px 12px' }}>
-                    <div>
-                      <strong>推荐：</strong>
-                      {agent.name === 'interpret' && '强推理/长上下文模型，Temperature 0.1~0.3'}
-                      {agent.name === 'outline' && '综合能力强的模型，Temperature 0.4~0.6'}
-                      {agent.name === 'content' && '长输出能力强的模型，Temperature 0.6~0.8'}
-                      {agent.name === 'check' && '指令遵循强的模型，Temperature 0.1~0.2'}
-                      {agent.name === 'format' && '跟随默认模型，低 Temperature 即可'}
-                      {agent.name === 'final_check' && '强推理模型，Temperature 设为 0.1'}
-                      {agent.name === 'export' && '跟随默认模型，Temperature 设为 0'}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    );
-  };
-
   const renderRbacTab = () => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
       {rbacLoading && (
@@ -6189,360 +5609,6 @@ export default function SettingsPage() {
           </div>
         )}
       </div>
-    );
-  };
-
-  const renderSkillsTab = () => {
-    const keyword = skillFilter.trim().toLowerCase();
-    const filteredSkills = keyword
-      ? skills.filter((skill) => {
-          const rec = skill as Record<string, unknown>;
-          const name = String(rec.name || '').toLowerCase();
-          const desc = String(rec.description || '').toLowerCase();
-          const cat = String(rec.category || '').toLowerCase();
-          const triggers = Array.isArray(rec.triggers)
-            ? rec.triggers.map((t) => String(t).toLowerCase()).join(' ')
-            : '';
-          return name.includes(keyword) || desc.includes(keyword) || cat.includes(keyword) || triggers.includes(keyword);
-        })
-      : skills;
-
-    const modalName = String(viewingSkillDetail?.name || viewingSkillSummary?.name || '');
-    const modalCategory = String(viewingSkillDetail?.category || viewingSkillSummary?.category || '通用');
-    const modalVersion = String(viewingSkillDetail?.version || viewingSkillSummary?.version || '');
-    const modalDesc = String(viewingSkillDetail?.description || viewingSkillSummary?.description || '暂无说明');
-    const modalTriggers: string[] = Array.isArray(viewingSkillDetail?.triggers)
-      ? viewingSkillDetail.triggers
-      : Array.isArray(viewingSkillSummary?.triggers)
-      ? (viewingSkillSummary.triggers as unknown[]).map((t) => String(t))
-      : [];
-    const modalAgentKey = viewingSkillDetail?.agent_key || '';
-    const matchedAgent = modalAgentKey ? agents.find((a) => a.name === modalAgentKey) : null;
-
-    return (
-      <section className="bm-card bm-card-pad">
-        <div className="bm-card-header">
-          <div>
-            <h3 className="bm-section-title">
-              <Settings size={15} color="var(--color-primary)" />
-              <span>已注册 Skill</span>
-              <span className="bm-tab-count">{skills.length}</span>
-            </h3>
-          </div>
-          {skills.length > 0 && (
-            <div className="bm-search-box" style={{ width: '240px', maxWidth: '100%' }}>
-              <span className="bm-search-icon">
-                <Search size={13} />
-              </span>
-              <input
-                type="text"
-                value={skillFilter}
-                onChange={(e) => setSkillFilter(e.target.value)}
-                placeholder="筛选 Skill 名称、分类或触发词..."
-                className="bm-input bm-input-sm"
-              />
-            </div>
-          )}
-        </div>
-
-        {skills.length === 0 ? (
-          <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
-            暂无注册的 Skill
-          </div>
-        ) : filteredSkills.length === 0 ? (
-          <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
-            未找到匹配「{skillFilter}」的 Skill
-          </div>
-        ) : (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
-              gap: '12px',
-              alignItems: 'stretch',
-            }}
-          >
-            {filteredSkills.map((skill, i) => {
-              const rec = skill as Record<string, unknown>;
-              const name = (rec.name as string) || '-';
-              const desc = (rec.description as string) || '暂无说明';
-              const category = (rec.category as string) || '通用';
-              const version = (rec.version as string) || '';
-              const triggers = Array.isArray(rec.triggers)
-                ? (rec.triggers as unknown[]).map((t) => String(t)).filter(Boolean)
-                : [];
-              return (
-                <div
-                  key={`${name}-${i}`}
-                  style={{
-                    padding: '14px 16px',
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '10px',
-                    background: 'var(--color-surface)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    height: '100%',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
-                      <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.4, wordBreak: 'break-word' }}>
-                        {name}
-                      </div>
-                      <span className="bm-badge bm-badge-primary" style={{ flexShrink: 0 }}>
-                        {category}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
-                      {desc}
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '8px',
-                      paddingTop: '8px',
-                      borderTop: '1px solid var(--color-surface-muted)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' }}>
-                      {version && (
-                        <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-                          v{version}
-                        </span>
-                      )}
-                      {triggers.length > 0 && (
-                        <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                          {triggers.length} 个触发词
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleViewSkillDetail(rec)}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
-                      style={{ flexShrink: 0 }}
-                    >
-                      <Eye size={13} />
-                      <span>查看</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {viewingSkillSummary && (
-          <div
-            onClick={(e) => {
-              if (e.target === e.currentTarget) closeSkillDetailModal();
-            }}
-            style={{
-              position: 'fixed',
-              inset: 0,
-              background: 'rgba(15, 23, 42, 0.42)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              zIndex: 1000,
-              padding: '16px',
-            }}
-          >
-            <div
-              className="bm-card bm-card-pad"
-              style={{
-                width: '660px',
-                maxWidth: '94vw',
-                maxHeight: '86vh',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '16px',
-                boxShadow: 'var(--shadow-popover)',
-                overflow: 'hidden',
-              }}
-            >
-              <div className="bm-card-header" style={{ marginBottom: 0, flexShrink: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-                  <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
-                    <Settings size={16} color="var(--color-primary)" />
-                    <span style={{ fontFamily: 'var(--font-mono)' }}>{modalName}</span>
-                  </h3>
-                  <span className="bm-badge bm-badge-primary">{modalCategory}</span>
-                  {modalVersion && (
-                    <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)' }}>
-                      v{modalVersion}
-                    </span>
-                  )}
-                  {viewingSkillDetail && (
-                    <span
-                      className={`bm-badge ${
-                        viewingSkillDetail.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'
-                      }`}
-                    >
-                      {viewingSkillDetail.requires_llm ? 'AI 模型处理' : '本地规则处理'}
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={closeSkillDetailModal}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  aria-label="关闭 Skill 详情"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-
-              <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '2px' }}>
-                <div
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'var(--color-surface-subtle)',
-                    border: '1px solid var(--color-border)',
-                    fontSize: '13px',
-                    color: 'var(--color-text-body)',
-                    lineHeight: 1.6,
-                  }}
-                >
-                  {modalDesc}
-                </div>
-
-                {viewingSkillLoading && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                    <span>正在加载 Skill 详细配置与说明...</span>
-                  </div>
-                )}
-
-                {viewingSkillError && (
-                  <div className="bm-callout bm-callout-danger" style={{ fontSize: '12px', padding: '9px 12px' }}>
-                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-                    <span>{viewingSkillError}</span>
-                  </div>
-                )}
-
-                {viewingSkillDetail && (
-                  <>
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
-                        gap: '10px',
-                      }}
-                    >
-                      <div
-                        style={{
-                          padding: '10px 12px',
-                          borderRadius: 'var(--radius-md)',
-                          border: '1px solid var(--color-border)',
-                          background: 'var(--color-surface)',
-                        }}
-                      >
-                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
-                          关联智能体路由
-                        </div>
-                        <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)' }}>
-                          {!viewingSkillDetail.requires_llm
-                            ? '无需调用模型（纯本地逻辑）'
-                            : matchedAgent
-                            ? matchedAgent.display_name
-                            : '默认全局对话模型'}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div>
-                      <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-                        触发关键词
-                      </div>
-                      {modalTriggers.length > 0 ? (
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                          {modalTriggers.map((t) => (
-                            <span key={t} className="bm-badge bm-badge-neutral">
-                              {t}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                          无特定自然语言触发词（由业务流程或 Agent 显式调用）
-                        </div>
-                      )}
-                    </div>
-
-                    {Array.isArray(viewingSkillDetail.parameters) && viewingSkillDetail.parameters.length > 0 && (
-                      <div>
-                        <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-                          输入参数
-                        </div>
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                          {viewingSkillDetail.parameters.map((param) => (
-                            <code
-                              key={param}
-                              style={{
-                                fontSize: '12px',
-                                fontFamily: 'var(--font-mono)',
-                                padding: '2px 8px',
-                                borderRadius: 'var(--radius-sm)',
-                                background: 'var(--color-surface-muted)',
-                                border: '1px solid var(--color-border)',
-                                color: 'var(--color-text-body)',
-                              }}
-                            >
-                              {param}
-                            </code>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {(viewingSkillDetail.skill_doc || viewingSkillDetail.docstring) && (
-                      <div>
-                        <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-                          {viewingSkillDetail.skill_doc ? '技能说明文档 (SKILL.md)' : '实现说明'}
-                        </div>
-                        <pre
-                          style={{
-                            margin: 0,
-                            padding: '12px 14px',
-                            borderRadius: 'var(--radius-md)',
-                            border: '1px solid var(--color-border)',
-                            background: 'var(--color-surface-subtle)',
-                            fontSize: '12px',
-                            lineHeight: 1.65,
-                            color: 'var(--color-text-body)',
-                            whiteSpace: 'pre-wrap',
-                            wordBreak: 'break-word',
-                            fontFamily: 'var(--font-sans)',
-                          }}
-                        >
-                          {viewingSkillDetail.skill_doc || viewingSkillDetail.docstring}
-                        </pre>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', flexShrink: 0, paddingTop: '4px' }}>
-                <button
-                  type="button"
-                  onClick={closeSkillDetailModal}
-                  className="bm-btn bm-btn-secondary"
-                >
-                  关闭
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-      </section>
     );
   };
 
@@ -7685,7 +6751,8 @@ export default function SettingsPage() {
     { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
     { key: 'usage', label: '调用与用量统计', icon: <BarChart3 size={14} /> },
     { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
-    { key: 'agents', label: '分环节模型（高级）', icon: <Bot size={14} />, count: agents.length || undefined },
+    { key: 'templates', label: '样式模板', icon: <BookOpen size={14} />, count: templateCount || undefined },
+    { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
     ...(authRequired
       ? [
           { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} />, count: rbacUsers.length || undefined },
@@ -7702,7 +6769,7 @@ export default function SettingsPage() {
       <div className="bm-page-header">
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">平台设置</h2>
-          <p className="bm-page-subtitle">管理模型密钥、用量统计、运行参数与系统服务连接</p>
+          <p className="bm-page-subtitle">管理模型密钥、用量统计、运行参数、样式模板、智能体与 Skill 及系统服务连接</p>
         </div>
       </div>
 
@@ -7712,9 +6779,9 @@ export default function SettingsPage() {
           const tabTips: Record<SettingsTab, string> = {
             llm: '配置 AI 供应商、密钥及默认对话/检索/配图模型。',
             usage: '查看大语言模型、向量检索与 AI 生图的调用次数、Token 与张数统计。',
-            agents: '按需要为解读、目录、正文、审查等环节单独指定模型，留空跟随默认。',
+            agents: '配置各智能体的模型路由、上下文窗口、记忆轮数、提示词及绑定的 Skill。',
             preferences: '设置并发速度、编写模式、配图与标讯采集默认值。',
-            skills: '查看系统内置招投标业务处理模块。',
+            templates: '管理标书导出与 Word 排版共用的版式样式模板，支持查看内置规范与自定义配置。',
             connection: '切换单机或远程团队服务，管理局域网访问。',
             users: '管理团队账号与启停状态。',
             rbac: '配置角色权限范围。',
@@ -7739,10 +6806,28 @@ export default function SettingsPage() {
 
       {activeTab === 'users' && authRequired && renderUsersTab()}
       {activeTab === 'rbac' && authRequired && renderRbacTab()}
-      {activeTab === 'agents' && renderAgentsTab()}
+      {activeTab === 'agents' && (
+        <AgentSkillSettingsPanel
+          agents={agents}
+          skills={skills}
+          hubProviders={hubProviders}
+          defaultLlmProviderId={hubBindings.llm.provider_id}
+          defaultLlmModel={hubBindings.llm.model}
+          initialView={agentsInitialView}
+          onViewChange={handleAgentSkillViewChange}
+          onAgentsChange={setAgents}
+          onRefreshAll={refreshAgentsAndSkills}
+          onNavigateToLlm={() => handleSelectTab('llm')}
+        />
+      )}
       {activeTab === 'llm' && renderLLMTab()}
       {activeTab === 'usage' && renderUsageTab()}
-      {activeTab === 'skills' && renderSkillsTab()}
+      {activeTab === 'templates' && (
+        <StyleTemplateSettingsPanel
+          initialTemplate={searchParams.get('template') || undefined}
+          onTemplateCountChange={setTemplateCount}
+        />
+      )}
       {activeTab === 'connection' && isElectron && renderConnectionTab()}
       {activeTab === 'preferences' && renderPreferencesTab()}
     </div>

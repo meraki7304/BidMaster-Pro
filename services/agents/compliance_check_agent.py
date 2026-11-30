@@ -25,6 +25,7 @@ class ComplianceCheckAgent(Agent):
 - 优先通过DB获取信息，减少不必要的Agent间通信
 - 列出所有不合规项，按严重程度排序（致命/警告/建议）"""
     default_temperature: float = 0.1
+    default_max_iterations: int = 10
     available_tools: list[str] = [
         "compliance_check", "mandatory_check", "consistency_check",
         "query_tender_doc_db", "query_analysis_db", "query_outline_db",
@@ -35,13 +36,16 @@ class ComplianceCheckAgent(Agent):
         self.ensure_enabled()
         project_id = kwargs.get("project_id", "")
 
-        if project_id and self.ctx.db:
-            try:
-                await self._memory.restore_from_db(project_id)
-            except Exception:
-                pass
+        if self.enable_project_context:
+            if project_id and self.ctx.db:
+                try:
+                    await self._memory.restore_from_db(project_id)
+                except Exception:
+                    pass
+        else:
+            self._memory._static_context.clear()
 
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 10),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

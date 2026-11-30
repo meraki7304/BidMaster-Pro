@@ -36,13 +36,13 @@ import {
   ChevronDown,
   ChevronUp,
   CheckCircle2,
-  Layers,
   Sparkles,
   Download,
   ArrowRight,
   ClipboardPaste,
   Compass,
   Send,
+  Info,
 } from 'lucide-react';
 import {
   newsApi,
@@ -52,6 +52,7 @@ import {
   type BackgroundTaskResponse,
   type TenderCatalogResponse,
   type TenderNoticeItem,
+  type TenderRegionSpec,
   type TenderSourceSpec,
   type DirectCrawlResponse,
   type DirectCrawlSiteNotice,
@@ -557,14 +558,14 @@ export default function NewsPage() {
   const [error, setError] = useState<string>('');
   const [toastMsg, setToastMsg] = useState<string>('');
 
-  // 目录元数据（六张网、16 源头、时间窗口、公告类型、省份、浏览器状态）
+  // 目录元数据（地区分布、官方招采站、时间窗口、公告类型、省份、浏览器状态）
   const [catalog, setCatalog] = useState<TenderCatalogResponse | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
 
   // ========== Tab 1: 标讯搜索库 ==========
   const [showPortalNav, setShowPortalNav] = useState(false);
+  const [portalNavRegion, setPortalNavRegion] = useState<string>('all');
   const [searchQ, setSearchQ] = useState('');
-  const [searchNet, setSearchNet] = useState('');
   const [searchNoticeType, setSearchNoticeType] = useState('');
   const [searchArea, setSearchArea] = useState('');
   const [searchSourceId, setSearchSourceId] = useState('');
@@ -613,11 +614,13 @@ export default function NewsPage() {
       initialNewsSnap?.completedConvertProject ?? null,
     );
 
-  // ========== Tab 2: 全网标讯采集 ==========
+  // ========== Tab 2: 源头直采 ==========
   const [showMoreNoticeFilters, setShowMoreNoticeFilters] = useState(false);
-  const [showSiteStatusGrid, setShowSiteStatusGrid] = useState(false);
+  const [showSiteStatusGrid, setShowSiteStatusGrid] = useState(true);
   const [showAdvCrawl, setShowAdvCrawl] = useState(false);
-  const [crawlerNetFilter, setCrawlerNetFilter] = useState<string>('all');
+  const [crawlerRegionFilter, setCrawlerRegionFilter] = useState<string>('all');
+  const [siteSearchKeyword, setSiteSearchKeyword] = useState('');
+  const [siteOnlySearchable, setSiteOnlySearchable] = useState(false);
   const [crawlLookbackHours, setCrawlLookbackHours] = useState<number>(
     () => usePreferencesStore.getState().defaultNewsLookbackHours,
   );
@@ -628,7 +631,8 @@ export default function NewsPage() {
     () => usePreferencesStore.getState().defaultNewsMaxPages,
   );
   const [crawlPace, setCrawlPace] = useState<string>('fast');
-  const [crawlStrictFilter, setCrawlStrictFilter] = useState<boolean>(false);
+  // 默认 false：填写关键词时严格过滤，仅入库命中关键词的标讯；开启时同时保留未命中公告并将命中项置顶
+  const [crawlKeepUnmatched, setCrawlKeepUnmatched] = useState<boolean>(false);
   const [crawlTaskId, setCrawlTaskId] = useState<string | null>(initialNewsSnap?.crawlTaskId ?? null);
   const [crawlingTarget, setCrawlingTarget] = useState<string>(initialNewsSnap?.crawlingTarget || ''); // '' | 'net:...' | source.id
   const [crawlProgress, setCrawlProgress] = useState<CrawlProgressState | null>(
@@ -682,8 +686,9 @@ export default function NewsPage() {
   const [newTaskKeywords, setNewTaskKeywords] = useState('');
   const [newTaskExclude, setNewTaskExclude] = useState('');
   const [newTaskMustContain, setNewTaskMustContain] = useState('');
-  const [newTaskNets, setNewTaskNets] = useState<string[]>([]);
+  const [newTaskRegions, setNewTaskRegions] = useState<string[]>([]);
   const [newTaskSources, setNewTaskSources] = useState<string[]>([]);
+  const [newTaskSiteRegionFilter, setNewTaskSiteRegionFilter] = useState<string>('all');
   const [newTaskCustomSites, setNewTaskCustomSites] = useState('');
   const [newTaskWebhook, setNewTaskWebhook] = useState('');
   const [newTaskLookback, setNewTaskLookback] = useState<number>(
@@ -836,7 +841,6 @@ export default function NewsPage() {
   const loadNotices = useCallback(
     async (overrides?: {
       q?: string;
-      biz_net?: string;
       notice_type?: string;
       area?: string;
       source_id?: string;
@@ -851,7 +855,6 @@ export default function NewsPage() {
       setNoticesLoading(true);
       try {
         const qVal = overrides?.q !== undefined ? overrides.q : searchQ;
-        const netVal = overrides?.biz_net !== undefined ? overrides.biz_net : searchNet;
         const typeVal = overrides?.notice_type !== undefined ? overrides.notice_type : searchNoticeType;
         const areaVal = overrides?.area !== undefined ? overrides.area : searchArea;
         const srcVal = overrides?.source_id !== undefined ? overrides.source_id : searchSourceId;
@@ -868,7 +871,6 @@ export default function NewsPage() {
 
         const res = await newsApi.searchNotices({
           q: qVal.trim() || undefined,
-          biz_net: netVal || undefined,
           notice_type: typeVal || undefined,
           area: areaVal || undefined,
           source_id: srcVal || undefined,
@@ -886,7 +888,6 @@ export default function NewsPage() {
         // 在无筛选条件下记录库内总量快照，供后台定时巡检轮询比对新入库条数
         if (
           !qVal.trim() &&
-          !netVal &&
           !typeVal &&
           !areaVal &&
           !srcVal &&
@@ -905,7 +906,6 @@ export default function NewsPage() {
     },
     [
       searchQ,
-      searchNet,
       searchNoticeType,
       searchArea,
       searchSourceId,
@@ -2443,12 +2443,27 @@ export default function NewsPage() {
     return map;
   }, [catalog]);
 
-  const netMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const n of catalog?.nets || []) {
-      map.set(n.id, n.name);
+  const regionList = useMemo<TenderRegionSpec[]>(() => {
+    if (catalog?.regions && catalog.regions.length > 0) {
+      return catalog.regions;
     }
-    return map;
+    const grouped = new Map<string, TenderSourceSpec[]>();
+    for (const s of catalog?.sources || []) {
+      const reg = s.region || '全国';
+      const arr = grouped.get(reg) || [];
+      arr.push(s);
+      grouped.set(reg, arr);
+    }
+    return Array.from(grouped.entries()).map(([region, list]) => ({
+      region,
+      source_ids: list.map((s) => s.id),
+      source_count: list.length,
+      searchable_count: list.filter((s) => s.supports_keyword_search).length,
+    }));
+  }, [catalog]);
+
+  const searchableSourceCount = useMemo(() => {
+    return (catalog?.sources || []).filter((s) => s.supports_keyword_search).length;
   }, [catalog]);
 
   const openBreakerCount = useMemo(() => {
@@ -2681,13 +2696,6 @@ export default function NewsPage() {
   };
 
   // ========== 标讯搜索库交互 ==========
-  const handleSelectSearchNet = (netId: string) => {
-    setSearchNet(netId);
-    setSearchSourceId('');
-    setSearchPage(1);
-    void loadNotices({ biz_net: netId, source_id: '', page: 1 });
-  };
-
   const handleSearchSubmit = () => {
     setSearchPage(1);
     void loadNotices({ page: 1 });
@@ -2695,7 +2703,6 @@ export default function NewsPage() {
 
   const handleSearchReset = () => {
     setSearchQ('');
-    setSearchNet('');
     setSearchNoticeType('');
     setSearchArea('');
     setSearchSourceId('');
@@ -2707,7 +2714,6 @@ export default function NewsPage() {
     setSearchPage(1);
     void loadNotices({
       q: '',
-      biz_net: '',
       notice_type: '',
       area: '',
       source_id: '',
@@ -2727,7 +2733,6 @@ export default function NewsPage() {
       const { budget_min, budget_max } = resolveBudgetRange(searchBudgetRange);
       const res = await newsApi.exportNoticesExcel({
         q: searchQ.trim() || undefined,
-        biz_net: searchNet || undefined,
         notice_type: searchNoticeType || undefined,
         area: searchArea || undefined,
         source_id: searchSourceId || undefined,
@@ -2777,7 +2782,6 @@ export default function NewsPage() {
           threshold: aiPickThreshold,
           limit: aiPickLimit,
           q: searchQ.trim() || undefined,
-          biz_net: searchNet || undefined,
           source_id: searchSourceId || undefined,
           notice_type: searchNoticeType || undefined,
           area: searchArea || undefined,
@@ -2874,7 +2878,6 @@ export default function NewsPage() {
 
   const handleJumpToNoticesResetAll = () => {
     setSearchQ('');
-    setSearchNet('');
     setSearchNoticeType('');
     setSearchArea('');
     setSearchSourceId('');
@@ -2887,7 +2890,6 @@ export default function NewsPage() {
     setActiveTab('notices');
     void loadNotices({
       q: '',
-      biz_net: '',
       notice_type: '',
       area: '',
       source_id: '',
@@ -3007,6 +3009,7 @@ export default function NewsPage() {
     estimatedTotal: number,
     payload: {
       source_ids?: string[];
+      regions?: string[];
       biz_nets?: string[];
     },
   ) => {
@@ -3019,7 +3022,7 @@ export default function NewsPage() {
       lookback_hours: crawlLookbackHours,
       max_pages: crawlMaxPages,
       pace: crawlPace,
-      strict_filter: crawlStrictFilter,
+      strict_filter: !crawlKeepUnmatched,
     };
 
     const initialProgress: CrawlProgressState = {
@@ -3209,15 +3212,19 @@ export default function NewsPage() {
     });
   };
 
-  const handleDirectCrawlNet = async (netId: string, label: string) => {
+  const handleDirectCrawlRegion = async (region: string, label: string) => {
     const sources = catalog?.sources || [];
-    const targetCount =
-      netId === 'all' ? sources.length : sources.filter((s) => s.net_id === netId).length;
-    const payload =
-      netId === 'all'
-        ? { source_ids: sources.map((s) => s.id) }
-        : { biz_nets: [netId] };
-    await executeStreamCrawl(`net:${netId}`, label, Math.max(1, targetCount), payload);
+    const hasKeyword = Boolean(crawlKeywords.trim() || crawlMustContain.trim());
+    if (region === 'all') {
+      // 未指定特定地区时交由后端按关键词智能调度支持站内检索的综合政采核心源，避免空跑全部 75 个源导致超时
+      const est = hasKeyword ? Math.min(18, Math.max(12, searchableSourceCount)) : 10;
+      await executeStreamCrawl('region:all', label, est, {});
+      return;
+    }
+    const targetCount = sources.filter((s) => (s.region || '全国') === region).length;
+    await executeStreamCrawl(`region:${region}`, label, Math.max(1, targetCount), {
+      regions: [region],
+    });
   };
 
   const handleResetBreaker = async (sourceId?: string) => {
@@ -3315,9 +3322,9 @@ export default function NewsPage() {
   };
 
   // ========== 监控任务操作 ==========
-  const toggleNewTaskNet = (netId: string) => {
-    setNewTaskNets((prev) =>
-      prev.includes(netId) ? prev.filter((id) => id !== netId) : [...prev, netId],
+  const toggleNewTaskRegion = (region: string) => {
+    setNewTaskRegions((prev) =>
+      prev.includes(region) ? prev.filter((r) => r !== region) : [...prev, region],
     );
   };
 
@@ -3346,7 +3353,7 @@ export default function NewsPage() {
         keywords: newTaskKeywords.trim(),
         exclude_keywords: newTaskExclude.trim(),
         must_contain_keywords: newTaskMustContain.trim(),
-        biz_nets: newTaskNets,
+        regions: newTaskRegions,
         sites: mergedSites,
         lookback_hours: newTaskLookback,
         max_pages: newTaskMaxPages,
@@ -3358,8 +3365,9 @@ export default function NewsPage() {
       setNewTaskKeywords('');
       setNewTaskExclude('');
       setNewTaskMustContain('');
-      setNewTaskNets([]);
+      setNewTaskRegions([]);
       setNewTaskSources([]);
+      setNewTaskSiteRegionFilter('all');
       setNewTaskCustomSites('');
       setNewTaskWebhook('');
       setNewTaskLookback(usePreferencesStore.getState().defaultNewsLookbackHours);
@@ -3686,12 +3694,14 @@ export default function NewsPage() {
 
   // ========== Tab 1: 标讯搜索库 ==========
   const renderNoticesTab = () => {
-    const activeNetSpec = catalog?.nets.find((n) => n.id === searchNet);
-    const filteredSourceOptions = searchNet
-      ? (catalog?.sources || []).filter((s) => s.net_id === searchNet)
-      : catalog?.sources || [];
+    const allSources = catalog?.sources || [];
+    const filteredSourceOptions = searchArea
+      ? [
+          ...allSources.filter((s) => (s.region || '全国') === searchArea),
+          ...allSources.filter((s) => (s.region || '全国') !== searchArea),
+        ]
+      : allSources;
     const activeFilterCount =
-      (searchNet ? 1 : 0) +
       (searchNoticeType ? 1 : 0) +
       (searchArea ? 1 : 0) +
       (searchSourceId ? 1 : 0) +
@@ -3803,7 +3813,7 @@ export default function NewsPage() {
                 aria-expanded={showPortalNav}
               >
                 <Compass size={14} />
-                <span>官网直达 ({catalog?.sources.length || 16})</span>
+                <span>官网直达 ({catalog?.sources.length || 0} 站)</span>
                 {showPortalNav ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               </button>
 
@@ -3818,7 +3828,7 @@ export default function NewsPage() {
             </div>
           </div>
 
-          {/* 次行：核心常用筛选 + 默认折叠的「更多筛选」 */}
+          {/* 次行：突出「所属地区」+ 公告类型 + 默认折叠的「更多筛选」 */}
           {(() => {
             const extraFilterCount =
               (searchSourceId ? 1 : 0) +
@@ -3831,21 +3841,29 @@ export default function NewsPage() {
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(176px, 1fr))',
                     gap: '10px',
                     alignItems: 'center',
                   }}
                 >
                   <select
-                    aria-label="按来源渠道筛选"
-                    value={searchNet}
-                    onChange={(e) => handleSelectSearchNet(e.target.value)}
+                    aria-label="按所属地区筛选标书"
+                    value={searchArea}
+                    onChange={(e) => {
+                      setSearchArea(e.target.value);
+                      setSearchPage(1);
+                      void loadNotices({ area: e.target.value, page: 1 });
+                    }}
                     className="bm-select"
+                    style={{
+                      borderColor: searchArea ? 'var(--color-primary-border)' : undefined,
+                      fontWeight: searchArea ? 600 : undefined,
+                    }}
                   >
-                    <option value="">全部来源渠道</option>
-                    {(catalog?.nets || []).map((net) => (
-                      <option key={net.id} value={net.id}>
-                        {net.name} ({net.source_count}站)
+                    <option value="">所属地区：全部（全国及各省市）</option>
+                    {(catalog?.provinces || []).map((p) => (
+                      <option key={p} value={p}>
+                        所属地区：{p}
                       </option>
                     ))}
                   </select>
@@ -3869,19 +3887,19 @@ export default function NewsPage() {
                   </select>
 
                   <select
-                    aria-label="按省份地区筛选"
-                    value={searchArea}
+                    aria-label="按预算范围筛选"
+                    value={searchBudgetRange}
                     onChange={(e) => {
-                      setSearchArea(e.target.value);
+                      const nextRange = e.target.value as BudgetRangeKey;
+                      setSearchBudgetRange(nextRange);
                       setSearchPage(1);
-                      void loadNotices({ area: e.target.value, page: 1 });
+                      void loadNotices({ budget_range: nextRange, page: 1 });
                     }}
                     className="bm-select"
                   >
-                    <option value="">全部省份地区</option>
-                    {(catalog?.provinces || []).map((p) => (
-                      <option key={p} value={p}>
-                        {p}
+                    {BUDGET_RANGE_OPTIONS.map((opt) => (
+                      <option key={opt.value || 'all'} value={opt.value}>
+                        {opt.label}
                       </option>
                     ))}
                   </select>
@@ -3906,7 +3924,7 @@ export default function NewsPage() {
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(158px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
                       gap: '10px',
                       alignItems: 'center',
                       padding: '10px 12px',
@@ -3925,28 +3943,10 @@ export default function NewsPage() {
                       }}
                       className="bm-select"
                     >
-                      <option value="">全部招采站点</option>
+                      <option value="">全部招采站点 ({filteredSourceOptions.length} 站)</option>
                       {filteredSourceOptions.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
-
-                    <select
-                      aria-label="按预算范围筛选"
-                      value={searchBudgetRange}
-                      onChange={(e) => {
-                        const nextRange = e.target.value as BudgetRangeKey;
-                        setSearchBudgetRange(nextRange);
-                        setSearchPage(1);
-                        void loadNotices({ budget_range: nextRange, page: 1 });
-                      }}
-                      className="bm-select"
-                    >
-                      {BUDGET_RANGE_OPTIONS.map((opt) => (
-                        <option key={opt.value || 'all'} value={opt.value}>
-                          {opt.label}
+                          [{s.region || '全国'}] {s.name}
                         </option>
                       ))}
                     </select>
@@ -4036,8 +4036,8 @@ export default function NewsPage() {
             );
           })()}
 
-          {/* 领域说明 / 监控任务筛选状态条 */}
-          {(activeNetSpec || searchTaskId) && (
+          {/* 监控任务筛选状态条 */}
+          {searchTaskId && (
             <div
               style={{
                 marginTop: '10px',
@@ -4047,40 +4047,32 @@ export default function NewsPage() {
                 flexWrap: 'wrap',
               }}
             >
-              {activeNetSpec && (
-                <span className="bm-section-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                  <Layers size={13} color="var(--color-primary)" />
-                  <span>{activeNetSpec.summary}</span>
-                </span>
-              )}
-              {searchTaskId && (
-                <span className="bm-badge bm-badge-primary">
-                  <span>已按监控任务筛选</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchTaskId('');
-                      setSearchPage(1);
-                      void loadNotices({ task_id: '', page: 1 });
-                    }}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      color: 'inherit',
-                      cursor: 'pointer',
-                      display: 'inline-flex',
-                      padding: 0,
-                    }}
-                    title="清除任务筛选"
-                  >
-                    <X size={12} />
-                  </button>
-                </span>
-              )}
+              <span className="bm-badge bm-badge-primary">
+                <span>已按监控任务筛选</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchTaskId('');
+                    setSearchPage(1);
+                    void loadNotices({ task_id: '', page: 1 });
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    padding: 0,
+                  }}
+                  title="清除任务筛选"
+                >
+                  <X size={12} />
+                </button>
+              </span>
             </div>
           )}
 
-          {/* 渐进式披露：16 大官方招投标网站直达导航 */}
+          {/* 渐进式披露：全国及各省市官方招投标网站直达导航（按地区分组） */}
           {showPortalNav && (
             <div
               style={{
@@ -4094,48 +4086,69 @@ export default function NewsPage() {
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
                 <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                  16 大官方招投标网站直达导航
+                  官方招采网站直达导航（按地区 · 共 {allSources.length} 站）
                 </span>
                 <span className="bm-section-meta">
-                  点击打开官网，复制正文后可粘贴导入
+                  点击直达官网查看，复制正文后可点击「粘贴网页公告导入」入库
                 </span>
               </div>
-              {(catalog?.nets || []).map((net) => {
-                const netSources = (catalog?.sources || []).filter((s) => s.net_id === net.id);
-                if (netSources.length === 0) return null;
-                return (
-                  <div
-                    key={net.id}
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: '128px minmax(0, 1fr)',
-                      gap: '10px',
-                      alignItems: 'start',
-                    }}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                <button
+                  type="button"
+                  onClick={() => setPortalNavRegion('all')}
+                  className={`bm-btn bm-btn-sm ${portalNavRegion === 'all' ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                >
+                  全部地区 ({allSources.length})
+                </button>
+                {regionList.map((reg) => (
+                  <button
+                    key={reg.region}
+                    type="button"
+                    onClick={() => setPortalNavRegion(reg.region)}
+                    className={`bm-btn bm-btn-sm ${portalNavRegion === reg.region ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
                   >
-                    <span
-                      className="bm-badge bm-badge-neutral"
-                      style={{ justifyContent: 'center', height: '26px', marginTop: '2px' }}
+                    {reg.region} ({reg.source_count})
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '300px', overflowY: 'auto', paddingRight: '4px' }}>
+                {(portalNavRegion === 'all' ? regionList : regionList.filter((r) => r.region === portalNavRegion)).map((reg) => {
+                  const regSources = allSources.filter((s) => (s.region || '全国') === reg.region);
+                  if (regSources.length === 0) return null;
+                  return (
+                    <div
+                      key={reg.region}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '88px minmax(0, 1fr)',
+                        gap: '10px',
+                        alignItems: 'start',
+                      }}
                     >
-                      {net.name}
-                    </span>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                      {netSources.map((src) => (
-                        <button
-                          key={src.id}
-                          type="button"
-                          onClick={() => openExternalUrl(src.home_url || src.origin)}
-                          title={`在系统默认浏览器打开：${src.home_url || src.origin}`}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                        >
-                          <span>{src.name}</span>
-                          <ExternalLink size={11} color="var(--color-text-muted)" />
-                        </button>
-                      ))}
+                      <span
+                        className="bm-badge bm-badge-primary"
+                        style={{ justifyContent: 'center', height: '26px', marginTop: '2px' }}
+                      >
+                        <MapPin size={11} /> {reg.region}
+                      </span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        {regSources.map((src) => (
+                          <button
+                            key={src.id}
+                            type="button"
+                            onClick={() => openExternalUrl(src.home_url || src.origin)}
+                            title={`在系统默认浏览器打开：${src.home_url || src.origin}`}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                          >
+                            <span>{src.name}</span>
+                            <ExternalLink size={11} color="var(--color-text-muted)" />
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
@@ -4504,8 +4517,8 @@ export default function NewsPage() {
               <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
                 暂无符合条件的招投标公告
               </div>
-              <div style={{ fontSize: '13px', maxWidth: '520px', marginBottom: '18px' }}>
-                可切换至「全网标讯采集」一键拉取最新标讯，或展开「官网直达」复制正文后点击「粘贴网页公告导入」
+              <div style={{ fontSize: '13px', maxWidth: '540px', marginBottom: '18px' }}>
+                此处检索的是<strong>已采集入库到本地</strong>的全部标讯。可切换至「源头直采」从全国及各省市官网实时抓取入库，或展开「官网直达」复制正文后粘贴导入。
               </div>
               <div style={{ display: 'inline-flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button
@@ -4514,7 +4527,7 @@ export default function NewsPage() {
                   className="bm-btn bm-btn-primary"
                 >
                   <Globe size={14} />
-                  <span>前往全网标讯采集</span>
+                  <span>前往源头直采</span>
                 </button>
                 <button
                   type="button"
@@ -4522,7 +4535,7 @@ export default function NewsPage() {
                   className="bm-btn bm-btn-secondary"
                 >
                   <Compass size={14} />
-                  <span>展开 16 大官网直达</span>
+                  <span>展开官方招采网站直达</span>
                 </button>
                 <button
                   type="button"
@@ -4573,6 +4586,14 @@ export default function NewsPage() {
                           }}
                         >
                           {renderNoticeTypeBadge(item.notice_type)}
+                          {item.area && (
+                            <span
+                              className={`bm-badge ${item.area !== '全国' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                              style={{ fontWeight: 600 }}
+                            >
+                              <MapPin size={11} /> {item.area}
+                            </span>
+                          )}
                           {item.relevance_score > 0 && (
                             <span
                               className={`bm-badge ${item.relevance_score >= 0.6 ? 'bm-badge-success' : 'bm-badge-primary'}`}
@@ -4581,13 +4602,8 @@ export default function NewsPage() {
                               <Sparkles size={11} /> AI 匹配 {(item.relevance_score * 100).toFixed(0)}%
                             </span>
                           )}
-                          {item.biz_net && (
-                            <span className="bm-badge bm-badge-neutral">{item.biz_net}</span>
-                          )}
-                          {item.area && (
-                            <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
-                              <MapPin size={11} /> {item.area}
-                            </span>
+                          {item.industry && (
+                            <span className="bm-badge bm-badge-neutral">{item.industry}</span>
                           )}
                           {item.has_annex && (
                             <span className="bm-badge bm-badge-primary">
@@ -4880,17 +4896,39 @@ export default function NewsPage() {
     );
   };
 
-  // ========== Tab 2: 六张网采集台 ==========
+  // ========== Tab 2: 源头直采（按地区与关键词实时采集） ==========
   const renderCrawlerTab = () => {
-    const nets = catalog?.nets || [];
     const sources = catalog?.sources || [];
-    const visibleNets =
-      crawlerNetFilter === 'all' ? nets : nets.filter((n) => n.id === crawlerNetFilter);
-    const currentNetLabel =
-      crawlerNetFilter === 'all'
-        ? `全部 ${sources.length} 个源头`
-        : netMap.get(crawlerNetFilter) || '所选领域';
+    const hasCrawlKeyword = Boolean(crawlKeywords.trim() || crawlMustContain.trim());
+    const selectedRegionSpec = regionList.find((r) => r.region === crawlerRegionFilter);
+    const currentRegionLabel =
+      crawlerRegionFilter === 'all'
+        ? hasCrawlKeyword
+          ? '全网智能优选核心检索源'
+          : '全网核心精选源'
+        : `${crawlerRegionFilter}（${selectedRegionSpec?.source_count || 0} 站）`;
     const isBusy = Boolean(crawlingTarget);
+
+    const siteKwLow = siteSearchKeyword.trim().toLowerCase();
+    const visibleRegions = (
+      crawlerRegionFilter === 'all'
+        ? regionList
+        : regionList.filter((r) => r.region === crawlerRegionFilter)
+    )
+      .map((reg) => {
+        const regSources = sources.filter((s) => {
+          if ((s.region || '全国') !== reg.region) return false;
+          if (siteOnlySearchable && !s.supports_keyword_search) return false;
+          if (siteKwLow) {
+            const hay = `${s.name} ${s.industry} ${s.region} ${s.origin}`.toLowerCase();
+            if (!hay.includes(siteKwLow)) return false;
+          }
+          return true;
+        });
+        return { ...reg, filteredSources: regSources };
+      })
+      .filter((reg) => reg.filteredSources.length > 0);
+    const filteredSiteTotal = visibleRegions.reduce((acc, r) => acc + r.filteredSources.length, 0);
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -4899,7 +4937,7 @@ export default function NewsPage() {
           <div className="bm-card-header" style={{ alignItems: 'center', marginBottom: '16px' }}>
             <h3 className="bm-section-title">
               <Globe size={16} color="var(--color-primary)" />
-              <span>全网标讯采集设置</span>
+              <span>源头直采设置</span>
             </h3>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
               {openBreakerCount > 0 && (
@@ -4915,19 +4953,19 @@ export default function NewsPage() {
               )}
               <button
                 type="button"
-                onClick={() => void handleDirectCrawlNet(crawlerNetFilter, currentNetLabel)}
+                onClick={() => void handleDirectCrawlRegion(crawlerRegionFilter, currentRegionLabel)}
                 disabled={isBusy || sources.length === 0}
                 className="bm-btn bm-btn-primary"
               >
-                {crawlingTarget === `net:${crawlerNetFilter}` ? (
+                {crawlingTarget === `region:${crawlerRegionFilter}` ? (
                   <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
                 ) : (
                   <Zap size={14} />
                 )}
                 <span>
-                  {crawlingTarget === `net:${crawlerNetFilter}`
+                  {crawlingTarget === `region:${crawlerRegionFilter}`
                     ? '正在批量采集...'
-                    : `开始批量采集（${currentNetLabel}）`}
+                    : `开始批量采集（${currentRegionLabel}）`}
                 </span>
               </button>
             </div>
@@ -4936,10 +4974,10 @@ export default function NewsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'minmax(180px, 240px) minmax(0, 1fr) auto',
+              gridTemplateColumns: 'minmax(180px, 230px) minmax(0, 1fr) auto',
               gap: '12px',
               alignItems: 'end',
-              marginBottom: '12px',
+              marginBottom: '8px',
             }}
           >
             <div>
@@ -4960,14 +4998,19 @@ export default function NewsPage() {
             </div>
 
             <div>
-              <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                站内 / 过滤关键词（可选）
+              <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px', fontWeight: 600 }}>
+                采集关键词（必含过滤）
               </label>
               <input
                 type="text"
                 value={crawlKeywords}
                 onChange={(e) => setCrawlKeywords(e.target.value)}
-                placeholder="如：智慧电网, 算力中心"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !isBusy && sources.length > 0) {
+                    void handleDirectCrawlRegion(crawlerRegionFilter, currentRegionLabel);
+                  }
+                }}
+                placeholder="如：心理, 心理健康, 咨询服务（留空则采集最新全部公告）"
                 className="bm-input"
               />
             </div>
@@ -4980,12 +5023,29 @@ export default function NewsPage() {
             >
               {showAdvCrawl ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               <span>{showAdvCrawl ? '收起高级过滤与抓取参数' : '展开高级过滤与抓取参数'}</span>
-              {(crawlMustContain.trim() || crawlExclude.trim() || crawlStrictFilter) && !showAdvCrawl && (
+              {(crawlMustContain.trim() || crawlExclude.trim() || crawlKeepUnmatched) && !showAdvCrawl && (
                 <span className="bm-badge bm-badge-primary" style={{ height: '18px', fontSize: '11px', padding: '0 6px' }}>
                   已设条件
                 </span>
               )}
             </button>
+          </div>
+
+          <div
+            className="bm-section-meta"
+            style={{
+              marginBottom: '12px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              flexWrap: 'wrap',
+              lineHeight: 1.5,
+            }}
+          >
+            <Info size={13} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+            <span>
+              填写关键词后，支持站内搜索的官网将自动按词直搜，且<strong>默认严格过滤、仅保留标题或正文命中关键词的标讯</strong>（逗号、顿号或空格分隔，多词命中任一即可；留空则抓取时间范围内最新公告）。
+            </span>
           </div>
 
           {showAdvCrawl && (
@@ -5010,13 +5070,13 @@ export default function NewsPage() {
               >
                 <div>
                   <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
-                    必含关键词（可选）
+                    附加同时必含词（AND，可选）
                   </label>
                   <input
                     type="text"
                     value={crawlMustContain}
                     onChange={(e) => setCrawlMustContain(e.target.value)}
-                    placeholder="逗号分隔，全部满足"
+                    placeholder="逗号分隔，须全部同时包含"
                     className="bm-input"
                   />
                 </div>
@@ -5069,7 +5129,7 @@ export default function NewsPage() {
                 </div>
               </div>
 
-              {/* 严格关键词入库开关 */}
+              {/* 宽松保留开关（默认关闭，保持严格关键词过滤） */}
               <div
                 style={{
                   paddingTop: '10px',
@@ -5095,47 +5155,51 @@ export default function NewsPage() {
                 >
                   <input
                     type="checkbox"
-                    checked={crawlStrictFilter}
-                    onChange={(e) => setCrawlStrictFilter(e.target.checked)}
+                    checked={crawlKeepUnmatched}
+                    onChange={(e) => setCrawlKeepUnmatched(e.target.checked)}
                   />
-                  <span>仅入库命中关键词的公告</span>
+                  <span>同时保留未命中关键词的同批次公告（仅将命中项置顶）</span>
                 </label>
                 <span className="bm-section-meta">
-                  不勾选时保留全部最新公告并置顶命中项
+                  默认关闭：严格剔除无关公告，确保入库结果 100% 命中关键词
                 </span>
               </div>
             </div>
           )}
 
-          {/* 领域切换分段栏 */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <span className="bm-section-meta" style={{ fontWeight: 600 }}>
-              业务网范围
+          {/* 地区范围切换分段栏 */}
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap' }}>
+            <span
+              className="bm-section-meta"
+              style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px', paddingTop: '7px' }}
+            >
+              <MapPin size={13} color="var(--color-primary)" />
+              <span>地区范围</span>
             </span>
-            <div className="bm-segmented" role="tablist" aria-label="按业务网筛选采集源" style={{ flexWrap: 'wrap' }}>
+            <div className="bm-segmented" role="tablist" aria-label="按地区筛选采集源" style={{ flexWrap: 'wrap', flex: 1 }}>
               <button
                 type="button"
                 role="tab"
-                aria-selected={crawlerNetFilter === 'all'}
-                onClick={() => setCrawlerNetFilter('all')}
-                className={`bm-segmented-item${crawlerNetFilter === 'all' ? ' is-active' : ''}`}
+                aria-selected={crawlerRegionFilter === 'all'}
+                onClick={() => setCrawlerRegionFilter('all')}
+                className={`bm-segmented-item${crawlerRegionFilter === 'all' ? ' is-active' : ''}`}
               >
                 <span>全部</span>
                 <span className="bm-tab-count">{sources.length}</span>
               </button>
-              {nets.map((net) => {
-                const active = crawlerNetFilter === net.id;
+              {regionList.map((reg) => {
+                const active = crawlerRegionFilter === reg.region;
                 return (
                   <button
-                    key={net.id}
+                    key={reg.region}
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    onClick={() => setCrawlerNetFilter(net.id)}
+                    onClick={() => setCrawlerRegionFilter(reg.region)}
                     className={`bm-segmented-item${active ? ' is-active' : ''}`}
                   >
-                    <span>{net.name}</span>
-                    <span className="bm-tab-count">{net.source_count}</span>
+                    <span>{reg.region}</span>
+                    <span className="bm-tab-count">{reg.source_count}</span>
                   </button>
                 );
               })}
@@ -5280,42 +5344,100 @@ export default function NewsPage() {
             Boolean(crawlReport.usedKeywords) && kwMatchedCount === 0 && reportResults.length > 0;
           const savedCount = crawlReport.data.saved_count ?? 0;
 
-          const renderSiteNoticeRows = (
-            items: DirectCrawlSiteNotice[],
-            kind: 'manual' | 'blocked' | 'error',
-          ) => {
-            if (items.length === 0) return null;
-            const cfg =
-              kind === 'manual'
-                ? {
-                    calloutClass: 'bm-callout bm-callout-info',
-                    icon: <Compass size={15} style={{ flexShrink: 0, marginTop: '2px' }} />,
-                    title: '需网页查看的平台（可打开官网复制正文导入）',
-                  }
-                : kind === 'blocked'
-                  ? {
-                      calloutClass: 'bm-callout bm-callout-warning',
-                      icon: <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />,
-                      title: '需验证访问的平台（已跳过，可打开官网查看）',
-                    }
-                  : {
-                      calloutClass: 'bm-callout bm-callout-danger',
-                      icon: <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />,
-                      title: '部分源头访问异常（可打开官网查看）',
-                    };
+          const skippedSiteNotices: Array<{
+            kind: 'blocked' | 'manual' | 'error';
+            entry: DirectCrawlSiteNotice;
+          }> = [
+            ...blockedSites.map((entry) => ({ kind: 'blocked' as const, entry })),
+            ...manualPortals.map((entry) => ({ kind: 'manual' as const, entry })),
+            ...errorSites.map((entry) => ({ kind: 'error' as const, entry })),
+          ];
+
+          const renderCollapsedSiteNotices = () => {
+            if (skippedSiteNotices.length === 0) return null;
+            const kindMeta = {
+              blocked: {
+                label: '需官网验证',
+                badgeClass: 'bm-badge bm-badge-warning',
+                icon: <ShieldAlert size={13} style={{ flexShrink: 0 }} />,
+              },
+              manual: {
+                label: '动态门户',
+                badgeClass: 'bm-badge bm-badge-info',
+                icon: <Compass size={13} style={{ flexShrink: 0 }} />,
+              },
+              error: {
+                label: '访问异常',
+                badgeClass: 'bm-badge bm-badge-danger',
+                icon: <AlertTriangle size={13} style={{ flexShrink: 0 }} />,
+              },
+            };
 
             return (
-              <div
-                className={cfg.calloutClass}
-                style={{ marginTop: '10px', flexDirection: 'column', gap: '8px' }}
+              <details
+                style={{
+                  marginTop: '12px',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--color-surface-subtle)',
+                  overflow: 'hidden',
+                }}
               >
-                <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px' }}>
-                  {cfg.icon}
-                  <span>{cfg.title}</span>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', width: '100%' }}>
-                  {items.map((entry, idx) => {
-                    const homeUrl = resolveSiteHomeUrl(entry);
+                <summary
+                  style={{
+                    cursor: 'pointer',
+                    padding: '9px 12px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    fontSize: '12.5px',
+                    color: 'var(--color-text-body)',
+                    listStyle: 'none',
+                    userSelect: 'none',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 500 }}>
+                    <ShieldAlert size={14} color="var(--color-warning)" style={{ flexShrink: 0 }} />
+                    <span>
+                      已自动跳过 {skippedSiteNotices.length} 个需官网验证、动态门户或暂不可达站点
+                      <span style={{ color: 'var(--color-text-secondary)', fontWeight: 400 }}>
+                        （点击展开一键直达官网搜索 / 粘贴导入）
+                      </span>
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    {blockedSites.length > 0 && (
+                      <span className="bm-badge bm-badge-warning">需验证 {blockedSites.length}</span>
+                    )}
+                    {manualPortals.length > 0 && (
+                      <span className="bm-badge bm-badge-info">动态门户 {manualPortals.length}</span>
+                    )}
+                    {errorSites.length > 0 && (
+                      <span className="bm-badge bm-badge-danger">异常 {errorSites.length}</span>
+                    )}
+                    <ChevronDown size={14} style={{ color: 'var(--color-text-secondary)' }} />
+                  </div>
+                </summary>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '8px 10px 10px',
+                    borderTop: '1px solid var(--color-border)',
+                    background: 'var(--color-surface)',
+                  }}
+                >
+                  {skippedSiteNotices.map(({ kind, entry }, idx) => {
+                    const meta = kindMeta[kind];
+                    const kwSearchUrl =
+                      crawlReport.usedKeywords && isPublicExternalUrl(entry.search_url)
+                        ? entry.search_url!
+                        : '';
+                    const targetUrl = kwSearchUrl || resolveSiteHomeUrl(entry);
                     const msg = entry.reason || entry.error || '';
                     return (
                       <div
@@ -5326,28 +5448,51 @@ export default function NewsPage() {
                           alignItems: 'center',
                           gap: '10px',
                           flexWrap: 'wrap',
-                          padding: '8px 10px',
+                          padding: '7px 10px',
                           borderRadius: 'var(--radius-sm)',
-                          background: 'var(--color-surface)',
+                          background: 'var(--color-surface-subtle)',
                           border: '1px solid var(--color-border)',
                           color: 'var(--color-text-body)',
                           fontSize: '12.5px',
                         }}
                       >
-                        <div style={{ flex: 1, minWidth: '220px', lineHeight: 1.5 }}>
+                        <div
+                          style={{
+                            flex: 1,
+                            minWidth: '220px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '7px',
+                            flexWrap: 'wrap',
+                            lineHeight: 1.5,
+                          }}
+                        >
+                          <span className={meta.badgeClass} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                            {meta.icon}
+                            <span>{meta.label}</span>
+                          </span>
                           <strong style={{ color: 'var(--color-text)' }}>
                             {entry.site || entry.source_id || '目标站点'}
                           </strong>
-                          {msg ? `：${msg}` : ''}
+                          {msg && (
+                            <span style={{ color: 'var(--color-text-secondary)', fontSize: '12px' }}>
+                              {msg}
+                            </span>
+                          )}
                         </div>
                         <div style={{ display: 'flex', gap: '6px', flexShrink: 0, flexWrap: 'wrap' }}>
-                          {homeUrl && (
+                          {targetUrl && (
                             <button
                               type="button"
-                              onClick={() => openExternalUrl(homeUrl)}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                              onClick={() => openExternalUrl(targetUrl)}
+                              className={kwSearchUrl ? 'bm-btn bm-btn-primary bm-btn-sm' : 'bm-btn bm-btn-secondary bm-btn-sm'}
+                              title={
+                                kwSearchUrl
+                                  ? `带关键词「${crawlReport.usedKeywords}」直达官网搜索结果页`
+                                  : '打开招采官网查看'
+                              }
                             >
-                              <span>打开官网</span>
+                              <span>{kwSearchUrl ? '带词直达官网' : '打开官网'}</span>
                               <ExternalLink size={11} />
                             </button>
                           )}
@@ -5364,7 +5509,7 @@ export default function NewsPage() {
                     );
                   })}
                 </div>
-              </div>
+              </details>
             );
           };
 
@@ -5462,14 +5607,21 @@ export default function NewsPage() {
                 {showNoKeywordHitInfo && (
                   <div className="bm-callout bm-callout-info" style={{ marginTop: '12px' }}>
                     <span>
-                      未命中「{crawlReport.usedKeywords}」，已保留全部 {reportResults.length} 条最新公告；如需仅保留命中项，可勾选上方“仅入库命中关键词的公告”。
+                      未命中「{crawlReport.usedKeywords}」；因当前开启了“同时保留未命中公告”，已保留同批次 {reportResults.length} 条最新公告。
                     </span>
                   </div>
                 )}
 
-                {renderSiteNoticeRows(manualPortals, 'manual')}
-                {renderSiteNoticeRows(blockedSites, 'blocked')}
-                {renderSiteNoticeRows(errorSites, 'error')}
+                {Boolean(crawlReport.usedKeywords) && kwMatchedCount === 0 && reportResults.length === 0 && !isAllDedupFallback && (
+                  <div className="bm-callout bm-callout-info" style={{ marginTop: '12px', alignItems: 'center' }}>
+                    <Info size={15} style={{ flexShrink: 0 }} />
+                    <span>
+                      本次扫描 {crawlReport.data.total_crawled ?? 0} 条公告，未发现包含「{crawlReport.usedKeywords}」的标讯（已自动严格过滤无关公告，0 噪音入库）。可适当放宽「采集时间范围」、精简关键词，或切换具体地区 / 点击下方官网直达查看。
+                    </span>
+                  </div>
+                )}
+
+                {renderCollapsedSiteNotices()}
               </div>
 
               {/* 采集战报下方直接预览本次采集结果 */}
@@ -5624,7 +5776,7 @@ export default function NewsPage() {
           );
         })()}
 
-        {/* 16 个官方招采站点状态汇总条 + 默认折叠的各站点明细 */}
+        {/* 已接入招采站点状态汇总条 + 按地区分组明细 */}
         {catalogLoading && !catalog ? (
           <div className="bm-card bm-empty" style={{ padding: '48px 20px' }}>
             <Loader2 size={24} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite', marginBottom: '10px' }} />
@@ -5636,78 +5788,183 @@ export default function NewsPage() {
               className="bm-card bm-card-pad-sm"
               style={{
                 display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '12px',
-                flexWrap: 'wrap',
+                flexDirection: 'column',
+                gap: '10px',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <Globe size={15} color="var(--color-primary)" />
-                <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                  已接入招采站点状态
-                </span>
-                <span className="bm-badge bm-badge-success">
-                  可用 {Math.max(0, sources.length - openBreakerCount)} / {sources.length} 站
-                </span>
-                {openBreakerCount > 0 && (
-                  <span className="bm-badge bm-badge-danger">
-                    访问受限冷却中 {openBreakerCount} 站
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowSiteStatusGrid((prev) => !prev)}
-                aria-expanded={showSiteStatusGrid}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                }}
               >
-                {showSiteStatusGrid ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                <span>
-                  {showSiteStatusGrid ? '收起各站点明细' : `展开查看各站点明细 (${sources.length} 站)`}
-                </span>
-              </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <Globe size={15} color="var(--color-primary)" />
+                  <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    已接入招采站点状态
+                  </span>
+                  <span className="bm-badge bm-badge-success">
+                    可用 {Math.max(0, sources.length - openBreakerCount)} / {sources.length} 站
+                  </span>
+                  <span className="bm-badge bm-badge-primary">
+                    <MapPin size={11} /> 覆盖 {regionList.length} 个地区
+                  </span>
+                  <span className="bm-badge bm-badge-neutral">
+                    支持站内搜索 {searchableSourceCount} 站
+                  </span>
+                  {openBreakerCount > 0 && (
+                    <span className="bm-badge bm-badge-danger">
+                      访问受限冷却中 {openBreakerCount} 站
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSiteStatusGrid((prev) => !prev)}
+                  aria-expanded={showSiteStatusGrid}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  {showSiteStatusGrid ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  <span>
+                    {showSiteStatusGrid ? '收起各站点明细' : `展开查看各站点明细 (${sources.length} 站)`}
+                  </span>
+                </button>
+              </div>
+
+              {showSiteStatusGrid && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    paddingTop: '10px',
+                    borderTop: '1px solid var(--color-border)',
+                  }}
+                >
+                  <div className="bm-search-box" style={{ flex: '1 1 240px', maxWidth: '360px' }}>
+                    <span className="bm-search-icon">
+                      <Search size={13} />
+                    </span>
+                    <input
+                      type="text"
+                      value={siteSearchKeyword}
+                      onChange={(e) => setSiteSearchKeyword(e.target.value)}
+                      placeholder="快速筛选站点名称、地区或行业（如：北京、心理、广东）..."
+                      className="bm-input bm-input-sm"
+                      style={{ paddingRight: siteSearchKeyword ? '28px' : '10px' }}
+                    />
+                    {siteSearchKeyword && (
+                      <button
+                        type="button"
+                        aria-label="清空站点筛选"
+                        onClick={() => setSiteSearchKeyword('')}
+                        style={{
+                          position: 'absolute',
+                          right: '6px',
+                          background: 'transparent',
+                          border: 'none',
+                          color: 'var(--color-text-muted)',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          padding: '2px',
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      fontSize: '12.5px',
+                      color: siteOnlySearchable ? 'var(--color-primary-hover)' : 'var(--color-text-body)',
+                      fontWeight: siteOnlySearchable ? 600 : 400,
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={siteOnlySearchable}
+                      onChange={(e) => setSiteOnlySearchable(e.target.checked)}
+                    />
+                    <span>仅看支持站内搜索 ({searchableSourceCount})</span>
+                  </label>
+
+                  <span className="bm-section-meta" style={{ marginLeft: 'auto' }}>
+                    当前显示 {filteredSiteTotal} / {sources.length} 站
+                    {crawlerRegionFilter !== 'all' ? `（地区：${crawlerRegionFilter}）` : ''}
+                  </span>
+                </div>
+              )}
             </div>
 
+            {showSiteStatusGrid && visibleRegions.length === 0 && (
+              <div className="bm-card bm-empty" style={{ padding: '32px 20px' }}>
+                <div style={{ fontSize: '13.5px', color: 'var(--color-text-secondary)' }}>
+                  当前筛选条件下暂无匹配站点，请清除搜索词或切换「地区范围」。
+                </div>
+              </div>
+            )}
+
             {showSiteStatusGrid &&
-              visibleNets.map((net) => {
-                const netSources = sources.filter((s) => s.net_id === net.id);
-                if (netSources.length === 0) return null;
+              visibleRegions.map((reg) => {
+                const regSources = reg.filteredSources;
+                const searchableInReg = regSources.filter((s) => s.supports_keyword_search).length;
                 return (
-                  <div key={net.id} className="bm-card bm-card-pad">
+                  <div key={reg.region} className="bm-card bm-card-pad">
                     <div className="bm-card-header" style={{ marginBottom: '14px' }}>
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <h4 className="bm-section-title">{net.name}</h4>
-                          <span className="bm-badge bm-badge-neutral">{netSources.length} 个站点</span>
+                          <h4 className="bm-section-title">
+                            <MapPin size={15} color="var(--color-primary)" />
+                            <span>{reg.region}</span>
+                          </h4>
+                          <span className="bm-badge bm-badge-neutral">{regSources.length} 个站点</span>
+                          {searchableInReg > 0 && (
+                            <span className="bm-badge bm-badge-primary">
+                              支持站内搜索 {searchableInReg} 站
+                            </span>
+                          )}
                         </div>
                         <div className="bm-section-meta" style={{ marginTop: '3px' }}>
-                          {net.summary}
+                          {reg.region === '全国'
+                            ? '国家级政府采购、公共资源交易、综合招采网及央企采购平台'
+                            : `${reg.region}地区政府采购网、公共资源交易平台及本地重点采购单位`}
                         </div>
                       </div>
                       <button
                         type="button"
-                        onClick={() => void handleDirectCrawlNet(net.id, net.name)}
+                        onClick={() =>
+                          void handleDirectCrawlRegion(reg.region, `${reg.region}（${reg.source_count} 站）`)
+                        }
                         disabled={isBusy}
                         className="bm-btn bm-btn-secondary bm-btn-sm"
                       >
-                        {crawlingTarget === `net:${net.id}` ? (
+                        {crawlingTarget === `region:${reg.region}` ? (
                           <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
                         ) : (
                           <Play size={13} />
                         )}
-                        <span>采集本类全部站点</span>
+                        <span>采集{reg.region}全部站点</span>
                       </button>
                     </div>
 
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
                         gap: '12px',
                       }}
                     >
-                      {netSources.map((src) => {
+                      {regSources.map((src) => {
                         const breakerOpen = Boolean(src.breaker?.circuit_open);
                         const isCrawlingThis = crawlingTarget === src.id;
                         return (
@@ -5715,18 +5972,18 @@ export default function NewsPage() {
                             key={src.id}
                             className="bm-card"
                             style={{
-                              padding: '15px 16px',
+                              padding: '14px 15px',
                               boxShadow: 'none',
                               borderColor: breakerOpen ? 'var(--color-danger-border)' : 'var(--color-border)',
                               display: 'flex',
                               flexDirection: 'column',
                               justifyContent: 'space-between',
-                              gap: '12px',
+                              gap: '10px',
                             }}
                           >
                             <div>
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                                <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--color-text)', lineHeight: 1.4 }}>
+                                <div style={{ fontWeight: 600, fontSize: '13.5px', color: 'var(--color-text)', lineHeight: 1.4 }}>
                                   {src.name}
                                 </div>
                                 <span
@@ -5738,21 +5995,24 @@ export default function NewsPage() {
                               </div>
 
                               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '8px' }}>
-                                <span className="bm-badge bm-badge-neutral">{src.industry}</span>
-                                <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
-                                  {src.channels.length} 个栏目
+                                <span
+                                  className={`bm-badge ${(src.region || '全国') !== '全国' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                                  style={{ fontWeight: 600 }}
+                                >
+                                  <MapPin size={10} /> {src.region || '全国'}
                                 </span>
+                                <span className="bm-badge bm-badge-neutral">{src.industry}</span>
                                 {src.supports_keyword_search && (
-                                  <span className="bm-badge bm-badge-primary">支持站内搜索</span>
+                                  <span className="bm-badge bm-badge-success">支持站内搜索</span>
                                 )}
                               </div>
 
                               <div
                                 style={{
-                                  marginTop: '9px',
+                                  marginTop: '8px',
                                   fontSize: '12px',
                                   color: 'var(--color-text-secondary)',
-                                  lineHeight: 1.55,
+                                  lineHeight: 1.5,
                                 }}
                               >
                                 栏目：{src.channels.slice(0, 4).map((c) => c.name).join(' / ')}
@@ -5869,7 +6129,7 @@ export default function NewsPage() {
               ))}
             </div>
             <span className="bm-section-meta">
-              {hotStats.date || getTodayIso()} 采集总量 {hotStats.total} 条
+              {hotStats.date || getTodayIso()} 今日新入库 {hotStats.total} 条
             </span>
           </div>
 
@@ -5890,6 +6150,26 @@ export default function NewsPage() {
                 : '立即刷新'}
             </span>
           </button>
+        </div>
+
+        <div
+          className="bm-section-meta"
+          style={{
+            marginBottom: '12px',
+            padding: '8px 12px',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--color-surface-subtle)',
+            border: '1px solid var(--color-border)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            lineHeight: 1.5,
+          }}
+        >
+          <Info size={13} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+          <span>
+            数据来自<strong>今日新入库</strong>标讯自动提炼：<strong>「热点」</strong>按预算规模与关注度排序，<strong>「商机」</strong>来自命中监控关键词或 AI 语义高匹配的重点可投项目。
+          </span>
         </div>
 
         {/* 今日热点异步刷新实时进度条 */}
@@ -5984,7 +6264,7 @@ export default function NewsPage() {
               今日暂无热点数据
             </div>
             <div style={{ fontSize: '13px' }}>
-              点击右上角「立即刷新」从监控任务同步最新招标信息，或前往「全网标讯采集」定向抓取
+              点击右上角「立即刷新」从监控任务同步最新招标信息，或前往「源头直采」按地区与关键词实时抓取
             </div>
           </div>
         ) : (
@@ -6036,12 +6316,15 @@ export default function NewsPage() {
                         {getCategoryBadge(item.category)}
                         {item.notice_type && renderNoticeTypeBadge(item.notice_type)}
                         {item.area && (
-                          <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
+                          <span
+                            className={`bm-badge ${item.area !== '全国' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                            style={{ fontWeight: 600 }}
+                          >
                             <MapPin size={11} /> {item.area}
                           </span>
                         )}
-                        {item.biz_net && (
-                          <span className="bm-badge bm-badge-neutral">{item.biz_net}</span>
+                        {item.industry && (
+                          <span className="bm-badge bm-badge-neutral">{item.industry}</span>
                         )}
                       </div>
 
@@ -6587,23 +6870,25 @@ export default function NewsPage() {
               </div>
             </div>
 
-            {/* 点选来源渠道 */}
+            {/* 点选地区范围 */}
             <div style={{ marginBottom: '12px' }}>
               <label className="bm-label" style={{ fontSize: '12px', marginBottom: '6px' }}>
-                按来源渠道选择（可多选，不选则覆盖全部渠道）
+                按地区范围选择（可多选，不选则覆盖全网核心检索源）
               </label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                {(catalog?.nets || []).map((net) => {
-                  const selected = newTaskNets.includes(net.id);
+                {regionList.map((reg) => {
+                  const selected = newTaskRegions.includes(reg.region);
                   return (
                     <button
                       type="button"
-                      key={net.id}
-                      onClick={() => toggleNewTaskNet(net.id)}
+                      key={reg.region}
+                      onClick={() => toggleNewTaskRegion(reg.region)}
                       className={`bm-btn bm-btn-sm ${selected ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
                     >
                       {selected ? <Check size={12} /> : <Plus size={12} />}
-                      <span>{net.name}</span>
+                      <span>
+                        {reg.region} ({reg.source_count})
+                      </span>
                     </button>
                   );
                 })}
@@ -6687,13 +6972,38 @@ export default function NewsPage() {
 
                 {/* 勾选内置采集站点 */}
                 <div>
-                  <label className="bm-label" style={{ fontSize: '12px', marginBottom: '6px' }}>
-                    指定内置采集站点（已选 {newTaskSources.length} / {catalog?.sources.length || 0}）
-                  </label>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      flexWrap: 'wrap',
+                      marginBottom: '6px',
+                    }}
+                  >
+                    <label className="bm-label" style={{ fontSize: '12px', marginBottom: 0 }}>
+                      指定内置采集站点（已选 {newTaskSources.length} / {catalog?.sources.length || 0}）
+                    </label>
+                    <select
+                      aria-label="按地区筛选可选站点"
+                      value={newTaskSiteRegionFilter}
+                      onChange={(e) => setNewTaskSiteRegionFilter(e.target.value)}
+                      className="bm-select bm-select-sm"
+                      style={{ width: 'auto' }}
+                    >
+                      <option value="all">全部地区站点</option>
+                      {regionList.map((reg) => (
+                        <option key={reg.region} value={reg.region}>
+                          {reg.region}（{reg.source_count} 站）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(215px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(225px, 1fr))',
                       gap: '6px',
                       maxHeight: '220px',
                       overflowY: 'auto',
@@ -6703,35 +7013,41 @@ export default function NewsPage() {
                       borderRadius: 'var(--radius-md)',
                     }}
                   >
-                    {(catalog?.sources || []).map((src) => {
-                      const checked = newTaskSources.includes(src.id);
-                      return (
-                        <label
-                          key={src.id}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            fontSize: '12.5px',
-                            cursor: 'pointer',
-                            color: 'var(--color-text-body)',
-                            padding: '3px 4px',
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleNewTaskSource(src.id)}
-                          />
-                          <span
-                            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                            title={`${src.name} (${src.net_name})`}
+                    {(catalog?.sources || [])
+                      .filter(
+                        (src) =>
+                          newTaskSiteRegionFilter === 'all' ||
+                          (src.region || '全国') === newTaskSiteRegionFilter,
+                      )
+                      .map((src) => {
+                        const checked = newTaskSources.includes(src.id);
+                        return (
+                          <label
+                            key={src.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              fontSize: '12.5px',
+                              cursor: 'pointer',
+                              color: 'var(--color-text-body)',
+                              padding: '3px 4px',
+                            }}
                           >
-                            {src.name}
-                          </span>
-                        </label>
-                      );
-                    })}
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleNewTaskSource(src.id)}
+                            />
+                            <span
+                              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                              title={`[${src.region || '全国'}] ${src.name} (${src.industry})`}
+                            >
+                              [{src.region || '全国'}] {src.name}
+                            </span>
+                          </label>
+                        );
+                      })}
                   </div>
                 </div>
 
@@ -6814,7 +7130,7 @@ export default function NewsPage() {
                   const rowPct = rowProgress
                     ? Math.max(5, Math.min(99, Math.round(rowProgress.progress * 100)))
                     : 0;
-                  const taskNetNames = (task.biz_nets || []).map((nid) => netMap.get(nid) || nid);
+                  const taskRegions = task.regions || [];
                   const taskSiteNames = (task.sites || []).map((sid) => sourceMap.get(sid)?.name || sid);
                   return (
                     <Fragment key={task.id}>
@@ -6856,14 +7172,17 @@ export default function NewsPage() {
                             <div>
                               回溯 {task.lookback_hours ?? 72}h · {task.max_pages ?? 2} 页 · 每 {task.interval_minutes ?? 60} 分钟
                             </div>
-                            {taskNetNames.length > 0 && (
-                              <div>业务网：{taskNetNames.join('、')}</div>
+                            {taskRegions.length > 0 && (
+                              <div>地区范围：{taskRegions.join('、')}</div>
                             )}
                             {taskSiteNames.length > 0 && (
                               <div>
                                 指定源：{taskSiteNames.slice(0, 3).join('、')}
                                 {taskSiteNames.length > 3 ? ` 等 ${taskSiteNames.length} 个` : ''}
                               </div>
+                            )}
+                            {taskRegions.length === 0 && taskSiteNames.length === 0 && (
+                              <div>采集范围：全网核心检索源</div>
                             )}
                             {task.last_run_at && (
                               <div style={{ color: 'var(--color-text-muted)' }}>
@@ -7090,14 +7409,17 @@ export default function NewsPage() {
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
-                {drawerNotice.biz_net && (
-                  <span className="bm-badge bm-badge-primary">{drawerNotice.biz_net}</span>
-                )}
                 {renderNoticeTypeBadge(drawerNotice.notice_type)}
                 {drawerNotice.area && (
-                  <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
+                  <span
+                    className={`bm-badge ${drawerNotice.area !== '全国' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                    style={{ fontWeight: 600 }}
+                  >
                     <MapPin size={11} /> {drawerNotice.area}
                   </span>
+                )}
+                {drawerNotice.industry && (
+                  <span className="bm-badge bm-badge-neutral">{drawerNotice.industry}</span>
                 )}
                 {drawerNotice.relevance_score > 0 && (
                   <span
@@ -7319,8 +7641,8 @@ export default function NewsPage() {
                   <strong style={{ color: 'var(--color-text)' }}>{drawerNotice.source || '—'}</strong>
                 </div>
                 <div>
-                  <span style={{ color: 'var(--color-text-secondary)' }}>来源渠道：</span>
-                  <span style={{ color: 'var(--color-text)' }}>{drawerNotice.biz_net || '—'}</span>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>所属地区：</span>
+                  <strong style={{ color: 'var(--color-text)' }}>{drawerNotice.area || '全国'}</strong>
                 </div>
                 <div>
                   <span style={{ color: 'var(--color-text-secondary)' }}>所属行业：</span>
@@ -7807,7 +8129,7 @@ export default function NewsPage() {
                   <option value="custom">网页粘贴导入（自定义来源）</option>
                   {(catalog?.sources || []).map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name}（{s.net_name}）
+                      [{s.region || '全国'}] {s.name}
                     </option>
                   ))}
                 </select>
@@ -7921,11 +8243,11 @@ export default function NewsPage() {
             <>
               <Tooltip
                 title="官方招采站点"
-                content="覆盖政采、公资、央国企、军队、金融、运营商六大类官方渠道"
+                content="覆盖全国及北京、广东、山东、四川、湖南等省市官方招采网、公共资源交易平台与央国企采购网"
               >
                 <span className="bm-badge bm-badge-neutral" style={{ height: '26px', padding: '0 10px' }}>
-                  已接入 <strong style={{ color: 'var(--color-text)' }}>{catalog.nets.length}</strong> 类渠道 /{' '}
-                  <strong style={{ color: 'var(--color-text)' }}>{catalog.sources.length}</strong> 个采购站
+                  已覆盖 <strong style={{ color: 'var(--color-text)' }}>{regionList.length}</strong> 个地区 /{' '}
+                  <strong style={{ color: 'var(--color-text)' }}>{catalog.sources.length}</strong> 个招采站
                 </span>
               </Tooltip>
               <Tooltip
@@ -8116,59 +8438,57 @@ export default function NewsPage() {
         </div>
       )}
 
-      {/* 四大核心标签页导航（统一胶囊分段槽） */}
-      <div>
-        <div className="bm-segmented" role="tablist" aria-label="资讯中心功能模块" style={{ flexWrap: 'wrap' }}>
-          {(
-            [
-              {
-                key: 'notices' as NewsTab,
-                label: '标讯搜索库',
-                count: noticesTotal,
-                icon: <Search size={14} />,
-                tip: '按关键词、地区、预算筛选本地标讯并一键立项',
-              },
-              {
-                key: 'crawler' as NewsTab,
-                label: '全网标讯采集',
-                count: catalog?.sources.length || 16,
-                icon: <Globe size={14} />,
-                tip: '从官方招采平台实时拉取最新招标公告',
-              },
-              {
-                key: 'today-hot' as NewsTab,
-                label: '今日热点/商机',
-                count: hotStats.total,
-                icon: <TrendingUp size={14} />,
-                tip: '汇总近期高预算与高匹配度重点商机',
-              },
-              {
-                key: 'tasks' as NewsTab,
-                label: '定时监控任务',
-                count: tasks.length,
-                icon: <Bell size={14} />,
-                tip: '按周期自动巡检新标讯并推送提醒',
-              },
-            ] as const
-          ).map((tab) => {
-            const active = activeTab === tab.key;
-            return (
-              <Tooltip key={tab.key} title={tab.label} content={tab.tip}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setActiveTab(tab.key)}
-                  className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                >
-                  {tab.icon}
-                  <span>{tab.label}</span>
-                  <span className="bm-tab-count">{tab.count}</span>
-                </button>
-              </Tooltip>
-            );
-          })}
-        </div>
+      {/* 四大核心标签页导航（悬停 Tooltip 完整说明数据来源与模块衔接） */}
+      <div className="bm-segmented" role="tablist" aria-label="资讯中心功能模块" style={{ flexWrap: 'wrap' }}>
+        {(
+          [
+            {
+              key: 'notices' as NewsTab,
+              label: '标讯搜索库',
+              count: noticesTotal,
+              icon: <Search size={14} />,
+              tip: '检索本地已入库的全部历史标讯（数据来自「源头直采」「自动化监控」或手动粘贴导入，点击检索不会重新去外网爬取）；支持按所属地区、预算区间、公告类型筛选，以及 AI 智能挑标、导出 Excel 和一键立项解读。',
+            },
+            {
+              key: 'crawler' as NewsTab,
+              label: '源头直采',
+              count: catalog?.sources.length || 0,
+              icon: <Globe size={14} />,
+              tip: '按「采集关键词（必含过滤）」与「地区范围」，实时前往全国及各省市招采官网抓取最新公开公告，自动去重后存入「标讯搜索库」。',
+            },
+            {
+              key: 'today-hot' as NewsTab,
+              label: '今日热点/商机',
+              count: hotStats.total,
+              icon: <TrendingUp size={14} />,
+              tip: '从今日新采集入库的标讯中自动提炼重点项目——「热点」综合预算规模与关键词关注度按热度分排序；「商机」来自自动化监控任务命中或 AI 智能挑标高匹配推荐。',
+            },
+            {
+              key: 'tasks' as NewsTab,
+              label: '自动化监控',
+              count: tasks.length,
+              icon: <Bell size={14} />,
+              tip: '配置长期关注的地区、站点与关键词规则，应用开启期间后台定时自动巡检抓取、去重入库并推送提醒。',
+            },
+          ] as const
+        ).map((tab) => {
+          const active = activeTab === tab.key;
+          return (
+            <Tooltip key={tab.key} title={tab.label} content={tab.tip}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.key)}
+                className={`bm-segmented-item${active ? ' is-active' : ''}`}
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+                <span className="bm-tab-count">{tab.count}</span>
+              </button>
+            </Tooltip>
+          );
+        })}
       </div>
 
       {/* 标签内容 */}

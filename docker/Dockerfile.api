@@ -1,29 +1,44 @@
 # Stage 1: 编译 Web 前端静态产物
 FROM node:26-alpine AS web-builder
 
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+
 WORKDIR /web
-ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
+    npm_config_registry=${NPM_REGISTRY}
 
 COPY packages/desktop/package.json packages/desktop/package-lock.json ./
 COPY packages/desktop/scripts/ scripts/
-RUN npm ci
+RUN REGISTRY_CLEAN="${NPM_REGISTRY%/}" \
+    && sed -i "s|https://registry.npmjs.org/|${REGISTRY_CLEAN}/|g" package-lock.json \
+    && npm ci --registry="${REGISTRY_CLEAN}"
 
 COPY packages/desktop/tsconfig.json packages/desktop/vite.config.ts ./
 COPY packages/desktop/renderer/ renderer/
 RUN npm run build
 
-# Stage 2: 构建 FastAPI 服务端 + 同源托管 Web 端
+# Stage 2: 构建 FastAPI 服务端 + 同源托管 Web 端（基于 uv + /opt 隔离运行环境）
 FROM python:3.12-slim
+
+ARG APT_MIRROR=repo.huaweicloud.com
+ARG PYPI_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple/
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    curl \
-    fontconfig \
-    libreoffice-writer-nogui \
-    fonts-noto-cjk \
-    fonts-liberation \
+# 1) 替换 Debian 国内镜像源并安装文档转换（LibreOffice）与中文字体
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && if [ -f /etc/apt/sources.list ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      curl \
+      fontconfig \
+      libreoffice-writer-nogui \
+      fonts-noto-cjk \
+      fonts-liberation \
     && mkdir -p /etc/fonts/conf.d \
     && printf '%s\n' \
       '<?xml version="1.0"?>' \
@@ -45,19 +60,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
-# editable 安装需要 README.md（pyproject 声明）与包源码，先复制最小集再安装
-COPY pyproject.toml README.md ./
+# 2) 安装 uv 并把虚拟环境隔离在 /opt/venv（避免宿主机整目录挂载 .:/app 覆盖依赖）
+RUN pip install --no-cache-dir -i "${PYPI_INDEX_URL}" uv
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_DEFAULT_INDEX=${PYPI_INDEX_URL} \
+    UV_NO_CACHE=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH=/app
+
+# 3) 仅凭 pyproject.toml + uv.lock 安装精确锁定的第三方依赖，修改业务代码不会击穿此缓存层
+COPY pyproject.toml uv.lock ./
+RUN uv venv /opt/venv --python /usr/local/bin/python3 \
+    && uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements.txt \
+    && uv pip install --python /opt/venv/bin/python --default-index "${PYPI_INDEX_URL}" -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
+
+# 4) 拷贝默认业务源码与资源（无挂卷模式可开箱运行；整目录挂载 .:/app 时由宿主机源码实时覆盖）
 COPY core/ core/
 COPY services/ services/
-RUN pip install --no-cache-dir -e .
-
 COPY skills/ skills/
 COPY templates/ templates/
 COPY db/ db/
 COPY alembic.ini ./
-COPY --from=web-builder /web/dist /app/web_dist
 
-ENV BMP_WEB_DIST_DIR=/app/web_dist
+# 5) 前端静态产物同样隔离在 /opt/web_dist（整目录挂载 .:/app 不会被盖空）
+COPY --from=web-builder /web/dist /opt/web_dist
+ENV BMP_WEB_DIST_DIR=/opt/web_dist
 
 EXPOSE 8000
 

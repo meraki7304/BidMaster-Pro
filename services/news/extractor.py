@@ -79,7 +79,7 @@ _CONTACT_PHONE_RE = re.compile(
 )
 
 _AREA_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("北京", ("北京",)),
+    ("北京", ("北京", "海淀", "朝阳", "西城", "东城", "顺义", "丰台", "通州", "昌平", "大兴", "房山", "石景山", "亦庄", "经开区")),
     ("天津", ("天津",)),
     ("上海", ("上海",)),
     ("重庆", ("重庆",)),
@@ -93,7 +93,7 @@ _AREA_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("河南", ("河南", "郑州", "洛阳", "南阳", "新乡", "许昌")),
     ("河北", ("河北", "石家庄", "雄安", "唐山", "保定", "邯郸", "沧州")),
     ("福建", ("福建", "福州", "厦门", "泉州", "漳州", "莆田")),
-    ("安徽", ("安徽", "合肥", "芜湖", "蚌埠", "马鞍山", "安庆")),
+    ("安徽", ("安徽", "合肥", "淮南", "芜湖", "蚌埠", "马鞍山", "安庆")),
     ("江西", ("江西", "南昌", "赣州", "九江", "上饶")),
     ("陕西", ("陕西", "西安", "榆林", "宝鸡", "咸阳", "延安")),
     ("山西", ("山西", "太原", "大同", "长治", "晋城")),
@@ -510,6 +510,7 @@ def build_structured_notice(
     purchaser_hint: str = "",
     agency_hint: str = "",
     area_hint: str = "",
+    source_region: str = "",
     purchase_method_hint: str = "",
     tender_end_time_hint: str = "",
     extra_meta: dict[str, Any] | None = None,
@@ -527,7 +528,18 @@ def build_structured_notice(
     bidder, win_amount = extract_winning(text)
     contacts = extract_contacts(text)
     notice_type = classify_notice(clean_t, channel_label)
-    area = area_hint or guess_area(source, clean_t, purchaser, text)
+    cleaned_hint = (area_hint or "").strip()
+    cleaned_region = (source_region or "").strip()
+    if cleaned_hint and cleaned_hint != "全国":
+        area = cleaned_hint
+    else:
+        guessed = guess_area(source, clean_t, purchaser, text)
+        if guessed and guessed != "全国":
+            area = guessed
+        elif cleaned_region and cleaned_region != "全国":
+            area = cleaned_region
+        else:
+            area = cleaned_hint or guessed or "全国"
     normalized_date = normalize_pub_date(pub_date) or datetime.date.today().isoformat()
 
     urls = [u for u in (file_urls or []) if u]

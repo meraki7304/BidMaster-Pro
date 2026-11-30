@@ -23,6 +23,7 @@ class TenderInterpretAgent(Agent):
 - 最后使用 risk_identify 进行风险评估
 - 遇到不确定的信息时，使用 search_knowledge_base 查询知识库"""
     default_temperature: float = 0.2
+    default_max_iterations: int = 10
     available_tools: list[str] = [
         "dimension_extract",
         "scoring_matrix_build",
@@ -34,49 +35,52 @@ class TenderInterpretAgent(Agent):
 
     async def run(self, task: str, **kwargs) -> AgentResult:
         self.ensure_enabled()
-        # 确定性前置步骤：先从 DB 恢复静态摘要（会清空旧 _static_context），再追加本次预加载的招标原文与解读上下文
+        # 确定性前置步骤：启用项目上下文时，先从 DB 恢复静态摘要，再追加预加载的招标原文与解读上下文
         project_id = kwargs.get("project_id", "")
 
-        if project_id and self.ctx.db:
-            try:
-                await self._memory.restore_from_db(project_id)
-            except Exception:
-                pass
+        if self.enable_project_context:
+            if project_id and self.ctx.db:
+                try:
+                    await self._memory.restore_from_db(project_id)
+                except Exception:
+                    pass
 
-        if project_id and self.ctx.db and self.ctx.tool_registry:
-            try:
-                doc_res = await self.ctx.tool_registry.execute(
-                    ToolCallItem(id="tender_doc_preload", function_name="query_tender_doc_db", arguments=json.dumps({})),
-                    agent_name=self.name,
-                    ctx=self.ctx,
-                )
-                if isinstance(doc_res, dict) and "error" not in doc_res and doc_res.get("document_text"):
-                    self._memory.add_static_context(
-                        "system",
-                        f"已加载招标文件原文（共 {doc_res['text_length']} 字符）：\n{doc_res['document_text'][:6000]}",
+            if project_id and self.ctx.db and self.ctx.tool_registry:
+                try:
+                    doc_res = await self.ctx.tool_registry.execute(
+                        ToolCallItem(id="tender_doc_preload", function_name="query_tender_doc_db", arguments=json.dumps({})),
+                        agent_name=self.name,
+                        ctx=self.ctx,
                     )
-            except Exception:
-                pass
+                    if isinstance(doc_res, dict) and "error" not in doc_res and doc_res.get("document_text"):
+                        self._memory.add_static_context(
+                            "system",
+                            f"已加载招标文件原文（共 {doc_res['text_length']} 字符）：\n{doc_res['document_text'][:6000]}",
+                        )
+                except Exception:
+                    pass
 
-            try:
-                tool_call = ToolCallItem(
-                    id="tender_preload",
-                    function_name="query_analysis_db",
-                    arguments=json.dumps({}),
-                )
-                result = await self.ctx.tool_registry.execute(
-                    tool_call, agent_name=self.name, ctx=self.ctx,
-                )
-                if isinstance(result, dict) and "error" not in result:
-                    self._memory.add_static_context(
-                        "system",
-                        f"已加载招标文件解读上下文：{json.dumps(result, ensure_ascii=False)[:1500]}",
+                try:
+                    tool_call = ToolCallItem(
+                        id="tender_preload",
+                        function_name="query_analysis_db",
+                        arguments=json.dumps({}),
                     )
-            except Exception:
-                pass
+                    result = await self.ctx.tool_registry.execute(
+                        tool_call, agent_name=self.name, ctx=self.ctx,
+                    )
+                    if isinstance(result, dict) and "error" not in result:
+                        self._memory.add_static_context(
+                            "system",
+                            f"已加载招标文件解读上下文：{json.dumps(result, ensure_ascii=False)[:1500]}",
+                        )
+                except Exception:
+                    pass
+        else:
+            self._memory._static_context.clear()
 
         # 3. 进入 ReAct 循环
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 10),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

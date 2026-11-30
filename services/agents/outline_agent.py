@@ -22,6 +22,7 @@ DB优先原则：
 - 优先使用 query_analysis_db 获取评分矩阵和解读结果
 - 只有当数据库中没有所需信息时，才使用 ask_interpret_agent 向解读Agent提问"""
     default_temperature: float = 0.4
+    default_max_iterations: int = 8
     available_tools: list[str] = [
         "outline_generate", "score_alignment", "structure_template",
         "query_tender_doc_db", "query_analysis_db", "ask_interpret_agent",
@@ -31,29 +32,32 @@ DB优先原则：
         self.ensure_enabled()
         project_id = kwargs.get("project_id", "")
 
-        # 先从 DB 恢复记忆上下文（restore_from_db 会重置 _static_context），再追加预加载的解读结果
-        if project_id and self.ctx.db:
-            try:
-                await self._memory.restore_from_db(project_id)
-            except Exception:
-                pass
+        if self.enable_project_context:
+            # 先从 DB 恢复记忆上下文（restore_from_db 会重置 _static_context），再追加预加载的解读结果
+            if project_id and self.ctx.db:
+                try:
+                    await self._memory.restore_from_db(project_id)
+                except Exception:
+                    pass
 
-        # 确定性前置步骤：通过 ToolRegistry 查DB获取解读结果
-        if self.ctx.tool_registry:
-            try:
-                analysis_result = await self.ctx.tool_registry.execute(
-                    ToolCallItem(id="pre_check", function_name="query_analysis_db",
-                                 arguments=json.dumps({"fields": ["scoring", "risk_flags"]})),
-                    agent_name=self.name,
-                    ctx=self.ctx,
-                )
-                if not isinstance(analysis_result, dict) or "error" not in analysis_result:
-                    self._memory.add_static_context("system",
-                        f"招标解读结果：{json.dumps(analysis_result, ensure_ascii=False)[:500]}")
-            except Exception:
-                pass
+            # 确定性前置步骤：通过 ToolRegistry 查DB获取解读结果
+            if self.ctx.tool_registry:
+                try:
+                    analysis_result = await self.ctx.tool_registry.execute(
+                        ToolCallItem(id="pre_check", function_name="query_analysis_db",
+                                     arguments=json.dumps({"fields": ["scoring", "risk_flags"]})),
+                        agent_name=self.name,
+                        ctx=self.ctx,
+                    )
+                    if not isinstance(analysis_result, dict) or "error" not in analysis_result:
+                        self._memory.add_static_context("system",
+                            f"招标解读结果：{json.dumps(analysis_result, ensure_ascii=False)[:500]}")
+                except Exception:
+                    pass
+        else:
+            self._memory._static_context.clear()
 
         return await self.think_and_act(
             task,
-            max_iterations=kwargs.get("max_iterations", 8),
+            max_iterations=kwargs.get("max_iterations", self.default_max_iterations),
         )

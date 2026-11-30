@@ -156,6 +156,7 @@ export default function ExportPage() {
   const [showChapterDetails, setShowChapterDetails] = useState(false);
 
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
+  const [templatesLoading, setTemplatesLoading] = useState(false);
   const [exportTemplate, setExportTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
   const [templateSyncMsg, setTemplateSyncMsg] = useState<string>('');
   const [exportingType, setExportingType] = useState<'docx' | 'pdf' | 'zip' | null>(null);
@@ -226,11 +227,18 @@ export default function ExportPage() {
   }, []);
 
   const loadTemplates = useCallback(async () => {
+    setTemplatesLoading(true);
     try {
       const res = await formatApi.listTemplates();
-      setTemplates(res.data.templates || []);
+      if (mountedRef.current) {
+        setTemplates(res.data.templates || []);
+      }
     } catch (e) {
       console.error('加载模板列表失败', e);
+    } finally {
+      if (mountedRef.current) {
+        setTemplatesLoading(false);
+      }
     }
   }, []);
 
@@ -1018,6 +1026,15 @@ export default function ExportPage() {
       if (isSameProjectContext(reqProjectId, reqSeq)) {
         setCoverSaving(false);
       }
+    }
+  };
+
+  const handleOpenTemplateSettings = (targetTemplate?: string) => {
+    const tpl = (targetTemplate ?? exportTemplate)?.trim();
+    if (tpl && tpl !== 'none') {
+      navigate(`/settings?tab=templates&template=${encodeURIComponent(tpl)}`);
+    } else {
+      navigate('/settings?tab=templates');
     }
   };
 
@@ -1850,15 +1867,20 @@ export default function ExportPage() {
                 </button>
               </Tooltip>
             )}
-            <button
-              type="button"
-              onClick={() => navigate('/format?tab=config')}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
+            <Tooltip
+              title="管理 / 修改样式模板"
+              content="前往「平台设置 → 样式模板」查看、修改当前模板参数或新建自定义样式模板"
             >
-              <Settings size={13} />
-              <span>管理或自定义排版样式模板</span>
-              <ArrowRight size={12} />
-            </button>
+              <button
+                type="button"
+                onClick={() => handleOpenTemplateSettings()}
+                className="bm-btn bm-btn-soft bm-btn-sm"
+              >
+                <Settings size={13} />
+                <span>管理 / 修改样式模板</span>
+                <ArrowRight size={12} />
+              </button>
+            </Tooltip>
           </div>
         </div>
 
@@ -1900,20 +1922,42 @@ export default function ExportPage() {
                     <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{templateSyncMsg}</span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowTemplateGrid((prev) => !prev)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                  style={{ flexShrink: 0 }}
-                >
-                  {showTemplateGrid ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <span>
-                    {showTemplateGrid ? '收起模板列表' : `更换排版样式 (${templateOptions.length}款)`}
-                  </span>
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    onClick={() => void loadTemplates()}
+                    disabled={templatesLoading}
+                    title="刷新样式模板列表"
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ padding: '0 8px' }}
+                  >
+                    <RefreshCw size={12} />
+                    <span>{templatesLoading ? '刷新中...' : '刷新模板'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenTemplateSettings()}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                    style={{ color: 'var(--color-primary)', borderColor: 'var(--color-primary-border)' }}
+                  >
+                    <Settings size={12} />
+                    <span>{exportTemplate !== 'none' ? '修改此样式' : '管理样式模板'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowTemplateGrid((prev) => !prev)}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    {showTemplateGrid ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>
+                      {showTemplateGrid ? '收起模板列表' : `更换排版样式 (${templateOptions.length}款)`}
+                    </span>
+                  </button>
+                </div>
               </div>
 
               {showTemplateGrid && (
+                <>
                 <div
                   role="radiogroup"
                   aria-label="排版样式模板"
@@ -1990,6 +2034,35 @@ export default function ExportPage() {
                     );
                   })}
                 </div>
+                <div
+                  style={{
+                    marginTop: '10px',
+                    padding: '9px 12px',
+                    borderRadius: '8px',
+                    background: 'var(--color-primary-light)',
+                    border: '1px solid var(--color-primary-border)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    fontSize: '12px',
+                    color: 'var(--color-text-body)',
+                  }}
+                >
+                  <span>需要调整字体、字号、行距、页边距或新建企业专属样式模板？模板统一在「平台设置 → 样式模板」管理。</span>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenTemplateSettings()}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
+                    style={{ background: 'var(--color-surface)' }}
+                  >
+                    <Settings size={12} />
+                    <span>前往管理 / 修改样式模板</span>
+                    <ArrowRight size={12} />
+                  </button>
+                </div>
+                </>
               )}
             </div>
           );

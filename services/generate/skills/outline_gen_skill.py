@@ -646,15 +646,182 @@ def _validate_outline(outline: dict) -> str | None:
 
 
 # ─────────────────────────────────────────────
+# 已有大纲摘要与章节匹配（供按意见重写大纲使用）
+# ─────────────────────────────────────────────
+
+_HEADING_PREFIX_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百零\d]+[章部分节篇]\s*|[一二三四五六七八九十]+[、.．]\s*|\d+(?:\.\d+)*[、.．\s]+)"
+)
+
+
+def _strip_heading_prefix(title: str) -> str:
+    cleaned = str(title or "").strip()
+    return _HEADING_PREFIX_RE.sub("", cleaned).strip() or cleaned
+
+
+def _normalize_current_outline_chapters(current_outline: Any) -> list[dict[str, Any]]:
+    """将已有大纲（list[dict] 或 {chapters: [...]}）统一规范为一级章节 dict 列表。"""
+    if isinstance(current_outline, dict):
+        for key in ("chapters", "sections", "items", "nodes", "outline"):
+            val = current_outline.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        return []
+    if isinstance(current_outline, list):
+        return [x for x in current_outline if isinstance(x, dict)]
+    return []
+
+
+def _format_outline_summary(chapters: list[dict[str, Any]], max_chars: int = 4500) -> str:
+    """将已有大纲树格式化为紧凑可读的层级文本摘要，供 LLM 按意见定向重写。"""
+    if not chapters:
+        return ""
+    lines: list[str] = []
+    used = 0
+    truncated = False
+
+    def _append_line(line: str) -> bool:
+        nonlocal used, truncated
+        cost = len(line) + (1 if lines else 0)
+        if used + cost > max_chars - 24:
+            truncated = True
+            return False
+        lines.append(line)
+        used += cost
+        return True
+
+    for i, ch in enumerate(chapters, start=1):
+        if not isinstance(ch, dict):
+            continue
+        title = str(ch.get("title") or f"章节 {i}").strip()
+        meta_parts: list[str] = []
+        ctype = str(ch.get("chapter_type") or "").strip()
+        if ctype:
+            meta_parts.append(ctype)
+        raw_sp = ch.get("score_mapping")
+        if isinstance(raw_sp, list) and raw_sp:
+            sp_tags: list[str] = []
+            for entry in raw_sp[:6]:
+                if isinstance(entry, str) and entry.strip():
+                    sp_tags.append(entry.strip())
+                elif isinstance(entry, dict):
+                    sid = str(entry.get("sp_id") or entry.get("id") or "").strip()
+                    if sid:
+                        sp_tags.append(sid)
+            if sp_tags:
+                meta_parts.append("评分:" + ",".join(sp_tags))
+        meta_suffix = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
+        if not _append_line(f"{i}. {title}{meta_suffix}"):
+            break
+
+        children = ch.get("children") if isinstance(ch.get("children"), list) else []
+        for j, sub in enumerate(children, start=1):
+            if not isinstance(sub, dict):
+                continue
+            sub_title = str(sub.get("title") or "").strip()
+            if not sub_title:
+                continue
+            if not _append_line(f"   {i}.{j} {sub_title}"):
+                break
+            sub_children = sub.get("children") if isinstance(sub.get("children"), list) else []
+            for k, leaf in enumerate(sub_children, start=1):
+                if not isinstance(leaf, dict):
+                    continue
+                leaf_title = str(leaf.get("title") or "").strip()
+                if not leaf_title:
+                    continue
+                if not _append_line(f"      {i}.{j}.{k} {leaf_title}"):
+                    break
+            if truncated:
+                break
+        if truncated:
+            break
+
+    if truncated:
+        lines.append("...（其余目录略）")
+    return "\n".join(lines)
+
+
+def _find_matching_existing_chapter(
+    new_title: str,
+    existing_chapters: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """按标题在已有大纲中定位与新一级章节最匹配的旧章（用于 Step2 延续合理子节）。"""
+    if not new_title or not existing_chapters:
+        return None
+    norm_new = _strip_heading_prefix(new_title).lower()
+    raw_new = new_title.strip().lower()
+
+    for ch in existing_chapters:
+        old_title = str(ch.get("title") or "").strip()
+        if not old_title:
+            continue
+        if old_title.lower() == raw_new or _strip_heading_prefix(old_title).lower() == norm_new:
+            return ch
+
+    best_ch: dict[str, Any] | None = None
+    best_score = 0.0
+    for ch in existing_chapters:
+        old_title = str(ch.get("title") or "").strip()
+        if not old_title:
+            continue
+        sc = _keyword_bigram_score(norm_new, _strip_heading_prefix(old_title))
+        if sc > best_score:
+            best_score = sc
+            best_ch = ch
+    return best_ch if best_score >= 8.0 else None
+
+
+def _format_single_chapter_suboutline(chapter: dict[str, Any], max_chars: int = 1200) -> str:
+    """格式化单个已有章节的二三级子目录摘要，供 Step2 参考。"""
+    children = chapter.get("children") if isinstance(chapter.get("children"), list) else []
+    if not children:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for j, sub in enumerate(children, start=1):
+        if not isinstance(sub, dict):
+            continue
+        sub_title = str(sub.get("title") or "").strip()
+        if not sub_title:
+            continue
+        line = f"- {j}. {sub_title}"
+        if used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        sub_children = sub.get("children") if isinstance(sub.get("children"), list) else []
+        for k, leaf in enumerate(sub_children, start=1):
+            if not isinstance(leaf, dict):
+                continue
+            leaf_title = str(leaf.get("title") or "").strip()
+            if not leaf_title:
+                continue
+            leaf_line = f"  - {j}.{k} {leaf_title}"
+            if used + len(leaf_line) + 1 > max_chars:
+                break
+            lines.append(leaf_line)
+            used += len(leaf_line) + 1
+    return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────
 # Prompt 模板（保留 "一级目录" / "二三级子目录" 关键子串以兼容测试桩）
 # ─────────────────────────────────────────────
 
-def _build_step1_messages(outline_ctx: dict[str, Any], mode: str) -> list[dict]:
+def _build_step1_messages(
+    outline_ctx: dict[str, Any],
+    mode: str,
+    feedback: str = "",
+    current_outline_summary: str = "",
+) -> list[dict]:
     """构建 Step1 一级目录生成的消息列表（系统提示词保留 '一级目录'）。"""
     required_chapters = outline_ctx.get("required_chapters") or []
     scoring_text = outline_ctx.get("scoring_text") or ""
     mandatory_text = outline_ctx.get("mandatory_text") or ""
     format_section = outline_ctx.get("format_section") or ""
+    clean_feedback = (feedback or "").strip()
+    clean_existing = (current_outline_summary or "").strip()
 
     skeleton_rule = ""
     if required_chapters:
@@ -662,6 +829,17 @@ def _build_step1_messages(outline_ctx: dict[str, Any], mode: str) -> list[dict]:
             "【硬约束】招标文件已明确规定投标文件必备组成顺序，一级目录必须完整保留以下章节名称与顺序，不得遗漏：\n"
             + "\n".join(f"  {i}. {t}" for i, t in enumerate(required_chapters, 1))
             + "\n\n"
+        )
+
+    feedback_rule = ""
+    if clean_feedback:
+        feedback_rule = (
+            "\n\n【用户修改/重写指令（高优先级）】\n"
+            "本次为按用户修改意见定向重写标书一级目录：\n"
+            "1. 必须逐条严格落实用户的修改意见（包括新增/删除/合并/拆分章节、调整章节顺序、补充专项方案或突出特定侧重点、调整篇幅权重等）；\n"
+            "2. 对用户未要求改动的原有合理章节，尽量保持名称与结构延续性；\n"
+            "3. 在满足用户修改意见的同时，不得丢失招标文件的实质性响应、法定必备组成、评分项（score_mapping）与 ★/▲ 条款（req_mapping）覆盖；\n"
+            "4. 若用户明确指定章节数量或结构精简要求，优先遵从用户意见；仍严格按上述 JSON 格式输出完整一级目录。"
         )
 
     if mode == "aligned" and scoring_text:
@@ -679,6 +857,7 @@ def _build_step1_messages(outline_ctx: dict[str, Any], mode: str) -> list[dict]:
             "JSON 格式要求：\n"
             '{"chapters": [{"title": "章节标题", "chapter_type": "tech", "description": "本章内容概述", '
             '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"]}]}'
+            + feedback_rule
         )
         user_msgs = [
             {"role": "user", "content": f"招标文件组成与格式核心原文：\n{format_section[:6000]}"},
@@ -686,7 +865,22 @@ def _build_step1_messages(outline_ctx: dict[str, Any], mode: str) -> list[dict]:
         ]
         if mandatory_text:
             user_msgs.append({"role": "user", "content": f"全量 ★/▲ 与废标红线（含 req_id）：\n{mandatory_text[:4000]}"})
-        user_msgs.append({"role": "user", "content": "请根据以上招标文件、评分标准与实质性要求，生成投标文件的一级目录结构。"})
+        if clean_feedback:
+            if clean_existing:
+                user_msgs.append({
+                    "role": "user",
+                    "content": f"当前已有标书目录结构（请在此基线上按用户意见定向重写）：\n{clean_existing}",
+                })
+            user_msgs.append({
+                "role": "user",
+                "content": f"用户修改意见（必须逐条严格落实）：\n{clean_feedback[:3000]}",
+            })
+            user_msgs.append({
+                "role": "user",
+                "content": "请结合以上招标文件要求、评分标准、实质性条款、当前已有目录与用户修改意见，输出修订后的完整一级目录结构（JSON）。",
+            })
+        else:
+            user_msgs.append({"role": "user", "content": "请根据以上招标文件、评分标准与实质性要求，生成投标文件的一级目录结构。"})
     else:
         system_msg = (
             "你是一个专业的标书编写专家。根据提供的招标文件内容，"
@@ -699,11 +893,27 @@ def _build_step1_messages(outline_ctx: dict[str, Any], mode: str) -> list[dict]:
             "4. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
             "JSON 格式要求：\n"
             '{"chapters": [{"title": "章节标题", "chapter_type": "tech", "description": "本章内容概述"}]}'
+            + feedback_rule
         )
         user_msgs = [
             {"role": "user", "content": f"招标文件核心上下文：\n{outline_ctx.get('summary_text', '')[:8000]}"},
-            {"role": "user", "content": "请根据以上招标文件内容，生成投标文件的一级目录结构。"},
         ]
+        if clean_feedback:
+            if clean_existing:
+                user_msgs.append({
+                    "role": "user",
+                    "content": f"当前已有标书目录结构（请在此基线上按用户意见定向重写）：\n{clean_existing}",
+                })
+            user_msgs.append({
+                "role": "user",
+                "content": f"用户修改意见（必须逐条严格落实）：\n{clean_feedback[:3000]}",
+            })
+            user_msgs.append({
+                "role": "user",
+                "content": "请结合以上招标文件内容、当前已有目录与用户修改意见，输出修订后的完整一级目录结构（JSON）。",
+            })
+        else:
+            user_msgs.append({"role": "user", "content": "请根据以上招标文件内容，生成投标文件的一级目录结构。"})
 
     return [{"role": "system", "content": system_msg}] + user_msgs
 
@@ -781,8 +991,23 @@ def _build_step2_messages(
     chapter_title: str,
     chapter_desc: str,
     chapter_context: str,
+    feedback: str = "",
+    existing_suboutline: str = "",
 ) -> list[dict]:
     """构建 Step2 二三级子目录生成的消息列表（系统提示词保留 '二三级子目录'）。"""
+    clean_feedback = (feedback or "").strip()
+    clean_existing_sub = (existing_suboutline or "").strip()
+
+    feedback_rule = ""
+    if clean_feedback:
+        feedback_rule = (
+            "\n\n【用户修改/重写指令（高优先级）】\n"
+            "本次为按用户修改意见定向重写目录，请严格落实用户意见中涉及本章的所有要求：\n"
+            "- 若用户要求精简、缩减或取消三级子目录（如仅保留一二级目录），请严格遵从，可将二级节点的 children 置为空数组 []；\n"
+            "- 若用户要求突出某类方案或增删特定子节，请在本章子目录中充分体现；\n"
+            "- 对用户未要求改动的原有合理子节可适当保留延续性，同时确保覆盖本章关联的评分点与★要求。"
+        )
+
     system_msg = (
         "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录。\n\n"
         "【严格规则】\n"
@@ -792,6 +1017,7 @@ def _build_step2_messages(
         "4. 只返回JSON，不要输出任何解释\n\n"
         "【输出格式】\n"
         '{"children": [{"title": "二级标题", "children": [{"title": "三级标题"}]}]}'
+        + feedback_rule
     )
 
     user_content = f"一级章节：{chapter_title}"
@@ -801,13 +1027,44 @@ def _build_step2_messages(
     user_msgs = [{"role": "user", "content": user_content}]
     if chapter_context:
         user_msgs.append({"role": "user", "content": chapter_context})
-    user_msgs.append({"role": "user", "content": "请生成该一级章节下的二三级子目录。"})
+    if clean_feedback:
+        if clean_existing_sub:
+            user_msgs.append({
+                "role": "user",
+                "content": f"本章原有子目录参考：\n{clean_existing_sub}",
+            })
+        user_msgs.append({
+            "role": "user",
+            "content": f"用户全局修改意见（凡涉及本章内容、层级或篇幅的要求必须严格落实）：\n{clean_feedback[:2000]}",
+        })
+        user_msgs.append({"role": "user", "content": "请结合本章关联要点与用户修改意见，生成修订后的子目录（JSON）。"})
+    else:
+        user_msgs.append({"role": "user", "content": "请生成该一级章节下的二三级子目录。"})
 
     return [{"role": "system", "content": system_msg}] + user_msgs
 
 
-def _build_one_shot_messages(outline_ctx: dict[str, Any], mode: str) -> list[dict]:
+def _build_one_shot_messages(
+    outline_ctx: dict[str, Any],
+    mode: str,
+    feedback: str = "",
+    current_outline_summary: str = "",
+) -> list[dict]:
     """构建一次性生成完整大纲的消息列表（保留 '一级目录' 关键词）。"""
+    clean_feedback = (feedback or "").strip()
+    clean_existing = (current_outline_summary or "").strip()
+
+    feedback_rule = ""
+    if clean_feedback:
+        feedback_rule = (
+            "\n\n【用户修改/重写指令（高优先级）】\n"
+            "本次为按用户修改意见定向重写标书目录：\n"
+            "1. 必须逐条严格落实用户的修改意见（包括新增/删除/合并/拆分章节、调整章节顺序或层级深度、突出特定业务侧重点等）；\n"
+            "2. 若用户要求精简或取消三级子目录，请严格遵从，不必强行凑满三级；\n"
+            "3. 对用户未要求改动的原有合理章节，尽量保持名称与结构延续性；\n"
+            "4. 在满足用户修改意见的同时，不得丢失招标文件的实质性响应、评分项（score_mapping）与 ★/▲ 条款（req_mapping）覆盖。"
+        )
+
     system_msg = (
         "你是具有十年经验的资深投标文件目录规划专家。"
         "请根据招标文件内容生成完整的三级目录大纲。\n\n"
@@ -822,10 +1079,25 @@ def _build_one_shot_messages(outline_ctx: dict[str, Any], mode: str) -> list[dic
         '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"], '
         '"children": [{"id": "1.1", "title": "子标题", "level": 2, '
         '"children": [{"id": "1.1.1", "title": "小节标题", "level": 3, "children": []}]}]}]}'
+        + feedback_rule
     )
 
     user_msgs = [{"role": "user", "content": f"招标文件三路召回上下文：\n{outline_ctx.get('summary_text', '')[:12000]}"}]
-    if mode == "aligned":
+    if clean_feedback:
+        if clean_existing:
+            user_msgs.append({
+                "role": "user",
+                "content": f"当前已有标书目录结构（请在此基线上按用户意见定向重写）：\n{clean_existing}",
+            })
+        user_msgs.append({
+            "role": "user",
+            "content": f"用户修改意见（必须逐条严格落实）：\n{clean_feedback[:3000]}",
+        })
+        if mode == "aligned":
+            user_msgs.append({"role": "user", "content": "请结合招标文件要求、当前已有目录与用户修改意见，输出修订后的完整目录大纲（JSON），确保覆盖所有评分要点与★条款。"})
+        else:
+            user_msgs.append({"role": "user", "content": "请结合招标文件内容、当前已有目录与用户修改意见，输出修订后的完整目录大纲（JSON）。"})
+    elif mode == "aligned":
         user_msgs.append({"role": "user", "content": "请生成完整的三级目录大纲，确保覆盖所有评分要点与★条款。"})
     else:
         user_msgs.append({"role": "user", "content": "请生成完整的三级目录大纲。"})
@@ -839,9 +1111,9 @@ def _build_one_shot_messages(outline_ctx: dict[str, Any], mode: str) -> list[dic
 
 class OutlineGenSkill(Skill):
     name = "outline_gen"
-    description = "大纲生成(三路召回+分步模式+映射校验与覆盖度计算)"
+    description = "大纲生成(三路召回+分步模式+按意见重写+映射校验与覆盖度计算)"
     category = "generate"
-    version = "6.0.0"
+    version = "6.1.0"
     triggers = ["大纲", "目录", "提纲"]
 
     STEP2_MAX_TOKENS = 2048
@@ -851,6 +1123,12 @@ class OutlineGenSkill(Skill):
         document_text = ctx.parameters.get("document_text", "")
         scoring_matrix = ctx.parameters.get("scoring_matrix", {})
         analysis_context = ctx.parameters.get("analysis_context")
+        feedback = str(
+            ctx.parameters.get("feedback")
+            or ctx.parameters.get("revision_instruction")
+            or ""
+        ).strip()
+        current_outline = ctx.parameters.get("current_outline")
 
         # 若调用方未显式传 analysis_context 但传了 db+project_id，自动从 Analysis 加载
         if analysis_context is None and ctx.db is not None and ctx.project_id:
@@ -867,7 +1145,23 @@ class OutlineGenSkill(Skill):
             except Exception as e:
                 logger.debug(f"[OutlineGenSkill] 自动读取 Analysis 跳过: {e}")
 
-        if not document_text:
+        # 若存在修改意见但未传入当前大纲基线，尝试从数据库读取项目当前已保存的大纲
+        if feedback and not current_outline and ctx.db is not None and ctx.project_id:
+            try:
+                from sqlalchemy import select
+                from services.models import Outline
+
+                existing_ol = (
+                    await ctx.db.execute(select(Outline).where(Outline.project_id == ctx.project_id))
+                ).scalar_one_or_none()
+                if existing_ol and existing_ol.tree:
+                    current_outline = existing_ol.tree
+            except Exception as e:
+                logger.debug(f"[OutlineGenSkill] 自动读取已有大纲跳过: {e}")
+
+        existing_chapters = _normalize_current_outline_chapters(current_outline) if feedback else []
+
+        if not document_text and not existing_chapters:
             return SkillResult(success=False, error="招标文件内容为空")
 
         outline_ctx = build_outline_context(
@@ -880,35 +1174,69 @@ class OutlineGenSkill(Skill):
             f"[OutlineGenSkill] mode={mode}, 文档长度={len(document_text)}字符, "
             f"scoring_points={len(outline_ctx['scoring_points'])}, "
             f"mandatory_reqs={len(outline_ctx['mandatory_reqs'])}, "
-            f"required_chapters={len(outline_ctx['required_chapters'])}"
+            f"required_chapters={len(outline_ctx['required_chapters'])}, "
+            f"has_feedback={bool(feedback)}, baseline_chapters={len(existing_chapters)}"
         )
 
         try:
-            result = await self._step_by_step_generate(ctx, outline_ctx, mode)
+            result = await self._step_by_step_generate(
+                ctx,
+                outline_ctx,
+                mode,
+                feedback=feedback,
+                existing_chapters=existing_chapters,
+            )
             outline = result.data.get("outline", {})
             validation_error = _validate_outline(outline)
             if validation_error:
                 logger.warning(
                     f"[OutlineGenSkill] 分步生成结果校验失败: {validation_error}，降级到一次性生成"
                 )
-                result = await self._one_shot_generate(ctx, outline_ctx, mode)
+                result = await self._one_shot_generate(
+                    ctx,
+                    outline_ctx,
+                    mode,
+                    feedback=feedback,
+                    existing_chapters=existing_chapters,
+                )
             return result
         except Exception as e:
             logger.warning(f"[OutlineGenSkill] 分步生成异常: {e}，降级到一次性生成")
-            return await self._one_shot_generate(ctx, outline_ctx, mode)
+            return await self._one_shot_generate(
+                ctx,
+                outline_ctx,
+                mode,
+                feedback=feedback,
+                existing_chapters=existing_chapters,
+            )
 
     async def _step_by_step_generate(
         self,
         ctx: SkillContext,
         outline_ctx: dict[str, Any],
         mode: str,
+        *,
+        feedback: str = "",
+        existing_chapters: list[dict[str, Any]] | None = None,
     ) -> SkillResult:
         """分步生成大纲：先一级目录 → 再逐个二三级子目录 → 校验并计算覆盖度。"""
         t0 = time.monotonic()
+        clean_feedback = (feedback or "").strip()
+        baseline_chapters = list(existing_chapters or []) if clean_feedback else []
+        current_outline_summary = (
+            _format_outline_summary(baseline_chapters) if clean_feedback and baseline_chapters else ""
+        )
 
         # ── Step 1: 生成一级目录 ──
-        messages = _build_step1_messages(outline_ctx, mode)
-        logger.info(f"[OutlineGenSkill] Step1: 生成一级目录, mode={mode}")
+        messages = _build_step1_messages(
+            outline_ctx,
+            mode,
+            feedback=clean_feedback,
+            current_outline_summary=current_outline_summary,
+        )
+        logger.info(
+            f"[OutlineGenSkill] Step1: 生成一级目录, mode={mode}, has_feedback={bool(clean_feedback)}"
+        )
 
         llm_temp = _resolve_outline_temperature(ctx.llm, ctx.parameters.get("temperature"))
         step1_kwargs: dict[str, Any] = {"messages": messages}
@@ -933,7 +1261,19 @@ class OutlineGenSkill(Skill):
             chapter_desc = str(chapter.get("description") or "").strip()
             ch_step2_ctx = _select_chapter_step2_context(chapter, outline_ctx)
 
-            child_messages = _build_step2_messages(chapter_title, chapter_desc, ch_step2_ctx)
+            existing_suboutline = ""
+            if clean_feedback and baseline_chapters:
+                matched_old = _find_matching_existing_chapter(chapter_title, baseline_chapters)
+                if matched_old is not None:
+                    existing_suboutline = _format_single_chapter_suboutline(matched_old)
+
+            child_messages = _build_step2_messages(
+                chapter_title,
+                chapter_desc,
+                ch_step2_ctx,
+                feedback=clean_feedback,
+                existing_suboutline=existing_suboutline,
+            )
 
             try:
                 step2_kwargs: dict[str, Any] = {
@@ -995,17 +1335,33 @@ class OutlineGenSkill(Skill):
             full_chapters.append(_fix_outline_node(raw_node, "", i + 1, 1))
 
         outline = _enrich_and_compute_coverage({"chapters": full_chapters}, outline_ctx, mode)
-        return SkillResult(success=True, data={"outline": outline, "mode": mode})
+        return SkillResult(
+            success=True,
+            data={"outline": outline, "mode": mode, "rewritten": bool(clean_feedback)},
+        )
 
     async def _one_shot_generate(
         self,
         ctx: SkillContext,
         outline_ctx: dict[str, Any],
         mode: str,
+        *,
+        feedback: str = "",
+        existing_chapters: list[dict[str, Any]] | None = None,
     ) -> SkillResult:
         """一次性生成完整大纲（降级方案）。"""
-        logger.info("[OutlineGenSkill] 使用一次性生成模式")
-        messages = _build_one_shot_messages(outline_ctx, mode)
+        clean_feedback = (feedback or "").strip()
+        baseline_chapters = list(existing_chapters or []) if clean_feedback else []
+        current_outline_summary = (
+            _format_outline_summary(baseline_chapters) if clean_feedback and baseline_chapters else ""
+        )
+        logger.info(f"[OutlineGenSkill] 使用一次性生成模式, has_feedback={bool(clean_feedback)}")
+        messages = _build_one_shot_messages(
+            outline_ctx,
+            mode,
+            feedback=clean_feedback,
+            current_outline_summary=current_outline_summary,
+        )
         llm_temp = _resolve_outline_temperature(ctx.llm, ctx.parameters.get("temperature"))
         os_kwargs: dict[str, Any] = {"messages": messages}
         if llm_temp is not None:
@@ -1013,4 +1369,7 @@ class OutlineGenSkill(Skill):
         result = await ctx.llm.collect_json(**os_kwargs)
         fixed = _fix_outline(result)
         enriched = _enrich_and_compute_coverage(fixed, outline_ctx, mode)
-        return SkillResult(success=True, data={"outline": enriched, "mode": mode})
+        return SkillResult(
+            success=True,
+            data={"outline": enriched, "mode": mode, "rewritten": bool(clean_feedback)},
+        )

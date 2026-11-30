@@ -162,6 +162,53 @@ const QUICK_REVISION_CHIPS = [
   '扩充技术细节与篇幅',
 ];
 
+const QUICK_OUTLINE_REVISION_CHIPS = [
+  '精简三级子目录层级，保持结构紧凑清晰',
+  '突出核心技术方案与项目实施亮点章节',
+  '增加应急保障与驻场服务方案章节',
+  '强化售后服务、质保承诺与培训体系章节',
+  '合并重复章节，重点突出高分评分项对应章节',
+  '细化进度计划、里程碑与验收管理子节',
+];
+
+function serializeOutlineForRewrite(nodes: OutlineNode[]): Array<Record<string, unknown>> {
+  return nodes.map((node) => {
+    const item: Record<string, unknown> = {
+      id: node.id,
+      title: node.title,
+      level: node.level,
+      children: Array.isArray(node.children) ? serializeOutlineForRewrite(node.children) : [],
+    };
+    if (node.chapter_type) item.chapter_type = node.chapter_type;
+    if (Array.isArray(node.score_mapping) && node.score_mapping.length > 0) {
+      item.score_mapping = node.score_mapping;
+    }
+    if (Array.isArray(node.req_mapping) && node.req_mapping.length > 0) {
+      item.req_mapping = node.req_mapping;
+    }
+    if (typeof node.target_words === 'number') item.target_words = node.target_words;
+    return item;
+  });
+}
+
+function extractOutlineChapterCount(result: unknown): number {
+  if (!result || typeof result !== 'object') return 0;
+  const obj = result as Record<string, unknown>;
+  const dataObj =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : obj;
+  const outlineObj = dataObj.outline ?? dataObj;
+  if (Array.isArray(outlineObj)) return outlineObj.length;
+  if (outlineObj && typeof outlineObj === 'object') {
+    const chs =
+      (outlineObj as Record<string, unknown>).chapters ??
+      (outlineObj as Record<string, unknown>).sections;
+    if (Array.isArray(chs)) return chs.length;
+  }
+  return 0;
+}
+
 const PIPELINE_NEXT_STAGE: Record<string, string> = {
   interpret: 'outline',
   outline: 'content',
@@ -1215,7 +1262,7 @@ export default function GeneratePage() {
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
   const [overwriteMsg, setOverwriteMsg] = useState<string>('');
   const [pendingConfirmAction, setPendingConfirmAction] = useState<
-    | { type: 'generate_outline' }
+    | { type: 'generate_outline'; feedback?: string }
     | { type: 'save_outline'; nodes: OutlineNode[] }
     | { type: 'replace_structure'; structureType: string; tplLabel: string; nodes: OutlineNode[] }
     | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
@@ -1227,6 +1274,8 @@ export default function GeneratePage() {
   const [hasSavedOutline, setHasSavedOutline] = useState(false);
   const [outlineCoverageStale, setOutlineCoverageStale] = useState(false);
   const [showRegenBar, setShowRegenBar] = useState(false);
+  const [outlineFeedback, setOutlineFeedback] = useState<string>('');
+  const [outlineRewriteRunning, setOutlineRewriteRunning] = useState<boolean>(false);
   const outlineBottomAddRef = useRef<HTMLButtonElement | null>(null);
   const chapterNodeIdMapRef = useRef<Record<string, string>>({});
   const savedOutlineNodeIdByTitleRef = useRef<Record<string, string>>({});
@@ -2071,6 +2120,7 @@ export default function GeneratePage() {
       taskId: string,
       reqSeq: number,
       initialTask?: Partial<BackgroundTaskResponse> | null,
+      isRewriteHint?: boolean,
     ) => {
       const pollToken = ++outlinePollTokenRef.current;
       const isStale = () =>
@@ -2078,10 +2128,20 @@ export default function GeneratePage() {
         pollToken !== outlinePollTokenRef.current ||
         selectedProjectIdRef.current !== projectId;
 
+      const initialMeta =
+        initialTask?.meta && typeof initialTask.meta === 'object'
+          ? (initialTask.meta as Record<string, unknown>)
+          : null;
+      let isRewriteTask = Boolean(isRewriteHint || initialMeta?.rewritten);
+
       setLoading(true);
+      setOutlineRewriteRunning(isRewriteTask);
       setError('');
       setGeneratingProgress(
-        initialTask?.progress_message || '大纲生成中，请耐心等待（约 1-3 分钟）...',
+        initialTask?.progress_message ||
+          (isRewriteTask
+            ? '正在按修改意见重写标书大纲，请耐心等待（约 1-3 分钟）...'
+            : '大纲生成中，请耐心等待（约 1-3 分钟）...'),
       );
       useTaskStore.getState().notifyTaskStarted({
         task_id: taskId,
@@ -2089,7 +2149,9 @@ export default function GeneratePage() {
         project_id: projectId,
         status: initialTask?.status || 'running',
         progress: initialTask?.progress ?? 0.1,
-        progress_message: initialTask?.progress_message || '正在生成标书大纲...',
+        progress_message:
+          initialTask?.progress_message ||
+          (isRewriteTask ? '正在按修改意见重写标书大纲...' : '正在生成标书大纲...'),
       });
 
       const maxPolls = 180;
@@ -2105,27 +2167,65 @@ export default function GeneratePage() {
             const statusRes = await generateApi.getTaskStatus(taskId);
             if (isStale()) return;
             const task = statusRes.data;
+            const taskMeta =
+              task?.meta && typeof task.meta === 'object'
+                ? (task.meta as Record<string, unknown>)
+                : null;
+            if (taskMeta?.rewritten && !isRewriteTask) {
+              isRewriteTask = true;
+              setOutlineRewriteRunning(true);
+            }
 
             if (task.status === 'completed') {
               useTaskStore.getState().markTaskConsumed(taskId);
               setGeneratingProgress('');
               const result = task.result;
               if (result && result.success === false) {
-                setError(result.error || '大纲生成结果为空，请重试');
+                setError(
+                  result.error ||
+                    (isRewriteTask ? '按意见重写大纲失败，请重试' : '大纲生成结果为空，请重试'),
+                );
                 setLoading(false);
                 return;
               }
+              const resultData =
+                result && typeof result === 'object' && result.data && typeof result.data === 'object'
+                  ? (result.data as Record<string, unknown>)
+                  : (result as Record<string, unknown> | null);
+              const wasRewrite = Boolean(isRewriteTask || resultData?.rewritten);
+              const chapterCount = extractOutlineChapterCount(result);
+
               processOutlineResult(projectId, result, true, reqSeq);
               void refreshChapterNodeIdMap(projectId, reqSeq);
               void loadGates(projectId);
               void loadPipelineGates(projectId);
               void refreshProjects().catch(() => undefined);
+
+              if (wasRewrite) {
+                setOutlineFeedback('');
+              }
+              setOutlineSaveMsg({
+                type: 'success',
+                text: wasRewrite
+                  ? `已按修改意见重写大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
+                  : `已重新生成标书大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
+              });
+              setTimeout(() => {
+                if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+              }, 5000);
               return;
             } else if (task.status === 'failed' || task.status === 'cancelled') {
               useTaskStore.getState().markTaskConsumed(taskId);
               setGeneratingProgress('');
               setError(
-                task.error || (task.status === 'cancelled' ? '大纲生成已取消' : '大纲生成失败'),
+                task.error ||
+                  (task.status === 'cancelled'
+                    ? isRewriteTask
+                      ? '按意见重写大纲已取消'
+                      : '大纲生成已取消'
+                    : isRewriteTask
+                      ? '按意见重写大纲失败'
+                      : '大纲生成失败'),
               );
               setLoading(false);
               return;
@@ -2135,7 +2235,8 @@ export default function GeneratePage() {
                 typeof task.progress === 'number' && task.progress > 0
                   ? `${Math.round(task.progress <= 1 ? task.progress * 100 : task.progress)}%`
                   : '';
-              const msg = task.progress_message || '大纲生成中...';
+              const msg =
+                task.progress_message || (isRewriteTask ? '正在按意见重写大纲...' : '大纲生成中...');
               const suffix = [pct, elapsed].filter(Boolean).join(' · ');
               setGeneratingProgress(suffix ? `${msg} (${suffix})` : msg);
             }
@@ -2146,10 +2247,15 @@ export default function GeneratePage() {
         }
         if (isStale()) return;
         setGeneratingProgress('');
-        setError('大纲生成超时，请稍后刷新查看结果');
+        setError(
+          isRewriteTask
+            ? '按意见重写大纲超时，请稍后刷新查看结果'
+            : '大纲生成超时，请稍后刷新查看结果',
+        );
       } finally {
         if (!isStale()) {
           setLoading(false);
+          setOutlineRewriteRunning(false);
         }
       }
     },
@@ -3790,6 +3896,9 @@ export default function GeneratePage() {
     setOutlineSaveMsg(null);
     setHasSavedOutline(false);
     setOutlineCoverageStale(false);
+    setShowRegenBar(false);
+    setOutlineFeedback('');
+    setOutlineRewriteRunning(false);
     setEditingNode(null);
     setEditText('');
     setStructureLoadingKey(null);
@@ -4216,10 +4325,12 @@ export default function GeneratePage() {
       });
   }, [selectedProjectId, selectedChapterId]);
 
-  const handleGenerateOutline = async () => {
+  const handleGenerateOutline = async (options?: { feedback?: string }) => {
     if (!selectedProjectId) return;
     const projectId = selectedProjectId;
     const reqSeq = projectSeqRef.current;
+    const feedbackText = typeof options?.feedback === 'string' ? options.feedback.trim() : '';
+    const isRewrite = Boolean(feedbackText);
     // 若当前项目已有大纲生成任务在后台运行，直接接续轮询，不误弹“覆盖现有大纲”确认框
     if (loading) return;
     try {
@@ -4247,11 +4358,17 @@ export default function GeneratePage() {
         const genCount = (chapRes.data?.chapters || []).filter(
           (c) => (isChapterCompleted(c.status) || c.status === 'partial') && (c.word_count || 0) > 0,
         ).length;
-        setPendingConfirmAction({ type: 'generate_outline' });
+        const feedbackPreview =
+          feedbackText.length > 100 ? `${feedbackText.slice(0, 100)}...` : feedbackText;
+        setPendingConfirmAction({ type: 'generate_outline', feedback: feedbackText });
         setOverwriteMsg(
-          genCount > 0
-            ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有大纲；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
-            : '当前项目已有一版大纲，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？',
+          isRewrite
+            ? genCount > 0
+              ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前目录按您的修改意见重写大纲：\n「${feedbackPreview}」\n\n重写将覆盖现有大纲；一级标题发生变化的章节，其已生成的正文会被清除。\n\n确定要按意见重写大纲吗？`
+              : `系统将基于当前目录按您的修改意见重写大纲：\n「${feedbackPreview}」\n\n重写后将覆盖现有目录结构，确定要继续吗？`
+            : genCount > 0
+              ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有大纲；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
+              : '当前项目已有一版大纲，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？',
         );
         setShowOverwriteConfirm(true);
         return;
@@ -4261,44 +4378,87 @@ export default function GeneratePage() {
       // 状态检查失败时不阻断生成流程
     }
     if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-    await doGenerateOutline();
+    await doGenerateOutline({ feedback: feedbackText });
   };
 
-  const doGenerateOutline = async () => {
+  const doGenerateOutline = async (options?: { feedback?: string }) => {
     if (!selectedProjectId) return;
     const projectId = selectedProjectId;
     const reqSeq = projectSeqRef.current;
     const isStale = () =>
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
 
+    const feedbackText = typeof options?.feedback === 'string' ? options.feedback.trim() : '';
+    const isRewrite = Boolean(feedbackText);
+    const mode = outlineModeRef.current;
+
+    setShowRegenBar(false);
     setLoading(true);
+    setOutlineRewriteRunning(isRewrite);
     setError('');
+    setOutlineSaveMsg(null);
     setOutlineBasis(null);
-    setGeneratingProgress('提交生成任务...');
+    setGeneratingProgress(isRewrite ? '提交按意见重写任务...' : '提交生成任务...');
 
     try {
-      const submitRes = await generateApi.generateOutline(projectId, outlineModeRef.current);
+      const payload = isRewrite
+        ? {
+            feedback: feedbackText,
+            ...(outlineNodes.length > 0
+              ? { current_outline: serializeOutlineForRewrite(outlineNodes) }
+              : {}),
+          }
+        : undefined;
+      const submitRes = await api.post(
+        `/generate/${projectId}/outline?mode=${encodeURIComponent(mode)}`,
+        payload,
+      );
       if (isStale()) return;
       const taskId = submitRes.data?.task_id;
+      const effectiveRewrite = Boolean(submitRes.data?.rewritten ?? isRewrite);
       if (!taskId) {
+        const chapterCount = extractOutlineChapterCount(submitRes.data);
         processOutlineResult(projectId, submitRes.data, true, reqSeq);
         void refreshChapterNodeIdMap(projectId, reqSeq);
         void loadGates(projectId);
         void loadPipelineGates(projectId);
+        setOutlineRewriteRunning(false);
+        if (effectiveRewrite) {
+          setOutlineFeedback('');
+        }
+        setOutlineSaveMsg({
+          type: 'success',
+          text: effectiveRewrite
+            ? `已按修改意见重写大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
+            : `已重新生成标书大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+        }, 5000);
         return;
       }
-      await pollOutlineTask(projectId, taskId, reqSeq, {
-        task_id: taskId,
-        task_type: 'outline_gen',
-        status: submitRes.data?.status || 'pending',
-        progress: 0.05,
-        progress_message: '大纲生成中，请耐心等待（约 1-3 分钟）...',
-      });
+      await pollOutlineTask(
+        projectId,
+        taskId,
+        reqSeq,
+        {
+          task_id: taskId,
+          task_type: 'outline_gen',
+          status: submitRes.data?.status || 'pending',
+          progress: 0.05,
+          progress_message: effectiveRewrite
+            ? '正在按修改意见重写标书大纲，请耐心等待（约 1-3 分钟）...'
+            : '大纲生成中，请耐心等待（约 1-3 分钟）...',
+          meta: { rewritten: effectiveRewrite },
+        },
+        effectiveRewrite,
+      );
     } catch (e: unknown) {
       if (isStale()) return;
       setGeneratingProgress('');
-      setError(getApiErrorMessage(e, '大纲生成失败'));
+      setError(getApiErrorMessage(e, isRewrite ? '按意见重写大纲失败' : '大纲生成失败'));
       setLoading(false);
+      setOutlineRewriteRunning(false);
     }
   };
 
@@ -5384,6 +5544,15 @@ export default function GeneratePage() {
 
   const handleAppendRevisionChip = (chip: string) => {
     setRevisionInstruction((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return chip;
+      if (trimmed.includes(chip)) return trimmed;
+      return `${trimmed}；${chip}`;
+    });
+  };
+
+  const handleAppendOutlineFeedbackChip = (chip: string) => {
+    setOutlineFeedback((prev) => {
       const trimmed = prev.trim();
       if (!trimmed) return chip;
       if (trimmed.includes(chip)) return trimmed;
@@ -6928,12 +7097,12 @@ export default function GeneratePage() {
                     </Tooltip>
                     <button
                       type="button"
-                      onClick={handleGenerateOutline}
+                      onClick={() => void handleGenerateOutline()}
                       disabled={loading || !selectedProjectId}
                       className="bm-btn bm-btn-primary bm-btn-sm"
                     >
                       {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                      {loading ? generatingProgress || '生成中...' : 'AI 生成目录'}
+                      {loading ? '生成中...' : 'AI 生成目录'}
                     </button>
                   </>
                 ) : hasUnsavedOutline ? (
@@ -6961,16 +7130,38 @@ export default function GeneratePage() {
                   </>
                 ) : (
                   <>
-                    <button
-                      type="button"
-                      onClick={() => setShowRegenBar((v) => !v)}
-                      disabled={loading || !selectedProjectId}
-                      className={`bm-btn bm-btn-sm ${showRegenBar ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                    <Tooltip
+                      title="按意见重写 / 重新生成目录"
+                      content="输入修改意见，AI 将基于当前目录与招标要求定向重写大纲；不填意见也可直接重新生成目录。"
                     >
-                      {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                      <span>{loading ? generatingProgress || '生成中...' : '重新生成目录'}</span>
-                      {!loading && (showRegenBar ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowRegenBar((v) => !v)}
+                        disabled={loading || !selectedProjectId}
+                        className={`bm-btn bm-btn-sm ${showRegenBar ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                      >
+                        {loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                        <span>
+                          {loading
+                            ? outlineRewriteRunning
+                              ? '重写中...'
+                              : '生成中...'
+                            : '按意见重写 / 重生成'}
+                        </span>
+                        {!loading && outlineFeedback.trim() && (
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: '6px',
+                              height: '6px',
+                              borderRadius: '50%',
+                              background: 'var(--color-primary)',
+                            }}
+                          />
+                        )}
+                        {!loading && (showRegenBar ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                      </button>
+                    </Tooltip>
                     {chapters.length > 0 ? (
                       <button
                         type="button"
@@ -6995,60 +7186,162 @@ export default function GeneratePage() {
               </div>
             </div>
 
-            {/* 按需展开的「重新生成目录」设置条（平时隐藏，避免占满顶栏或误点覆盖） */}
+            {/* 按需展开的「按意见重写大纲 / 重新生成目录」内联面板（参考正文侧按意见重写交互） */}
             {showRegenBar && outlineNodes.length > 0 && !hasUnsavedOutline && (
               <div
                 style={{
                   marginBottom: '12px',
-                  padding: '10px 14px',
-                  borderRadius: '9px',
+                  padding: '14px 16px',
+                  borderRadius: '10px',
                   background: 'var(--color-surface-subtle)',
                   border: '1px solid var(--color-border)',
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
+                  flexDirection: 'column',
                   gap: '10px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                    重新生成方式
-                  </span>
-                  <select
-                    value={outlineMode}
-                    onChange={(e) => setOutlineMode(e.target.value)}
-                    className="bm-select bm-select-sm"
-                    style={{ width: 'auto', minWidth: '188px' }}
-                  >
-                    <option value="aligned">按招标评分项生成目录（推荐）</option>
-                    <option value="free">按通用标书结构生成</option>
-                  </select>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    重新生成将覆盖当前目录结构
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '10px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <RefreshCw size={14} color="var(--color-primary)" />
+                    <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                      按意见重写大纲 / 重新生成目录
+                    </span>
+                    <select
+                      value={outlineMode}
+                      disabled={loading}
+                      onChange={(e) => setOutlineMode(e.target.value)}
+                      className="bm-select bm-select-sm"
+                      style={{ width: 'auto', minWidth: '188px' }}
+                    >
+                      <option value="aligned">按招标评分项生成目录（推荐）</option>
+                      <option value="free">按通用标书结构生成</option>
+                    </select>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    {outlineFeedback.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setOutlineFeedback('')}
+                        disabled={loading}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                      >
+                        清空
+                      </button>
+                    )}
+                    {outlineFeedback.trim() ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateOutline({ feedback: '' })}
+                          disabled={loading || !selectedProjectId}
+                          title="忽略上方修改意见，按所选模式直接重新生成全新目录"
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <Sparkles size={12} />
+                          <span>直接重新生成目录</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateOutline({ feedback: outlineFeedback.trim() })}
+                          disabled={loading || !selectedProjectId}
+                          title="基于当前已有目录与招标要求，严格落实您的修改意见重写大纲"
+                          className="bm-btn bm-btn-primary bm-btn-sm"
+                        >
+                          <RefreshCw size={12} />
+                          <span>按意见重写大纲</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateOutline({ feedback: '' })}
+                        disabled={loading || !selectedProjectId}
+                        title="未填写修改意见，将按所选模式直接重新生成完整目录"
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        <Sparkles size={12} />
+                        <span>直接重新生成目录</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowRegenBar(false)}
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                      title="收起面板"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* 贴合标书大纲场景的快捷修改建议胶囊 */}
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  {QUICK_OUTLINE_REVISION_CHIPS.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleAppendOutlineFeedbackChip(chip)}
+                      className="bm-quick-chip"
+                      style={{ padding: '4px 10px', fontSize: '12px', gap: '4px' }}
+                    >
+                      <Plus size={11} />
+                      <span>{chip}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <textarea
+                  rows={2}
+                  value={outlineFeedback}
+                  disabled={loading}
+                  onChange={(e) => setOutlineFeedback(e.target.value)}
+                  placeholder="输入大纲修改意见（留空则直接重新生成），例如：增加应急心理干预与驻场服务方案章节；精简三级子目录层级，突出售后服务与培训体系..."
+                  className="bm-textarea"
+                  style={{ minHeight: '68px' }}
+                />
+
+                <div
+                  style={{
+                    fontSize: '12px',
+                    color: 'var(--color-text-secondary)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <Info size={12} style={{ flexShrink: 0 }} />
+                  <span>
+                    {outlineFeedback.trim()
+                      ? '将基于当前目录基线与招标评分要求，逐条落实修改意见并覆盖现有目录（不丢失实质性响应与评分项覆盖）。'
+                      : '未填意见时将直接按招标文件重新生成全新目录并覆盖当前目录结构；点击上方快捷标签或输入意见即可定向重写。'}
                   </span>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <button
-                    type="button"
-                    onClick={() => setShowRegenBar(false)}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowRegenBar(false);
-                      void handleGenerateOutline();
-                    }}
-                    disabled={loading || !selectedProjectId}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
-                  >
-                    <Sparkles size={13} />
-                    <span>开始重新生成</span>
-                  </button>
-                </div>
+              </div>
+            )}
+
+            {/* 大纲生成 / 按意见重写实时进度提示条 */}
+            {loading && (
+              <div
+                className="bm-callout bm-callout-info"
+                style={{ alignItems: 'center', padding: '9px 12px', marginBottom: '12px', gap: '8px' }}
+              >
+                <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                <span>
+                  {generatingProgress ||
+                    (outlineRewriteRunning
+                      ? '正在按修改意见重写标书大纲，请耐心等待...'
+                      : '正在生成标书大纲，请耐心等待...')}
+                </span>
               </div>
             )}
 
@@ -10750,7 +11043,10 @@ export default function GeneratePage() {
                     ? '当前章节有未保存修改'
                     : pendingConfirmAction?.type === 'batch_force_regenerate'
                       ? '确认批量重新生成全部章节'
-                      : '覆盖大纲确认'}
+                      : pendingConfirmAction?.type === 'generate_outline' &&
+                          pendingConfirmAction.feedback
+                        ? '确认按意见重写大纲'
+                        : '覆盖大纲确认'}
             </h3>
             <p
               style={{
@@ -10800,6 +11096,8 @@ export default function GeneratePage() {
                     setSelectedChapterId(action.chapterId);
                   } else if (action?.type === 'batch_force_regenerate') {
                     void handleBatchGenerate(true);
+                  } else if (action?.type === 'generate_outline') {
+                    void doGenerateOutline({ feedback: action.feedback });
                   } else {
                     void doGenerateOutline();
                   }
@@ -10817,7 +11115,10 @@ export default function GeneratePage() {
                         ? '放弃修改并切换'
                         : pendingConfirmAction?.type === 'batch_force_regenerate'
                           ? '确认重新生成全部章节'
-                          : '确认覆盖并重新生成'}
+                          : pendingConfirmAction?.type === 'generate_outline' &&
+                              pendingConfirmAction.feedback
+                            ? '确认覆盖并按意见重写'
+                            : '确认覆盖并重新生成'}
               </button>
             </div>
           </div>

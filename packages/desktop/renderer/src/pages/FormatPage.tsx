@@ -386,12 +386,13 @@ export default function FormatPage() {
     initialSnapshot?.beautifyResult ?? null,
   );
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>(FALLBACK_TEMPLATES);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 双版本标书修订对比（Track Changes）
   const [revOrigFile, setRevOrigFile] = useState<File | null>(() => cachedFormatFiles.revOrigFile);
   const [revNewFile, setRevNewFile] = useState<File | null>(() => cachedFormatFiles.revNewFile);
-  const [revAuthor, setRevAuthor] = useState<string>(initialSnapshot?.revAuthor || 'BidMaster-Pro');
+  const [revAuthor, setRevAuthor] = useState<string>(initialSnapshot?.revAuthor || '审阅人');
   const [revLoading, setRevLoading] = useState<boolean>(Boolean(initialSnapshot?.revLoading));
   const [revError, setRevError] = useState<string>(initialSnapshot?.revError || '');
   const [revResult, setRevResult] = useState<Record<string, unknown> | null>(
@@ -801,9 +802,9 @@ export default function FormatPage() {
   const [showNewTemplate, setShowNewTemplate] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     page_margins: true,
-    headings: true,
-    body_paragraph: true,
-    header_footer_table: true,
+    headings: false,
+    body_paragraph: false,
+    header_footer_table: false,
   });
 
   useEffect(() => {
@@ -1490,7 +1491,15 @@ export default function FormatPage() {
           <div className="bm-kpi-card bm-kpi-accent-neutral">
             <span className="bm-kpi-label">转换方式</span>
             <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-              {String(data.method || 'auto') === 'auto' ? '自动转换' : String(data.method)}
+              {(() => {
+                const rawMethod = String(data.method || 'auto').toLowerCase();
+                if (rawMethod === 'auto') return '自动转换';
+                if (rawMethod.includes('libreoffice') || rawMethod.includes('soffice')) return 'LibreOffice 引擎';
+                if (rawMethod.includes('wps')) return 'WPS 引擎';
+                if (rawMethod.includes('word') || rawMethod.includes('com')) return 'Microsoft Word 引擎';
+                if (rawMethod.includes('reportlab') || rawMethod.includes('weasyprint')) return '内置排版引擎';
+                return String(data.method);
+              })()}
             </div>
             <span className="bm-kpi-meta">标准排版转 PDF</span>
           </div>
@@ -1590,23 +1599,38 @@ export default function FormatPage() {
           ? '上传 .docx 文档后点击「执行前后对比」'
           : '上传 .docx 文档并选择输出方式后点击执行';
 
+    const isLeftCollapsed = leftPanelCollapsed && hasAnyResult;
+
     return (
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'minmax(320px, 410px) minmax(0, 1fr)',
+          gridTemplateColumns: isLeftCollapsed ? 'minmax(0, 1fr)' : 'minmax(300px, 380px) minmax(0, 1fr)',
           gap: '18px',
           alignItems: 'start',
         }}
       >
-        {/* Left Control Card */}
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        {/* Left Control Card（生成结果后可一键收起，右侧表格全宽展示） */}
+        {!isLeftCollapsed && (
+        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <div className="bm-card-header" style={{ marginBottom: 0 }}>
             <h3 className="bm-section-title">
               <Upload size={16} color="var(--color-primary)" />
               <span>文档上传与参数</span>
             </h3>
-            {file && <span className="bm-badge bm-badge-success">已就绪</span>}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              {file && <span className="bm-badge bm-badge-success">已就绪</span>}
+              {hasAnyResult && (
+                <button
+                  type="button"
+                  onClick={() => setLeftPanelCollapsed(true)}
+                  className="bm-btn bm-btn-ghost bm-btn-sm"
+                  style={{ height: '24px', padding: '0 6px', fontSize: '11.5px' }}
+                >
+                  收起
+                </button>
+              )}
+            </div>
           </div>
 
           <div
@@ -1616,7 +1640,7 @@ export default function FormatPage() {
             style={{
               border: file ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
               borderRadius: '10px',
-              padding: '28px 18px',
+              padding: '22px 16px',
               textAlign: 'center',
               cursor: loading ? 'not-allowed' : 'pointer',
               opacity: loading ? 0.72 : 1,
@@ -1625,9 +1649,9 @@ export default function FormatPage() {
             }}
           >
             <Upload
-              size={28}
+              size={24}
               color={file ? 'var(--color-success)' : 'var(--color-text-muted)'}
-              style={{ margin: '0 auto 10px' }}
+              style={{ margin: '0 auto 8px' }}
             />
             <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
               {file ? file.name : '点击选择 .docx Word 文件'}
@@ -1676,75 +1700,36 @@ export default function FormatPage() {
             </select>
           </div>
 
-          {pageTab === 'format' && (
-            <div>
-              <span className="bm-label" style={{ marginBottom: '8px' }}>输出与处理方式</span>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {formatSubOptions.map(opt => {
-                  const selected = formatSubMode === opt.key;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => handleSelectSubMode(opt.key)}
-                      style={{
-                        width: '100%',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                        padding: '10px 12px',
-                        borderRadius: '9px',
-                        border: selected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                        background: selected ? '#f8fbff' : 'var(--color-surface)',
-                        boxShadow: selected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                        transition: 'all var(--transition-fast)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-                        <span
-                          style={{
-                            width: '28px',
-                            height: '28px',
-                            borderRadius: '7px',
-                            background: selected ? 'var(--color-primary-light)' : 'var(--color-surface-muted)',
-                            color: selected ? 'var(--color-primary)' : 'var(--color-text-secondary)',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {opt.icon}
-                        </span>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: '13px', fontWeight: 600, color: selected ? 'var(--color-primary)' : 'var(--color-text)' }}>
-                            {opt.label}
-                          </div>
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '1px' }}>
-                            {opt.desc}
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          width: '14px',
-                          height: '14px',
-                          borderRadius: '50%',
-                          border: selected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                          background: 'var(--color-surface)',
-                          flexShrink: 0,
-                        }}
-                      />
-                    </button>
-                  );
-                })}
+          {pageTab === 'format' && (() => {
+            const activeSubOpt = formatSubOptions.find((o) => o.key === formatSubMode) || formatSubOptions[0];
+            return (
+              <div>
+                <span className="bm-label" style={{ marginBottom: '6px' }}>输出与处理方式</span>
+                <div className="bm-segmented" style={{ width: '100%' }}>
+                  {formatSubOptions.map((opt) => {
+                    const selected = formatSubMode === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => handleSelectSubMode(opt.key)}
+                        className={`bm-segmented-item${selected ? ' is-active' : ''}`}
+                        style={{ flex: 1, fontSize: '12px', padding: '0 6px' }}
+                      >
+                        {opt.icon}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeSubOpt && (
+                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '6px', lineHeight: 1.45 }}>
+                    {activeSubOpt.desc}
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           <button
             type="button"
@@ -1757,14 +1742,27 @@ export default function FormatPage() {
             <span>{getExecuteLabel()}</span>
           </button>
         </section>
+        )}
 
         {/* Right Results Card */}
         <section className="bm-card bm-card-pad" style={{ minHeight: '360px' }}>
           <div className="bm-card-header">
-            <h3 className="bm-section-title">
-              <FileText size={16} color="var(--color-primary)" />
-              <span>{workspaceTitle}</span>
-            </h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {isLeftCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setLeftPanelCollapsed(false)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <Upload size={12} />
+                  <span>展开上传与参数</span>
+                </button>
+              )}
+              <h3 className="bm-section-title">
+                <FileText size={16} color="var(--color-primary)" />
+                <span>{workspaceTitle}</span>
+              </h3>
+            </div>
             {file && (
               <span className="bm-section-meta" style={{ maxWidth: '260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 当前文件：{file.name}
@@ -1878,282 +1876,239 @@ export default function FormatPage() {
   };
 
   const renderConfigTab = () => (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <div style={{ display: 'grid', gridTemplateColumns: '296px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
-        {/* Left Sidebar: Template Management */}
-        <aside className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      {/* 单行顶部模板管理与保存工具栏（移除重复的 296px 左侧目录栏） */}
+      <div className="bm-card-header" style={{ marginBottom: 0, alignItems: 'center' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <h3 className="bm-section-title">
             <Settings size={16} color="var(--color-primary)" />
-            <span>模板管理</span>
+            <span>样式模板配置</span>
           </h3>
-
-          <div>
-            <label className="bm-label">当前编辑模板</label>
-            <select
-              value={configTemplate}
-              onChange={(e) => setConfigTemplate(e.target.value)}
-              className="bm-select"
-            >
-              {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
-                <option key={t.name} value={t.name}>
-                  {BUILTIN_TEMPLATES.includes(t.name) ? `${t.name}（内置）` : t.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <button
-              type="button"
-              onClick={() => setShowNewTemplate(true)}
-              className="bm-btn bm-btn-secondary"
-              style={{ width: '100%' }}
-            >
-              <Plus size={14} />
-              <span>新建模板</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDuplicateTemplate()}
-              className="bm-btn bm-btn-secondary"
-              style={{ width: '100%' }}
-            >
-              <Copy size={14} />
-              <span>复制为自定义模板</span>
-            </button>
+          <select
+            aria-label="当前编辑模板"
+            value={configTemplate}
+            onChange={(e) => setConfigTemplate(e.target.value)}
+            className="bm-select bm-select-sm"
+            style={{ width: 'auto', minWidth: '180px' }}
+          >
+            {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
+              <option key={t.name} value={t.name}>
+                {BUILTIN_TEMPLATES.includes(t.name) ? `${t.name}（内置）` : t.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => setShowNewTemplate((prev) => !prev)}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            <Plus size={13} />
+            <span>新建</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleDuplicateTemplate()}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            <Copy size={13} />
+            <span>复制为自定义</span>
+          </button>
+          {!isBuiltinTemplate && (
             <button
               type="button"
               onClick={() => void handleDeleteTemplate()}
-              disabled={isBuiltinTemplate}
-              className="bm-btn bm-btn-danger"
-              style={{ width: '100%' }}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              style={{ color: 'var(--color-danger)' }}
             >
-              <Trash2 size={14} />
-              <span>删除模板</span>
+              <Trash2 size={13} />
+              <span>删除</span>
             </button>
-          </div>
+          )}
+          {isConfigModified && <span className="bm-badge bm-badge-warning">未保存</span>}
+        </div>
+        <div className="bm-filter-bar">
+          <button
+            type="button"
+            onClick={handleResetConfig}
+            disabled={!isConfigModified}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            <RotateCcw size={13} />
+            <span>重置修改</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSaveConfig()}
+            disabled={configSaving || !isConfigModified || isBuiltinTemplate}
+            title={
+              isBuiltinTemplate
+                ? '内置标准模板不可直接覆盖，请先点击「复制为自定义」另存'
+                : '保存当前模板配置'
+            }
+            className="bm-btn bm-btn-primary bm-btn-sm"
+          >
+            <Save size={13} />
+            <span>{configSaving ? '保存中...' : '保存配置'}</span>
+          </button>
+        </div>
+      </div>
 
-          {showNewTemplate && (
+      {showNewTemplate && (
+        <div
+          style={{
+            padding: '10px 14px',
+            border: '1px solid var(--color-primary-border)',
+            borderRadius: '10px',
+            background: 'var(--color-primary-light)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>新模板名称：</span>
+          <input
+            type="text"
+            value={newTemplateName}
+            onChange={(e) => setNewTemplateName(e.target.value)}
+            placeholder="如：集团商务标标准版"
+            className="bm-input bm-input-sm"
+            style={{ background: 'var(--color-surface)', width: '240px' }}
+          />
+          <button
+            type="button"
+            onClick={() => void handleCreateTemplate()}
+            disabled={!newTemplateName.trim() || configSaving}
+            className="bm-btn bm-btn-primary bm-btn-sm"
+          >
+            创建模板
+          </button>
+          <button
+            type="button"
+            onClick={() => { setShowNewTemplate(false); setNewTemplateName(''); }}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            取消
+          </button>
+        </div>
+      )}
+
+      {isBuiltinTemplate && (
+        <div className="bm-callout bm-callout-warning" style={{ padding: '9px 12px' }}>
+          <Info size={14} style={{ flexShrink: 0 }} />
+          <span>
+            当前为只读内置模板，点击上方「复制为自定义」或「新建」后即可编辑并保存个性化参数。
+          </span>
+        </div>
+      )}
+
+      {configMessage && (
+        <div
+          className={`bm-callout ${configMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+        >
+          {configMessage.type === 'success' ? (
+            <CheckCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          ) : (
+            <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          )}
+          <span>{configMessage.text}</span>
+        </div>
+      )}
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        {CONFIG_GROUPS.map(group => {
+          const isOpen = !!expandedGroups[group.key];
+          return (
             <div
+              key={group.key}
+              id={`format-group-${group.key}`}
               style={{
-                padding: '12px',
-                border: '1px solid var(--color-primary-border)',
+                border: '1px solid var(--color-border)',
                 borderRadius: '10px',
-                background: 'var(--color-primary-light)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
+                overflow: 'hidden',
+                background: 'var(--color-surface)',
               }}
             >
-              <label className="bm-label" style={{ marginBottom: 0 }}>新模板名称</label>
-              <input
-                type="text"
-                value={newTemplateName}
-                onChange={(e) => setNewTemplateName(e.target.value)}
-                placeholder="如：集团商务标标准版"
-                className="bm-input bm-input-sm"
-                style={{ background: 'var(--color-surface)' }}
-              />
-              <div style={{ display: 'flex', gap: '6px' }}>
-                <button
-                  type="button"
-                  onClick={() => void handleCreateTemplate()}
-                  disabled={!newTemplateName.trim() || configSaving}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
-                  style={{ flex: 1 }}
-                >
-                  创建
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setShowNewTemplate(false); setNewTemplateName(''); }}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                  style={{ flex: 1 }}
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          )}
-
-          <hr className="bm-divider" />
-
-          <div>
-            <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '8px' }}>
-              参数分组目录
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              {CONFIG_GROUPS.map(g => {
-                const isOpen = !!expandedGroups[g.key];
-                return (
-                  <button
-                    key={g.key}
-                    type="button"
-                    onClick={() => toggleGroup(g.key)}
-                    className={`bm-menu-item${isOpen ? ' is-selected' : ''}`}
-                    style={{ padding: '8px 10px' }}
-                  >
-                    {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span style={{ flex: 1 }}>{g.label}</span>
-                    <span className="bm-tab-count">{countGroupFields(g)}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {isConfigModified && (
-            <div className="bm-callout bm-callout-warning" style={{ padding: '9px 12px', fontSize: '12px' }}>
-              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>当前模板有未保存更改</span>
-            </div>
-          )}
-        </aside>
-
-        {/* Right Main Form: 4 Structured 2-Column Groups */}
-        <section className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <h3 className="bm-section-title">
-                <span>样式参数配置</span>
-              </h3>
-              <span className="bm-badge bm-badge-primary">{configTemplate}</span>
-              {isConfigModified && <span className="bm-badge bm-badge-warning">未保存</span>}
-            </div>
-            <div className="bm-filter-bar">
               <button
                 type="button"
-                onClick={handleResetConfig}
-                disabled={!isConfigModified}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
+                onClick={() => toggleGroup(group.key)}
+                style={{
+                  width: '100%',
+                  padding: '11px 16px',
+                  background: 'var(--color-surface-subtle)',
+                  border: 'none',
+                  borderBottom: isOpen ? '1px solid var(--color-border)' : 'none',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  textAlign: 'left',
+                }}
               >
-                <RotateCcw size={13} />
-                <span>重置修改</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  {isOpen ? (
+                    <ChevronDown size={15} color="var(--color-text-secondary)" />
+                  ) : (
+                    <ChevronRight size={15} color="var(--color-text-secondary)" />
+                  )}
+                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    {group.label}
+                  </span>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {group.description}
+                  </span>
+                </div>
+                <span className="bm-badge bm-badge-neutral">{countGroupFields(group)} 项</span>
               </button>
-              <button
-                type="button"
-                onClick={() => void handleSaveConfig()}
-                disabled={configSaving || !isConfigModified || isBuiltinTemplate}
-                title={
-                  isBuiltinTemplate
-                    ? '内置标准模板不可直接覆盖，请先点击左侧「复制为自定义模板」另存'
-                    : '保存当前模板配置'
-                }
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <Save size={13} />
-                <span>{configSaving ? '保存中...' : '保存配置'}</span>
-              </button>
-            </div>
-          </div>
 
-          {isBuiltinTemplate && (
-            <div className="bm-callout bm-callout-warning" style={{ marginBottom: '16px' }}>
-              <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>
-                内置模板不可直接修改，请先「复制为自定义模板」或「新建模板」后保存。
-              </span>
-            </div>
-          )}
-
-          {configMessage && (
-            <div
-              className={`bm-callout ${configMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-              style={{ marginBottom: '16px' }}
-            >
-              {configMessage.type === 'success' ? (
-                <CheckCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              ) : (
-                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              )}
-              <span>{configMessage.text}</span>
-            </div>
-          )}
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            {CONFIG_GROUPS.map(group => {
-              const isOpen = !!expandedGroups[group.key];
-              return (
-                <div
-                  key={group.key}
+              {isOpen && (
+                <fieldset
+                  disabled={isBuiltinTemplate}
                   style={{
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '10px',
-                    overflow: 'hidden',
-                    background: 'var(--color-surface)',
+                    border: 'none',
+                    margin: 0,
+                    padding: '16px 18px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '18px',
+                    opacity: isBuiltinTemplate ? 0.72 : 1,
                   }}
                 >
-                  <button
-                    type="button"
-                    onClick={() => toggleGroup(group.key)}
-                    style={{
-                      width: '100%',
-                      padding: '12px 16px',
-                      background: 'var(--color-surface-subtle)',
-                      border: 'none',
-                      borderBottom: isOpen ? '1px solid var(--color-border)' : 'none',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '12px',
-                      textAlign: 'left',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                      {isOpen ? (
-                        <ChevronDown size={15} color="var(--color-text-secondary)" />
-                      ) : (
-                        <ChevronRight size={15} color="var(--color-text-secondary)" />
-                      )}
-                      <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                        {group.label}
-                      </span>
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                        {group.description}
-                      </span>
-                    </div>
-                    <span className="bm-badge bm-badge-neutral">{countGroupFields(group)} 项</span>
-                  </button>
-
-                  {isOpen && (
-                    <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
-                      {group.sections.map((section, sIdx) => (
-                        <div key={sIdx}>
-                          {section.title && (
-                            <div
-                              style={{
-                                fontSize: '12.5px',
-                                fontWeight: 600,
-                                color: 'var(--color-text-secondary)',
-                                marginBottom: '12px',
-                                paddingBottom: '6px',
-                                borderBottom: '1px dashed var(--color-border)',
-                              }}
-                            >
-                              {section.title}
-                            </div>
-                          )}
-                          <div
-                            style={{
-                              display: 'grid',
-                              gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                              gap: '12px 18px',
-                            }}
-                          >
-                            {section.fields.map(field => renderConfigField(field))}
-                          </div>
+                  {group.sections.map((section, sIdx) => (
+                    <div key={sIdx}>
+                      {section.title && (
+                        <div
+                          style={{
+                            fontSize: '12.5px',
+                            fontWeight: 600,
+                            color: 'var(--color-text-secondary)',
+                            marginBottom: '12px',
+                            paddingBottom: '6px',
+                            borderBottom: '1px dashed var(--color-border)',
+                          }}
+                        >
+                          {section.title}
                         </div>
-                      ))}
+                      )}
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                          gap: '12px 18px',
+                        }}
+                      >
+                        {section.fields.map(field => renderConfigField(field))}
+                      </div>
                     </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
+                  ))}
+                </fieldset>
+              )}
+            </div>
+          );
+        })}
       </div>
-    </div>
+    </section>
   );
 
   const handleCompareRevisions = async () => {
@@ -2360,19 +2315,38 @@ export default function FormatPage() {
           />
         </div>
 
-        <div>
-          <label className="bm-label">修订作者标识</label>
-          <input
-            type="text"
-            value={revAuthor}
-            onChange={(e) => {
-              setRevAuthor(e.target.value);
-              patchWorkspaceSnapshot({ revAuthor: e.target.value });
+        <details
+          style={{
+            padding: '8px 12px',
+            borderRadius: '8px',
+            background: 'var(--color-surface-subtle)',
+            border: '1px solid var(--color-border)',
+          }}
+        >
+          <summary
+            style={{
+              fontSize: '12px',
+              fontWeight: 500,
+              color: 'var(--color-text-secondary)',
+              cursor: 'pointer',
+              userSelect: 'none',
             }}
-            placeholder="BidMaster-Pro"
-            className="bm-input bm-input-sm"
-          />
-        </div>
+          >
+            高级选项：自定义 Word 修订作者名（当前：{revAuthor || '审阅人'}）
+          </summary>
+          <div style={{ marginTop: '8px' }}>
+            <input
+              type="text"
+              value={revAuthor}
+              onChange={(e) => {
+                setRevAuthor(e.target.value);
+                patchWorkspaceSnapshot({ revAuthor: e.target.value });
+              }}
+              placeholder="BidMaster-Pro"
+              className="bm-input bm-input-sm"
+            />
+          </div>
+        </details>
 
         <button
           type="button"

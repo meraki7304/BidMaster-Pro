@@ -1123,14 +1123,14 @@ def build_bid_document(
                     _style_run(run, font, size, bold=True)
                 continue
 
-            # [插图位置] / 【插图】类占位标记：若该章已有 AI 配图文件则直接嵌入真实图片，否则居中灰字显示占位
+            # [插图位置] / 【插图】类占位标记：若该章已有 AI 配图文件则嵌入真实图片；无图或已嵌入过第 1 张图则跳过占位符，绝不把原始占位文字印入正式标书
             if (stripped.startswith("[") and stripped.endswith("]") and "插图" in stripped) or (
                 stripped.startswith("【") and stripped.endswith("】") and "插图" in stripped
             ) or (stripped.startswith("[") and stripped.endswith("]") and len(stripped) <= 40):
-                if chapter_img and not img_embedded and "插图" in stripped:
-                    img_embedded = _embed_picture_centered(doc, chapter_img)
-                    if img_embedded:
-                        continue
+                if "插图" in stripped:
+                    if chapter_img and not img_embedded:
+                        img_embedded = _embed_picture_centered(doc, chapter_img)
+                    continue
                 p_cap = doc.add_paragraph()
                 p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 p_cap.paragraph_format.first_line_indent = Pt(0)

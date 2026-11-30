@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 PIPELINE_STAGES = [
     {
         "id": "interpret",
-        "name": "招标解读Agent",
+        "name": "招标文件解读",
         "description": "解读招标文件，提取关键信息",
         "skill": "tender_interpret",
         "gate": "interpret_review",
@@ -21,23 +21,23 @@ PIPELINE_STAGES = [
     },
     {
         "id": "outline",
-        "name": "大纲生成Agent",
-        "description": "根据解读结果生成投标大纲",
+        "name": "标书目录生成",
+        "description": "根据解读结果生成投标目录",
         "skill": "outline_gen",
         "gate": "outline_review",
         "round": 2,
     },
     {
         "id": "content",
-        "name": "内容生成Agent",
-        "description": "根据大纲逐章节生成内容",
+        "name": "章节正文撰写",
+        "description": "根据目录逐章节撰写正文",
         "skill": "content_gen",
         "gate": "content_review",
         "round": 3,
     },
     {
         "id": "check",
-        "name": "质量检查Agent",
+        "name": "合规风险自检",
         "description": "对生成内容进行合规性和质量检查",
         "skill": "compliance_check",
         "gate": "check_review",
@@ -45,7 +45,7 @@ PIPELINE_STAGES = [
     },
     {
         "id": "format",
-        "name": "格式排版Agent",
+        "name": "版式排版组装",
         "description": "对文档进行格式排版和美化",
         "skill": "docx_format",
         "gate": "format_review",
@@ -53,7 +53,7 @@ PIPELINE_STAGES = [
     },
     {
         "id": "final_check",
-        "name": "终审Agent",
+        "name": "终审质量复核",
         "description": "最终全面检查，确保无遗漏",
         "skill": "full_check",
         "gate": "final_review",
@@ -61,7 +61,7 @@ PIPELINE_STAGES = [
     },
     {
         "id": "export",
-        "name": "导出Agent",
+        "name": "标书文档导出",
         "description": "导出最终投标文件",
         "skill": "pdf_export",
         "gate": None,
@@ -262,8 +262,7 @@ class MultiAgentPipelineSkill(Skill):
                 return {
                     "success": False,
                     "error": (
-                        f"闸门 {prev_gate} 未确认：请先在「流程闸门」中审核通过"
-                        f"「{prev_name}」的结果，再继续执行"
+                        f"等待人工确认：请先审核通过「{prev_name}」阶段的结果，再继续执行下一阶段"
                     ),
                     "gate_blocked": True,
                     "gate_name": prev_gate,
@@ -564,16 +563,7 @@ class MultiAgentPipelineSkill(Skill):
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("任务已取消")
                         active_ids = list(active_chapters.keys())
-                        active_titles = "、".join(
-                            f"《{t}》" for t in list(active_chapters.values())[:3]
-                        )
-                        if len(active_chapters) > 3:
-                            active_titles += f"等{len(active_chapters)}章"
-                        stage_name = (
-                            f"标书内容生成（已完成 {completed_chs}/{total_chs} 章 · 正在同时编写：{active_titles}）"
-                            if active_titles
-                            else f"标书内容生成（已完成 {completed_chs}/{total_chs} 章）"
-                        )
+                        stage_name = f"正在生成标书正文（已完成 {completed_chs}/{total_chs} 章）"
                         sub_done = done_stages_before + round(
                             completed_chs / max(total_chs, 1), 3
                         )

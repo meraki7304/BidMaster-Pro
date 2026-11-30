@@ -9,6 +9,7 @@ import {
   Save,
   RotateCcw,
   ChevronDown,
+  ChevronUp,
   ChevronRight,
   Cpu,
   Shield,
@@ -37,6 +38,8 @@ import {
   Copy,
   ExternalLink,
   Globe,
+  BarChart3,
+  Clock,
 } from 'lucide-react';
 import {
   llmApi,
@@ -63,6 +66,9 @@ import {
   type ModelCapability,
   type ModelProviderItem,
   type ModelProviderModels,
+  type ModelUsageModelItem,
+  type ModelUsageRecentCallItem,
+  type ModelUsageReportResponse,
   type SkillDetail,
   type UpdateModelProviderRequest,
 } from '../services/api';
@@ -72,10 +78,9 @@ import {
   type DefaultGenMode,
 } from '../stores/preferencesStore';
 import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
-import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 
-type SettingsTab = 'users' | 'rbac' | 'agents' | 'preferences' | 'llm' | 'skills' | 'connection';
+type SettingsTab = 'users' | 'rbac' | 'agents' | 'preferences' | 'llm' | 'usage' | 'skills' | 'connection';
 
 const DEFAULT_LLM_PROTOCOLS: LlmProtocolInfo[] = [
   {
@@ -179,6 +184,44 @@ function decodeBindingValue(encoded: string): { provider_id: string; model: stri
     provider_id: encoded.slice(0, sepIdx),
     model: encoded.slice(sepIdx + 2),
   };
+}
+
+function formatTokenWanHint(tokens: number): string | null {
+  if (!Number.isFinite(tokens) || tokens < 10000) return null;
+  return `约 ${(tokens / 10000).toFixed(2)} 万 Tokens`;
+}
+
+function formatAvgLatency(ms: number | undefined, perUnit: '次' | '张' = '次'): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} 秒/${perUnit}`;
+  return `${Math.round(ms)} ms/${perUnit}`;
+}
+
+function formatCallDuration(ms: number | undefined): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} 秒`;
+  return `${Math.round(ms)} ms`;
+}
+
+function formatUsageTime(iso?: string | null, compact = false): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const datePart = compact
+    ? `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`
+    : `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+  const timePart = `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+  return `${datePart} ${timePart}`;
+}
+
+function formatImageSizeSummary(sizes?: Record<string, number>): string {
+  if (!sizes) return '';
+  const entries = Object.entries(sizes)
+    .filter(([, count]) => Number(count) > 0)
+    .sort((a, b) => Number(b[1]) - Number(a[1]));
+  if (entries.length === 0) return '';
+  return entries.map(([size, count]) => `${size} ×${count}张`).join(' · ');
 }
 
 function ProviderIcon({
@@ -463,17 +506,17 @@ function createDraftFromProvider(p: ModelProviderItem): ProviderEditorDraft {
 }
 
 function resolveTabParam(param: string | null, authRequired: boolean, isElectron: boolean): SettingsTab | null {
-  if (param === 'agents' || param === 'preferences' || param === 'llm' || param === 'skills') {
+  if (param === 'agents' || param === 'preferences' || param === 'llm' || param === 'usage' || param === 'skills') {
     return param;
   }
   if (param === 'users') {
-    return authRequired ? 'users' : 'agents';
+    return authRequired ? 'users' : 'llm';
   }
   if (param === 'rbac') {
-    return authRequired ? 'rbac' : 'agents';
+    return authRequired ? 'rbac' : 'llm';
   }
   if (param === 'connection') {
-    return isElectron ? 'connection' : authRequired ? 'users' : 'agents';
+    return isElectron ? 'connection' : 'llm';
   }
   return null;
 }
@@ -522,7 +565,7 @@ export default function SettingsPage() {
   // 服务连接页签状态（仅 Electron 桌面端可见）
   const isElectron = isElectronApp();
   const [activeTab, setActiveTab] = useState<SettingsTab>(
-    () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || (authRequired ? 'users' : 'agents')
+    () => resolveTabParam(searchParams.get('tab'), authRequired, isElectron) || 'llm'
   );
   const {
     batchChapterConcurrency,
@@ -603,7 +646,11 @@ export default function SettingsPage() {
   const [hubBindings, setHubBindings] = useState(EMPTY_BINDINGS);
   const [hubLoading, setHubLoading] = useState(false);
   const [hubError, setHubError] = useState<string | null>(null);
-  const [tokenUsage, setTokenUsage] = useState<Record<string, unknown> | null>(null);
+  const [tokenUsage, setTokenUsage] = useState<ModelUsageReportResponse | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageResetting, setUsageResetting] = useState(false);
+  const [confirmResetUsage, setConfirmResetUsage] = useState(false);
+  const [usageCapabilityFilter, setUsageCapabilityFilter] = useState<'all' | ModelCapability>('all');
   const hubInitializedRef = useRef(false);
   const selectedProviderIdRef = useRef('');
 
@@ -668,6 +715,7 @@ export default function SettingsPage() {
   const [providerModelTab, setProviderModelTab] = useState<ModelCapability>('llm');
   const [providerModelFilter, setProviderModelFilter] = useState('');
   const [newCustomModelInput, setNewCustomModelInput] = useState('');
+  const [showProviderModelsPanel, setShowProviderModelsPanel] = useState(false);
   const [mutatingModelList, setMutatingModelList] = useState(false);
   const [quickBindingKey, setQuickBindingKey] = useState('');
 
@@ -954,6 +1002,31 @@ export default function SettingsPage() {
     [],
   );
 
+  const refreshTokenUsage = useCallback(async () => {
+    setUsageLoading(true);
+    try {
+      const res = await llmApi.getUsage();
+      setTokenUsage(res.data);
+    } catch (e) {
+      console.error('刷新模型用量统计失败', e);
+    } finally {
+      setUsageLoading(false);
+    }
+  }, []);
+
+  const handleResetTokenUsage = async () => {
+    setUsageResetting(true);
+    try {
+      const res = await llmApi.resetUsage();
+      setTokenUsage(res.data);
+      setConfirmResetUsage(false);
+    } catch (e) {
+      console.error('清空模型用量统计失败', e);
+    } finally {
+      setUsageResetting(false);
+    }
+  };
+
   const loadData = useCallback(async (forceSync = false) => {
     try {
       const [, skillsRes, usageRes, agentsRes] = await Promise.allSettled([
@@ -1055,6 +1128,12 @@ export default function SettingsPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (activeTab === 'usage') {
+      void refreshTokenUsage();
+    }
+  }, [activeTab, refreshTokenUsage]);
 
   useEffect(() => {
     if ((activeTab === 'users' || activeTab === 'rbac') && authRequired) {
@@ -1462,6 +1541,7 @@ export default function SettingsPage() {
                 : undefined)
             : undefined;
         setBindFeedback((prev) => ({ ...prev, [cap]: { success: true, message, imagePreviewUrl } }));
+        void refreshTokenUsage();
       } else {
         setBindFeedback((prev) => ({
           ...prev,
@@ -1648,6 +1728,7 @@ export default function SettingsPage() {
           message: data.message || '连接成功',
           latencyMs: data.latency_ms,
         });
+        void refreshTokenUsage();
       } else {
         setProviderTestFeedback({
           success: false,
@@ -2522,15 +2603,25 @@ export default function SettingsPage() {
               </h3>
               <span className="bm-section-meta">指定默认对话、向量与配图模型</span>
             </div>
-            <button
-              type="button"
-              onClick={() => void loadModelHub({ forceSyncBindings: false, syncEditorDraft: false })}
-              disabled={hubLoading}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <RefreshCw size={12} style={hubLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-              <span>{hubLoading ? '刷新中...' : '刷新状态'}</span>
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => handleSelectTab('usage')}
+                className="bm-btn bm-btn-soft bm-btn-sm"
+              >
+                <BarChart3 size={12} />
+                <span>查看调用与用量统计</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadModelHub({ forceSyncBindings: false, syncEditorDraft: false })}
+                disabled={hubLoading}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                <RefreshCw size={12} style={hubLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
+                <span>{hubLoading ? '刷新中...' : '刷新状态'}</span>
+              </button>
+            </div>
           </div>
 
           <div
@@ -2560,7 +2651,7 @@ export default function SettingsPage() {
                     style={{ padding: '0 8px', color: 'var(--color-primary)' }}
                   >
                     <Bot size={12} />
-                    <span>智能体模型配置</span>
+                    <span>分环节模型（高级）</span>
                     <ArrowRight size={11} />
                   </button>
                 </div>
@@ -2569,12 +2660,12 @@ export default function SettingsPage() {
 
             {renderBindingCard({
               cap: 'embedding',
-              title: '知识库向量',
-              subtitle: '企业知识库文档向量化与 RAG 检索',
+              title: '知识库资料检索（向量模型）',
+              subtitle: '用于企业知识库资料检索与匹配',
               icon: <Database size={16} color="var(--color-success)" />,
               accentBg: 'var(--color-success-light)',
               accentBorder: 'var(--color-success-border)',
-              testLabel: '测试向量化',
+              testLabel: '测试检索模型',
               providerId: embBindDraft.provider_id,
               modelValue: embBindDraft.model,
               middleExtra: (
@@ -2681,7 +2772,7 @@ export default function SettingsPage() {
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '640px', overflowY: 'auto' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '860px', overflowY: 'auto' }}>
                 {hubProviders.map((p) => {
                   const isSelected = !isCreatingProvider && p.id === selectedProviderId;
                   const isBoundLlm = hubBindings.llm.provider_id === p.id;
@@ -2779,73 +2870,9 @@ export default function SettingsPage() {
                 })}
                 {hubProviders.length === 0 && !hubLoading && (
                   <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12px' }}>
-                    暂无供应商数据，请刷新或添加自定义供应商
+                    暂无供应商数据，请刷新或点击右上角「新增供应商」
                   </div>
                 )}
-
-                {/* 显眼入口：Magpie 风格添加自定义供应商卡片 */}
-                <button
-                  type="button"
-                  onClick={handleStartCreateProvider}
-                  style={{
-                    width: '100%',
-                    textAlign: 'left',
-                    marginTop: '4px',
-                    padding: '11px 12px',
-                    borderRadius: 'var(--radius-md)',
-                    cursor: 'pointer',
-                    border: `1.5px dashed ${
-                      isCreatingProvider ? 'var(--color-primary)' : 'var(--color-border-strong)'
-                    }`,
-                    background: isCreatingProvider ? '#f0f7ff' : 'var(--color-surface-subtle)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
-                    transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                  }}
-                >
-                  <span
-                    style={{
-                      width: '26px',
-                      height: '26px',
-                      borderRadius: '8px',
-                      background: isCreatingProvider ? 'var(--color-primary)' : 'var(--color-surface)',
-                      color: isCreatingProvider ? '#ffffff' : 'var(--color-primary)',
-                      border: `1px solid ${
-                        isCreatingProvider ? 'var(--color-primary)' : 'var(--color-primary-border)'
-                      }`,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                    }}
-                  >
-                    <Plus size={14} />
-                  </span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div
-                      style={{
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: isCreatingProvider ? 'var(--color-primary-hover)' : 'var(--color-text)',
-                      }}
-                    >
-                      添加自定义供应商
-                    </div>
-                    <div
-                      style={{
-                        fontSize: '11.5px',
-                        color: 'var(--color-text-secondary)',
-                        marginTop: '1px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      OpenAI / Anthropic 兼容中转与自建网关
-                    </div>
-                  </div>
-                </button>
               </div>
             </div>
 
@@ -2923,18 +2950,6 @@ export default function SettingsPage() {
                               供应商名称
                             </label>
                             <span className="bm-badge bm-badge-neutral">自定义</span>
-                            <code
-                              style={{
-                                fontSize: '11.5px',
-                                color: 'var(--color-text-secondary)',
-                                background: 'var(--color-surface-subtle)',
-                                padding: '1px 6px',
-                                borderRadius: '4px',
-                                fontFamily: 'var(--font-mono)',
-                              }}
-                            >
-                              {selectedProvider?.id}
-                            </code>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', maxWidth: '420px' }}>
                             <ProviderIcon
@@ -2961,18 +2976,6 @@ export default function SettingsPage() {
                                 {selectedProvider.name}
                               </h4>
                               <span className="bm-badge bm-badge-neutral">内置预设</span>
-                              <code
-                                style={{
-                                  fontSize: '12px',
-                                  color: 'var(--color-text-secondary)',
-                                  background: 'var(--color-surface-subtle)',
-                                  padding: '1px 6px',
-                                  borderRadius: '4px',
-                                  fontFamily: 'var(--font-mono)',
-                                }}
-                              >
-                                {selectedProvider.id}
-                              </code>
                             </div>
                             <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
                               {selectedProvider.configured
@@ -3117,69 +3120,6 @@ export default function SettingsPage() {
                         );
                       })}
                     </div>
-
-                    {/* 协议选择器：按已选能力条件展示 */}
-                    {(providerDraft.capabilities.includes('llm') || providerDraft.capabilities.includes('image')) && (
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns:
-                            providerDraft.capabilities.includes('llm') && providerDraft.capabilities.includes('image')
-                              ? '1fr 1fr'
-                              : '1fr',
-                          gap: '14px',
-                          marginTop: '14px',
-                        }}
-                      >
-                        {providerDraft.capabilities.includes('llm') && (
-                          <div>
-                            <label className="bm-label" style={{ fontSize: '12px' }}>
-                              对话接口协议（LLM Protocol）
-                            </label>
-                            <select
-                              value={providerDraft.llm_protocol}
-                              onChange={(e) =>
-                                setProviderDraft((prev) => ({
-                                  ...prev,
-                                  llm_protocol: normalizeLlmProtocol(e.target.value),
-                                }))
-                              }
-                              className="bm-select"
-                            >
-                              {llmProtocols.map((proto) => (
-                                <option key={proto.id} value={proto.id}>
-                                  {proto.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-
-                        {providerDraft.capabilities.includes('image') && (
-                          <div>
-                            <label className="bm-label" style={{ fontSize: '12px' }}>
-                              配图接口协议（Image Protocol）
-                            </label>
-                            <select
-                              value={providerDraft.image_protocol || 'openai_image'}
-                              onChange={(e) =>
-                                setProviderDraft((prev) => ({
-                                  ...prev,
-                                  image_protocol: e.target.value,
-                                }))
-                              }
-                              className="bm-select"
-                            >
-                              {imageProtocols.map((proto) => (
-                                <option key={proto.id} value={proto.id}>
-                                  {proto.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
 
                   {/* 统一连接凭据：API Base URL + API Key */}
@@ -3353,8 +3293,10 @@ export default function SettingsPage() {
                     </div>
                   </div>
 
-                  {/* 自定义请求头（可选，透传至对话/向量/配图/拉取模型/连接测试全链路） */}
-                  <div
+                  {/* 高级接口参数（对话/配图接口协议 + 自定义请求头，默认收起，仅非 OpenAI 协议或已设请求头时展开） */}
+                  <details
+                    key={`adv-proto-${isCreatingProvider ? 'new' : selectedProvider?.id || 'none'}`}
+                    open={activeHeaderCount > 0 || providerDraft.llm_protocol !== 'openai'}
                     style={{
                       border: '1px solid var(--color-border)',
                       borderRadius: 'var(--radius-md)',
@@ -3362,99 +3304,184 @@ export default function SettingsPage() {
                       padding: '10px 12px',
                     }}
                   >
-                    <div
+                    <summary
                       style={{
+                        fontSize: '12.5px',
+                        fontWeight: 600,
+                        color: 'var(--color-text-secondary)',
+                        cursor: 'pointer',
+                        userSelect: 'none',
                         display: 'flex',
-                        justifyContent: 'space-between',
                         alignItems: 'center',
-                        gap: '8px',
+                        gap: '6px',
                       }}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setCustomHeadersExpanded((prev) => !prev)}
+                      <SlidersHorizontal size={13} color="var(--color-primary)" />
+                      <span>高级接口参数（一般无需修改）</span>
+                      {activeHeaderCount > 0 && (
+                        <span className="bm-badge bm-badge-primary" style={{ height: '19px', fontSize: '11px' }}>
+                          自定义请求头 {activeHeaderCount} 项
+                        </span>
+                      )}
+                    </summary>
+
+                    <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      {(providerDraft.capabilities.includes('llm') || providerDraft.capabilities.includes('image')) && (
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns:
+                              providerDraft.capabilities.includes('llm') && providerDraft.capabilities.includes('image')
+                                ? '1fr 1fr'
+                                : '1fr',
+                            gap: '12px',
+                          }}
+                        >
+                          {providerDraft.capabilities.includes('llm') && (
+                            <div>
+                              <label className="bm-label" style={{ fontSize: '12px' }}>
+                                对话接口协议
+                              </label>
+                              <select
+                                value={providerDraft.llm_protocol}
+                                onChange={(e) =>
+                                  setProviderDraft((prev) => ({
+                                    ...prev,
+                                    llm_protocol: normalizeLlmProtocol(e.target.value),
+                                  }))
+                                }
+                                className="bm-select bm-select-sm"
+                              >
+                                {llmProtocols.map((proto) => (
+                                  <option key={proto.id} value={proto.id}>
+                                    {proto.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          {providerDraft.capabilities.includes('image') && (
+                            <div>
+                              <label className="bm-label" style={{ fontSize: '12px' }}>
+                                配图接口协议
+                              </label>
+                              <select
+                                value={providerDraft.image_protocol || 'openai_image'}
+                                onChange={(e) =>
+                                  setProviderDraft((prev) => ({
+                                    ...prev,
+                                    image_protocol: e.target.value,
+                                  }))
+                                }
+                                className="bm-select bm-select-sm"
+                              >
+                                {imageProtocols.map((proto) => (
+                                  <option key={proto.id} value={proto.id}>
+                                    {proto.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div
                         style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          background: 'none',
-                          border: 'none',
-                          padding: 0,
-                          cursor: 'pointer',
-                          fontSize: '12.5px',
-                          fontWeight: 600,
-                          color: 'var(--color-text)',
+                          paddingTop: '10px',
+                          borderTop: '1px solid var(--color-border)',
                         }}
                       >
-                        {customHeadersExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                        <SlidersHorizontal size={13} color="var(--color-primary)" />
-                        <span>自定义请求头（可选）</span>
-                        {activeHeaderCount > 0 && (
-                          <span className="bm-badge bm-badge-primary" style={{ height: '19px', fontSize: '11px' }}>
-                            {activeHeaderCount} 项
-                          </span>
-                        )}
-                      </button>
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '8px',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setCustomHeadersExpanded((prev) => !prev)}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              background: 'none',
+                              border: 'none',
+                              padding: 0,
+                              cursor: 'pointer',
+                              fontSize: '12px',
+                              fontWeight: 600,
+                              color: 'var(--color-text)',
+                            }}
+                          >
+                            {customHeadersExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            <span>自定义请求头（可选）</span>
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={handleAddCustomHeaderRow}
-                        className="bm-btn bm-btn-ghost bm-btn-sm"
-                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', color: 'var(--color-primary)' }}
-                      >
-                        <Plus size={12} />
-                        <span>添加请求头</span>
-                      </button>
-                    </div>
+                          <button
+                            type="button"
+                            onClick={handleAddCustomHeaderRow}
+                            className="bm-btn bm-btn-ghost bm-btn-sm"
+                            style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-primary)' }}
+                          >
+                            <Plus size={12} />
+                            <span>添加请求头</span>
+                          </button>
+                        </div>
 
-                    {customHeadersExpanded && (
-                      <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                        {providerDraft.custom_headers.length === 0 ? (
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                            暂未添加，可用于代理鉴权或来源标识。
+                        {customHeadersExpanded && (
+                          <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            {providerDraft.custom_headers.length === 0 ? (
+                              <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                                暂未添加，仅代理或中转站要求附加额外鉴权头时才需填写。
+                              </div>
+                            ) : (
+                              providerDraft.custom_headers.map((entry) => (
+                                <div
+                                  key={entry.id}
+                                  style={{
+                                    display: 'grid',
+                                    gridTemplateColumns: '1fr 1.4fr auto',
+                                    gap: '8px',
+                                    alignItems: 'center',
+                                  }}
+                                >
+                                  <input
+                                    type="text"
+                                    value={entry.key}
+                                    onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'key', e.target.value)}
+                                    placeholder="Header 名称，如 X-Title"
+                                    className="bm-input bm-input-sm"
+                                    style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+                                  />
+                                  <input
+                                    type="text"
+                                    value={entry.value}
+                                    onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'value', e.target.value)}
+                                    placeholder="Header 值"
+                                    className="bm-input bm-input-sm"
+                                    style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveCustomHeaderRow(entry.id)}
+                                    title="移除该请求头"
+                                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                                    style={{ width: '28px', height: '28px', color: 'var(--color-danger)' }}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              ))
+                            )}
                           </div>
-                        ) : (
-                          providerDraft.custom_headers.map((entry) => (
-                            <div
-                              key={entry.id}
-                              style={{
-                                display: 'grid',
-                                gridTemplateColumns: '1fr 1.4fr auto',
-                                gap: '8px',
-                                alignItems: 'center',
-                              }}
-                            >
-                              <input
-                                type="text"
-                                value={entry.key}
-                                onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'key', e.target.value)}
-                                placeholder="Header 名称，如 X-Title"
-                                className="bm-input bm-input-sm"
-                                style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
-                              />
-                              <input
-                                type="text"
-                                value={entry.value}
-                                onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'value', e.target.value)}
-                                placeholder="Header 值"
-                                className="bm-input bm-input-sm"
-                                style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveCustomHeaderRow(entry.id)}
-                                title="移除该请求头"
-                                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                                style={{ width: '28px', height: '28px', color: 'var(--color-danger)' }}
-                              >
-                                <Trash2 size={13} />
-                              </button>
-                            </div>
-                          ))
                         )}
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  </details>
 
                   {/* 保存供应商 + 测试连接按钮 + 状态反馈 */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -3545,8 +3572,16 @@ export default function SettingsPage() {
                     )}
                   </div>
 
-                  {/* 模型拉取与分类展示区（新建态与编辑态均可直接使用） */}
-                  {(isCreatingProvider || selectedProvider) && (
+                  {/* 模型拉取与分类展示区（已有模型时默认折叠为摘要栏，按需展开拉取或增删） */}
+                  {(isCreatingProvider || selectedProvider) && (() => {
+                    const llmCount = (currentProviderModels.llm || []).length;
+                    const embCount = (currentProviderModels.embedding || []).length;
+                    const imgCount = (currentProviderModels.image || []).length;
+                    const totalProviderModels = llmCount + embCount + imgCount;
+                    const isModelsPanelOpen =
+                      showProviderModelsPanel || isCreatingProvider || totalProviderModels === 0;
+
+                    return (
                     <div
                       style={{
                         borderTop: '1px solid var(--color-border)',
@@ -3559,24 +3594,39 @@ export default function SettingsPage() {
                       <div className="bm-toolbar">
                         <div>
                           <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            模型清单
+                            可用模型清单管理（对话 {llmCount} · 向量 {embCount} · 配图 {imgCount}）
                           </div>
                           <div className="bm-section-meta" style={{ marginTop: '2px' }}>
-                            拉取远端 /models 自动分类，或手动添加模型
+                            拉取远端 /models 自动分类，或手动添加与移除模型
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleFetchProviderModels()}
-                          disabled={fetchingProviderModels}
-                          className="bm-btn bm-btn-soft bm-btn-sm"
-                        >
-                          <RefreshCw
-                            size={13}
-                            style={fetchingProviderModels ? { animation: 'spin 1s linear infinite' } : undefined}
-                          />
-                          <span>{fetchingProviderModels ? '拉取并分类中...' : '拉取并分类模型'}</span>
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowProviderModelsPanel(true);
+                              void handleFetchProviderModels();
+                            }}
+                            disabled={fetchingProviderModels}
+                            className="bm-btn bm-btn-soft bm-btn-sm"
+                          >
+                            <RefreshCw
+                              size={13}
+                              style={fetchingProviderModels ? { animation: 'spin 1s linear infinite' } : undefined}
+                            />
+                            <span>{fetchingProviderModels ? '拉取并分类中...' : '拉取并分类模型'}</span>
+                          </button>
+                          {!isCreatingProvider && totalProviderModels > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowProviderModelsPanel((prev) => !prev)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              {isModelsPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                              <span>{isModelsPanelOpen ? '收起' : '展开拉取或增删模型'}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {providerFetchFeedback && (
@@ -3590,6 +3640,8 @@ export default function SettingsPage() {
                         </div>
                       )}
 
+                      {isModelsPanelOpen && (
+                        <>
                       {/* 分类子标签页：统一 .bm-segmented + 筛选框 */}
                       <div className="bm-toolbar">
                         <div className="bm-segmented" role="tablist" aria-label="模型能力分类">
@@ -3762,46 +3814,950 @@ export default function SettingsPage() {
                             : `未找到包含「${providerModelFilter}」的${CAPABILITY_META[providerModelTab].shortLabel}模型`}
                         </div>
                       )}
+                        </>
+                      )}
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
             </div>
           </div>
         </section>
-
-        {/* 底部折叠展示：Token 使用统计 */}
-        {tokenUsage && (
-          <details className="bm-card bm-card-pad-sm">
-            <summary
-              style={{
-                fontSize: '13px',
-                fontWeight: 600,
-                color: 'var(--color-text-secondary)',
-                cursor: 'pointer',
-                userSelect: 'none',
-              }}
-            >
-              Token 使用统计
-            </summary>
-            <pre
-              style={{
-                fontSize: '12px',
-                fontFamily: 'var(--font-mono)',
-                margin: '12px 0 0 0',
-                padding: '12px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                borderRadius: 'var(--radius-md)',
-                overflow: 'auto',
-              }}
-            >
-              {JSON.stringify(tokenUsage, null, 2)}
-            </pre>
-          </details>
-        )}
       </div>
     );
+  };
+
+  // 独立标签页：模型调用与用量统计（大语言 / 向量 / AI 生图严格分类型与单位计量）
+  const renderUsageTab = () => {
+          const llmStats = tokenUsage?.by_capability?.llm ?? {
+            requests: tokenUsage?.total_requests ?? 0,
+            stream_requests: 0,
+            prompt_tokens: tokenUsage?.total_prompt_tokens ?? 0,
+            completion_tokens: tokenUsage?.total_completion_tokens ?? 0,
+            total_tokens: tokenUsage?.total_tokens ?? 0,
+            estimated_requests: 0,
+            total_latency_ms: 0,
+            avg_latency_ms: 0,
+          };
+          const embStats = tokenUsage?.by_capability?.embedding ?? {
+            requests: 0,
+            input_texts: 0,
+            prompt_tokens: 0,
+            total_tokens: 0,
+            estimated_requests: 0,
+            total_latency_ms: 0,
+            avg_latency_ms: 0,
+          };
+          const imgStats = tokenUsage?.by_capability?.image ?? {
+            requests: 0,
+            images_generated: 0,
+            total_tokens: 0,
+            sizes: {},
+            total_latency_ms: 0,
+            avg_latency_ms: 0,
+          };
+          const allModels: ModelUsageModelItem[] = Array.isArray(tokenUsage?.models) ? tokenUsage.models : [];
+          const recentCalls: ModelUsageRecentCallItem[] = Array.isArray(tokenUsage?.recent_calls)
+            ? tokenUsage.recent_calls
+            : [];
+          const totalCalls =
+            tokenUsage?.overview?.total_calls ?? llmStats.requests + embStats.requests + imgStats.requests;
+          const totalTokensCombined = llmStats.total_tokens + embStats.total_tokens;
+
+          const llmModelsCount = allModels.filter((m) => m.capability === 'llm').length;
+          const embModelsCount = allModels.filter((m) => m.capability === 'embedding').length;
+          const imgModelsCount = allModels.filter((m) => m.capability === 'image').length;
+          const filteredModels =
+            usageCapabilityFilter === 'all'
+              ? allModels
+              : allModels.filter((m) => m.capability === usageCapabilityFilter);
+
+          const embDims = Array.from(
+            new Set(
+              allModels
+                .filter((m) => m.capability === 'embedding' && m.dimension > 0)
+                .map((m) => m.dimension),
+            ),
+          );
+          const imgSizesText = formatImageSizeSummary(imgStats.sizes);
+          const llmWanHint = formatTokenWanHint(llmStats.total_tokens);
+          const embWanHint = formatTokenWanHint(embStats.total_tokens);
+
+          const usageCapTabs: Array<{ id: 'all' | ModelCapability; label: string; count: number }> = [
+            { id: 'all', label: '全部模型', count: allModels.length },
+            { id: 'llm', label: '大语言模型', count: llmModelsCount },
+            { id: 'embedding', label: '向量 Embedding', count: embModelsCount },
+            { id: 'image', label: 'AI 生图', count: imgModelsCount },
+          ];
+
+          return (
+            <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {/* 顶部标题与操作栏 */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <h3 className="bm-section-title" style={{ margin: 0 }}>
+                      <BarChart3 size={15} color="var(--color-primary)" />
+                      <span>模型调用与用量统计</span>
+                    </h3>
+                    <span
+                      style={{
+                        fontSize: '11.5px',
+                        padding: '2px 8px',
+                        borderRadius: '999px',
+                        background: 'var(--color-surface-subtle)',
+                        border: '1px solid var(--color-border)',
+                        color: 'var(--color-text-secondary)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      累计调用 {totalCalls.toLocaleString()} 次
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '11.5px',
+                        padding: '2px 8px',
+                        borderRadius: '999px',
+                        background: CAPABILITY_META.llm.bg,
+                        border: `1px solid ${CAPABILITY_META.llm.border}`,
+                        color: CAPABILITY_META.llm.color,
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      语言+向量 {totalTokensCombined.toLocaleString()} Tokens
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '11.5px',
+                        padding: '2px 8px',
+                        borderRadius: '999px',
+                        background: CAPABILITY_META.image.bg,
+                        border: `1px solid ${CAPABILITY_META.image.border}`,
+                        color: CAPABILITY_META.image.color,
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      AI 生图 {imgStats.images_generated.toLocaleString()} 张
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '12px',
+                      color: 'var(--color-text-muted)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '12px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>
+                      按大语言模型（Tokens）、向量模型（文本段数 / Tokens）、AI 生图（张数 / 尺寸）独立计量，本地持久化保存
+                    </span>
+                    {tokenUsage?.since_at && (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontVariantNumeric: 'tabular-nums' }}>
+                        <Clock size={12} />
+                        统计起始：{formatUsageTime(tokenUsage.since_at)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    onClick={() => void refreshTokenUsage()}
+                    disabled={usageLoading}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    {usageLoading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                    <span>刷新统计</span>
+                  </button>
+                  {confirmResetUsage ? (
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      <button
+                        type="button"
+                        onClick={() => void handleResetTokenUsage()}
+                        disabled={usageResetting}
+                        className="bm-btn bm-btn-sm"
+                        style={{
+                          background: '#dc2626',
+                          color: '#ffffff',
+                          borderColor: '#dc2626',
+                        }}
+                      >
+                        {usageResetting ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                        <span>确认清空</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetUsage(false)}
+                        disabled={usageResetting}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetUsage(true)}
+                      disabled={usageResetting || totalCalls === 0}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                      title={totalCalls === 0 ? '当前无统计数据可清空' : '清零所有模型调用累计记录'}
+                    >
+                      <Trash2 size={13} />
+                      <span>清空统计</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* 第一层：三大能力分类卡片（大语言 / 向量 / AI 生图） */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                  gap: '12px',
+                }}
+              >
+                {/* 卡片 1：大语言模型 (LLM) */}
+                <div
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-surface-subtle)',
+                    border: `1px solid ${CAPABILITY_META.llm.border}`,
+                    borderTop: `3px solid ${CAPABILITY_META.llm.activeBg}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: CAPABILITY_META.llm.color,
+                      }}
+                    >
+                      <Bot size={15} />
+                      <span>大语言模型 (LLM)</span>
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: CAPABILITY_META.llm.bg,
+                        color: CAPABILITY_META.llm.color,
+                        fontWeight: 600,
+                      }}
+                    >
+                      单位：Tokens / 次
+                    </span>
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '20px',
+                        fontWeight: 700,
+                        color: 'var(--color-text)',
+                        fontVariantNumeric: 'tabular-nums',
+                        lineHeight: 1.25,
+                      }}
+                    >
+                      {llmStats.total_tokens.toLocaleString()}{' '}
+                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                        Tokens
+                      </span>
+                    </div>
+                    {llmWanHint && (
+                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                        {llmWanHint}
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gap: '6px 12px',
+                      paddingTop: '8px',
+                      borderTop: '1px solid var(--color-border)',
+                      fontSize: '12px',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>调用次数</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {llmStats.requests.toLocaleString()} 次
+                        {llmStats.stream_requests > 0 && (
+                          <span style={{ fontWeight: 400, color: 'var(--color-text-muted)', fontSize: '11px' }}>
+                            {' '}（流式 {llmStats.stream_requests.toLocaleString()} 次）
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>平均耗时</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {formatAvgLatency(llmStats.avg_latency_ms, '次')}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输入 (Prompt)</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {llmStats.prompt_tokens.toLocaleString()} Tokens
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输出 (Completion)</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {llmStats.completion_tokens.toLocaleString()} Tokens
+                      </div>
+                    </div>
+                  </div>
+                  {llmStats.estimated_requests > 0 && (
+                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                      注：其中 {llmStats.estimated_requests} 次接口未返回原生 usage，已按文本长度估算
+                    </div>
+                  )}
+                </div>
+
+                {/* 卡片 2：向量模型 (Embedding) */}
+                <div
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-surface-subtle)',
+                    border: `1px solid ${CAPABILITY_META.embedding.border}`,
+                    borderTop: `3px solid ${CAPABILITY_META.embedding.activeBg}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: CAPABILITY_META.embedding.color,
+                      }}
+                    >
+                      <Database size={15} />
+                      <span>向量模型 (Embedding)</span>
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: CAPABILITY_META.embedding.bg,
+                        color: CAPABILITY_META.embedding.color,
+                        fontWeight: 600,
+                      }}
+                    >
+                      单位：Tokens / 段
+                    </span>
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '20px',
+                        fontWeight: 700,
+                        color: 'var(--color-text)',
+                        fontVariantNumeric: 'tabular-nums',
+                        lineHeight: 1.25,
+                      }}
+                    >
+                      {embStats.total_tokens.toLocaleString()}{' '}
+                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                        Tokens
+                      </span>
+                    </div>
+                    {embWanHint && (
+                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                        {embWanHint}
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gap: '6px 12px',
+                      paddingTop: '8px',
+                      borderTop: '1px solid var(--color-border)',
+                      fontSize: '12px',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>请求批次</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {embStats.requests.toLocaleString()} 次
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>向量化文本</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {embStats.input_texts.toLocaleString()} 段
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>向量维度</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {embDims.length > 0 ? embDims.map((d) => `${d} 维`).join(' / ') : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>平均耗时</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {formatAvgLatency(embStats.avg_latency_ms, '次')}
+                      </div>
+                    </div>
+                  </div>
+                  {embStats.estimated_requests > 0 && (
+                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                      注：其中 {embStats.estimated_requests} 批接口未返回原生 usage，已按文本长度估算
+                    </div>
+                  )}
+                </div>
+
+                {/* 卡片 3：AI 生图模型 (文生图) */}
+                <div
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-surface-subtle)',
+                    border: `1px solid ${CAPABILITY_META.image.border}`,
+                    borderTop: `3px solid ${CAPABILITY_META.image.activeBg}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: CAPABILITY_META.image.color,
+                      }}
+                    >
+                      <ImageIcon size={15} />
+                      <span>AI 生图模型 (文生图)</span>
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: CAPABILITY_META.image.bg,
+                        color: CAPABILITY_META.image.color,
+                        fontWeight: 600,
+                      }}
+                    >
+                      单位：张 / 分辨率
+                    </span>
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '20px',
+                        fontWeight: 700,
+                        color: 'var(--color-text)',
+                        fontVariantNumeric: 'tabular-nums',
+                        lineHeight: 1.25,
+                      }}
+                    >
+                      {imgStats.images_generated.toLocaleString()}{' '}
+                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                        张
+                      </span>
+                    </div>
+                    {imgStats.total_tokens > 0 && (
+                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                        附带图像 Token：{imgStats.total_tokens.toLocaleString()} Tokens
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gap: '6px 12px',
+                      paddingTop: '8px',
+                      borderTop: '1px solid var(--color-border)',
+                      fontSize: '12px',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>生图调用</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {imgStats.requests.toLocaleString()} 次
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>平均耗时</div>
+                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                        {formatAvgLatency(imgStats.avg_latency_ms, '张')}
+                      </div>
+                    </div>
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>生成尺寸分布</div>
+                      <div
+                        style={{
+                          fontWeight: 500,
+                          color: imgSizesText ? 'var(--color-text)' : 'var(--color-text-muted)',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {imgSizesText || '暂无生图记录'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 第二层：按具体模型与供应商明细 */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    按模型与供应商明细
+                  </div>
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '3px',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--color-surface-subtle)',
+                      border: '1px solid var(--color-border)',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    {usageCapTabs.map((tab) => {
+                      const active = usageCapabilityFilter === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setUsageCapabilityFilter(tab.id)}
+                          style={{
+                            padding: '4px 10px',
+                            borderRadius: 'calc(var(--radius-md) - 2px)',
+                            border: 'none',
+                            cursor: 'pointer',
+                            fontSize: '12px',
+                            fontWeight: active ? 600 : 500,
+                            background: active ? 'var(--color-surface)' : 'transparent',
+                            color: active ? 'var(--color-primary)' : 'var(--color-text-secondary)',
+                            boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
+                            transition: 'all 0.15s ease',
+                          }}
+                        >
+                          {tab.label} ({tab.count})
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {filteredModels.length > 0 ? (
+                  <div
+                    style={{
+                      overflowX: 'auto',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    <table
+                      style={{
+                        width: '100%',
+                        borderCollapse: 'collapse',
+                        fontSize: '12px',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      <thead>
+                        <tr
+                          style={{
+                            background: 'var(--color-surface-subtle)',
+                            borderBottom: '1px solid var(--color-border)',
+                            color: 'var(--color-text-secondary)',
+                            textAlign: 'left',
+                          }}
+                        >
+                          <th style={{ padding: '9px 12px', fontWeight: 600, whiteSpace: 'nowrap' }}>模型名称 / 供应商</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>类型</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>调用次数</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>输入 / 处理量</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>输出 / 产出量</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>累计总量 (含单位)</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>平均耗时</th>
+                          <th style={{ padding: '9px 12px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>最近调用</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredModels.map((item) => {
+                          const meta = CAPABILITY_META[item.capability] || CAPABILITY_META.llm;
+                          const sizeSummary = item.capability === 'image' ? formatImageSizeSummary(item.sizes) : '';
+                          const wanHint =
+                            item.capability !== 'image' ? formatTokenWanHint(item.total_tokens) : null;
+                          return (
+                            <tr
+                              key={item.key}
+                              style={{
+                                borderBottom: '1px solid var(--color-border)',
+                                background: 'var(--color-surface)',
+                              }}
+                            >
+                              <td style={{ padding: '10px 12px', minWidth: '220px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                  <ProviderIcon providerId={item.provider_id} size={20} />
+                                  <div style={{ minWidth: 0 }}>
+                                    <div
+                                      style={{
+                                        fontFamily: 'var(--font-mono, monospace)',
+                                        fontWeight: 600,
+                                        color: 'var(--color-text)',
+                                        wordBreak: 'break-all',
+                                      }}
+                                    >
+                                      {item.model}
+                                    </div>
+                                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                      {item.provider_name || item.provider_id}
+                                      {item.protocol ? ` · ${item.protocol}` : ''}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    background: meta.bg,
+                                    color: meta.color,
+                                    border: `1px solid ${meta.border}`,
+                                  }}
+                                >
+                                  {meta.label}
+                                </span>
+                              </td>
+                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                                  {item.requests.toLocaleString()} 次
+                                </div>
+                                {item.capability === 'llm' && item.stream_requests > 0 && (
+                                  <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                    流式 {item.stream_requests.toLocaleString()} 次
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                {item.capability === 'llm' && (
+                                  <span>{item.prompt_tokens.toLocaleString()} Tokens</span>
+                                )}
+                                {item.capability === 'embedding' && (
+                                  <div>
+                                    <div>{item.input_texts.toLocaleString()} 段</div>
+                                    {item.dimension > 0 && (
+                                      <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                        {item.dimension} 维
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                                {item.capability === 'image' && (
+                                  <span style={{ color: 'var(--color-text-muted)' }}>按张计费</span>
+                                )}
+                              </td>
+                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                {item.capability === 'llm' && (
+                                  <span>{item.completion_tokens.toLocaleString()} Tokens</span>
+                                )}
+                                {item.capability === 'embedding' && (
+                                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
+                                )}
+                                {item.capability === 'image' && (
+                                  <div>
+                                    <div>{item.images_generated.toLocaleString()} 张</div>
+                                    {sizeSummary && (
+                                      <div
+                                        style={{
+                                          fontSize: '11px',
+                                          color: 'var(--color-text-muted)',
+                                          maxWidth: '180px',
+                                          whiteSpace: 'normal',
+                                          marginLeft: 'auto',
+                                        }}
+                                      >
+                                        {sizeSummary}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                {item.capability === 'image' ? (
+                                  <div>
+                                    <div style={{ fontWeight: 700, color: meta.color }}>
+                                      {item.images_generated.toLocaleString()} 张
+                                    </div>
+                                    {item.total_tokens > 0 && (
+                                      <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                        {item.total_tokens.toLocaleString()} Tokens
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <div style={{ fontWeight: 700, color: meta.color }}>
+                                      {item.total_tokens.toLocaleString()} Tokens
+                                    </div>
+                                    {wanHint && (
+                                      <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                        {wanHint}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                {formatAvgLatency(item.avg_latency_ms, item.capability === 'image' ? '张' : '次')}
+                              </td>
+                              <td
+                                style={{
+                                  padding: '10px 12px',
+                                  textAlign: 'right',
+                                  whiteSpace: 'nowrap',
+                                  color: 'var(--color-text-muted)',
+                                }}
+                              >
+                                {formatUsageTime(item.last_used_at, true)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div
+                    className="bm-empty"
+                    style={{
+                      padding: '22px 14px',
+                      background: 'var(--color-surface-subtle)',
+                      border: '1px dashed var(--color-border-strong)',
+                      borderRadius: 'var(--radius-md)',
+                      fontSize: '12.5px',
+                    }}
+                  >
+                    {allModels.length === 0
+                      ? '暂无模型调用记录。执行招标解读、知识库向量化、正文生成、AI 配图或上方「测试」后将自动分类累计。'
+                      : '当前筛选类型下暂无调用记录。'}
+                  </div>
+                )}
+              </div>
+
+              {/* 第三层：可折叠最近调用流水 */}
+              {recentCalls.length > 0 && (
+                <details
+                  style={{
+                    borderTop: '1px solid var(--color-border)',
+                    paddingTop: '12px',
+                  }}
+                >
+                  <summary
+                    style={{
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      color: 'var(--color-text-secondary)',
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                    }}
+                  >
+                    最近调用流水（保留最近 {recentCalls.length} 条）
+                  </summary>
+                  <div
+                    style={{
+                      marginTop: '10px',
+                      maxHeight: '260px',
+                      overflowY: 'auto',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    <table
+                      style={{
+                        width: '100%',
+                        borderCollapse: 'collapse',
+                        fontSize: '11.5px',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      <thead>
+                        <tr
+                          style={{
+                            background: 'var(--color-surface-subtle)',
+                            borderBottom: '1px solid var(--color-border)',
+                            color: 'var(--color-text-secondary)',
+                            textAlign: 'left',
+                          }}
+                        >
+                          <th style={{ padding: '7px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>时间</th>
+                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>类型</th>
+                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>供应商 / 模型</th>
+                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>用量明细 (含单位)</th>
+                          <th style={{ padding: '7px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>耗时</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {recentCalls.map((call, idx) => {
+                          const meta = CAPABILITY_META[call.capability] || CAPABILITY_META.llm;
+                          return (
+                            <tr
+                              key={`${call.timestamp}-${call.model}-${idx}`}
+                              style={{
+                                borderBottom: '1px solid var(--color-border)',
+                                background: 'var(--color-surface)',
+                              }}
+                            >
+                              <td style={{ padding: '7px 10px', whiteSpace: 'nowrap', color: 'var(--color-text-muted)' }}>
+                                {formatUsageTime(call.timestamp, true)}
+                              </td>
+                              <td style={{ padding: '7px 8px', whiteSpace: 'nowrap' }}>
+                                <span
+                                  style={{
+                                    padding: '1px 6px',
+                                    borderRadius: '999px',
+                                    fontSize: '11px',
+                                    fontWeight: 600,
+                                    background: meta.bg,
+                                    color: meta.color,
+                                  }}
+                                >
+                                  {meta.shortLabel}
+                                </span>
+                              </td>
+                              <td style={{ padding: '7px 8px' }}>
+                                <span style={{ color: 'var(--color-text-secondary)' }}>
+                                  {call.provider_name || call.provider_id}
+                                </span>
+                                <span style={{ color: 'var(--color-text-muted)', margin: '0 4px' }}>/</span>
+                                <span style={{ fontFamily: 'var(--font-mono, monospace)', color: 'var(--color-text)' }}>
+                                  {call.model}
+                                </span>
+                              </td>
+                              <td style={{ padding: '7px 8px', color: 'var(--color-text)' }}>
+                                {call.capability === 'llm' && (
+                                  <span>
+                                    输入 {call.prompt_tokens.toLocaleString()} + 输出{' '}
+                                    {call.completion_tokens.toLocaleString()} ={' '}
+                                    <strong>{call.total_tokens.toLocaleString()} Tokens</strong>
+                                    {call.is_stream && (
+                                      <span style={{ marginLeft: '6px', color: 'var(--color-primary)', fontSize: '10.5px' }}>
+                                        [流式]
+                                      </span>
+                                    )}
+                                    {call.estimated && (
+                                      <span style={{ marginLeft: '6px', color: 'var(--color-text-muted)', fontSize: '10.5px' }}>
+                                        [估算]
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                {call.capability === 'embedding' && (
+                                  <span>
+                                    向量化 <strong>{call.input_texts.toLocaleString()} 段</strong> ·{' '}
+                                    <strong>{call.total_tokens.toLocaleString()} Tokens</strong>
+                                    {call.dimension > 0 && (
+                                      <span style={{ color: 'var(--color-text-muted)' }}> · {call.dimension} 维</span>
+                                    )}
+                                    {call.estimated && (
+                                      <span style={{ marginLeft: '6px', color: 'var(--color-text-muted)', fontSize: '10.5px' }}>
+                                        [估算]
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                {call.capability === 'image' && (
+                                  <span>
+                                    生成 <strong>{call.images_generated.toLocaleString()} 张</strong>
+                                    {call.image_size && (
+                                      <span style={{ color: 'var(--color-text-muted)' }}> · {call.image_size}</span>
+                                    )}
+                                    {call.total_tokens > 0 && (
+                                      <span style={{ color: 'var(--color-text-muted)' }}>
+                                        {' '}· {call.total_tokens.toLocaleString()} Tokens
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                style={{
+                                  padding: '7px 10px',
+                                  textAlign: 'right',
+                                  whiteSpace: 'nowrap',
+                                  color: 'var(--color-text-muted)',
+                                }}
+                              >
+                                {formatCallDuration(call.latency_ms)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              )}
+            </section>
+          );
   };
 
   const renderAgentsTab = () => {
@@ -4206,94 +5162,123 @@ export default function SettingsPage() {
                       </div>
                     </div>
 
-                    <div>
-                      <label className="bm-label">Temperature</label>
-                      <div
+                    <details
+                      style={{
+                        gridColumn: '1 / -1',
+                        border: '1px solid var(--color-border)',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'var(--color-surface-subtle)',
+                        padding: '10px 12px',
+                      }}
+                    >
+                      <summary
                         style={{
+                          fontSize: '12.5px',
+                          fontWeight: 600,
+                          color: 'var(--color-text-secondary)',
+                          cursor: 'pointer',
+                          userSelect: 'none',
                           display: 'flex',
                           alignItems: 'center',
-                          gap: '10px',
-                          height: 'var(--control-height)',
-                          padding: '0 12px',
-                          border: '1px solid var(--color-border-strong)',
-                          borderRadius: 'var(--radius-md)',
-                          background: 'var(--color-surface)',
+                          gap: '8px',
+                          flexWrap: 'wrap',
                         }}
                       >
-                        <input
-                          type="range"
-                          min="0"
-                          max="1"
-                          step="0.1"
-                          value={agent.temperature}
-                          onChange={(e) => handleAgentChange(agent.name, 'temperature', parseFloat(e.target.value))}
-                          style={{ flex: 1, cursor: 'pointer' }}
-                        />
-                        <span
-                          className="bm-badge bm-badge-neutral"
-                          style={{ minWidth: '38px', justifyContent: 'center', fontVariantNumeric: 'tabular-nums' }}
-                        >
-                          {agent.temperature}
+                        <SlidersHorizontal size={13} color="var(--color-primary)" />
+                        <span>高级生成参数（Temperature / 最大 Token）</span>
+                        <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px', fontVariantNumeric: 'tabular-nums' }}>
+                          Temperature {agent.temperature} · 上限 {agent.max_tokens.toLocaleString()} Tokens
                         </span>
-                      </div>
-                      <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                        低值严谨稳定，高值更具创意
-                      </div>
-                    </div>
+                      </summary>
 
-                    <div>
-                      <label className="bm-label">最大 Token 数</label>
-                      <div style={{ display: 'flex', gap: '8px' }}>
-                        <select
-                          value={
-                            [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens)
-                              ? agent.max_tokens
-                              : 'custom'
-                          }
-                          onChange={(e) => {
-                            if (e.target.value !== 'custom') {
-                              handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value));
-                            }
-                          }}
-                          className="bm-select"
-                          style={{ flex: 1 }}
-                        >
-                          <option value={1024}>1,024</option>
-                          <option value={2048}>2,048</option>
-                          <option value={4096}>4,096</option>
-                          <option value={8192}>8,192</option>
-                          <option value={16384}>16,384</option>
-                          <option value={32768}>32,768</option>
-                          <option value={65536}>65,536</option>
-                          <option value={131072}>131,072</option>
-                          <option value="custom">自定义...</option>
-                        </select>
-                        {![1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens) && (
-                          <input
-                            type="number"
-                            value={agent.max_tokens}
-                            onChange={(e) => handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value) || 4096)}
-                            min={256}
-                            max={200000}
-                            className="bm-input"
-                            style={{ width: '110px' }}
-                          />
-                        )}
-                      </div>
-                      <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                        超出模型上限时自动截断
-                      </div>
-                    </div>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                          gap: '14px',
+                          marginTop: '12px',
+                        }}
+                      >
+                        <div>
+                          <label className="bm-label">生成灵活度 (Temperature)</label>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '10px',
+                              height: 'var(--control-height)',
+                              padding: '0 12px',
+                              border: '1px solid var(--color-border-strong)',
+                              borderRadius: 'var(--radius-md)',
+                              background: 'var(--color-surface)',
+                            }}
+                          >
+                            <input
+                              type="range"
+                              min="0"
+                              max="1"
+                              step="0.1"
+                              value={agent.temperature}
+                              onChange={(e) => handleAgentChange(agent.name, 'temperature', parseFloat(e.target.value))}
+                              style={{ flex: 1, cursor: 'pointer' }}
+                            />
+                            <span
+                              className="bm-badge bm-badge-neutral"
+                              style={{ minWidth: '38px', justifyContent: 'center', fontVariantNumeric: 'tabular-nums' }}
+                            >
+                              {agent.temperature}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                            低值严谨稳定，高值更具创意
+                          </div>
+                        </div>
 
-                    <div style={{ gridColumn: '1 / -1' }}>
-                      <label className="bm-label">Agent 显示名称</label>
-                      <input
-                        type="text"
-                        value={agent.display_name}
-                        onChange={(e) => handleAgentChange(agent.name, 'display_name', e.target.value)}
-                        className="bm-input"
-                      />
-                    </div>
+                        <div>
+                          <label className="bm-label">最大 Token 数</label>
+                          <div style={{ display: 'flex', gap: '8px' }}>
+                            <select
+                              value={
+                                [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens)
+                                  ? agent.max_tokens
+                                  : 'custom'
+                              }
+                              onChange={(e) => {
+                                if (e.target.value !== 'custom') {
+                                  handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value));
+                                }
+                              }}
+                              className="bm-select"
+                              style={{ flex: 1 }}
+                            >
+                              <option value={1024}>1,024</option>
+                              <option value={2048}>2,048</option>
+                              <option value={4096}>4,096</option>
+                              <option value={8192}>8,192</option>
+                              <option value={16384}>16,384</option>
+                              <option value={32768}>32,768</option>
+                              <option value={65536}>65,536</option>
+                              <option value={131072}>131,072</option>
+                              <option value="custom">自定义...</option>
+                            </select>
+                            {![1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072].includes(agent.max_tokens) && (
+                              <input
+                                type="number"
+                                value={agent.max_tokens}
+                                onChange={(e) => handleAgentChange(agent.name, 'max_tokens', parseInt(e.target.value) || 4096)}
+                                min={256}
+                                max={200000}
+                                className="bm-input"
+                                style={{ width: '110px' }}
+                              />
+                            )}
+                          </div>
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                            超出模型上限时自动截断
+                          </div>
+                        </div>
+                      </div>
+                    </details>
                   </div>
 
                   <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '8px 12px' }}>
@@ -4773,7 +5758,7 @@ export default function SettingsPage() {
             display: 'flex',
             flexDirection: 'column',
             gap: '6px',
-            maxHeight: '188px',
+            maxHeight: '260px',
             overflowY: 'auto',
             padding: '2px',
           }}
@@ -5399,7 +6384,7 @@ export default function SettingsPage() {
                         viewingSkillDetail.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'
                       }`}
                     >
-                      {viewingSkillDetail.requires_llm ? '调用大模型' : '确定性规则引擎'}
+                      {viewingSkillDetail.requires_llm ? 'AI 模型处理' : '本地规则处理'}
                     </span>
                   )}
                 </div>
@@ -5466,47 +6451,9 @@ export default function SettingsPage() {
                           {!viewingSkillDetail.requires_llm
                             ? '无需调用模型（纯本地逻辑）'
                             : matchedAgent
-                            ? `${matchedAgent.display_name} (${modalAgentKey})`
-                            : modalAgentKey
-                            ? modalAgentKey
+                            ? matchedAgent.display_name
                             : '默认全局对话模型'}
                         </div>
-                      </div>
-
-                      <div
-                        style={{
-                          padding: '10px 12px',
-                          borderRadius: 'var(--radius-md)',
-                          border: '1px solid var(--color-border)',
-                          background: 'var(--color-surface)',
-                        }}
-                      >
-                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
-                          实现类与源码位置
-                        </div>
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            fontFamily: 'var(--font-mono)',
-                            color: 'var(--color-text)',
-                            wordBreak: 'break-all',
-                          }}
-                        >
-                          {viewingSkillDetail.class_name || '-'}
-                        </div>
-                        {viewingSkillDetail.source_file && (
-                          <div
-                            style={{
-                              fontSize: '11px',
-                              fontFamily: 'var(--font-mono)',
-                              color: 'var(--color-text-secondary)',
-                              marginTop: '2px',
-                              wordBreak: 'break-all',
-                            }}
-                          >
-                            {viewingSkillDetail.source_file}
-                          </div>
-                        )}
                       </div>
                     </div>
 
@@ -5764,103 +6711,134 @@ export default function SettingsPage() {
                 {connDraftMode === 'remote' && <span className="bm-badge bm-badge-primary">已选</span>}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
-                共享项目数据 · 账号登录与 RBAC 权限
+                共享项目数据 · 账号登录与角色权限
               </div>
             </button>
           </div>
 
           {connDraftMode === 'local' ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
-              <div>
-                <label className="bm-label">本地服务端口（可选）</label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  <input
-                    type="number"
-                    min={0}
-                    max={65535}
-                    value={connDraftLocalPort}
-                    onChange={(e) => setConnDraftLocalPort(e.target.value)}
-                    placeholder="自动随机"
-                    className="bm-input"
-                    style={{ width: '132px' }}
-                  />
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0'
-                      ? `固定端口：http://127.0.0.1:${connDraftLocalPort.trim()}/api`
-                      : `默认自动分配随机空闲端口（当前运行端口：${activeListenPort}，不占用 8000）`}
-                  </span>
-                </div>
-              </div>
-
-              <div
+            <details
+              open={Boolean((connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0') || connDraftAllowLan)}
+              style={{
+                marginBottom: '16px',
+                border: '1px solid var(--color-border)',
+                borderRadius: '10px',
+                background: 'var(--color-surface-subtle)',
+                padding: '10px 14px',
+              }}
+            >
+              <summary
                 style={{
-                  padding: '12px 14px',
-                  borderRadius: '10px',
-                  border: connDraftAllowLan
-                    ? '1px solid var(--color-primary-border)'
-                    : '1px solid var(--color-border)',
-                  background: connDraftAllowLan ? '#f8fbff' : 'var(--color-surface-subtle)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                  fontSize: '12.5px',
+                  fontWeight: 600,
+                  color: 'var(--color-text-secondary)',
                   display: 'flex',
-                  flexDirection: 'column',
-                  gap: '10px',
+                  alignItems: 'center',
+                  gap: '8px',
+                  flexWrap: 'wrap',
                 }}
               >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '12px',
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: 'var(--color-text)',
-                      }}
-                    >
-                      <Globe size={14} color={connDraftAllowLan ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
-                      <span>允许局域网通过 IP 和端口访问</span>
-                    </div>
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
-                      {connDraftAllowLan
-                        ? `保存后监听 0.0.0.0:${connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort}，局域网可访问`
-                        : '仅本机 127.0.0.1 可访问'}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={connDraftAllowLan}
-                    aria-label="允许局域网通过 IP 和端口访问"
-                    onClick={() => {
-                      setConnDraftAllowLan((prev) => !prev);
-                      setConnFeedback(null);
-                    }}
-                    className={`bm-switch${connDraftAllowLan ? ' is-checked' : ''}`}
-                  >
-                    <span className="bm-switch-thumb" />
-                  </button>
-                </div>
+                <SlidersHorizontal size={13} color="var(--color-primary)" />
+                <span>高级网络设置（自定义端口与局域网共享）</span>
+                <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px', fontVariantNumeric: 'tabular-nums' }}>
+                  端口 {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort} · {connDraftAllowLan ? '局域网共享' : '仅本机访问'}
+                </span>
+              </summary>
 
-                {connDraftAllowLan && (
-                  <div
-                    className="bm-callout bm-callout-warning"
-                    style={{ fontSize: '12px', padding: '8px 10px', margin: 0 }}
-                  >
-                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                    <span>
-                      单机模式默认免登录，开启后同局域网内其他设备可直接访问本机数据；请仅在可信局域网开启，并确保系统防火墙已放行对应端口（如需固定局域网访问地址，可在上方填写固定端口号）。
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                <div>
+                  <label className="bm-label">本地服务端口（可选）</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <input
+                      type="number"
+                      min={0}
+                      max={65535}
+                      value={connDraftLocalPort}
+                      onChange={(e) => setConnDraftLocalPort(e.target.value)}
+                      placeholder="自动随机"
+                      className="bm-input"
+                      style={{ width: '132px' }}
+                    />
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                      {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0'
+                        ? `固定端口：http://127.0.0.1:${connDraftLocalPort.trim()}/api`
+                        : `默认自动分配随机空闲端口（当前运行端口：${activeListenPort}，不占用 8000）`}
                     </span>
                   </div>
-                )}
+                </div>
+
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: connDraftAllowLan
+                      ? '1px solid var(--color-primary-border)'
+                      : '1px solid var(--color-border)',
+                    background: connDraftAllowLan ? '#f8fbff' : 'var(--color-surface)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          fontSize: '13px',
+                          fontWeight: 600,
+                          color: 'var(--color-text)',
+                        }}
+                      >
+                        <Globe size={14} color={connDraftAllowLan ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
+                        <span>允许局域网通过 IP 和端口访问</span>
+                      </div>
+                      <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                        {connDraftAllowLan
+                          ? `保存后监听 0.0.0.0:${connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort}，局域网可访问`
+                          : '仅本机 127.0.0.1 可访问'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={connDraftAllowLan}
+                      aria-label="允许局域网通过 IP 和端口访问"
+                      onClick={() => {
+                        setConnDraftAllowLan((prev) => !prev);
+                        setConnFeedback(null);
+                      }}
+                      className={`bm-switch${connDraftAllowLan ? ' is-checked' : ''}`}
+                    >
+                      <span className="bm-switch-thumb" />
+                    </button>
+                  </div>
+
+                  {connDraftAllowLan && (
+                    <div
+                      className="bm-callout bm-callout-warning"
+                      style={{ fontSize: '12px', padding: '8px 10px', margin: 0 }}
+                    >
+                      <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                      <span>
+                        单机模式默认免登录，开启后同局域网内其他设备可直接访问本机数据；请仅在可信局域网开启，并确保系统防火墙已放行对应端口（如需固定局域网访问地址，可在上方填写固定端口号）。
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            </details>
           ) : (
             <div style={{ marginBottom: '16px' }}>
               <label className="bm-label">远程服务器地址</label>
@@ -6002,7 +6980,7 @@ export default function SettingsPage() {
             >
               <span style={{ color: 'var(--color-text-secondary)' }}>登录与权限机制</span>
               <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                {authRequired ? '需账号密码登录 · 启用 RBAC 权限' : '免登录直通工作台'}
+                {authRequired ? '需账号密码登录 · 启用角色与权限' : '免登录直通工作台'}
               </span>
             </div>
 
@@ -6704,19 +7682,19 @@ export default function SettingsPage() {
   };
 
   const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
+    { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
+    { key: 'usage', label: '调用与用量统计', icon: <BarChart3 size={14} /> },
+    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
+    { key: 'agents', label: '分环节模型（高级）', icon: <Bot size={14} />, count: agents.length || undefined },
     ...(authRequired
       ? [
           { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} />, count: rbacUsers.length || undefined },
           { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} />, count: rbacRoles.length || undefined },
         ]
       : []),
-    { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
-    { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
-    { key: 'skills', label: 'Skill管理', icon: <Settings size={14} />, count: skills.length || undefined },
     ...(isElectron
       ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server size={14} /> }]
       : []),
-    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
   ];
 
   return (
@@ -6724,18 +7702,17 @@ export default function SettingsPage() {
       <div className="bm-page-header">
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">平台设置</h2>
-          <p className="bm-page-subtitle">管理模型供应商、智能体路由、运行参数与系统服务</p>
+          <p className="bm-page-subtitle">管理模型密钥、用量统计、运行参数与系统服务连接</p>
         </div>
       </div>
-
-      <PageHelpGuide moduleKey="settings" />
 
       <div className="bm-segmented" role="tablist" aria-label="平台设置分类" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
         {tabs.map((tab) => {
           const isActive = activeTab === tab.key;
           const tabTips: Record<SettingsTab, string> = {
-            llm: '配置 AI 供应商、密钥及默认对话/向量/配图模型。',
-            agents: '为各环节 Agent 单独指定模型，留空跟随默认。',
+            llm: '配置 AI 供应商、密钥及默认对话/检索/配图模型。',
+            usage: '查看大语言模型、向量检索与 AI 生图的调用次数、Token 与张数统计。',
+            agents: '按需要为解读、目录、正文、审查等环节单独指定模型，留空跟随默认。',
             preferences: '设置并发速度、编写模式、配图与标讯采集默认值。',
             skills: '查看系统内置招投标业务处理模块。',
             connection: '切换单机或远程团队服务，管理局域网访问。',
@@ -6764,6 +7741,7 @@ export default function SettingsPage() {
       {activeTab === 'rbac' && authRequired && renderRbacTab()}
       {activeTab === 'agents' && renderAgentsTab()}
       {activeTab === 'llm' && renderLLMTab()}
+      {activeTab === 'usage' && renderUsageTab()}
       {activeTab === 'skills' && renderSkillsTab()}
       {activeTab === 'connection' && isElectron && renderConnectionTab()}
       {activeTab === 'preferences' && renderPreferencesTab()}

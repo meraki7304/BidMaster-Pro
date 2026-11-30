@@ -107,7 +107,7 @@ const pipelineSteps = [
     icon: PenTool,
     label: '投标生成',
     step: 2,
-    desc: '大纲编排覆盖诊断，AI撰写与改写正文',
+    desc: '编排目录、撰写与精修正文',
     color: '#059669',
     tint: '#ecfdf5',
   },
@@ -123,8 +123,8 @@ const pipelineSteps = [
 ];
 
 const standaloneTools = [
-  { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '外部标书对比 / 站内项目体检' },
-  { path: '/format', icon: Wand2, label: 'Word排版与模板', desc: '外部文档排版 / 样式模板配置' },
+  { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '本地标书对比 / 站内项目体检' },
+  { path: '/format', icon: Wand2, label: 'Word排版与模板', desc: '本地文档排版 / 样式模板配置' },
 ];
 
 export default function Sidebar() {
@@ -190,7 +190,7 @@ export default function Sidebar() {
       path: '/settings',
       icon: Settings,
       label: '平台设置',
-      desc: authRequired ? '模型/权限/技能' : '模型/连接/技能',
+      desc: authRequired ? '模型/权限/运行参数' : '模型/运行参数/连接',
     },
   ];
 
@@ -267,8 +267,7 @@ export default function Sidebar() {
         background: 'var(--color-surface)',
         display: 'flex',
         flexDirection: 'column',
-        overflowY: 'auto',
-        overflowX: 'hidden',
+        overflow: 'hidden',
         color: 'var(--color-text)',
         borderRight: '1px solid var(--color-border)',
         userSelect: 'none',
@@ -351,8 +350,10 @@ export default function Sidebar() {
         </div>
       </div>
 
+      {/* Scrollable Navigation Region */}
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
       {/* Primary Workspace Link */}
-      <div style={{ paddingTop: '10px', paddingBottom: '4px' }}>
+      <div style={{ paddingTop: '8px', paddingBottom: '2px' }}>
         <NavLink
           to="/dashboard"
           title="工作台"
@@ -366,7 +367,7 @@ export default function Sidebar() {
 
       {/* Bidding Pipeline Section */}
       {!sidebarCollapsed && (
-        <div style={{ padding: '12px 18px 6px' }}>
+        <div style={{ padding: '8px 18px 4px' }}>
           <div
             style={{
               fontSize: '11px',
@@ -380,7 +381,7 @@ export default function Sidebar() {
         </div>
       )}
 
-      <div style={{ position: 'relative', paddingBottom: '6px' }}>
+      <div style={{ position: 'relative', paddingBottom: '4px' }}>
         {pipelineSteps.map((step, idx) => {
           const stepAccess = workflowState.steps[idx];
           const isLast = idx === pipelineSteps.length - 1;
@@ -510,9 +511,9 @@ export default function Sidebar() {
                   style={{
                     position: 'absolute',
                     left: '32px',
-                    top: '33px',
+                    top: '32px',
                     width: '2px',
-                    height: '20px',
+                    height: '18px',
                     background: isCompleted ? step.color : 'var(--color-border)',
                     opacity: isCompleted ? 0.5 : 1,
                     borderRadius: '1px',
@@ -554,8 +555,8 @@ export default function Sidebar() {
       {/* Standalone Tools */}
       <div
         style={{
-          padding: sidebarCollapsed ? '8px 10px 4px' : '12px 18px 6px',
-          marginTop: '6px',
+          padding: sidebarCollapsed ? '6px 10px 3px' : '8px 18px 4px',
+          marginTop: '4px',
           borderTop: '1px solid var(--color-surface-muted)',
         }}
       >
@@ -608,8 +609,8 @@ export default function Sidebar() {
       {/* Information & Administration */}
       <div
         style={{
-          padding: sidebarCollapsed ? '8px 10px 4px' : '12px 18px 6px',
-          marginTop: '8px',
+          padding: sidebarCollapsed ? '6px 10px 3px' : '8px 18px 4px',
+          marginTop: '6px',
           borderTop: '1px solid var(--color-surface-muted)',
         }}
       >
@@ -627,7 +628,7 @@ export default function Sidebar() {
         )}
       </div>
 
-      <div>
+      <div style={{ paddingBottom: '6px' }}>
         {otherNavItems.map((item) => {
           const navTaskInfo = activeTaskByPath[item.path];
           const navTask = navTaskInfo?.task ?? null;
@@ -658,17 +659,17 @@ export default function Sidebar() {
           );
         })}
       </div>
-
-      <div style={{ flex: 1 }} />
+      </div>
 
       {!sidebarCollapsed && (
         <div
           style={{
-            padding: '12px 16px',
+            padding: '8px 16px',
             borderTop: '1px solid var(--color-surface-muted)',
             fontSize: '11px',
             color: 'var(--color-text-muted)',
             textAlign: 'center',
+            flexShrink: 0,
           }}
         >
           BidMaster Pro v0.1.0

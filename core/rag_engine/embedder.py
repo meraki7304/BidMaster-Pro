@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import inspect
 import re
+import time
 from typing import List
 
 from core.settings import normalize_custom_headers, normalize_embedding_protocol
+from core.usage_tracker import estimate_tokens_from_text, record_embedding_usage
 
 
 DEFAULT_EMBEDDING_PROTOCOL = "openai"
@@ -39,6 +41,8 @@ class Embedder:
         self.api_base = config.get("api_base", DEFAULT_EMBEDDING_API_BASE)
         self.custom_headers = normalize_custom_headers(config.get("custom_headers"))
         self.batch_size = _resolve_batch_size(config.get("batch_size"))
+        self.provider_id = str(config.get("provider_id") or "").strip()
+        self.provider_name = str(config.get("provider_name") or "").strip()
 
     async def embed(self, texts: List[str]) -> List[List[float]]:
         if not texts:
@@ -65,7 +69,9 @@ class Embedder:
         try:
             for start in range(0, len(texts), self.batch_size):
                 batch = texts[start : start + self.batch_size]
+                t0 = time.perf_counter()
                 response = await client.embeddings.create(model=self.model_name, input=batch)
+                latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
                 items = list(response.data)
                 if items and all(getattr(item, "index", None) is not None for item in items):
                     items.sort(key=lambda item: item.index)
@@ -74,6 +80,35 @@ class Embedder:
                     raise ValueError(
                         f"Embedding 接口返回向量数 ({len(batch_vectors)}) 与输入文本数 ({len(batch)}) 不一致"
                     )
+                dim = len(batch_vectors[0]) if batch_vectors and batch_vectors[0] else 0
+                usage = getattr(response, "usage", None)
+                prompt_tokens = 0
+                total_tokens = 0
+                estimated = False
+                if usage is not None:
+                    if isinstance(usage, dict):
+                        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                        total_tokens = int(usage.get("total_tokens", prompt_tokens) or prompt_tokens)
+                    else:
+                        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        total_tokens = int(getattr(usage, "total_tokens", prompt_tokens) or prompt_tokens)
+                if total_tokens <= 0 and prompt_tokens <= 0:
+                    est = sum(estimate_tokens_from_text(t) for t in batch)
+                    prompt_tokens = est
+                    total_tokens = est
+                    estimated = True
+                record_embedding_usage(
+                    model=self.model_name,
+                    input_texts=len(batch),
+                    prompt_tokens=prompt_tokens,
+                    total_tokens=total_tokens,
+                    dimension=dim,
+                    provider_id=self.provider_id,
+                    provider_name=self.provider_name,
+                    api_base=api_base or self.api_base,
+                    latency_ms=latency_ms,
+                    estimated=estimated,
+                )
                 all_embeddings.extend(batch_vectors)
         finally:
             close_fn = getattr(client, "close", None)

@@ -18,14 +18,12 @@ import {
   Eye,
   X,
   File,
-  Copy,
   Search,
   Download,
   RefreshCw,
   Sparkles,
   Star,
   Award,
-  Layers,
   FileCheck,
   Clock,
   Scale,
@@ -910,16 +908,16 @@ function deriveMandatoryFromKeyPoints(
     });
   }
 
-  const hard_qualifications: NormalizedHardQualification[] = (kp?.qualification_redlines || []).map(
-    (qr, idx) => ({
+  const hard_qualifications: NormalizedHardQualification[] = (kp?.qualification_redlines || [])
+    .filter((qr) => !qr.is_disqualification)
+    .map((qr, idx) => ({
       id: qr.id || `HQ-${String(idx + 1).padStart(3, '0')}`,
       type: qr.category || '资格门槛',
       content: qr.requirement || '-',
       clause_no: qr.clause_no || '',
       evidence_required: qr.evidence_required || '',
-      is_disqualification: Boolean(qr.is_disqualification),
-    }),
-  );
+      is_disqualification: false,
+    }));
 
   const commercial_redlines: NormalizedCommercialRedline[] = [...(kp?.commercial_contract || [])]
     .sort((a, b) => Number(Boolean(b.is_redline)) - Number(Boolean(a.is_redline)))
@@ -951,68 +949,18 @@ function matchesSearch(keyword: string, values: Array<string | number | undefine
   return values.some((v) => v !== undefined && v !== null && String(v).toLowerCase().includes(q));
 }
 
-function CopyableJson({ data, maxheight = '200px' }: { data: unknown; maxheight?: string }) {
-  const [copied, setCopied] = useState(false);
-  const jsonStr = JSON.stringify(data, null, 2);
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(jsonStr);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = jsonStr;
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
-  };
-  return (
-    <div style={{ position: 'relative', marginTop: '8px' }}>
-      <button
-        type="button"
-        onClick={handleCopy}
-        className="bm-btn bm-btn-secondary bm-btn-sm"
-        style={{
-          position: 'absolute',
-          top: '8px',
-          right: '8px',
-          zIndex: 1,
-          ...(copied
-            ? {
-                background: 'var(--color-success-light)',
-                borderColor: 'var(--color-success-border)',
-                color: 'var(--color-success)',
-              }
-            : {}),
-        }}
-      >
-        {copied ? <CheckCircle2 size={13} /> : <Copy size={13} />}
-        <span>{copied ? '已复制' : '复制 JSON'}</span>
-      </button>
-      <pre
-        style={{
-          background: 'var(--color-surface-subtle)',
-          padding: '14px 16px',
-          paddingRight: '96px',
-          borderRadius: 'var(--radius-md)',
-          fontSize: '12px',
-          lineHeight: 1.6,
-          fontFamily: 'var(--font-mono)',
-          color: 'var(--color-text-body)',
-          overflow: 'auto',
-          maxHeight: maxheight,
-          border: '1px solid var(--color-border)',
-          margin: 0,
-        }}
-      >
-        {jsonStr}
-      </pre>
-    </div>
-  );
+const DEFAULT_COLLAPSED_KP_SECTIONS: Record<string, boolean> = {
+  qualification_redlines: true,
+  scoring_points: true,
+  commercial_contract: true,
+  submission_format: true,
+  risk_clarification: true,
+};
+
+function formatDimensionFieldLabel(key: string): string {
+  if (FIELD_LABELS[key]) return FIELD_LABELS[key];
+  const cleaned = key.replace(/_+/g, ' ').trim();
+  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : key;
 }
 
 const FIELD_LABELS: Record<string, string> = {
@@ -1186,7 +1134,23 @@ const DIMENSION_META: Record<string, { label: string; icon: typeof BarChart3; co
   contacts: { label: '关键联系人', icon: BookOpen, color: '#0284c7' },
 };
 
-const DIMENSION_ORDER = Object.keys(DIMENSION_META);
+const DIMENSION_ORDER = [
+  'project_info',
+  'timeline',
+  'deposit',
+  'opening',
+  'buyer_info',
+  'contacts',
+  'qualification',
+  'disqualification',
+  'scoring',
+  'evaluation',
+  'technical',
+  'commercial',
+  'contract',
+  'competition',
+  'risk',
+];
 
 export default function InterpretPage() {
   const navigate = useNavigate();
@@ -1217,7 +1181,15 @@ export default function InterpretPage() {
   const [mandatoryMarkerFilter, setMandatoryMarkerFilter] = useState<MandatoryMarkerFilter>('all');
   const [mandatorySectionFilter, setMandatorySectionFilter] = useState<MandatorySectionFilter>('all');
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
-  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>(() => ({
+    ...DEFAULT_COLLAPSED_KP_SECTIONS,
+  }));
+  const [collapsedMandatoryBlocks, setCollapsedMandatoryBlocks] = useState<Record<string, boolean>>({
+    qualifications: true,
+    commercial: true,
+  });
+  const [expandedRiskKeys, setExpandedRiskKeys] = useState<Record<string, boolean>>({});
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [kpLoading, setKpLoading] = useState(false);
   const [mandatoryLoading, setMandatoryLoading] = useState(false);
   const [matrixLoading, setMatrixLoading] = useState(false);
@@ -1279,7 +1251,8 @@ export default function InterpretPage() {
     setMandatoryMarkerFilter('all');
     setMandatorySectionFilter('all');
     setSeverityFilter('all');
-    setCollapsedSections({});
+    setCollapsedSections({ ...DEFAULT_COLLAPSED_KP_SECTIONS });
+    setShowExportMenu(false);
     setActiveTab('key_points');
     setKpLoading(false);
     setMandatoryLoading(false);
@@ -2895,6 +2868,18 @@ export default function InterpretPage() {
     const riskHighFallback =
       (effectiveRiskData?.by_severity?.critical || 0) + (effectiveRiskData?.by_severity?.high || 0);
 
+    const commercialCount = keyPoints
+      ? keyPoints.commercial_contract.length
+      : effectiveMandatory
+        ? effectiveMandatory.commercial_redlines.length
+        : 0;
+    const submissionCount = keyPoints ? keyPoints.submission_format.length : 0;
+    const riskTotalCount = effectiveRiskData
+      ? effectiveRiskData.total_risks ?? effectiveRiskData.risks?.length ?? 0
+      : keyPoints
+        ? keyPoints.risk_clarification.length
+        : 0;
+
     return {
       totalPoints: s ? s.total_points : null,
       starCount: s ? s.star_mandatory_count : effectiveMandatory ? effectiveMandatory.starCount : null,
@@ -2912,6 +2897,9 @@ export default function InterpretPage() {
       scoringCount: s ? s.scoring_items_count : matrixCount,
       scoringTotal: s ? s.total_score : matrixScore,
       highRiskCount: s ? s.high_risk_count : riskHighFallback,
+      commercialCount,
+      submissionCount,
+      riskTotalCount,
     };
   }, [keyPoints, effectiveMandatory, effectiveScoringMatrix, effectiveRiskData]);
 
@@ -3005,7 +2993,7 @@ export default function InterpretPage() {
                   width: '136px',
                 }}
               >
-                {FIELD_LABELS[key] || key}
+                {formatDimensionFieldLabel(key)}
               </td>
               <td style={{ padding: '9px 14px', color: 'var(--color-text)', verticalAlign: 'top' }}>
                 {renderValue(value)}
@@ -3017,33 +3005,6 @@ export default function InterpretPage() {
   );
 
   const renderDimensionsTab = () => {
-    const rawJsonSection = (
-      <details style={{ marginTop: '18px' }}>
-        <summary
-          style={{
-            cursor: 'pointer',
-            fontSize: '13px',
-            color: 'var(--color-text-secondary)',
-            padding: '6px 0',
-            fontWeight: 500,
-            userSelect: 'none',
-          }}
-        >
-          查看完整原始 JSON 数据
-        </summary>
-        <CopyableJson
-          data={{
-            dimensions,
-            key_points: keyPoints,
-            mandatory_extract: mandatoryData,
-            scoring_matrix: scoringMatrix,
-            risk_flags: riskFlags,
-          }}
-          maxheight="420px"
-        />
-      </details>
-    );
-
     if (!dimensions || Object.keys(dimensions).length === 0) {
       return (
         <div>
@@ -3057,13 +3018,12 @@ export default function InterpretPage() {
           >
             <BookOpen size={30} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              暂无 15 维度全景数据
+              暂无项目基础信息
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.6 }}>
-              运行全量解读后生成 15 维度结构化信息。
+              完成招标解读后将自动整理项目概况、时间节点、保证金与开标要求等基础台账。
             </p>
           </div>
-          {rawJsonSection}
         </div>
       );
     }
@@ -3072,9 +3032,102 @@ export default function InterpretPage() {
       ...DIMENSION_ORDER.filter((k) => k in dimensions),
       ...Object.keys(dimensions).filter((k) => !k.startsWith('_') && !DIMENSION_ORDER.includes(k)),
     ];
+    const duplicateTabDims = new Set(['scoring', 'disqualification', 'risk']);
+    const isDimPopulated = (key: string) => {
+      const value = dimensions[key];
+      const hasError = !!(
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        'error' in (value as Record<string, unknown>)
+      );
+      return hasError || isValidDimensionEntry(value);
+    };
+    const primaryKeys = orderedKeys.filter((k) => isDimPopulated(k) && !duplicateTabDims.has(k));
+    const displayPrimaryKeys = primaryKeys.length > 0 ? primaryKeys : orderedKeys.filter((k) => isDimPopulated(k));
+    const primaryKeySet = new Set(displayPrimaryKeys);
+    const secondaryKeys = orderedKeys.filter((k) => !primaryKeySet.has(k));
+
+    const renderDimCard = (key: string) => {
+      const value = dimensions[key];
+      const meta = DIMENSION_META[key] || { label: key, icon: FileText, color: '#64748b' };
+      const Icon = meta.icon;
+      const hasError = !!(
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        'error' in (value as Record<string, unknown>)
+      );
+      const hasData = isValidDimensionEntry(value);
+
+      return (
+        <div
+          key={key}
+          className="bm-card"
+          style={{
+            overflow: 'hidden',
+            borderColor: hasError ? 'var(--color-danger-border)' : 'var(--color-border)',
+          }}
+        >
+          <div
+            style={{
+              padding: '11px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              background: 'var(--color-surface)',
+              borderLeft: `3px solid ${hasError ? 'var(--color-danger)' : meta.color}`,
+              borderBottom: '1px solid var(--color-border)',
+            }}
+          >
+            <Icon size={15} color={hasError ? 'var(--color-danger)' : meta.color} />
+            <span style={{ fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
+              {meta.label}
+            </span>
+            {!hasData && !hasError && (
+              <span className="bm-badge bm-badge-neutral" style={{ marginLeft: 'auto' }}>
+                暂无数据
+              </span>
+            )}
+            {hasError && (
+              <span className="bm-badge bm-badge-danger" style={{ marginLeft: 'auto' }}>
+                解读失败
+              </span>
+            )}
+          </div>
+          <div style={{ padding: '4px 0' }}>
+            {hasError ? (
+              <div
+                style={{
+                  padding: '12px 14px',
+                  fontSize: '13px',
+                  lineHeight: 1.6,
+                  color: 'var(--color-danger)',
+                }}
+              >
+                {String((value as Record<string, unknown>).error)}
+              </div>
+            ) : hasData ? (
+              renderDimensionFields(value as Record<string, unknown>)
+            ) : (
+              <div
+                style={{
+                  padding: '18px 16px',
+                  textAlign: 'center',
+                  fontSize: '13px',
+                  color: 'var(--color-text-muted)',
+                }}
+              >
+                文件中未提取到相关信息
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    };
 
     return (
-      <div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
         <div
           style={{
             display: 'grid',
@@ -3082,86 +3135,37 @@ export default function InterpretPage() {
             gap: '14px',
           }}
         >
-          {orderedKeys.map((key) => {
-            const value = dimensions[key];
-            const meta = DIMENSION_META[key] || { label: key, icon: FileText, color: '#64748b' };
-            const Icon = meta.icon;
-            const hasError = !!(
-              value &&
-              typeof value === 'object' &&
-              !Array.isArray(value) &&
-              'error' in (value as Record<string, unknown>)
-            );
-            const hasData = isValidDimensionEntry(value);
-
-            return (
-              <div
-                key={key}
-                className="bm-card"
-                style={{
-                  overflow: 'hidden',
-                  borderColor: hasError ? 'var(--color-danger-border)' : 'var(--color-border)',
-                }}
-              >
-                <div
-                  style={{
-                    padding: '11px 14px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    background: 'var(--color-surface)',
-                    borderLeft: `3px solid ${hasError ? 'var(--color-danger)' : meta.color}`,
-                    borderBottom: '1px solid var(--color-border)',
-                  }}
-                >
-                  <Icon size={15} color={hasError ? 'var(--color-danger)' : meta.color} />
-                  <span style={{ fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
-                    {meta.label}
-                  </span>
-                  {!hasData && !hasError && (
-                    <span className="bm-badge bm-badge-neutral" style={{ marginLeft: 'auto' }}>
-                      暂无数据
-                    </span>
-                  )}
-                  {hasError && (
-                    <span className="bm-badge bm-badge-danger" style={{ marginLeft: 'auto' }}>
-                      解读失败
-                    </span>
-                  )}
-                </div>
-                <div style={{ padding: '4px 0' }}>
-                  {hasError ? (
-                    <div
-                      style={{
-                        padding: '12px 14px',
-                        fontSize: '13px',
-                        lineHeight: 1.6,
-                        color: 'var(--color-danger)',
-                      }}
-                    >
-                      {String((value as Record<string, unknown>).error)}
-                    </div>
-                  ) : hasData ? (
-                    renderDimensionFields(value as Record<string, unknown>)
-                  ) : (
-                    <div
-                      style={{
-                        padding: '18px 16px',
-                        textAlign: 'center',
-                        fontSize: '13px',
-                        color: 'var(--color-text-muted)',
-                      }}
-                    >
-                      文件中未提取到相关信息
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+          {displayPrimaryKeys.map((key) => renderDimCard(key))}
         </div>
 
-        {rawJsonSection}
+        {secondaryKeys.length > 0 && (
+          <details
+            className="bm-card"
+            style={{ padding: '10px 14px', background: 'var(--color-surface-subtle)' }}
+          >
+            <summary
+              style={{
+                cursor: 'pointer',
+                fontSize: '12.5px',
+                fontWeight: 600,
+                color: 'var(--color-text-secondary)',
+                userSelect: 'none',
+              }}
+            >
+              展开其余 {secondaryKeys.length} 项维度（未提及项或已在专项标签页展示）
+            </summary>
+            <div
+              style={{
+                marginTop: '12px',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))',
+                gap: '14px',
+              }}
+            >
+              {secondaryKeys.map((key) => renderDimCard(key))}
+            </div>
+          </details>
+        )}
       </div>
     );
   };
@@ -3179,11 +3183,12 @@ export default function InterpretPage() {
     if (kpCategoryFilter !== 'all' && kpCategoryFilter !== key) {
       return null;
     }
-    const isCollapsed = kpCategoryFilter === key ? false : Boolean(collapsedSections[key]);
     const hasKeywordOrSubFilter =
       searchQuery.trim() !== '' ||
       kpEvidenceOnly ||
       (key === 'mandatory_technical' && kpTechLevelFilter !== 'all');
+    const isCollapsed =
+      kpCategoryFilter === key || hasKeywordOrSubFilter ? false : Boolean(collapsedSections[key]);
     if (kpCategoryFilter === 'all' && hasKeywordOrSubFilter && count === 0) {
       return null;
     }
@@ -3407,24 +3412,34 @@ export default function InterpretPage() {
                 </button>
               )}
 
-              {kpCategoryFilter === 'all' && (
-                <>
+              {kpCategoryFilter === 'all' && (() => {
+                const anyCollapsed = KP_SECTIONS.some((sec) => Boolean(collapsedSections[sec.key]));
+                return (
                   <button
                     type="button"
-                    onClick={() => setAllSectionsCollapsed(false)}
+                    onClick={() => setAllSectionsCollapsed(!anyCollapsed)}
                     className="bm-btn bm-btn-ghost bm-btn-sm"
                   >
-                    全部展开
+                    {anyCollapsed ? '展开全部类别' : '收起全部类别'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setAllSectionsCollapsed(true)}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                  >
-                    全部折叠
-                  </button>
-                </>
-              )}
+                );
+              })()}
+
+              <Tooltip content="保留项目基础信息，仅重新提炼核心要点清单。">
+                <button
+                  type="button"
+                  onClick={handleExtractKeyPoints}
+                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
+                >
+                  {kpLoading ? (
+                    <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>{kpLoading ? '提炼中...' : '重新提炼要点'}</span>
+                </button>
+              </Tooltip>
             </div>
           </div>
 
@@ -3574,19 +3589,9 @@ export default function InterpretPage() {
                 {filteredKeyPoints.mandatory_technical.map((item, idx) => {
                   const isStar = item.level === 'star' || item.marker?.includes('★');
                   const isTriangle = !isStar && (item.level === 'triangle' || item.marker?.includes('▲'));
-                  const leftAccent = isStar
-                    ? 'var(--color-danger)'
-                    : isTriangle
-                      ? 'var(--color-warning)'
-                      : 'transparent';
                   return (
                     <tr key={item.id || idx}>
-                      <td
-                        style={{
-                          verticalAlign: 'top',
-                          borderLeft: `3px solid ${leftAccent}`,
-                        }}
-                      >
+                      <td style={{ verticalAlign: 'top' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
                           <Tooltip
                             content={
@@ -3602,7 +3607,7 @@ export default function InterpretPage() {
                                 isStar ? 'bm-badge-danger' : isTriangle ? 'bm-badge-warning' : 'bm-badge-neutral'
                               }`}
                             >
-                              {isStar ? '★ 实质性废标' : isTriangle ? '▲ 重要参数' : '一般参数'}
+                              {isStar ? '★ 废标项' : isTriangle ? '▲ 重要项' : '一般参数'}
                             </span>
                           </Tooltip>
                           {item.clause_no && (
@@ -3620,14 +3625,11 @@ export default function InterpretPage() {
                       </td>
                       <td style={{ verticalAlign: 'top' }}>
                         <span
-                          className="bm-badge bm-badge-neutral"
                           style={{
-                            height: 'auto',
-                            padding: '3px 8px',
-                            borderRadius: 'var(--radius-sm)',
-                            whiteSpace: 'normal',
-                            lineHeight: 1.4,
+                            fontSize: '12.5px',
+                            fontWeight: 500,
                             color: 'var(--color-text-body)',
+                            lineHeight: 1.5,
                           }}
                         >
                           {item.module || '通用技术要求'}
@@ -3647,17 +3649,15 @@ export default function InterpretPage() {
                           item.source_quote.trim() !== item.requirement.trim() && (
                             <div
                               style={{
-                                marginTop: '8px',
-                                padding: '6px 10px',
-                                borderLeft: '3px solid var(--color-border-strong)',
-                                background: 'var(--color-surface-subtle)',
+                                marginTop: '6px',
+                                paddingLeft: '8px',
+                                borderLeft: '2px solid var(--color-border-strong)',
                                 fontSize: '12px',
-                                lineHeight: 1.55,
+                                lineHeight: 1.5,
                                 color: 'var(--color-text-secondary)',
-                                borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
                               }}
                             >
-                              原文摘录：{item.source_quote}
+                              原文：{item.source_quote}
                             </div>
                           )}
                       </td>
@@ -3667,21 +3667,16 @@ export default function InterpretPage() {
                             style={{
                               display: 'inline-flex',
                               alignItems: 'flex-start',
-                              gap: '6px',
-                              padding: '6px 10px',
-                              borderRadius: 'var(--radius-sm)',
-                              background: 'var(--color-surface-subtle)',
-                              border: '1px solid var(--color-border)',
-                              borderLeft: '2.5px solid var(--color-primary)',
+                              gap: '5px',
                               color: 'var(--color-text-body)',
-                              fontSize: '12px',
+                              fontSize: '12.5px',
                               lineHeight: 1.55,
                             }}
                           >
                             <FileCheck
-                              size={14}
+                              size={13}
                               color="var(--color-primary)"
-                              style={{ flexShrink: 0, marginTop: '2px' }}
+                              style={{ flexShrink: 0, marginTop: '3px' }}
                             />
                             <span>{item.evidence_required}</span>
                           </div>
@@ -3862,7 +3857,7 @@ export default function InterpretPage() {
                   <th style={{ width: '170px' }}>评分项名称</th>
                   <th style={{ width: '86px', textAlign: 'center' }}>分值</th>
                   <th>拿满分具体评判标准</th>
-                  <th style={{ width: '250px' }}>得分抓手 / 佐证与建议章节</th>
+                  <th style={{ width: '250px' }}>拿分要点 / 证明材料与建议章节</th>
                 </tr>
               </thead>
               <tbody>
@@ -4310,38 +4305,36 @@ export default function InterpretPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <span className="bm-section-title" style={{ fontSize: '14px' }}>
               <Shield size={16} color="var(--color-warning)" />
-              <span>实质性要求与红线总览</span>
+              <span>废标红线与实质性要求核验</span>
             </span>
             {view && (
               <>
-                <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-primary'}`}>
-                  {isDeepScanned ? '已完成深度扫描' : '来自重点清单汇总'}
+                <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
+                  {isDeepScanned ? '已深度扫描全文' : '来自常规解读'}
                 </span>
                 <span className="bm-section-meta">
                   共 {view.totalCount} 项
-                  {!isDeepScanned ? ' · 建议深度扫描防遗漏' : ''}
+                  {!isDeepScanned ? ' · 可执行全文扫描防止漏看隐藏红线' : ''}
                 </span>
               </>
             )}
           </div>
 
           <Tooltip
-            content="逐行检索全书 ★/▲、废标及无效标关键字并由 AI 复核，防止遗漏隐藏条款。"
+            content="逐段检索招标书全文中的 ★/▲、废标及无效标表述并复核，避免遗漏隐藏红线。"
           >
             <button
               type="button"
               onClick={handleExtractMandatory}
               disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-              className={`bm-btn bm-btn-sm ${
-                !view ? 'bm-btn-secondary' : isDeepScanned ? 'bm-btn-soft' : 'bm-btn-primary'
-              }`}
+              className="bm-btn bm-btn-sm bm-btn-soft"
             >
               {mandatoryLoading ? (
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
               ) : (
                 <Shield size={14} />
               )}
-              <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}</span>
+              <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书深度扫描隐藏红线'}</span>
             </button>
           </Tooltip>
         </div>
@@ -4387,7 +4380,7 @@ export default function InterpretPage() {
           </div>
         ) : (
           <>
-            {/* 单层清爽搜索与板块筛选工具条（已去除与上方重复的卡片与多排嵌套筛选） */}
+            {/* 单层清爽搜索与板块筛选工具条 */}
             <div
               style={{
                 background: 'var(--color-surface-subtle)',
@@ -4515,13 +4508,16 @@ export default function InterpretPage() {
             )}
 
             {/* 板块 1: ★/▲ 强制与重要参数表 */}
-            {showParamsSection && (
-              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
+            {showParamsSection && (() => {
+              const forceOpen = mandatorySectionFilter === 'params' || Boolean(mandatorySearch.trim());
+              const isCollapsed = !forceOpen && Boolean(collapsedMandatoryBlocks.params);
+              return (
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
                 <div
                   style={{
-                    padding: '12px 16px',
+                    padding: '11px 16px',
                     background: 'var(--color-surface)',
-                    borderBottom: '1px solid var(--color-border)',
+                    borderBottom: isCollapsed ? 'none' : '1px solid var(--color-border)',
                     borderLeft: '3px solid var(--color-danger)',
                     display: 'flex',
                     alignItems: 'center',
@@ -4530,7 +4526,27 @@ export default function InterpretPage() {
                     gap: '8px',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedMandatoryBlocks((prev) => ({ ...prev, params: !isCollapsed }))
+                    }
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight size={15} color="var(--color-text-secondary)" />
+                    ) : (
+                      <ChevronDown size={15} color="var(--color-text-secondary)" />
+                    )}
                     <Star size={15} color="var(--color-danger)" />
                     <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       1. ★/▲ 强制与重要参数表
@@ -4538,8 +4554,8 @@ export default function InterpretPage() {
                     <span className="bm-badge bm-badge-danger" style={{ fontVariantNumeric: 'tabular-nums' }}>
                       {filteredMandatory.mandatory_params.length} 项
                     </span>
-                  </div>
-                  {view.mandatory_params.length > 0 && (
+                  </button>
+                  {!isCollapsed && view.mandatory_params.length > 0 && (
                     <div className="bm-segmented" role="tablist" aria-label="按参数级别筛选">
                       {(
                         [
@@ -4570,6 +4586,7 @@ export default function InterpretPage() {
                   )}
                 </div>
 
+                {!isCollapsed && (
                 <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
                   <table className="bm-table">
                     <thead>
@@ -4699,26 +4716,44 @@ export default function InterpretPage() {
                     </tbody>
                   </table>
                 </div>
+                )}
               </section>
-            )}
+              );
+            })()}
 
             {/* 板块 2: 废标红线条款清单 */}
-            {showDisqSection && (
-              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
-                <div
+            {showDisqSection && (() => {
+              const forceOpen = mandatorySectionFilter === 'disqualification' || Boolean(mandatorySearch.trim());
+              const isCollapsed = !forceOpen && Boolean(collapsedMandatoryBlocks.disqualification);
+              return (
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedMandatoryBlocks((prev) => ({ ...prev, disqualification: !isCollapsed }))
+                  }
                   style={{
-                    padding: '12px 16px',
+                    width: '100%',
+                    padding: '11px 16px',
                     background: 'var(--color-surface)',
-                    borderBottom: '1px solid var(--color-border)',
+                    border: 'none',
+                    borderBottom: isCollapsed ? 'none' : '1px solid var(--color-border)',
                     borderLeft: '3px solid var(--color-danger)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     flexWrap: 'wrap',
                     gap: '8px',
+                    cursor: 'pointer',
+                    textAlign: 'left',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    {isCollapsed ? (
+                      <ChevronRight size={15} color="var(--color-text-secondary)" />
+                    ) : (
+                      <ChevronDown size={15} color="var(--color-text-secondary)" />
+                    )}
                     <ShieldAlert size={15} color="var(--color-danger)" />
                     <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       2. 废标红线条款清单
@@ -4727,8 +4762,12 @@ export default function InterpretPage() {
                       {filteredMandatory.disqualification_clauses.length} 条
                     </span>
                   </div>
-                </div>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {isCollapsed ? '展开查看' : '收起'}
+                  </span>
+                </button>
 
+                {!isCollapsed && (
                 <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                   {filteredMandatory.disqualification_clauses.map((item, idx) => (
                     <div
@@ -4790,26 +4829,44 @@ export default function InterpretPage() {
                     </div>
                   ))}
                 </div>
+                )}
               </section>
-            )}
+              );
+            })()}
 
             {/* 板块 3: 硬性资格要求卡片网格 */}
-            {showQualsSection && (
-              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
-                <div
+            {showQualsSection && (() => {
+              const forceOpen = mandatorySectionFilter === 'qualifications' || Boolean(mandatorySearch.trim());
+              const isCollapsed = !forceOpen && Boolean(collapsedMandatoryBlocks.qualifications);
+              return (
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedMandatoryBlocks((prev) => ({ ...prev, qualifications: !isCollapsed }))
+                  }
                   style={{
-                    padding: '12px 16px',
+                    width: '100%',
+                    padding: '11px 16px',
                     background: 'var(--color-surface)',
-                    borderBottom: '1px solid var(--color-border)',
+                    border: 'none',
+                    borderBottom: isCollapsed ? 'none' : '1px solid var(--color-border)',
                     borderLeft: '3px solid var(--color-primary)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     flexWrap: 'wrap',
                     gap: '8px',
+                    cursor: 'pointer',
+                    textAlign: 'left',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    {isCollapsed ? (
+                      <ChevronRight size={15} color="var(--color-text-secondary)" />
+                    ) : (
+                      <ChevronDown size={15} color="var(--color-text-secondary)" />
+                    )}
                     <FileCheck size={15} color="var(--color-primary)" />
                     <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       3. 硬性资格要求清单
@@ -4818,8 +4875,12 @@ export default function InterpretPage() {
                       {filteredMandatory.hard_qualifications.length} 项
                     </span>
                   </div>
-                </div>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {isCollapsed ? '展开查看' : '收起'}
+                  </span>
+                </button>
 
+                {!isCollapsed && (
                 <div
                   style={{
                     padding: '14px 16px',
@@ -4897,26 +4958,44 @@ export default function InterpretPage() {
                     </div>
                   ))}
                 </div>
+                )}
               </section>
-            )}
+              );
+            })()}
 
             {/* 板块 4: 商务与合同硬红线表格 */}
-            {showCommSection && (
-              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '16px' }}>
-                <div
+            {showCommSection && (() => {
+              const forceOpen = mandatorySectionFilter === 'commercial' || Boolean(mandatorySearch.trim());
+              const isCollapsed = !forceOpen && Boolean(collapsedMandatoryBlocks.commercial);
+              return (
+              <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedMandatoryBlocks((prev) => ({ ...prev, commercial: !isCollapsed }))
+                  }
                   style={{
-                    padding: '12px 16px',
+                    width: '100%',
+                    padding: '11px 16px',
                     background: 'var(--color-surface)',
-                    borderBottom: '1px solid var(--color-border)',
+                    border: 'none',
+                    borderBottom: isCollapsed ? 'none' : '1px solid var(--color-border)',
                     borderLeft: '3px solid var(--color-warning)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     flexWrap: 'wrap',
                     gap: '8px',
+                    cursor: 'pointer',
+                    textAlign: 'left',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    {isCollapsed ? (
+                      <ChevronRight size={15} color="var(--color-text-secondary)" />
+                    ) : (
+                      <ChevronDown size={15} color="var(--color-text-secondary)" />
+                    )}
                     <Briefcase size={15} color="var(--color-warning)" />
                     <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                       4. 商务与合同硬红线
@@ -4925,8 +5004,12 @@ export default function InterpretPage() {
                       {filteredMandatory.commercial_redlines.length} 项
                     </span>
                   </div>
-                </div>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {isCollapsed ? '展开查看' : '收起'}
+                  </span>
+                </button>
 
+                {!isCollapsed && (
                 <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
                   <table className="bm-table">
                     <thead>
@@ -4994,27 +5077,10 @@ export default function InterpretPage() {
                     </tbody>
                   </table>
                 </div>
+                )}
               </section>
-            )}
-
-            {/* 深度扫描原始 JSON 查看（仅已运行深度扫描时显示） */}
-            {view.raw && (
-              <details style={{ marginTop: '12px' }}>
-                <summary
-                  style={{
-                    fontSize: '13px',
-                    color: 'var(--color-text-secondary)',
-                    cursor: 'pointer',
-                    userSelect: 'none',
-                    padding: '6px 0',
-                    fontWeight: 500,
-                  }}
-                >
-                  查看全书深度扫描原始 JSON 数据
-                </summary>
-                <CopyableJson data={view.raw} maxheight="280px" />
-              </details>
-            )}
+              );
+            })()}
           </>
         )}
       </div>
@@ -5023,7 +5089,6 @@ export default function InterpretPage() {
 
   const renderScoringMatrixTab = () => {
     const matrix = effectiveScoringMatrix;
-    const isDerivedOnly = !scoringMatrix && Boolean(matrix);
     const hasEvidenceColumn = Boolean(matrix?.rows.some((r) => r.evidence_or_focus && r.evidence_or_focus.trim()));
 
     const categoryEntries = matrix
@@ -5049,26 +5114,15 @@ export default function InterpretPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <span className="bm-section-title" style={{ fontSize: '14px' }}>
               <BarChart3 size={16} color="var(--color-success)" />
-              <span>结构化评分矩阵</span>
+              <span>评分细则与权重分布</span>
             </span>
             {matrix && (
-              <>
-                <span
-                  className="bm-badge bm-badge-success"
-                  style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
-                >
-                  总分 {formatScore(matrix.total_score)} 分 · 共 {matrix.rows.length} 项
-                </span>
-                <span className="bm-section-meta">
-                  {isDerivedOnly
-                    ? '当前展示重点提炼同步结果'
-                    : matrix.source === 'key_points'
-                      ? '来源：重点提炼精准构建'
-                      : matrix.source === 'dimensions'
-                        ? '来源：15维度基础推导'
-                        : '来源：AI 深度重构'}
-                </span>
-              </>
+              <span
+                className="bm-badge bm-badge-success"
+                style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
+              >
+                总分 {formatScore(matrix.total_score)} 分 · 共 {matrix.rows.length} 项
+              </span>
             )}
           </div>
 
@@ -5079,14 +5133,14 @@ export default function InterpretPage() {
               type="button"
               onClick={handleBuildScoringMatrix}
               disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-              className={`bm-btn bm-btn-sm ${matrix ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+              className="bm-btn bm-btn-sm bm-btn-soft"
             >
               {matrixLoading ? (
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
               ) : (
                 <RefreshCw size={14} />
               )}
-              <span>{matrixLoading ? '正在重构评分矩阵...' : 'AI 深度重构评分矩阵'}</span>
+              <span>{matrixLoading ? '正在重新提取...' : '重新提取评分表'}</span>
             </button>
           </Tooltip>
         </div>
@@ -5103,10 +5157,10 @@ export default function InterpretPage() {
           >
             <Award size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              暂未生成评分矩阵
+              暂未提取到评分细则表
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px', lineHeight: 1.6 }}>
-              从评标办法提取分值构成与逐项评分标准。
+              从评标办法章节提取分值构成与逐项满分标准。
             </p>
             <button
               type="button"
@@ -5119,7 +5173,7 @@ export default function InterpretPage() {
               ) : (
                 <Sparkles size={14} />
               )}
-              <span>立即构建评分矩阵</span>
+              <span>立即提取评分细则表</span>
             </button>
           </div>
         ) : (
@@ -5209,7 +5263,7 @@ export default function InterpretPage() {
                     <th style={{ width: '185px' }}>评分项</th>
                     <th style={{ width: '88px', textAlign: 'center' }}>分值</th>
                     <th>评分标准与拿满分要求</th>
-                    {hasEvidenceColumn && <th style={{ width: '205px' }}>得分抓手 / 佐证</th>}
+                    {hasEvidenceColumn && <th style={{ width: '205px' }}>拿分要点 / 证明材料</th>}
                     <th style={{ width: '170px' }}>建议应答章节</th>
                   </tr>
                 </thead>
@@ -5379,14 +5433,14 @@ export default function InterpretPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <span className="bm-section-title" style={{ fontSize: '14px' }}>
               <ShieldAlert size={16} color="var(--color-danger)" />
-              <span>全书风险预警与控标扫描</span>
+              <span>控标排他风险与澄清建议</span>
             </span>
             {riskData && (
               <>
                 <span className={overallMeta.badgeClass}>综合等级：{overallMeta.label}</span>
                 <span className="bm-section-meta">
                   共识别 {riskData.total_risks ?? allRisks.length} 条风险
-                  {isDerivedOnly ? '（初筛结果，可深度扫描补充法规依据）' : ''}
+                  {isDerivedOnly ? ' · 可深度扫描补充法规依据与质疑要点' : ''}
                 </span>
               </>
             )}
@@ -5399,16 +5453,14 @@ export default function InterpretPage() {
               type="button"
               onClick={handleRiskAlert}
               disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-              className={`bm-btn bm-btn-sm ${
-                !riskData ? 'bm-btn-secondary' : isDerivedOnly ? 'bm-btn-primary' : 'bm-btn-soft'
-              }`}
+              className="bm-btn bm-btn-sm bm-btn-soft"
             >
               {riskLoading ? (
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
               ) : (
                 <Shield size={14} />
               )}
-              <span>{riskLoading ? '正在全书深度扫描...' : '全书深度风险扫描'}</span>
+              <span>{riskLoading ? '正在全书深度扫描...' : '深度扫描排他与控标风险'}</span>
             </button>
           </Tooltip>
         </div>
@@ -5425,7 +5477,7 @@ export default function InterpretPage() {
           >
             <Shield size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              暂未执行全书深度风险扫描
+              暂未执行深度风险扫描
             </div>
             <p
               style={{
@@ -5436,7 +5488,7 @@ export default function InterpretPage() {
                 lineHeight: 1.65,
               }}
             >
-              排查排他性参数、倾向性评分及苛刻合同条款，输出应对建议。
+              排查排他性参数、倾向性评分及苛刻合同条款，输出应对与澄清建议。
             </p>
             <button
               type="button"
@@ -5449,84 +5501,96 @@ export default function InterpretPage() {
               ) : (
                 <ShieldAlert size={14} />
               )}
-              <span>立即执行全书深度风险扫描</span>
+              <span>立即执行深度风险扫描</span>
             </button>
           </div>
         ) : (
           <>
-            {/* 风险等级分布纯白指标卡（支持点击按等级筛选） */}
-            <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
-              {sevCards.map((card) => {
-                const meta = SEVERITY_META[card.key];
-                const active = severityFilter === card.key;
-                const sevTips: Record<Exclude<SeverityFilter, 'all'>, string> = {
-                  critical: '可能导致直接废标或存在明显排他控标。',
-                  high: '可能导致大幅丢分、履约亏损或严苛罚款。',
-                  medium: '存在口径模糊、前后矛盾或商务不利条件。',
-                  low: '轻微表述瑕疵或常规提醒事项。',
-                };
-                const valueColor =
-                  card.count > 0
-                    ? card.key === 'critical'
-                      ? 'var(--color-danger)'
-                      : card.key === 'high' || card.key === 'medium'
-                        ? 'var(--color-warning-hover)'
-                        : 'var(--color-text)'
-                    : 'var(--color-text-muted)';
-                return (
-                  <Tooltip key={card.key} display="block" title={card.label} content={sevTips[card.key]}>
+            {/* 紧凑单行风险等级筛选条（避免与顶部摘要栏双排 KPI 对撞） */}
+            <div className="bm-filter-bar" style={{ marginBottom: '14px' }}>
+              <div className="bm-segmented" role="tablist" aria-label="按风险等级筛选">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={severityFilter === 'all'}
+                  onClick={() => setSeverityFilter('all')}
+                  className={`bm-segmented-item${severityFilter === 'all' ? ' is-active' : ''}`}
+                  style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                >
+                  <span>全部风险</span>
+                  <span className="bm-tab-count">{allRisks.length}</span>
+                </button>
+                {sevCards.map((card) => {
+                  const active = severityFilter === card.key;
+                  return (
                     <button
+                      key={card.key}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
                       onClick={() => setSeverityFilter((prev) => (prev === card.key ? 'all' : card.key))}
-                      className={`bm-kpi-card is-interactive ${meta.accentClass}${active ? ' is-active' : ''}`}
-                      style={{ width: '100%' }}
+                      className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                      style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
                     >
-                      <div className="bm-kpi-head">
-                        <span className="bm-kpi-label">{card.label}</span>
-                        {active && <span className="bm-badge bm-badge-primary">已筛选</span>}
-                      </div>
-                      <div className="bm-kpi-value" style={{ color: valueColor }}>
+                      <span>{card.label}</span>
+                      <span
+                        className="bm-tab-count"
+                        style={
+                          !active && card.count > 0 && (card.key === 'critical' || card.key === 'high')
+                            ? {
+                                background:
+                                  card.key === 'critical'
+                                    ? 'var(--color-danger-light)'
+                                    : 'var(--color-warning-light)',
+                                color:
+                                  card.key === 'critical'
+                                    ? 'var(--color-danger)'
+                                    : 'var(--color-warning-hover)',
+                              }
+                            : undefined
+                        }
+                      >
                         {card.count}
-                        <span
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 500,
-                            marginLeft: '4px',
-                            color: 'var(--color-text-secondary)',
-                          }}
-                        >
-                          条
-                        </span>
-                      </div>
-                      <div className="bm-kpi-meta">
-                        {active ? '已筛选' : '按等级筛选'}
-                      </div>
+                      </span>
                     </button>
-                  </Tooltip>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
 
-            {/* 总体应对建议 */}
+            {/* 总体应对建议（超过 2 条时默认折叠，避免文字墙） */}
             {riskData.actionable_recommendations && riskData.actionable_recommendations.length > 0 && (
-              <div
+              <details
+                open={riskData.actionable_recommendations.length <= 2}
                 className="bm-callout bm-callout-info"
                 style={{
-                  marginBottom: '16px',
-                  flexDirection: 'column',
-                  gap: '6px',
-                  padding: '12px 16px',
+                  marginBottom: '14px',
+                  display: 'block',
+                  padding: '10px 14px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
+                <summary
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                    listStyle: 'none',
+                  }}
+                >
                   <Scale size={15} />
-                  <span>总体应对与质疑建议</span>
-                </div>
+                  <span>
+                    总体应对与质疑建议（共 {riskData.actionable_recommendations.length} 条）
+                  </span>
+                </summary>
                 <ul
                   style={{
-                    margin: 0,
+                    margin: '8px 0 0',
                     paddingLeft: '18px',
-                    fontSize: '13px',
+                    fontSize: '12.5px',
                     color: 'var(--color-text-body)',
                     lineHeight: 1.65,
                   }}
@@ -5535,10 +5599,10 @@ export default function InterpretPage() {
                     <li key={i}>{rec}</li>
                   ))}
                 </ul>
-              </div>
+              </details>
             )}
 
-            {/* 风险条款详情卡片列表 */}
+            {/* 风险条款详情卡片列表（高风险默认展开，中/低风险默认展示摘要按需展开） */}
             {filteredRisks.length === 0 ? (
               <div
                 className="bm-empty"
@@ -5562,8 +5626,9 @@ export default function InterpretPage() {
                 )}
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 {filteredRisks.map((risk, idx) => {
+                  const riskKey = String(risk.id || `risk-${idx}`);
                   const sevKey = (risk.severity || 'medium').toLowerCase();
                   const meta = SEVERITY_META[sevKey] || SEVERITY_META.medium;
                   const catLabel =
@@ -5571,14 +5636,19 @@ export default function InterpretPage() {
                   const clauseText = risk.content || risk.clause_content || '';
                   const locationText = risk.location || risk.clause_no || '';
                   const suggestionText = risk.suggestion || risk.action_suggestion || '';
+                  const isExpanded =
+                    riskKey in expandedRiskKeys ? Boolean(expandedRiskKeys[riskKey]) : sevKey === 'high';
+                  const hasDetailBlocks = Boolean(
+                    clauseText || risk.legal_basis || suggestionText || risk.negotiation_points,
+                  );
 
                   return (
                     <div
-                      key={risk.id || idx}
+                      key={riskKey}
                       className="bm-card"
                       style={{
                         borderLeft: `3px solid ${meta.color}`,
-                        padding: '14px 16px',
+                        padding: '12px 16px',
                       }}
                     >
                       <div
@@ -5587,43 +5657,40 @@ export default function InterpretPage() {
                           alignItems: 'center',
                           gap: '8px',
                           flexWrap: 'wrap',
-                          marginBottom: '10px',
+                          marginBottom: risk.analysis || isExpanded ? '8px' : 0,
                         }}
                       >
                         <span className={meta.badgeClass}>{meta.label}</span>
                         <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
                           {catLabel}
                         </span>
-                        <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                           {risk.title || catLabel}
                         </span>
-                        {locationText && (
-                          <span
-                            className="bm-badge bm-badge-neutral"
-                            style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)' }}
-                          >
-                            位置：{locationText}
-                          </span>
-                        )}
-                      </div>
-
-                      {clauseText && (
-                        <div
-                          style={{
-                            padding: '8px 11px',
-                            background: 'var(--color-surface-subtle)',
-                            borderLeft: '3px solid var(--color-border-strong)',
-                            borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
-                            fontSize: '12.5px',
-                            color: 'var(--color-text-body)',
-                            marginBottom: '10px',
-                            lineHeight: 1.6,
-                          }}
-                        >
-                          <strong style={{ color: 'var(--color-text-secondary)' }}>原文条款：</strong>
-                          {clauseText}
+                        <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                          {locationText && (
+                            <span
+                              className="bm-badge bm-badge-neutral"
+                              style={{ fontFamily: 'var(--font-mono)' }}
+                            >
+                              {locationText}
+                            </span>
+                          )}
+                          {hasDetailBlocks && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedRiskKeys((prev) => ({ ...prev, [riskKey]: !isExpanded }))
+                              }
+                              className="bm-btn bm-btn-ghost bm-btn-sm"
+                              style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                            >
+                              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                              <span>{isExpanded ? '收起详情' : '原文与建议'}</span>
+                            </button>
+                          )}
                         </div>
-                      )}
+                      </div>
 
                       {risk.analysis && (
                         <div
@@ -5631,7 +5698,7 @@ export default function InterpretPage() {
                             fontSize: '13px',
                             color: 'var(--color-text)',
                             lineHeight: 1.6,
-                            marginBottom: '8px',
+                            marginBottom: isExpanded ? '8px' : 0,
                           }}
                         >
                           <strong style={{ color: 'var(--color-text-secondary)' }}>风险分析：</strong>
@@ -5639,51 +5706,82 @@ export default function InterpretPage() {
                         </div>
                       )}
 
-                      {risk.legal_basis && (
-                        <div
-                          style={{
-                            fontSize: '12.5px',
-                            color: 'var(--color-text-secondary)',
-                            lineHeight: 1.6,
-                            marginBottom: '10px',
-                          }}
-                        >
-                          <strong style={{ color: 'var(--color-text-body)' }}>法律依据：</strong>
-                          {risk.legal_basis}
-                        </div>
-                      )}
+                      {isExpanded && (
+                        <>
+                          {clauseText && (
+                            <div
+                              style={{
+                                padding: '8px 11px',
+                                background: 'var(--color-surface-subtle)',
+                                borderLeft: '3px solid var(--color-border-strong)',
+                                borderRadius: '0 var(--radius-sm) var(--radius-sm) 0',
+                                fontSize: '12.5px',
+                                color: 'var(--color-text-body)',
+                                marginBottom: '8px',
+                                lineHeight: 1.6,
+                              }}
+                            >
+                              <strong style={{ color: 'var(--color-text-secondary)' }}>原文条款：</strong>
+                              {clauseText}
+                            </div>
+                          )}
 
-                      {(suggestionText || risk.negotiation_points) && (
-                        <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-                            gap: '8px',
-                          }}
-                        >
-                          {suggestionText && (
+                          {risk.legal_basis && (
                             <div
-                              className="bm-callout bm-callout-success"
-                              style={{ padding: '8px 12px', fontSize: '12.5px', lineHeight: 1.6 }}
+                              style={{
+                                fontSize: '12.5px',
+                                color: 'var(--color-text-secondary)',
+                                lineHeight: 1.6,
+                                marginBottom: '8px',
+                              }}
                             >
-                              <div>
-                                <strong>应对建议：</strong>
-                                {suggestionText}
-                              </div>
+                              <strong style={{ color: 'var(--color-text-body)' }}>法律依据：</strong>
+                              {risk.legal_basis}
                             </div>
                           )}
-                          {risk.negotiation_points && (
+
+                          {(suggestionText || risk.negotiation_points) && (
                             <div
-                              className="bm-callout bm-callout-warning"
-                              style={{ padding: '8px 12px', fontSize: '12.5px', lineHeight: 1.6 }}
+                              style={{
+                                marginTop: '8px',
+                                paddingTop: '8px',
+                                borderTop: '1px dashed var(--color-border)',
+                                display: 'grid',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                                gap: '10px',
+                                fontSize: '12.5px',
+                                lineHeight: 1.6,
+                              }}
                             >
-                              <div>
-                                <strong>质疑 / 投诉要点：</strong>
-                                {risk.negotiation_points}
-                              </div>
+                              {suggestionText && (
+                                <div
+                                  style={{
+                                    padding: '8px 10px',
+                                    borderRadius: '6px',
+                                    background: 'var(--color-surface-subtle)',
+                                    color: 'var(--color-text-body)',
+                                  }}
+                                >
+                                  <strong style={{ color: 'var(--color-success)' }}>应对建议：</strong>
+                                  {suggestionText}
+                                </div>
+                              )}
+                              {risk.negotiation_points && (
+                                <div
+                                  style={{
+                                    padding: '8px 10px',
+                                    borderRadius: '6px',
+                                    background: 'var(--color-surface-subtle)',
+                                    color: 'var(--color-text-body)',
+                                  }}
+                                >
+                                  <strong style={{ color: 'var(--color-warning-hover)' }}>质疑 / 澄清要点：</strong>
+                                  {risk.negotiation_points}
+                                </div>
+                              )}
                             </div>
                           )}
-                        </div>
+                        </>
                       )}
                     </div>
                   );
@@ -5746,14 +5844,14 @@ export default function InterpretPage() {
     }> = [
       {
         key: 'key_points',
-        label: '重点清单（6大类）',
+        label: '核心要点清单',
         desc: '技术参数、资格红线、评分、商务、递交与风险 6 大类清单',
         icon: <ListChecks size={15} />,
         badge: keyPoints ? keyPoints.summary.total_points : '待提炼',
       },
       {
         key: 'mandatory',
-        label: '必满足红线核验',
+        label: '废标红线核验',
         desc: '汇总不可偏离的 ★/▲ 参数、废标条款、资格与商务底线',
         icon: <Shield size={15} />,
         badge:
@@ -5772,15 +5870,15 @@ export default function InterpretPage() {
       },
       {
         key: 'risk_alert',
-        label: '控标与风险预警',
-        desc: '排查排他性指标与苛刻条款，提供澄清建议',
+        label: '风险与澄清建议',
+        desc: '排查排他性指标与苛刻条款，提供应对与澄清建议',
         icon: <ShieldAlert size={15} />,
         badge: effectiveRiskData ? effectiveRiskData.total_risks ?? effectiveRiskData.risks?.length ?? 0 : 0,
       },
       {
         key: 'dimensions',
-        label: '15类基础信息',
-        desc: '项目概况、预算、工期、保证金、开标信息等基础卡片',
+        label: '项目基础信息',
+        desc: '项目概况、时间节点、保证金、开标要求与联系人台账',
         icon: <BookOpen size={15} />,
         badge: dimensionCount,
       },
@@ -5788,104 +5886,136 @@ export default function InterpretPage() {
 
     return (
       <div>
-        {/* 顶部状态栏 + 操作工具栏（严格单一主按钮层级） */}
+        {/* 顶部简洁概览与辅助操作栏（不与主操作「下一步：投标生成」争抢视觉焦点） */}
         <div
           className="bm-toolbar"
           style={{
-            paddingBottom: '14px',
-            marginBottom: '16px',
+            paddingBottom: '12px',
+            marginBottom: '14px',
             borderBottom: '1px solid var(--color-border)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <CheckCircle2 size={17} color="var(--color-success)" />
             <h3 className="bm-section-title" style={{ fontSize: '15px' }}>
-              招标解读工作台
+              解读结果总览
             </h3>
-            {parseResult?.text_length ? (
-              <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                全书 {parseResult.text_length.toLocaleString()} 字
-              </span>
-            ) : null}
-            {interpretResult?.warnings && interpretResult.warnings.length > 0 && (
-              <span className="bm-badge bm-badge-warning" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                {interpretResult.warnings.length} 条提示
-              </span>
-            )}
+            <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              {visibleDocuments.length > 0 ? `已解析 ${visibleDocuments.length} 份文件` : '已完成解读'}
+              {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('mandatory')}
+              className={`bm-badge ${
+                (kpiMetrics.starCount ?? 0) > 0 || (kpiMetrics.disqCount ?? 0) > 0
+                  ? 'bm-badge-danger'
+                  : 'bm-badge-neutral'
+              }`}
+              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+              title="点击切换到废标红线核验"
+            >
+              ★ {kpiMetrics.starCount ?? 0} / ▲ {kpiMetrics.triangleCount ?? 0} · 红线 {kpiMetrics.disqCount ?? 0}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('scoring_matrix')}
+              className="bm-badge bm-badge-success"
+              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+              title="点击切换到评分细则表"
+            >
+              评分 {kpiMetrics.scoringCount}项 / {formatScore(kpiMetrics.scoringTotal)}分
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('risk_alert')}
+              className={`bm-badge ${kpiMetrics.highRiskCount > 0 ? 'bm-badge-warning' : 'bm-badge-neutral'}`}
+              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+              title="点击切换到风险与澄清建议"
+            >
+              高风险 {kpiMetrics.highRiskCount} / 共{kpiMetrics.riskTotalCount}条
+            </button>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <Tooltip
-              content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。"
+            <button
+              type="button"
+              onClick={() => goToStep('upload')}
+              disabled={anyBusy}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
             >
+              <Upload size={13} />
+              <span>增补/重传文件</span>
+            </button>
+
+            <Tooltip content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。">
               <button
                 type="button"
                 onClick={handleInterpret}
                 disabled={anyBusy}
-                className="bm-btn bm-btn-primary bm-btn-sm"
+                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 {loading ? (
                   <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
                 ) : (
                   <RefreshCw size={13} />
                 )}
-                <span>重新全量解读</span>
+                <span>重新解读</span>
               </button>
             </Tooltip>
 
-            <Tooltip
-              content="保留 15 类基础信息，仅重新提炼 6 大类重点清单。"
-            >
+            <div style={{ position: 'relative' }}>
               <button
                 type="button"
-                onClick={handleExtractKeyPoints}
-                disabled={anyBusy}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-              >
-                {kpLoading ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <Sparkles size={13} />
-                )}
-                <span>单独刷新重点提炼</span>
-              </button>
-            </Tooltip>
-
-            <Tooltip
-              content="下载完整解读结果为 .md 文档。"
-            >
-              <button
-                type="button"
-                onClick={() => handleExport('markdown')}
+                onClick={() => setShowExportMenu((prev) => !prev)}
                 disabled={exportingFormat !== null}
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                {exportingFormat === 'markdown' ? (
+                {exportingFormat !== null ? (
                   <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
                 ) : (
                   <Download size={13} />
                 )}
-                <span>导出 Markdown</span>
+                <span>{exportingFormat !== null ? '导出中...' : '导出报告'}</span>
+                <ChevronDown size={13} />
               </button>
-            </Tooltip>
-
-            <Tooltip
-              content="下载为可浏览器查看或打印 PDF 的单文件 HTML 报告。"
-            >
-              <button
-                type="button"
-                onClick={() => handleExport('html')}
-                disabled={exportingFormat !== null}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                {exportingFormat === 'html' ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <Download size={13} />
-                )}
-                <span>导出 HTML</span>
-              </button>
-            </Tooltip>
+              {showExportMenu && (
+                <div
+                  className="bm-popover"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 'calc(100% + 6px)',
+                    minWidth: '210px',
+                    padding: '6px',
+                    zIndex: 50,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      void handleExport('html');
+                    }}
+                    className="bm-menu-item"
+                  >
+                    <Download size={13} />
+                    <span>网页报告 (.html，可打印PDF)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      void handleExport('markdown');
+                    }}
+                    className="bm-menu-item"
+                  >
+                    <FileText size={13} />
+                    <span>纯文本报告 (.md)</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -5917,13 +6047,13 @@ export default function InterpretPage() {
                 <span>
                   {taskInfo.message ||
                     (kpLoading
-                      ? '正在全书提炼 6 大类重点...'
+                      ? '正在提炼核心要点清单...'
                       : matrixLoading
-                        ? '正在 AI 深度重构评分矩阵...'
+                        ? '正在重新提取评分细则表...'
                         : riskLoading
-                          ? '正在执行全书深度风险扫描...'
+                          ? '正在深度扫描排他与控标风险...'
                           : mandatoryLoading
-                            ? '正在执行全书 ★/▲ 深度扫描核验...'
+                            ? '正在全书扫描隐藏废标红线...'
                             : '正在重新执行全量深度解读...')}
                 </span>
               </span>
@@ -5962,145 +6092,6 @@ export default function InterpretPage() {
           </div>
         )}
 
-        {/* 4 格纯只读关键指标速览 */}
-        <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">重点条款总数</span>
-              <span
-                className="bm-kpi-icon"
-                style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-              >
-                <Layers size={14} />
-              </span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{
-                color: kpiMetrics.totalPoints !== null ? 'var(--color-text)' : 'var(--color-text-muted)',
-              }}
-            >
-              {kpiMetrics.totalPoints !== null ? kpiMetrics.totalPoints : '-'}
-            </div>
-            <div className="bm-kpi-meta">覆盖技术/资格/评分/商务/递交/风险</div>
-          </div>
-
-          <Tooltip
-            display="block"
-            content="★ 负偏离直接废标；▲ 偏离将重点扣技术分。"
-          >
-            <div className="bm-kpi-card bm-kpi-accent-danger">
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">★ 废标参数 / ▲ 重要参数</span>
-                <span
-                  className="bm-kpi-icon"
-                  style={{ background: 'var(--color-danger-light)', color: 'var(--color-danger)' }}
-                >
-                  <Star size={14} />
-                </span>
-              </div>
-              <div className="bm-kpi-value" style={{ fontSize: '19px', display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                <span
-                  style={{
-                    color:
-                      kpiMetrics.starCount !== null && kpiMetrics.starCount > 0
-                        ? 'var(--color-danger)'
-                        : 'var(--color-text)',
-                  }}
-                >
-                  ★ {kpiMetrics.starCount !== null ? kpiMetrics.starCount : '-'}
-                </span>
-                <span style={{ color: 'var(--color-border-strong)', fontWeight: 400 }}>/</span>
-                <span
-                  style={{
-                    color:
-                      kpiMetrics.triangleCount !== null && kpiMetrics.triangleCount > 0
-                        ? 'var(--color-warning-hover)'
-                        : 'var(--color-text-secondary)',
-                    fontSize: '16px',
-                  }}
-                >
-                  ▲ {kpiMetrics.triangleCount !== null ? kpiMetrics.triangleCount : '-'}
-                </span>
-              </div>
-              <div className="bm-kpi-meta">★ 不满足即废标 · ▲ 偏离重点扣分</div>
-            </div>
-          </Tooltip>
-
-          <Tooltip
-            display="block"
-            content="资格审查与符合性审查的一票否决项。"
-          >
-            <div className="bm-kpi-card bm-kpi-accent-warning">
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">资格与废标红线</span>
-                <span
-                  className="bm-kpi-icon"
-                  style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}
-                >
-                  <ShieldAlert size={14} />
-                </span>
-              </div>
-              <div
-                className="bm-kpi-value"
-                style={{
-                  color:
-                    kpiMetrics.disqCount !== null && kpiMetrics.disqCount > 0
-                      ? 'var(--color-danger)'
-                      : 'var(--color-text)',
-                }}
-              >
-                {kpiMetrics.disqCount !== null ? kpiMetrics.disqCount : '-'}
-              </div>
-              <div className="bm-kpi-meta">
-                {kpiMetrics.qualTotalCount !== null
-                  ? `共 ${kpiMetrics.qualTotalCount} 条资质/业绩/合规门槛`
-                  : '开标资格与符合性一票否决项'}
-              </div>
-            </div>
-          </Tooltip>
-
-          <Tooltip
-            display="block"
-            content="评标打分项及总分，将自动带入下一步目录生成。"
-          >
-            <div className="bm-kpi-card bm-kpi-accent-success">
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">评分细则 & 高风险预警</span>
-                <span
-                  className="bm-kpi-icon"
-                  style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
-                >
-                  <Award size={14} />
-                </span>
-              </div>
-              <div className="bm-kpi-value" style={{ fontSize: '19px' }}>
-                {kpiMetrics.scoringCount} 项
-                <span
-                  style={{
-                    fontSize: '13px',
-                    fontWeight: 600,
-                    marginLeft: '5px',
-                    color: kpiMetrics.scoringTotal > 0 ? 'var(--color-success)' : 'var(--color-text-muted)',
-                  }}
-                >
-                  / {formatScore(kpiMetrics.scoringTotal)}分
-                </span>
-              </div>
-              <div className="bm-kpi-meta">
-                排他及高风险预警：
-                <strong
-                  style={{
-                    color: kpiMetrics.highRiskCount > 0 ? 'var(--color-warning-hover)' : 'var(--color-text-secondary)',
-                  }}
-                >
-                  {kpiMetrics.highRiskCount} 条
-                </strong>
-              </div>
-            </div>
-          </Tooltip>
-        </div>
-
         {/* 全工作台主视图标签页 */}
         <div style={{ marginBottom: '14px' }}>
           <div
@@ -6135,35 +6126,6 @@ export default function InterpretPage() {
         {activeTab === 'scoring_matrix' && renderScoringMatrixTab()}
         {activeTab === 'risk_alert' && renderRiskAlertTab()}
         {activeTab === 'dimensions' && renderDimensionsTab()}
-
-        {/* 底部步骤导航 */}
-        <div
-          className="bm-toolbar"
-          style={{
-            marginTop: '22px',
-            paddingTop: '14px',
-            borderTop: '1px solid var(--color-border)',
-            flexWrap: 'wrap',
-            gap: '12px',
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => goToStep('interpret')}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            <ChevronLeft size={14} />
-            <span>返回上一步</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate('/generate')}
-            className="bm-btn bm-btn-primary"
-          >
-            <span>下一步：前往投标文件生成</span>
-            <ArrowRight size={15} />
-          </button>
-        </div>
       </div>
     );
   };
@@ -6227,53 +6189,55 @@ export default function InterpretPage() {
 
       <PageHelpGuide id="interpret-help-guide" moduleKey="interpret" />
 
-      {/* 子步骤轻量分段切换（克制低噪，不与 StepHeader 争抢焦点） */}
-      <div className="bm-toolbar">
-        <div className="bm-segmented" role="tablist" aria-label="招标解读子步骤">
-          {STEP_CONFIG.map((step, i) => {
-            const isCurrent = i === stepIndex;
-            const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
-            const isReachable = !loading && !restoring && !restoreError && i <= reachableMax;
-            const isDone = isStepCompleted(step.key);
-            const canClick = isReachable && !isCurrent;
-            const Icon = step.icon;
-            const isDisabled = !isReachable && !isCurrent;
-            return (
-              <Tooltip
-                key={step.key}
-                disabled={!isDisabled}
-                content={isDisabled ? '请先完成前置步骤' : ''}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isCurrent}
-                  disabled={isDisabled}
-                  onClick={() => canClick && goToStep(step.key)}
-                  className={`bm-segmented-item${isCurrent ? ' is-active' : ''}`}
-                  style={{
-                    cursor: canClick ? 'pointer' : isCurrent ? 'default' : 'not-allowed',
-                  }}
+      {/* 未进入完成结果页时才显示上传/解析/AI解读子步骤条，避免完成页导航堆叠 */}
+      {currentStep !== 'done' && (
+        <div className="bm-toolbar">
+          <div className="bm-segmented" role="tablist" aria-label="招标解读子步骤">
+            {STEP_CONFIG.map((step, i) => {
+              const isCurrent = i === stepIndex;
+              const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
+              const isReachable = !loading && !restoring && !restoreError && i <= reachableMax;
+              const isDone = isStepCompleted(step.key);
+              const canClick = isReachable && !isCurrent;
+              const Icon = step.icon;
+              const isDisabled = !isReachable && !isCurrent;
+              return (
+                <Tooltip
+                  key={step.key}
+                  disabled={!isDisabled}
+                  content={isDisabled ? '请先完成前置步骤' : ''}
                 >
-                  {!isCurrent && isDone ? (
-                    <CheckCircle2 size={14} color="var(--color-success)" />
-                  ) : (
-                    <Icon size={14} />
-                  )}
-                  <span>{step.label}</span>
-                </button>
-              </Tooltip>
-            );
-          })}
-        </div>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isCurrent}
+                    disabled={isDisabled}
+                    onClick={() => canClick && goToStep(step.key)}
+                    className={`bm-segmented-item${isCurrent ? ' is-active' : ''}`}
+                    style={{
+                      cursor: canClick ? 'pointer' : isCurrent ? 'default' : 'not-allowed',
+                    }}
+                  >
+                    {!isCurrent && isDone ? (
+                      <CheckCircle2 size={14} color="var(--color-success)" />
+                    ) : (
+                      <Icon size={14} />
+                    )}
+                    <span>{step.label}</span>
+                  </button>
+                </Tooltip>
+              );
+            })}
+          </div>
 
-        {visibleDocuments.length > 0 && (
-          <span className="bm-section-meta" style={{ fontVariantNumeric: 'tabular-nums' }}>
-            已关联 {visibleDocuments.length} 份招标文档
-            {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
-          </span>
-        )}
-      </div>
+          {visibleDocuments.length > 0 && (
+            <span className="bm-section-meta" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              已关联 {visibleDocuments.length} 份招标文档
+              {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="bm-card bm-card-pad">
         {!restoring && !restoreError && hasUnparsedDocs && (
@@ -6740,16 +6704,31 @@ export default function InterpretPage() {
                 </div>
 
                 {parseResult.sections && parseResult.sections.length > 0 && (
-                  <div style={{ marginBottom: '16px' }}>
-                    <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px' }}>
-                      章节结构
-                    </h4>
+                  <details
+                    style={{
+                      marginBottom: '16px',
+                      background: 'var(--color-surface-subtle)',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '10px 14px',
+                      border: '1px solid var(--color-border)',
+                    }}
+                  >
+                    <summary
+                      style={{
+                        fontSize: '13px',
+                        fontWeight: 600,
+                        color: 'var(--color-text)',
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                      }}
+                    >
+                      查看识别到的文档章节结构（共 {parseResult.sections.length} 节）
+                    </summary>
                     <div
                       style={{
-                        background: 'var(--color-surface-subtle)',
-                        borderRadius: 'var(--radius-md)',
-                        padding: '12px 14px',
-                        border: '1px solid var(--color-border)',
+                        marginTop: '10px',
+                        paddingTop: '10px',
+                        borderTop: '1px solid var(--color-border)',
                         maxHeight: '220px',
                         overflow: 'auto',
                       }}
@@ -6767,19 +6746,18 @@ export default function InterpretPage() {
                           <span
                             style={{
                               color: 'var(--color-primary)',
-                              fontWeight: 600,
-                              fontSize: '12px',
+                              fontWeight: 500,
+                              fontSize: '11.5px',
                               marginRight: '6px',
-                              fontFamily: 'var(--font-mono)',
                             }}
                           >
-                            H{s.level}
+                            {s.level === 1 ? '一级' : s.level === 2 ? '二级' : s.level === 3 ? '三级' : `${s.level}级`}
                           </span>
                           {s.title}
                         </div>
                       ))}
                     </div>
-                  </div>
+                  </details>
                 )}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px', flexWrap: 'wrap' }}>
@@ -6862,51 +6840,71 @@ export default function InterpretPage() {
               </div>
             )}
 
-            <div style={{ marginBottom: '16px' }}>
-              <h4 style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '8px' }}>
-                已解析文件
-              </h4>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {visibleDocuments
-                  .filter((d) => d.parsed)
-                  .map((d) => (
-                    <div
-                      key={d.id}
-                      style={{
-                        padding: '9px 12px',
-                        background: 'var(--color-surface-subtle)',
-                        borderRadius: 'var(--radius-md)',
-                        border: '1px solid var(--color-border)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '10px',
-                      }}
-                    >
-                      <FileText size={15} color="var(--color-success)" style={{ flexShrink: 0 }} />
-                      <span style={{ flex: 1, fontSize: '13px', color: 'var(--color-text)' }}>{d.file_name}</span>
-                      <button
-                        type="button"
-                        onClick={() => handlePreviewDoc(d.id, d.file_name)}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
+            {(() => {
+              const parsedDocs = visibleDocuments.filter((d) => d.parsed);
+              return (
+                <details
+                  open={parsedDocs.length <= 2}
+                  style={{
+                    marginBottom: '16px',
+                    padding: '10px 14px',
+                    background: 'var(--color-surface-subtle)',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-border)',
+                  }}
+                >
+                  <summary
+                    style={{
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      color: 'var(--color-text)',
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                    }}
+                  >
+                    已解析招标文件（共 {parsedDocs.length} 份 · 点击展开/收起预览）
+                  </summary>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '10px' }}>
+                    {parsedDocs.map((d) => (
+                      <div
+                        key={d.id}
+                        style={{
+                          padding: '8px 12px',
+                          background: 'var(--color-surface)',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1px solid var(--color-border)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '10px',
+                        }}
                       >
-                        <Eye size={13} />
-                        <span>查看内容</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteDocument(d.id, d.file_name)}
-                        disabled={loading || deletingDocId === d.id}
-                        className="bm-btn bm-btn-ghost bm-btn-sm"
-                        style={{ color: 'var(--color-danger)' }}
-                        title="删除该招标文件"
-                      >
-                        <Trash2 size={13} />
-                        <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
-                      </button>
-                    </div>
-                  ))}
-              </div>
-            </div>
+                        <FileText size={15} color="var(--color-success)" style={{ flexShrink: 0 }} />
+                        <span style={{ flex: 1, fontSize: '13px', color: 'var(--color-text)' }}>{d.file_name}</span>
+                        <button
+                          type="button"
+                          onClick={() => handlePreviewDoc(d.id, d.file_name)}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <Eye size={13} />
+                          <span>查看内容</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDocument(d.id, d.file_name)}
+                          disabled={loading || deletingDocId === d.id}
+                          className="bm-btn bm-btn-ghost bm-btn-sm"
+                          style={{ color: 'var(--color-danger)' }}
+                          title="删除该招标文件"
+                        >
+                          <Trash2 size={13} />
+                          <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              );
+            })()}
 
             {loading ? (
               <div className="bm-empty" style={{ padding: '36px 20px' }}>
@@ -6972,6 +6970,7 @@ export default function InterpretPage() {
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
                   文件已解析，可开始全量 AI 解读
                 </p>
+                {hasInterpretResult && (
                 <Tooltip
                   content="默认与已有结果合并；更换全新招标书时勾选以清空旧数据。"
                 >
@@ -6993,9 +6992,10 @@ export default function InterpretPage() {
                       onChange={(e) => setReplaceInterpret(e.target.checked)}
                       style={{ accentColor: 'var(--color-primary)' }}
                     />
-                    <span>覆盖历史解读结果（换标书时勾选）</span>
+                    <span>清空上次解读记录并重新分析（更换新招标文件时勾选）</span>
                   </label>
                 </Tooltip>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
                     type="button"

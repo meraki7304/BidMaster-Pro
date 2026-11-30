@@ -317,9 +317,13 @@ def _build_gateway_for_resolved(
     max_retries = _parse_max_retries(b_cfg.get("max_retries"), default=3)
     return LLMGateway({
         "protocol": protocol,
+        "provider_id": cfg.provider_id,
+        "provider_name": cfg.provider_name,
         "providers": [
             {
                 "protocol": protocol,
+                "provider_id": cfg.provider_id,
+                "provider_name": cfg.provider_name,
                 "api_key": cfg.api_key,
                 "api_base": api_base,
                 "custom_headers": cfg.custom_headers,

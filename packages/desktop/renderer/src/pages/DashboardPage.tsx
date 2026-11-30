@@ -13,9 +13,6 @@ import {
   Newspaper,
   FolderOpen,
   Activity,
-  ChevronDown,
-  ChevronUp,
-  Lightbulb,
   AlertCircle,
   ShieldAlert,
   Search,
@@ -53,15 +50,15 @@ const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
   tender_parse: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '招标文件解析中' },
   tender_interpret: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '全量AI解读中' },
   interpret_key_points: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '重点条款提炼中' },
-  interpret_scoring_matrix: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '评分矩阵重构中' },
+  interpret_scoring_matrix: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '评分细则提取中' },
   interpret_risk_alert: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '深度风险扫描中' },
   mandatory_extract: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '实质性条款扫描中' },
 
-  outline_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '标书大纲生成中' },
-  structure_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '目录骨架套用中' },
-  multi_agent_pipeline: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '智能流水线执行中' },
-  agent_pipeline: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '智能流水线执行中' },
-  agent_pipeline_resume: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '智能流水线恢复执行中' },
+  outline_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '标书目录生成中' },
+  structure_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '套用章节模板中' },
+  multi_agent_pipeline: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '全流程自动生成中' },
+  agent_pipeline: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '全流程自动生成中' },
+  agent_pipeline_resume: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '继续全流程自动生成中' },
   batch_chapter_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '批量撰写章节中' },
   chapter_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节正文撰写中' },
   chapter_expand: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节扩写润色中' },
@@ -79,7 +76,7 @@ const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
   news_crawl: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '商机资讯采集中' },
   news_ai_pick: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI筛选商机中' },
   news_task_run: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '监控任务采集中' },
-  news_semantic_filter: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI语义筛选商机中' },
+  news_semantic_filter: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI筛选高匹配商机中' },
   news_refresh_hot: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '刷新今日热点商机中' },
   news_to_project: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '商机一键立项中' },
 };
@@ -170,8 +167,8 @@ const pipelineSteps = [
 
 const quickActions = [
   { path: '/interpret', icon: FileSearch, label: '开始招标解读', desc: '上传招标文件并解析要点', color: '#2563eb', bg: '#eff6ff' },
-  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书审查', desc: '独立上传文件执行合规对比', color: '#d97706', bg: '#fffbeb' },
-  { path: '/format?tab=format', icon: Wand2, label: '外部Word排版', desc: '一键套用规范标书版式', color: '#475569', bg: '#f1f5f9' },
+  { path: '/check?mode=upload', icon: ShieldAlert, label: '本地标书合规审查', desc: '上传本地招/投标文件做合规对比', color: '#d97706', bg: '#fffbeb' },
+  { path: '/format?tab=format', icon: Wand2, label: '本地Word一键排版', desc: '上传本地 Word 套用规范标书版式', color: '#475569', bg: '#f1f5f9' },
   { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '查看最新招投标热点资讯', color: '#059669', bg: '#ecfdf5' },
 ];
 
@@ -229,8 +226,6 @@ export default function DashboardPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
-  const [showFlowGuide, setShowFlowGuide] = useState(false);
-  const [activeGuideStep, setActiveGuideStep] = useState(0);
   const activeTasks = useTaskStore((s) => s.activeTasks);
   const navigate = useNavigate();
 
@@ -345,7 +340,6 @@ export default function DashboardPage() {
   const currentStep = currentWorkflow.currentStageIndex;
   const activeStepMeta =
     pipelineSteps.find((s) => s.path === currentWorkflow.recommendedPath) || pipelineSteps[0];
-  const guideStepAccess = currentWorkflow.steps[activeGuideStep];
   const isCurrentArchived = currentProject?.status === 'archived';
   const isCurrentCompleted = currentProject?.status === 'completed';
   const isCurrentDone =
@@ -418,15 +412,6 @@ export default function DashboardPage() {
       hint: '已完结或已归档',
     },
   ];
-
-  const statusTabs: Array<{ key: StatusFilter; label: string; count: number }> = [
-    { key: 'all', label: '全部', count: totalProjects },
-    { key: 'in_progress', label: '进行中', count: inProgressProjects },
-    { key: 'pending', label: '待启动', count: pendingProjects },
-    { key: 'completed', label: '已完成', count: completedProjects },
-  ];
-
-  const activeGuide = pipelineSteps[activeGuideStep];
 
   return (
     <div className="bm-page">
@@ -501,7 +486,7 @@ export default function DashboardPage() {
                     ? '已归档项目'
                     : isCurrentCompleted
                       ? '已完结项目'
-                      : '当前焦点项目'}
+                      : '当前工作项目'}
                 </span>
                 {formatCreatedDate(currentProject.created_at) && (
                   <>
@@ -794,260 +779,89 @@ export default function DashboardPage() {
         </section>
       )}
 
-      {/* 3. Pure-White Interactive KPI Metric Cards (Click to Filter List) */}
-      <section aria-label="项目统计筛选" className="bm-kpi-grid">
-        {kpiCards.map((stat) => {
-          const isSelected = statusFilter === stat.key;
-          return (
-            <button
-              key={stat.key}
-              type="button"
-              onClick={() =>
-                setStatusFilter((prev) =>
-                  prev === stat.key && stat.key !== 'all' ? 'all' : stat.key
-                )
-              }
-              className={`bm-kpi-card is-interactive ${stat.accentClass}${isSelected ? ' is-active' : ''}`}
-              style={{ width: '100%' }}
-            >
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">{stat.label}</span>
-                <span
-                  className="bm-kpi-icon"
-                  style={{ background: stat.iconBg, color: stat.iconColor }}
-                >
-                  <stat.icon size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value">{stat.value}</div>
-              <div className="bm-kpi-meta">
-                {isSelected && stat.key !== 'all' ? '已筛选' : stat.hint}
-              </div>
-            </button>
-          );
-        })}
-      </section>
-
-      {/* 4. Compact Quick Entry Strip + Progressive Disclosure Workflow Guide */}
-      <section aria-label="快捷入口与流程说明" className="bm-card bm-card-pad-sm">
-        <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <span
-              style={{
-                fontSize: '12px',
-                fontWeight: 600,
-                color: 'var(--color-text-secondary)',
-                marginRight: '4px',
-              }}
-            >
-              快捷入口
-            </span>
-            {quickActions.map((action) => {
-              const stepAccess = currentWorkflow.getStepByPath(action.path);
-              const isLocked = Boolean(stepAccess && !stepAccess.unlocked);
-              return (
-                <button
-                  key={action.path}
-                  type="button"
-                  disabled={isLocked}
-                  title={isLocked ? stepAccess?.disabledReason : action.desc}
-                  onClick={() => {
-                    if (!isLocked) navigate(action.path);
-                  }}
-                  className="bm-quick-chip"
-                  style={isLocked ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
-                >
-                  <span
-                    style={{
-                      width: '22px',
-                      height: '22px',
-                      borderRadius: '6px',
-                      background: isLocked ? 'var(--color-surface-muted)' : action.bg,
-                      color: isLocked ? 'var(--color-text-muted)' : action.color,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                    }}
-                  >
-                    {isLocked ? <Lock size={12} /> : <action.icon size={13} />}
-                  </span>
-                  <span>{action.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowFlowGuide((prev) => !prev)}
-            className="bm-btn bm-btn-ghost bm-btn-sm"
-            aria-expanded={showFlowGuide}
-          >
-            <Lightbulb size={14} color="var(--color-primary)" />
-            <span>三步流程说明</span>
-            {showFlowGuide ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          </button>
-        </div>
-
-        {showFlowGuide && (
-          <div
-            style={{
-              marginTop: '14px',
-              paddingTop: '14px',
-              borderTop: '1px solid var(--color-border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
-            }}
-          >
-            <div className="bm-toolbar">
-              <div className="bm-segmented" role="tablist" aria-label="投标三步流程说明">
-                {pipelineSteps.map((step, idx) => (
+      {/* 3. 空工作台时保留简明快捷入口（已有项目时左侧主导航已完整覆盖） */}
+      {projects.length === 0 && (
+        <section aria-label="快捷入口" className="bm-card bm-card-pad-sm">
+          <div className="bm-toolbar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: 'var(--color-text-secondary)',
+                  marginRight: '4px',
+                }}
+              >
+                快捷入口
+              </span>
+              {quickActions.map((action) => {
+                const stepAccess = currentWorkflow.getStepByPath(action.path);
+                const isLocked = Boolean(stepAccess && !stepAccess.unlocked);
+                return (
                   <button
-                    key={step.path}
+                    key={action.path}
                     type="button"
-                    role="tab"
-                    aria-selected={activeGuideStep === idx}
-                    onClick={() => setActiveGuideStep(idx)}
-                    className={`bm-segmented-item${activeGuideStep === idx ? ' is-active' : ''}`}
+                    disabled={isLocked}
+                    title={isLocked ? stepAccess?.disabledReason : action.desc}
+                    onClick={() => {
+                      if (!isLocked) navigate(action.path);
+                    }}
+                    className="bm-quick-chip"
+                    style={isLocked ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
                   >
-                    <span>
-                      {idx + 1}. {step.label}
-                    </span>
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                disabled={!guideStepAccess.unlocked}
-                onClick={() => {
-                  if (guideStepAccess.unlocked) {
-                    navigate(activeGuide.path);
-                  }
-                }}
-                title={guideStepAccess.unlocked ? `进入${activeGuide.label}` : guideStepAccess.disabledReason}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-                style={{ cursor: guideStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
-              >
-                <span>进入{activeGuide.label}</span>
-                {guideStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
-              </button>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                gap: '12px',
-              }}
-            >
-              <div
-                style={{
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '8px',
-                  padding: '12px 14px',
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    color: activeGuide.color,
-                    marginBottom: '6px',
-                  }}
-                >
-                  步骤输入
-                </div>
-                <div style={{ fontSize: '13px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
-                  {activeGuide.input}
-                </div>
-              </div>
-
-              <div
-                style={{
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '8px',
-                  padding: '12px 14px',
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    color: activeGuide.color,
-                    marginBottom: '6px',
-                  }}
-                >
-                  步骤产出
-                </div>
-                <div style={{ fontSize: '13px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
-                  {activeGuide.output}
-                </div>
-              </div>
-
-              <div
-                style={{
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '8px',
-                  padding: '12px 14px',
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: '12px',
-                    fontWeight: 600,
-                    color: activeGuide.color,
-                    marginBottom: '6px',
-                  }}
-                >
-                  核心能力与规则
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  {activeGuide.rules.map((rule, ri) => (
-                    <div
-                      key={ri}
+                    <span
                       style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: '6px',
-                        fontSize: '12.5px',
-                        color: 'var(--color-text-body)',
-                        lineHeight: 1.45,
+                        width: '22px',
+                        height: '22px',
+                        borderRadius: '6px',
+                        background: isLocked ? 'var(--color-surface-muted)' : action.bg,
+                        color: isLocked ? 'var(--color-text-muted)' : action.color,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
                       }}
                     >
-                      <AlertCircle
-                        size={13}
-                        color={activeGuide.color}
-                        style={{ flexShrink: 0, marginTop: '3px' }}
-                      />
-                      <span>{rule}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+                      {isLocked ? <Lock size={12} /> : <action.icon size={13} />}
+                    </span>
+                    <span>{action.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
-      {/* 5. Core Project List Centerpiece */}
+      {/* 4. Core Project List Centerpiece */}
       <section aria-label="项目列表" className="bm-card bm-card-pad">
-        <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+        <div className="bm-card-header" style={{ marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <FolderOpen size={16} color="var(--color-primary)" />
               <span>项目列表</span>
             </h3>
-            <span className="bm-badge bm-badge-neutral">
-              {filteredProjects.length === totalProjects
-                ? `${totalProjects} 个项目`
-                : `显示 ${filteredProjects.length} / ${totalProjects}`}
-            </span>
+            <div className="bm-segmented" role="tablist" aria-label="项目状态筛选" style={{ flexWrap: 'wrap' }}>
+              {kpiCards.map((stat) => {
+                const active = statusFilter === stat.key;
+                const shortLabel = stat.key === 'all' ? '全部' : stat.label;
+                return (
+                  <button
+                    key={stat.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    title={stat.hint}
+                    onClick={() => setStatusFilter(stat.key)}
+                    className={`bm-segmented-item${active ? ' is-active' : ''}`}
+                    style={{ height: '26px', padding: '0 9px', fontSize: '12px' }}
+                  >
+                    <span>{shortLabel}</span>
+                    <span className="bm-tab-count">{stat.value}</span>
+                  </button>
+                );
+              })}
+            </div>
             {isAdmin && (
               <div className="bm-segmented" role="tablist" aria-label="管理员项目视角">
                 <button
@@ -1108,23 +922,6 @@ export default function DashboardPage() {
                   <X size={13} />
                 </button>
               )}
-            </div>
-
-            <div className="bm-segmented" role="tablist" aria-label="按项目状态筛选">
-              {statusTabs.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={statusFilter === tab.key}
-                  onClick={() => setStatusFilter(tab.key)}
-                  className={`bm-segmented-item${statusFilter === tab.key ? ' is-active' : ''}`}
-                  style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                >
-                  <span>{tab.label}</span>
-                  <span className="bm-tab-count">{tab.count}</span>
-                </button>
-              ))}
             </div>
           </div>
         </div>

@@ -259,7 +259,7 @@ async def _do_doc_format_task(
         "format": ("正在解析文档段落与表格结构...", f"正在套用「{normalized_tpl}」版式标准重排 Word...", "正在生成排版后文档并核验..."),
         "check": ("正在解析文档段落与样式元数据...", f"正在对照「{normalized_tpl}」逐项核验字体/字号/边距...", "正在汇总合规率与问题清单..."),
         "diff": ("正在解析文档现有样式树...", f"正在与「{normalized_tpl}」标准逐处比对差异...", "正在整理前后差异对照表..."),
-        "beautify": ("正在解析 Word XML 段落与编号结构...", "正在清理冗余前缀并执行 XML 深度美化...", "正在生成美化后文档并汇总报告..."),
+        "beautify": ("正在解析文档段落与编号结构...", "正在清理冗余前缀并深度优化版式...", "正在生成美化后文档并汇总报告..."),
     }
     msg1, msg2, msg3 = mode_labels.get(mode, mode_labels["format"])
 
@@ -405,7 +405,7 @@ async def _do_revision_task(
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
     task.progress = 0.52
-    task.progress_message = "正在逐段对齐并生成 Word 修订标记（w:ins / w:del）..."
+    task.progress_message = "正在逐段对比并写入审阅修订标记..."
     await asyncio.sleep(0)
 
     ctx = SkillContext(

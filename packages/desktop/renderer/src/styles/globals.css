@@ -535,6 +535,8 @@
   gap: 4px;
   border-bottom: 1px solid var(--color-border);
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 
 .bm-tab-underline {
@@ -559,7 +561,7 @@
   position: absolute;
   left: 8px;
   right: 8px;
-  bottom: -1px;
+  bottom: 0;
   height: 2px;
   border-radius: 2px 2px 0 0;
   background: transparent;
@@ -987,8 +989,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 2px 10px;
-  padding: 8px 12px;
+  margin: 1px 10px;
+  padding: 7px 12px;
   border-radius: var(--radius-md);
   font-size: 13px;
   font-weight: 500;
@@ -1017,8 +1019,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 2px 10px;
-  padding: 8px 10px;
+  margin: 1px 10px;
+  padding: 7px 10px;
   border-radius: var(--radius-md);
   text-decoration: none;
   color: var(--color-text-body);

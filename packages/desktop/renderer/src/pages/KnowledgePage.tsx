@@ -18,6 +18,10 @@ import {
   Settings,
   X,
   Lock,
+  ChevronDown,
+  ChevronUp,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import {
   knowledgeApi,
@@ -286,6 +290,8 @@ export default function KnowledgePage() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<KnowledgeSearchResult[] | null>(null);
   const [kbFilter, setKbFilter] = useState('');
+  const [kbSidebarCollapsed, setKbSidebarCollapsed] = useState(false);
+  const [showSearchTest, setShowSearchTest] = useState(false);
 
   const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId) || null;
   const totalChunks = useMemo(
@@ -753,26 +759,33 @@ export default function KnowledgePage() {
           </p>
         </div>
 
-        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
-          {embeddingConfig && (
-            <Tooltip
-              title="资料检索模型"
-              content="就绪后，上传资料将自动建立检索索引"
-            >
-              <span
-                className={`bm-badge ${needsEmbeddingKey ? 'bm-badge-warning' : 'bm-badge-success'}`}
-                style={{ height: '30px', padding: '0 10px' }}
-              >
-                <Database size={13} />
-                <span>
-                  检索模型 · <strong>{embeddingConfig.model || '未设置'}</strong>
-                </span>
-              </span>
-            </Tooltip>
-          )}
+        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap', gap: '8px' }}>
+          <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+            共 {knowledgeBases.length} 个知识库 · {totalChunks} 段资料
+          </span>
+          <span
+            className={`bm-badge ${
+              needsEmbeddingKey
+                ? 'bm-badge-warning'
+                : embeddingConfig
+                  ? 'bm-badge-success'
+                  : 'bm-badge-neutral'
+            }`}
+            title={embeddingConfig?.model ? `当前检索模型：${embeddingConfig.model}` : '未检测到检索模型配置'}
+            style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+          >
+            <Database size={12} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {embeddingConfig
+                ? needsEmbeddingKey
+                  ? '检索模型待填密钥'
+                  : `检索模型已就绪${embeddingConfig.model ? ` · ${embeddingConfig.model}` : ''}`
+                : '未配置检索模型'}
+            </span>
+          </span>
           <Tooltip
             title="配置资料检索模型"
-            content="前往模型中心配置检索模型与密钥"
+            content="前往「平台设置 → 模型配置」配置检索模型与密钥"
           >
             <button
               type="button"
@@ -805,7 +818,7 @@ export default function KnowledgePage() {
             <div>
               <strong>未配置资料检索模型密钥：</strong>
               {embeddingConfig?.model ? `当前模型 ${embeddingConfig.model}，` : ''}
-              请前往「平台设置 → 模型中心」填写密钥后再上传文档。
+              请前往「平台设置 → 模型配置」填写密钥后再上传文档。
             </div>
           </div>
           <button
@@ -820,130 +833,77 @@ export default function KnowledgePage() {
         </div>
       )}
 
-      {/* 顶部精炼 KPI 概览 */}
-      <div className="bm-kpi-grid bm-kpi-grid-3">
-        <div className="bm-kpi-card bm-kpi-accent-primary">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">知识库总数</span>
-            <span
-              className="bm-kpi-icon"
-              style={{ background: 'var(--color-primary-light)', color: 'var(--color-primary)' }}
-            >
-              <FolderOpen size={15} />
-            </span>
-          </div>
-          <div className="bm-kpi-value">{knowledgeBases.length}</div>
-          <div className="bm-kpi-meta">
-            {selectedKb ? `当前选中：${selectedKb.name}` : '按资质、标书、手册分类保存'}
-          </div>
-        </div>
-
-        <div className="bm-kpi-card bm-kpi-accent-success">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">已收录资料段落</span>
-            <span
-              className="bm-kpi-icon"
-              style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}
-            >
-              <FileText size={15} />
-            </span>
-          </div>
-          <div className="bm-kpi-value">{totalChunks}</div>
-          <div className="bm-kpi-meta">
-            {selectedKb ? `当前库已收录 ${selectedKb.doc_count} 段资料` : '上传文档后自动分段入库'}
-          </div>
-        </div>
-
-        <div
-          className={`bm-kpi-card ${
-            needsEmbeddingKey ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'
-          }`}
-        >
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">资料检索模型状态</span>
-            <span
-              className="bm-kpi-icon"
-              style={{
-                background: needsEmbeddingKey ? 'var(--color-warning-light)' : 'var(--color-surface-muted)',
-                color: needsEmbeddingKey ? 'var(--color-warning)' : 'var(--color-text-secondary)',
-              }}
-            >
-              <Database size={15} />
-            </span>
-          </div>
+      {/* 主工作区：左侧可收起知识库列表 + 右侧上传与检索 */}
+      {(() => {
+        const showLeftSidebar = !kbSidebarCollapsed || !selectedKb;
+        return (
           <div
-            className="bm-kpi-value"
-            style={{ fontSize: '18px', lineHeight: 1.45, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            style={{
+              display: 'grid',
+              gridTemplateColumns: showLeftSidebar ? '308px minmax(0, 1fr)' : 'minmax(0, 1fr)',
+              gap: '18px',
+              alignItems: 'start',
+            }}
           >
-            {embeddingConfig
-              ? needsEmbeddingKey
-                ? '待填写密钥'
-                : '已就绪'
-              : '未检测到配置'}
-          </div>
-          <div className="bm-kpi-meta" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {embeddingConfig?.model ? `模型：${embeddingConfig.model}` : '点击右上角配置资料检索模型'}
-          </div>
-        </div>
-      </div>
+            {/* 左侧栏：知识库列表 */}
+            {showLeftSidebar && (
+              <section className="bm-card bm-card-pad-sm">
+                <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+                  <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
+                    <span>知识库列表</span>
+                    <span className="bm-tab-count">{knowledgeBases.length}</span>
+                  </h3>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadKnowledgeBases();
+                        void loadEmbeddingConfig();
+                      }}
+                      disabled={listLoading}
+                      title="刷新列表"
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                    >
+                      <RefreshCw size={13} style={listLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCreateForm((prev) => !prev);
+                        setCreateError(null);
+                      }}
+                      className="bm-btn bm-btn-soft bm-btn-sm"
+                    >
+                      <Plus size={13} />
+                      <span>新建</span>
+                    </button>
+                    {selectedKb && (
+                      <button
+                        type="button"
+                        onClick={() => setKbSidebarCollapsed(true)}
+                        title="收起左侧列表，扩大右侧操作区"
+                        className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                      >
+                        <PanelLeftClose size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-      {/* 主工作区：左侧知识库列表 + 右侧上传与检索 */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '308px minmax(0, 1fr)',
-          gap: '18px',
-          alignItems: 'start',
-        }}
-      >
-        {/* 左侧栏：知识库列表 */}
-        <section className="bm-card bm-card-pad-sm">
-          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-            <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
-              <span>知识库列表</span>
-              <span className="bm-tab-count">{knowledgeBases.length}</span>
-            </h3>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <button
-                type="button"
-                onClick={() => {
-                  void loadKnowledgeBases();
-                  void loadEmbeddingConfig();
-                }}
-                disabled={listLoading}
-                title="刷新列表"
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              >
-                <RefreshCw size={13} style={listLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCreateForm((prev) => !prev);
-                  setCreateError(null);
-                }}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-              >
-                <Plus size={13} />
-                <span>新建</span>
-              </button>
-            </div>
-          </div>
-
-          {knowledgeBases.length > 0 && (
-            <div className="bm-search-box" style={{ width: '100%', marginBottom: '10px' }}>
-              <span className="bm-search-icon">
-                <Search size={13} />
-              </span>
-              <input
-                type="text"
-                value={kbFilter}
-                onChange={(e) => setKbFilter(e.target.value)}
-                placeholder="筛选知识库名称..."
-                className="bm-input bm-input-sm"
-              />
-            </div>
-          )}
+                {knowledgeBases.length >= 5 && (
+                  <div className="bm-search-box" style={{ width: '100%', marginBottom: '10px' }}>
+                    <span className="bm-search-icon">
+                      <Search size={13} />
+                    </span>
+                    <input
+                      type="text"
+                      value={kbFilter}
+                      onChange={(e) => setKbFilter(e.target.value)}
+                      placeholder="筛选知识库名称..."
+                      className="bm-input bm-input-sm"
+                    />
+                  </div>
+                )}
 
           {/* 新建知识库内联表单 */}
           {showCreateForm && (
@@ -1177,6 +1137,7 @@ export default function KnowledgePage() {
             </div>
           )}
         </section>
+            )}
 
         {/* 右侧主区 */}
         {selectedKb ? (
@@ -1194,9 +1155,41 @@ export default function KnowledgePage() {
             >
               <div style={{ minWidth: 0, flex: '1 1 260px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
-                    {selectedKb.name}
-                  </h3>
+                  {!showLeftSidebar && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setKbSidebarCollapsed(false)}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        title="展开左侧知识库列表"
+                      >
+                        <PanelLeftOpen size={13} />
+                        <span>展开列表 ({knowledgeBases.length})</span>
+                      </button>
+                      <select
+                        aria-label="切换知识库"
+                        value={selectedKb.id}
+                        onChange={(e) => {
+                          setSelectedKbId(e.target.value);
+                          setSearchResults(null);
+                          setSearchError(null);
+                        }}
+                        className="bm-select bm-select-sm"
+                        style={{ width: 'auto', maxWidth: '240px', fontWeight: 600 }}
+                      >
+                        {knowledgeBases.map((kb) => (
+                          <option key={kb.id} value={kb.id}>
+                            {kb.name}（{kb.doc_count} 段）
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+                  {showLeftSidebar && (
+                    <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+                      {selectedKb.name}
+                    </h3>
+                  )}
                   <span className="bm-badge bm-badge-success">已收录 {selectedKb.doc_count} 段资料</span>
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
@@ -1541,15 +1534,33 @@ export default function KnowledgePage() {
               )}
             </section>
 
-            {/* b) 搜索效果测试卡片 */}
-            <section className="bm-card bm-card-pad">
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <Search size={15} color="var(--color-primary)" />
-                  <span>资料搜索测试</span>
-                </h3>
+            {/* b) 搜索效果测试卡片（默认折叠，按需展开验证） */}
+            <section className={showSearchTest ? 'bm-card bm-card-pad' : 'bm-card bm-card-pad-sm'}>
+              <div
+                className="bm-card-header"
+                style={{ marginBottom: showSearchTest ? '14px' : 0, alignItems: 'center' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <h3 className="bm-section-title">
+                    <Search size={15} color="var(--color-primary)" />
+                    <span>资料检索效果测试（可选验证）</span>
+                  </h3>
+                  {!showSearchTest && searchResults !== null && (
+                    <span className="bm-badge bm-badge-neutral">上次命中 {searchResults.length} 段</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSearchTest((prev) => !prev)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  {showSearchTest ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  <span>{showSearchTest ? '收起' : '展开测试'}</span>
+                </button>
               </div>
 
+              {showSearchTest && (
+                <>
               <div className="bm-filter-bar">
                 <div className="bm-search-box" style={{ flex: 1, minWidth: '220px' }}>
                   <span className="bm-search-icon">
@@ -1737,7 +1748,7 @@ export default function KnowledgePage() {
                                 </span>
                               </div>
                               <span className="bm-badge bm-badge-success" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                                相关度 {scoreValue.toFixed(4)}
+                                匹配度 {scoreValue > 1 ? Math.round(scoreValue) : Math.round(Math.max(0, scoreValue) * 100)}%
                               </span>
                             </div>
                             <div
@@ -1764,6 +1775,8 @@ export default function KnowledgePage() {
                   )}
                 </div>
               )}
+                </>
+              )}
             </section>
           </div>
         ) : (
@@ -1786,6 +1799,8 @@ export default function KnowledgePage() {
           </section>
         )}
       </div>
+        );
+      })()}
     </div>
   );
 }

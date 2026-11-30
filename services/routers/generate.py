@@ -654,13 +654,34 @@ async def generate_outline(
 
 
 _STRUCTURE_TYPE_LABELS: dict[str, str] = {
+    "bid_letter": "投标函与资格声明",
     "commercial": "商务标目录",
     "technical": "技术标目录",
     "qualification": "资格审查目录",
+    "service": "售后服务方案",
     "pricing": "报价文件目录",
     "response": "响应文件目录",
     "full": "完整标书目录",
 }
+
+_PIPELINE_STAGE_LABELS: dict[str, str] = {
+    "interpret": "招标文件解读",
+    "outline": "标书目录生成",
+    "content": "章节正文撰写",
+    "check": "合规风险自检",
+    "format": "版式排版组装",
+    "final_check": "终审质量复核",
+    "export": "标书文档导出",
+}
+
+_RE_FIG_PLACEHOLDER_PROMPT = re.compile(r"[\[【]插图(?:位置)?[：:]\s*([^\]】]{2,60})[\]】]")
+
+
+def _extract_figure_placeholder_title(content: str) -> str:
+    if not content:
+        return ""
+    m = _RE_FIG_PLACEHOLDER_PROMPT.search(content)
+    return m.group(1).strip() if m else ""
 
 
 def _collect_outline_titles_lower(nodes: list) -> set[str]:
@@ -2353,9 +2374,14 @@ async def _stream_generate_chapter_impl(
                             if (illustration_provider or "").strip().lower() in ("", "default")
                             else illustration_provider.strip()
                         )
+                        fig_title = _extract_figure_placeholder_title(clean_content)
                         img_prompt = (
                             illustration_prompt.strip()
-                            or f"Professional technical diagram for bidding section: {ctitle}"
+                            or (
+                                f"Professional technical diagram for bidding document: {fig_title} ({ctitle})"
+                                if fig_title
+                                else f"Professional technical diagram for bidding section: {ctitle}"
+                            )
                         )
                         img_params: dict[str, object] = {
                             "prompt": img_prompt,
@@ -2688,20 +2714,24 @@ async def _do_batch_chapters(
         )
 
         if active_items:
-            titles_preview = "".join(f"《{item['title']}》" for item in active_items[:3])
-            if len(active_items) > 3:
-                titles_preview += f"等{len(active_items)}章"
+            first_title = active_items[0]["title"]
             illustrating_cnt = sum(1 for item in active_items if item["phase"] == "illustration")
             if illustrating_cnt == len(active_items):
                 task.progress_message = (
-                    f"正在同时配图（已完成 {completed_count}/{total} · 当前 {len(active_items)} 章：{titles_preview}）"
+                    f"正在生成章节配图（已完成 {completed_count}/{total} 章）"
+                )
+            elif len(active_items) == 1 and first_title:
+                task.progress_message = (
+                    f"正在编写《{first_title}》（已完成 {completed_count}/{total} 章）"
+                )
+            elif first_title:
+                task.progress_message = (
+                    f"正在编写《{first_title}》等章节（已完成 {completed_count}/{total} 章）"
                 )
             else:
-                task.progress_message = (
-                    f"正在同时编写（已完成 {completed_count}/{total} · 当前 {len(active_items)} 章：{titles_preview}）"
-                )
+                task.progress_message = f"正在编写章节正文（已完成 {completed_count}/{total} 章）"
         elif last_completed_title:
-            task.progress_message = f"已完成 {completed_count}/{total} 章（刚完成：{last_completed_title}）"
+            task.progress_message = f"已完成 {completed_count}/{total} 章（刚完成：《{last_completed_title}》）"
         else:
             task.progress_message = f"已完成 {completed_count}/{total} 章"
 
@@ -2971,8 +3001,13 @@ async def _do_batch_chapters(
                             if (illustration_provider or "").strip().lower() in ("", "default")
                             else illustration_provider.strip()
                         )
+                        fig_title = _extract_figure_placeholder_title(clean_content)
                         img_params: dict[str, object] = {
-                            "prompt": f"Professional technical diagram for bidding section: {ch_title}",
+                            "prompt": (
+                                f"Professional technical diagram for bidding document: {fig_title} ({ch_title})"
+                                if fig_title
+                                else f"Professional technical diagram for bidding section: {ch_title}"
+                            ),
                             "provider_id": normalized_provider,
                             "provider": normalized_provider,
                             "image_size": illustration_size,
@@ -3640,21 +3675,29 @@ async def _do_run_pipeline(
                 else:
                     first_err_msg = str(first_err).strip()
 
+            stage_display = _PIPELINE_STAGE_LABELS.get(
+                str(resume_stage or blocked_stage or ""),
+                str(resume_stage or blocked_stage or ""),
+            )
+            blocked_display = _PIPELINE_STAGE_LABELS.get(
+                str(blocked_stage or ""),
+                str(blocked_stage or ""),
+            )
             top_error = (
-                (blocked_reason or f"流水线已在「{blocked_stage}」阶段暂停，等待人工审核闸门确认")
+                (blocked_reason or f"自动流程已在「{blocked_display}」阶段暂停，等待人工确认后继续")
                 if gate_blocked
                 else (result.error or first_err_msg or None)
             )
 
             task.progress = 1.0
             if result.success and not gate_blocked:
-                task.progress_message = "一键流水线执行完成"
+                task.progress_message = "全流程自动生成已完成"
             elif gate_blocked:
                 task.progress_message = (
-                    f"一键流水线已在人工审核闸门暂停（待继续：{resume_stage or blocked_stage}）"
+                    f"自动流程已暂停，等待人工确认（待继续：{stage_display}）"
                 )
             else:
-                task.progress_message = "一键流水线执行未通过"
+                task.progress_message = "全流程自动生成未完全通过"
 
             return {
                 "success": result.success,

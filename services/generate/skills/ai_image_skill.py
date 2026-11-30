@@ -14,6 +14,7 @@ import httpx
 
 from core.settings import merge_http_headers, normalize_custom_headers, redact_custom_header_secrets
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from core.usage_tracker import record_image_usage
 
 try:
     from services import model_hub
@@ -599,6 +600,18 @@ class AiImageSkill(Skill):
         return SkillResult(success=False, error=f"不支持的 AI 配图协议: {image_protocol}")
 
     @staticmethod
+    def _extract_image_usage_tokens(payload: Any) -> int:
+        if not isinstance(payload, dict):
+            return 0
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return 0
+        try:
+            return max(0, int(usage.get("total_tokens", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
     def _build_success_result(
         *,
         image_url: str,
@@ -609,12 +622,28 @@ class AiImageSkill(Skill):
         image_protocol: str,
         prompt: str,
         image_size: str,
+        latency_ms: int = 0,
+        resolved_size: str = "",
+        api_base: str = "",
+        total_tokens: int = 0,
     ) -> SkillResult:
         if not image_url and not base64_data:
             return SkillResult(
                 success=False,
                 error=f"{provider_name} 返回结果为空（未包含有效图片 URL 或 base64 数据）",
             )
+        final_size = (resolved_size or _normalize_wxh(image_size)).replace("*", "x")
+        record_image_usage(
+            model=model,
+            images_count=1,
+            image_size=final_size,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            api_base=api_base,
+            image_protocol=image_protocol,
+            total_tokens=total_tokens,
+            latency_ms=latency_ms,
+        )
         return SkillResult(
             success=True,
             data={
@@ -850,10 +879,12 @@ class AiImageSkill(Skill):
         }
 
         await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+        latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
 
         await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
         image_url, base64_data = _extract_image_from_payload(data)
@@ -866,6 +897,10 @@ class AiImageSkill(Skill):
             image_protocol=reported_protocol,
             prompt=prompt,
             image_size=image_size,
+            latency_ms=latency_ms,
+            resolved_size=size_str,
+            api_base=api_base,
+            total_tokens=self._extract_image_usage_tokens(data),
         )
 
     async def _generate_siliconflow_image(
@@ -902,10 +937,12 @@ class AiImageSkill(Skill):
         }
 
         await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+        latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
 
         await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
         image_url, base64_data = _extract_image_from_payload(data)
@@ -918,6 +955,10 @@ class AiImageSkill(Skill):
             image_protocol="siliconflow_image",
             prompt=prompt,
             image_size=image_size,
+            latency_ms=latency_ms,
+            resolved_size=sf_size,
+            api_base=api_base,
+            total_tokens=self._extract_image_usage_tokens(data),
         )
 
     async def _generate_volcengine_ark(
@@ -950,6 +991,7 @@ class AiImageSkill(Skill):
             legacy_url = raw_base if raw_base.endswith("/") else f"{raw_base}/"
             effective_model = model or "high_aes"
             await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
+            t0 = time.perf_counter()
             async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
                 resp = await client.post(
                     legacy_url,
@@ -963,6 +1005,7 @@ class AiImageSkill(Skill):
                 )
                 resp.raise_for_status()
                 data = resp.json()
+            latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
 
             await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
             image_url, base64_data = _extract_image_from_payload(data)
@@ -975,6 +1018,10 @@ class AiImageSkill(Skill):
                 image_protocol="volcengine_ark",
                 prompt=prompt,
                 image_size=image_size,
+                latency_ms=latency_ms,
+                resolved_size=f"{w}x{h}",
+                api_base=raw_base,
+                total_tokens=self._extract_image_usage_tokens(data),
             )
 
         effective_model = model or _BUILTIN_DEFAULT_MODELS["volcengine_ark"]
@@ -987,6 +1034,7 @@ class AiImageSkill(Skill):
         }
 
         await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
             resp = await client.post(
                 url,
@@ -995,6 +1043,7 @@ class AiImageSkill(Skill):
             )
             resp.raise_for_status()
             data = resp.json()
+        latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
 
         await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
         image_url, base64_data = _extract_image_from_payload(data)
@@ -1007,6 +1056,10 @@ class AiImageSkill(Skill):
             image_protocol="volcengine_ark",
             prompt=prompt,
             image_size=image_size,
+            latency_ms=latency_ms,
+            resolved_size=f"{w}x{h}",
+            api_base=raw_base,
+            total_tokens=self._extract_image_usage_tokens(data),
         )
 
     async def _generate_dashscope_image(
@@ -1048,11 +1101,12 @@ class AiImageSkill(Skill):
         origin = f"{parsed.scheme or 'https'}://{parsed.netloc or 'dashscope.aliyuncs.com'}"
         submit_url = f"{origin}/api/v1/services/aigc/text2image/image-synthesis"
 
+        ds_size = _resolve_dashscope_size(image_size)
         payload = {
             "model": effective_model,
             "input": {"prompt": prompt},
             "parameters": {
-                "size": _resolve_dashscope_size(image_size),
+                "size": ds_size,
                 "n": 1,
             },
         }
@@ -1066,6 +1120,7 @@ class AiImageSkill(Skill):
         )
 
         await self._emit_step(progress_cb, cancel_event, 0.40, f"正在向「{provider_name}」提交云端生图请求...")
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
             submit_resp = await client.post(submit_url, headers=headers, json=payload)
             submit_resp.raise_for_status()
@@ -1074,6 +1129,7 @@ class AiImageSkill(Skill):
             # 兼容同步直接返回结果的情况
             direct_url, direct_b64 = _extract_image_from_payload(submit_data)
             if direct_url or direct_b64:
+                latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
                 await self._emit_step(progress_cb, cancel_event, 0.82, "云端生图完成，正在解析图像结果...")
                 return self._build_success_result(
                     image_url=direct_url,
@@ -1084,6 +1140,10 @@ class AiImageSkill(Skill):
                     image_protocol="dashscope_image",
                     prompt=prompt,
                     image_size=image_size,
+                    latency_ms=latency_ms,
+                    resolved_size=ds_size.replace("*", "x"),
+                    api_base=api_base,
+                    total_tokens=self._extract_image_usage_tokens(submit_data),
                 )
 
             output = submit_data.get("output") if isinstance(submit_data, dict) else None
@@ -1129,6 +1189,7 @@ class AiImageSkill(Skill):
 
                 status = str(poll_output.get("task_status") or "").upper()
                 if status == "SUCCEEDED":
+                    latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
                     await self._emit_step(progress_cb, cancel_event, 0.82, "云端高清画面合成完成，正在提取图像...")
                     image_url, base64_data = _extract_image_from_payload(poll_data)
                     return self._build_success_result(
@@ -1140,6 +1201,10 @@ class AiImageSkill(Skill):
                         image_protocol="dashscope_image",
                         prompt=prompt,
                         image_size=image_size,
+                        latency_ms=latency_ms,
+                        resolved_size=ds_size.replace("*", "x"),
+                        api_base=api_base,
+                        total_tokens=self._extract_image_usage_tokens(poll_data),
                     )
                 if status in ("FAILED", "CANCELED", "UNKNOWN"):
                     err_detail = (

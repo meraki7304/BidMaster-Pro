@@ -35,7 +35,26 @@ import {
   Wand2,
   Workflow,
   Lock,
+  ArrowUp,
+  ArrowDown,
+  SlidersHorizontal,
 } from 'lucide-react';
+import {
+  DndContext,
+  PointerSensor,
+  KeyboardSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  useSortable,
+  verticalListSortingStrategy,
+  arrayMove,
+  sortableKeyboardCoordinates,
+} from '@dnd-kit/sortable';
 import api, {
   generateApi,
   projectApi,
@@ -64,12 +83,76 @@ import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip, { InfoTip } from '../components/common/Tooltip';
 
 const STRUCTURE_TEMPLATES = [
-  { key: 'bid_letter', label: '投标函', desc: '投标函 + 授权书 + 承诺书' },
-  { key: 'qualification', label: '资格审查', desc: '营业执照 + 资质 + 业绩 + 人员' },
-  { key: 'technical', label: '技术标', desc: '方案 + 实施 + 质量 + 安全 + 售后' },
-  { key: 'commercial', label: '商务标', desc: '报价 + 预算 + 成本分析' },
-  { key: 'service', label: '售后服务', desc: '服务承诺 + 培训 + 应急 + 质保' },
+  {
+    key: 'bid_letter',
+    label: '投标函与声明',
+    desc: '常用法定函件框架',
+    examples: '含：投标函、法定代表人身份证明、授权委托书、投标承诺书等',
+  },
+  {
+    key: 'qualification',
+    label: '资格审查材料',
+    desc: '资质与业绩证明框架',
+    examples: '含：营业执照、企业资质证书、财务状况、同类项目业绩、核心团队等',
+  },
+  {
+    key: 'technical',
+    label: '技术方案标',
+    desc: '核心技术与实施框架',
+    examples: '含：需求理解、总体架构方案、详细实施计划、质量安全与验收保障等',
+  },
+  {
+    key: 'commercial',
+    label: '商务报价标',
+    desc: '报价与商务响应框架',
+    examples: '含：开标一览表、分项报价明细、商务条款偏离响应表等',
+  },
+  {
+    key: 'service',
+    label: '售后服务方案',
+    desc: '质保与运维保障框架',
+    examples: '含：质保承诺、故障响应时效、客户培训计划、应急备品备件方案等',
+  },
 ];
+
+const GEN_MODE_SHORT_LABELS: Record<string, string> = {
+  A: '知识库+大纲',
+  B: '仅用知识库',
+  C: '按招标要求',
+  D: '自由扩充',
+};
+
+const PIPELINE_STAGE_CN_LABELS: Record<string, string> = {
+  interpret: '招标解读',
+  outline: '生成标书目录',
+  content: '编写全书正文',
+  check: '标书合规自检',
+  format: '套用模板排版',
+  final_check: '终审复核',
+  export: '生成导出文件',
+};
+
+const PIPELINE_GATE_CN_LABELS: Record<string, string> = {
+  interpret_review: '招标解读确认',
+  outline_review: '标书目录确认',
+  content_review: '章节正文确认',
+  check_review: '合规自检确认',
+  format_review: '版式排版确认',
+  final_review: '终审结果确认',
+};
+
+function getPipelineStageLabel(stage?: string | null): string {
+  if (!stage) return '';
+  return PIPELINE_STAGE_CN_LABELS[stage] || stage;
+}
+
+function getPipelineGateLabel(gate?: string | null, fallbackLabel?: string | null): string {
+  if (gate && PIPELINE_GATE_CN_LABELS[gate]) {
+    return PIPELINE_GATE_CN_LABELS[gate];
+  }
+  const cleanedFallback = (fallbackLabel || '').replace(/^\d+\.\s*/, '').trim();
+  return cleanedFallback || gate || '阶段审核';
+}
 
 const QUICK_REVISION_CHIPS = [
   '强化评分细则逐点响应',
@@ -211,66 +294,357 @@ function getVersionSourceMeta(source: string): { label: string; badgeClass: stri
   }
 }
 
-function CopyableJson({ data, maxheight = '200px' }: { data: unknown; maxheight?: string }) {
-  const [copied, setCopied] = useState(false);
-  const jsonStr = JSON.stringify(data, null, 2);
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(jsonStr);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = jsonStr;
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+function reorderOutlineSiblings(
+  nodes: OutlineNode[],
+  activeId: string,
+  overId: string,
+): OutlineNode[] | null {
+  if (!activeId || !overId || activeId === overId) return null;
+  const oldIndex = nodes.findIndex((n) => n.id === activeId);
+  const newIndex = nodes.findIndex((n) => n.id === overId);
+  if (oldIndex !== -1 && newIndex !== -1) {
+    return arrayMove(nodes, oldIndex, newIndex);
+  }
+  let changed = false;
+  const next = nodes.map((node) => {
+    if (!node.children || node.children.length === 0) return node;
+    const updatedChildren = reorderOutlineSiblings(node.children, activeId, overId);
+    if (updatedChildren) {
+      changed = true;
+      return { ...node, children: updatedChildren };
     }
+    return node;
+  });
+  return changed ? next : null;
+}
+
+function moveOutlineNodeByOffset(
+  nodes: OutlineNode[],
+  nodeId: string,
+  offset: -1 | 1,
+): OutlineNode[] | null {
+  const idx = nodes.findIndex((n) => n.id === nodeId);
+  if (idx !== -1) {
+    const targetIdx = idx + offset;
+    if (targetIdx < 0 || targetIdx >= nodes.length) return null;
+    return arrayMove(nodes, idx, targetIdx);
+  }
+  let changed = false;
+  const next = nodes.map((node) => {
+    if (!node.children || node.children.length === 0) return node;
+    const updatedChildren = moveOutlineNodeByOffset(node.children, nodeId, offset);
+    if (updatedChildren) {
+      changed = true;
+      return { ...node, children: updatedChildren };
+    }
+    return node;
+  });
+  return changed ? next : null;
+}
+
+function SortableOutlineItemWrapper({
+  id,
+  disabled,
+  children,
+}: {
+  id: string;
+  disabled?: boolean;
+  children: (dragHandleProps: {
+    attributes: ReturnType<typeof useSortable>['attributes'];
+    listeners: ReturnType<typeof useSortable>['listeners'];
+    isDragging: boolean;
+  }) => React.ReactNode;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id,
+    disabled,
+  });
+
+  const style: React.CSSProperties = {
+    transform: transform
+      ? `translate3d(${Math.round(transform.x)}px, ${Math.round(transform.y)}px, 0)`
+      : undefined,
+    transition,
+    opacity: isDragging ? 0.65 : 1,
+    position: 'relative',
+    zIndex: isDragging ? 20 : undefined,
   };
+
   return (
-    <div style={{ position: 'relative', marginTop: '8px' }}>
-      <button
-        type="button"
-        onClick={handleCopy}
-        className={`bm-btn bm-btn-sm ${copied ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-        style={{
-          position: 'absolute',
-          top: '8px',
-          right: '8px',
-          zIndex: 1,
-          height: '26px',
-          padding: '0 8px',
-          fontSize: '11.5px',
-          color: copied ? 'var(--color-success)' : undefined,
-          borderColor: copied ? 'var(--color-success-border)' : undefined,
-          background: copied ? 'var(--color-success-light)' : undefined,
-        }}
-      >
-        {copied ? <CheckCircle2 size={12} /> : <Copy size={12} />}
-        {copied ? '已复制' : '复制'}
-      </button>
-      <pre
-        style={{
-          background: 'var(--color-surface-subtle)',
-          border: '1px solid var(--color-border)',
-          padding: '12px 72px 12px 12px',
-          borderRadius: '8px',
-          fontSize: '12px',
-          lineHeight: 1.55,
-          fontFamily: 'var(--font-mono)',
-          color: 'var(--color-text-body)',
-          overflow: 'auto',
-          maxHeight: maxheight,
-          margin: 0,
-        }}
-      >
-        {jsonStr}
-      </pre>
+    <div ref={setNodeRef} style={style}>
+      {children({ attributes, listeners, isDragging })}
     </div>
   );
+}
+
+const STANDALONE_FIG_RE = /^[\[【]插图(?:位置)?[：:\s]*([^\]】]*)[\]】]$/;
+const INLINE_FIG_RE = /[\[【]插图(?:位置)?[：:\s]*([^\]】]+)[\]】]/;
+const SUB_HEADING_PREVIEW_RE =
+  /^(?:[一二三四五六七八九十]+[、.．]\s*\S|（[一二三四五六七八九十]+）\s*\S|\d+(?:\.\d+)*[.．、\s]+\S|#{1,4}\s+\S)/;
+
+function renderInlineRichText(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|【待补[^】]*】)/g);
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (part.startsWith('**') && part.endsWith('**') && part.length >= 5) {
+      return (
+        <strong key={idx} style={{ color: 'var(--color-text)', fontWeight: 600 }}>
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('【待补') && part.endsWith('】')) {
+      return (
+        <span
+          key={idx}
+          style={{
+            background: 'var(--color-warning-light)',
+            color: 'var(--color-warning-hover)',
+            border: '1px solid var(--color-warning-border)',
+            borderRadius: '4px',
+            padding: '0 4px',
+            fontSize: '0.92em',
+            fontWeight: 500,
+          }}
+        >
+          {part}
+        </span>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function ChapterRichPreview({
+  content,
+  chapterTitle,
+  illustrationUrl,
+  aiImageLoading,
+  onGenerateForPlaceholder,
+  onOpenIllustrationSettings,
+}: {
+  content: string;
+  chapterTitle: string;
+  illustrationUrl: string;
+  aiImageLoading: boolean;
+  onGenerateForPlaceholder: (suggestedTitle: string) => void;
+  onOpenIllustrationSettings: () => void;
+}) {
+  const lines = content.split('\n');
+  const blocks: React.ReactNode[] = [];
+  let tableBuf: string[][] = [];
+  let figureRendered = false;
+
+  const renderFigureSlot = (captionText: string, key: string, appendedAtEnd = false) => {
+    const cleanCaption = (captionText || `${chapterTitle || '本章'}示意图`).trim();
+    if (illustrationUrl) {
+      return (
+        <figure
+          key={key}
+          style={{
+            margin: '16px 0',
+            padding: '14px 16px',
+            background: '#f8fbff',
+            border: '1px solid var(--color-primary-border)',
+            borderRadius: '10px',
+            textAlign: 'center',
+          }}
+        >
+          <img
+            src={illustrationUrl}
+            alt={cleanCaption}
+            style={{
+              maxWidth: '100%',
+              maxHeight: '340px',
+              objectFit: 'contain',
+              borderRadius: '6px',
+              border: '1px solid var(--color-border)',
+              background: '#ffffff',
+              display: 'block',
+              margin: '0 auto 10px',
+            }}
+          />
+          <figcaption
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '8px',
+              flexWrap: 'wrap',
+              fontSize: '12.5px',
+              color: 'var(--color-text-secondary)',
+            }}
+          >
+            <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>{cleanCaption}</span>
+            <span className="bm-badge bm-badge-success">
+              {appendedAtEnd ? '导出 Word/PDF 时自动附于章末' : '导出 Word/PDF 时在此处原位嵌入'}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenIllustrationSettings}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+              style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+            >
+              <ImageIcon size={11} /> 更换 / 调整配图
+            </button>
+          </figcaption>
+        </figure>
+      );
+    }
+    return (
+      <div
+        key={key}
+        style={{
+          margin: '14px 0',
+          padding: '11px 14px',
+          borderRadius: '8px',
+          border: '1px dashed var(--color-border-strong)',
+          background: 'var(--color-surface-subtle)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 260px' }}>
+          <ImageIcon size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+          <div style={{ fontSize: '12.5px', lineHeight: 1.5, color: 'var(--color-text-body)' }}>
+            <strong>建议配图位置：</strong>《{cleanCaption}》
+            <span style={{ color: 'var(--color-text-muted)', marginLeft: '6px' }}>
+              （未生成配图时，导出 Word/PDF 会自动忽略此提示）
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={aiImageLoading}
+          onClick={() => onGenerateForPlaceholder(cleanCaption)}
+          className="bm-btn bm-btn-soft bm-btn-sm"
+          style={{ height: '26px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
+        >
+          {aiImageLoading ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+          <span>{aiImageLoading ? '生成配图中...' : '生成此配图'}</span>
+        </button>
+      </div>
+    );
+  };
+
+  const flushTable = (keyPrefix: string) => {
+    if (tableBuf.length === 0) return;
+    const rows = tableBuf.filter((r) => !r.every((c) => /^[-:\s]*$/.test(c)));
+    tableBuf = [];
+    if (rows.length === 0) return;
+    const header = rows[0];
+    const bodyRows = rows.slice(1);
+    blocks.push(
+      <div key={keyPrefix} className="bm-table-wrap" style={{ margin: '12px 0' }}>
+        <table className="bm-table" style={{ fontSize: '12.5px' }}>
+          <thead>
+            <tr>
+              {header.map((cell, ci) => (
+                <th key={ci}>{renderInlineRichText(cell)}</th>
+              ))}
+            </tr>
+          </thead>
+          {bodyRows.length > 0 && (
+            <tbody>
+              {bodyRows.map((row, ri) => (
+                <tr key={ri}>
+                  {header.map((_, ci) => (
+                    <td key={ci}>{renderInlineRichText(row[ci] ?? '')}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          )}
+        </table>
+      </div>,
+    );
+  };
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.split('|').length >= 3) {
+      tableBuf.push(
+        trimmed
+          .slice(1, -1)
+          .split('|')
+          .map((c) => c.trim()),
+      );
+      return;
+    }
+    if (tableBuf.length > 0) {
+      flushTable(`tbl-${idx}`);
+    }
+
+    if (!trimmed) return;
+    if (/^[-—*_·~\s]+$/.test(trimmed)) return;
+
+    const standaloneFig = trimmed.match(STANDALONE_FIG_RE);
+    if (standaloneFig) {
+      if (!figureRendered) {
+        figureRendered = true;
+        blocks.push(renderFigureSlot(standaloneFig[1], `fig-${idx}`));
+      }
+      return;
+    }
+
+    const inlineFig = trimmed.match(INLINE_FIG_RE);
+    const displayLine = inlineFig ? trimmed.replace(INLINE_FIG_RE, '《$1》') : trimmed;
+
+    if (SUB_HEADING_PREVIEW_RE.test(displayLine) && displayLine.length <= 60) {
+      const cleanHeading = displayLine.replace(/^#{1,4}\s+/, '');
+      const isMajor = /^[一二三四五六七八九十]+[、.．]/.test(cleanHeading) || trimmed.startsWith('# ');
+      blocks.push(
+        <div
+          key={`h-${idx}`}
+          style={{
+            marginTop: isMajor ? '18px' : '12px',
+            marginBottom: '6px',
+            fontSize: isMajor ? '15px' : '14px',
+            fontWeight: 700,
+            color: 'var(--color-text)',
+            lineHeight: 1.45,
+          }}
+        >
+          {renderInlineRichText(cleanHeading)}
+        </div>,
+      );
+    } else {
+      blocks.push(
+        <p
+          key={`p-${idx}`}
+          style={{
+            margin: '0 0 8px 0',
+            textIndent: /^[-*•]/.test(displayLine) || /^(?:图|表)\d/.test(displayLine) ? 0 : '2em',
+            textAlign: /^(?:图|表)\d/.test(displayLine) ? 'center' : 'left',
+            fontSize: /^(?:图|表)\d/.test(displayLine) ? '12.5px' : '14px',
+            color: /^(?:图|表)\d/.test(displayLine) ? 'var(--color-text-secondary)' : 'var(--color-text-body)',
+            lineHeight: 1.8,
+          }}
+        >
+          {renderInlineRichText(displayLine)}
+        </p>,
+      );
+    }
+
+    if (inlineFig && !figureRendered) {
+      figureRendered = true;
+      blocks.push(renderFigureSlot(inlineFig[1], `fig-inline-${idx}`));
+    }
+  });
+
+  if (tableBuf.length > 0) {
+    flushTable('tbl-end');
+  }
+
+  if (illustrationUrl && !figureRendered) {
+    blocks.push(renderFigureSlot(`${chapterTitle || '本章'}示意图`, 'fig-end', true));
+  }
+
+  return <div>{blocks}</div>;
 }
 
 function asRecordList(value: unknown): Record<string, unknown>[] {
@@ -386,6 +760,8 @@ function ScoreCoveragePanel({
   feedbackMsg,
   onAddSectionToOutline,
   onAddAllUncovered,
+  onRecheck,
+  rechecking = false,
 }: {
   scoreCoverage: Record<string, unknown>;
   outlineNodes: OutlineNode[];
@@ -393,9 +769,9 @@ function ScoreCoveragePanel({
   feedbackMsg: string;
   onAddSectionToOutline: (title: string, scoreItem: string) => Promise<void>;
   onAddAllUncovered: (items: Array<{ title: string; scoreItem: string }>) => Promise<void>;
+  onRecheck?: () => void;
+  rechecking?: boolean;
 }) {
-  const [filter, setFilter] = useState<'all' | 'uncovered' | 'covered'>('all');
-
   const cData: Record<string, unknown> =
     scoreCoverage?.data && typeof scoreCoverage.data === 'object' && !Array.isArray(scoreCoverage.data)
       ? (scoreCoverage.data as Record<string, unknown>)
@@ -405,6 +781,11 @@ function ScoreCoveragePanel({
 
   const uncoveredRaw = asRecordList(cData.uncovered_detail);
   const coveredRaw = asRecordList(cData.covered_detail);
+
+  const [showTable, setShowTable] = useState<boolean>(false);
+  const [filter, setFilter] = useState<'all' | 'uncovered' | 'covered'>(() =>
+    uncoveredRaw.length > 0 ? 'uncovered' : 'all',
+  );
 
   const uncoveredRows: CoverageRow[] = uncoveredRaw.map((item, idx) => ({
     key: `uncov-${idx}`,
@@ -457,9 +838,10 @@ function ScoreCoveragePanel({
   }
 
   const allRows: CoverageRow[] = [...uncoveredRows, ...coveredRows];
+  const effectiveFilter = filter === 'uncovered' && uncoveredRows.length === 0 ? 'all' : filter;
   const filteredRows = allRows.filter((row) => {
-    if (filter === 'uncovered') return !row.covered;
-    if (filter === 'covered') return row.covered;
+    if (effectiveFilter === 'uncovered') return !row.covered;
+    if (effectiveFilter === 'covered') return row.covered;
     return true;
   });
 
@@ -479,48 +861,39 @@ function ScoreCoveragePanel({
     return targetTitle !== '' && !existingTitles.has(targetTitle);
   });
 
-  const rateAccent =
-    coverageRateNum >= 90
-      ? 'bm-kpi-accent-success'
-      : coverageRateNum >= 70
-      ? 'bm-kpi-accent-warning'
-      : 'bm-kpi-accent-danger';
-
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-      {/* 顶部纯白人因 KPI 指标卡 */}
-      <div className="bm-kpi-grid">
-        <Tooltip
-          display="block"
-          title="大纲评分覆盖率"
-          content="大纲章节对招标评分项的覆盖比例，建议达到 90% 以上。"
-        >
-          <div className={`bm-kpi-card ${rateAccent}`}>
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">大纲评分覆盖率</span>
-              <span
-                className={`bm-badge ${
-                  coverageRateNum >= 90
-                    ? 'bm-badge-success'
-                    : coverageRateNum >= 70
-                    ? 'bm-badge-warning'
-                    : 'bm-badge-danger'
-                }`}
-                style={{ height: '20px', fontSize: '11px' }}
-              >
-                {coverageRateNum >= 90 ? '良好' : coverageRateNum >= 70 ? '待补齐' : '漏分风险'}
-              </span>
-            </div>
-            <div className="bm-kpi-value" style={{ color: rateColor }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      {/* 单行紧凑覆盖摘要条（替代 4 张大型 KPI 卡片，默认折叠逐项对照表） */}
+      <div
+        style={{
+          padding: '12px 16px',
+          borderRadius: '10px',
+          background: 'var(--color-surface-subtle)',
+          border: '1px solid var(--color-border)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '12px',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontSize: '12.5px' }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <Target size={15} color="var(--color-success)" style={{ flexShrink: 0 }} />
+            <strong style={{ fontSize: '13px', color: 'var(--color-text)' }}>评分项漏项核对</strong>
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{ color: 'var(--color-text-secondary)' }}>覆盖率</span>
+            <strong style={{ fontSize: '15px', color: rateColor, fontVariantNumeric: 'tabular-nums' }}>
               {String(cData.coverage_rate ?? '0').replace('%', '')}%
-            </div>
+            </strong>
             <div
               style={{
-                height: '5px',
+                width: '64px',
+                height: '6px',
                 background: 'var(--color-surface-muted)',
                 borderRadius: '999px',
                 overflow: 'hidden',
-                marginTop: '2px',
               }}
             >
               <div
@@ -533,76 +906,91 @@ function ScoreCoveragePanel({
                 }}
               />
             </div>
-          </div>
-        </Tooltip>
-
-        <Tooltip
-          display="block"
-          title="已承接分值 / 总分值"
-          content="当前目录已覆盖评分项的累计分值。"
-        >
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">已承接分值 / 总分值</span>
-            </div>
-            <div className="bm-kpi-value" style={{ color: 'var(--color-text)' }}>
-              {coveredScore}
-              <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '4px' }}>
-                / {totalScore}
-              </span>
-            </div>
-            <div
-              className="bm-kpi-meta"
-              style={{
-                color: missingScore > 0 ? 'var(--color-danger)' : 'var(--color-success)',
-                fontWeight: 500,
-                fontVariantNumeric: 'tabular-nums',
-              }}
+            <span
+              className={`bm-badge ${
+                coverageRateNum >= 90
+                  ? 'bm-badge-success'
+                  : coverageRateNum >= 70
+                    ? 'bm-badge-warning'
+                    : 'bm-badge-danger'
+              }`}
+              style={{ height: '20px', fontSize: '11px' }}
             >
-              {missingScore > 0 ? `缺漏风险分：${missingScore} 分` : '全部分值已承接'}
-            </div>
+              {coverageRateNum >= 90 ? '良好' : coverageRateNum >= 70 ? '待补齐' : '漏分风险'}
+            </span>
           </div>
-        </Tooltip>
 
-        <Tooltip
-          display="block"
-          title="已覆盖评分项"
-          content="已匹配到对应章节的评分细则条数。"
-        >
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">已覆盖评分项</span>
-            </div>
-            <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>
-              {coveredItemsCount}
-              <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '4px' }}>
-                / {totalItemsCount}
+          <span style={{ color: 'var(--color-text-body)', fontVariantNumeric: 'tabular-nums' }}>
+            已承接 <strong>{coveredScore}</strong> / {totalScore} 分
+            {missingScore > 0 && (
+              <span style={{ color: 'var(--color-danger)', marginLeft: '6px', fontWeight: 500 }}>
+                （缺漏 {missingScore} 分）
               </span>
-            </div>
-            <div className="bm-kpi-meta">已有对应承接章节</div>
-          </div>
-        </Tooltip>
+            )}
+          </span>
 
-        <Tooltip
-          display="block"
-          title="未覆盖（漏分预警）"
-          content="尚未分配章节的评分项数，可一键补齐到大纲。"
-        >
-          <div className={`bm-kpi-card ${uncoveredItemsCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">未覆盖（漏分预警）</span>
-            </div>
-            <div
-              className="bm-kpi-value"
-              style={{ color: uncoveredItemsCount > 0 ? 'var(--color-danger)' : 'var(--color-success)' }}
+          <span style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+            已覆盖 <strong style={{ color: 'var(--color-success)' }}>{coveredItemsCount}</strong> / {totalItemsCount} 项
+            {uncoveredItemsCount > 0 && (
+              <span style={{ color: 'var(--color-danger)', marginLeft: '6px', fontWeight: 600 }}>
+                · 未覆盖 {uncoveredItemsCount} 项
+              </span>
+            )}
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          {uncoveredRows.length > 0 && (
+            <Tooltip
+              title="一键新增缺漏评分章节"
+              content="不会覆盖或删除您现有的目录，仅将未覆盖的评分项作为新章节追加到目录末尾并自动保存。"
             >
-              {uncoveredItemsCount}
-            </div>
-            <div className="bm-kpi-meta">
-              {uncoveredItemsCount > 0 ? '建议一键补齐至大纲' : '全部评分细则均已覆盖'}
-            </div>
-          </div>
-        </Tooltip>
+              <button
+                type="button"
+                onClick={() => {
+                  const items = pendingToAdd.map((r) => ({
+                    title: (r.suggested_section || r.score_item).trim(),
+                    scoreItem: r.score_item,
+                  }));
+                  void onAddAllUncovered(items);
+                }}
+                disabled={syncing || pendingToAdd.length === 0}
+                className={`bm-btn bm-btn-sm ${
+                  pendingToAdd.length === 0 ? 'bm-btn-secondary' : 'bm-btn-primary'
+                }`}
+              >
+                {syncing ? <Loader2 size={13} className="animate-spin" /> : <Plus size={14} />}
+                {syncing
+                  ? '正在新增并重算...'
+                  : pendingToAdd.length === 0
+                    ? '缺漏已全部加入目录'
+                    : `一键新增 ${pendingToAdd.length} 个缺漏章节`}
+              </button>
+            </Tooltip>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowTable((prev) => !prev)}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            {showTable ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <span>
+              {showTable ? '收起逐项对照表' : `展开逐项对照表 (${allRows.length}项)`}
+            </span>
+          </button>
+          {onRecheck && (
+            <button
+              type="button"
+              onClick={onRecheck}
+              disabled={rechecking || syncing}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              title="重新对照招标评分表核查目录漏项"
+            >
+              <RefreshCw size={12} className={rechecking ? 'animate-spin' : ''} />
+              <span>{rechecking ? '核对中...' : '重新核对'}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 实时补齐反馈条 */}
@@ -613,68 +1001,41 @@ function ScoreCoveragePanel({
         </div>
       )}
 
-      {/* 筛选栏 + 一键补齐按钮 */}
-      <div className="bm-toolbar">
-        <div className="bm-segmented" role="tablist" aria-label="评分覆盖筛选">
-          {(
-            [
-              { key: 'all' as const, label: '全部', count: allRows.length },
-              { key: 'uncovered' as const, label: '未覆盖·预警', count: uncoveredRows.length },
-              { key: 'covered' as const, label: '已覆盖', count: coveredRows.length },
-            ]
-          ).map((btn) => (
-            <button
-              key={btn.key}
-              type="button"
-              role="tab"
-              aria-selected={filter === btn.key}
-              onClick={() => setFilter(btn.key)}
-              className={`bm-segmented-item ${filter === btn.key ? 'is-active' : ''}`}
-            >
-              <span>{btn.label}</span>
-              <span
-                className="bm-tab-count"
-                style={
-                  btn.key === 'uncovered' && btn.count > 0 && filter !== 'uncovered'
-                    ? { background: 'var(--color-danger-light)', color: 'var(--color-danger)' }
-                    : undefined
-                }
-              >
-                {btn.count}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        {uncoveredRows.length > 0 && (
-          <Tooltip
-            title="一键补齐全部缺失章节"
-            content="将全部未覆盖评分项自动加入大纲并保存。"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                const items = pendingToAdd.map((r) => ({
-                  title: (r.suggested_section || r.score_item).trim(),
-                  scoreItem: r.score_item,
-                }));
-                void onAddAllUncovered(items);
-              }}
-              disabled={syncing || pendingToAdd.length === 0}
-              className={`bm-btn bm-btn-sm ${
-                pendingToAdd.length === 0 ? 'bm-btn-secondary' : 'bm-btn-primary'
-              }`}
-            >
-              {syncing ? <Loader2 size={13} className="animate-spin" /> : <Plus size={14} />}
-              {syncing
-                ? '补齐并重算覆盖率中...'
-                : pendingToAdd.length === 0
-                ? '缺失章节已全部加入大纲'
-                : `一键补齐全部缺失章节 (${pendingToAdd.length})`}
-            </button>
-          </Tooltip>
-        )}
-      </div>
+      {/* 展开后显示筛选栏与评分细则 ↔ 投标大纲逐项对照表 */}
+      {showTable && (
+        <>
+          <div className="bm-toolbar">
+            <div className="bm-segmented" role="tablist" aria-label="评分覆盖筛选">
+              {(
+                [
+                  { key: 'all' as const, label: '全部', count: allRows.length },
+                  { key: 'uncovered' as const, label: '未覆盖·预警', count: uncoveredRows.length },
+                  { key: 'covered' as const, label: '已覆盖', count: coveredRows.length },
+                ]
+              ).map((btn) => (
+                <button
+                  key={btn.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveFilter === btn.key}
+                  onClick={() => setFilter(btn.key)}
+                  className={`bm-segmented-item ${effectiveFilter === btn.key ? 'is-active' : ''}`}
+                >
+                  <span>{btn.label}</span>
+                  <span
+                    className="bm-tab-count"
+                    style={
+                      btn.key === 'uncovered' && btn.count > 0 && effectiveFilter !== 'uncovered'
+                        ? { background: 'var(--color-danger-light)', color: 'var(--color-danger)' }
+                        : undefined
+                    }
+                  >
+                    {btn.count}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
 
       {/* 评分细则 ↔ 投标大纲逐项对照表 */}
       {filteredRows.length > 0 ? (
@@ -774,7 +1135,7 @@ function ScoreCoveragePanel({
                           className="bm-btn bm-btn-soft bm-btn-sm"
                           style={{ height: '28px', padding: '0 9px' }}
                         >
-                          <Plus size={12} /> 补齐到大纲
+                          <Plus size={12} /> 新增此章
                         </button>
                       )}
                     </td>
@@ -795,24 +1156,12 @@ function ScoreCoveragePanel({
           }}
         >
           <span style={{ fontSize: '13px' }}>
-            {filter === 'uncovered' ? '当前大纲已覆盖全部评分项，暂无漏分风险。' : '当前筛选条件下无数据'}
+            {effectiveFilter === 'uncovered' ? '当前目录已覆盖全部评分项，暂无漏分风险。' : '当前筛选条件下无数据'}
           </span>
         </div>
       )}
-
-      <details>
-        <summary
-          style={{
-            fontSize: '12px',
-            color: 'var(--color-text-secondary)',
-            cursor: 'pointer',
-            userSelect: 'none',
-          }}
-        >
-          查看覆盖诊断原始 JSON
-        </summary>
-        <CopyableJson data={scoreCoverage} maxheight="220px" />
-      </details>
+        </>
+      )}
     </div>
   );
 }
@@ -877,6 +1226,8 @@ export default function GeneratePage() {
   >(null);
   const [hasSavedOutline, setHasSavedOutline] = useState(false);
   const [outlineCoverageStale, setOutlineCoverageStale] = useState(false);
+  const [showRegenBar, setShowRegenBar] = useState(false);
+  const outlineBottomAddRef = useRef<HTMLButtonElement | null>(null);
   const chapterNodeIdMapRef = useRef<Record<string, string>>({});
   const savedOutlineNodeIdByTitleRef = useRef<Record<string, string>>({});
 
@@ -909,8 +1260,15 @@ export default function GeneratePage() {
   const [chapterHasIllustration, setChapterHasIllustration] = useState(false);
   const [chapterIllustrationUrl, setChapterIllustrationUrl] = useState<string>('');
   const [activeToolDrawer, setActiveToolDrawer] = useState<
-    'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration'
+    'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration' | 'versions'
   >('none');
+  const [showBatchSettings, setShowBatchSettings] = useState(false);
+  const [chapterSidebarCollapsed, setChapterSidebarCollapsed] = useState(false);
+  const [collapsedOutlineIds, setCollapsedOutlineIds] = useState<Record<string, boolean>>({});
+  const outlineSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
   // AI 扩写 / 润色 / 精简 / 量化
   const [expandMode, setExpandMode] = useState<'expand' | 'polish' | 'condense' | 'quantify'>('expand');
   const [expandInstruction, setExpandInstruction] = useState('');
@@ -940,10 +1298,10 @@ export default function GeneratePage() {
   >({});
   const [chapterLint, setChapterLint] = useState<Record<string, unknown> | null>(null);
 
-  // 一键智能流水线（含人工审核闸门）
+  // 全流程自动生成（流水线）
   const [showPipelinePanel, setShowPipelinePanel] = useState(false);
   const [pipelineRunning, setPipelineRunning] = useState(false);
-  const [pipelineSkipGates, setPipelineSkipGates] = useState(false);
+  const [pipelineSkipGates, setPipelineSkipGates] = useState(true);
   const [pipelineProgress, setPipelineProgress] = useState<{ progress: number; message: string; status: string } | null>(null);
   const [pipelineGates, setPipelineGates] = useState<GateInfo[]>([]);
   const [pipelineGateNotes, setPipelineGateNotes] = useState<Record<string, string>>({});
@@ -964,7 +1322,6 @@ export default function GeneratePage() {
   const [applyRevisionHistory, setApplyRevisionHistory] = useState<boolean>(
     () => usePreferencesStore.getState().defaultApplyRevisionHistory,
   );
-  const [showVersionDrawer, setShowVersionDrawer] = useState<boolean>(false);
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
   const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
   const [revisionBusy, setRevisionBusy] = useState<boolean>(false);
@@ -1912,14 +2269,17 @@ export default function GeneratePage() {
 
               if (blockedStage) {
                 setPipelineResumeStage(resumeTargetStage);
+                const gateLabel = getPipelineGateLabel(blockedGateName);
+                const resumeLabel = getPipelineStageLabel(resumeTargetStage);
+                const blockedLabel = getPipelineStageLabel(blockedStage);
                 const resumeHint = resumeTargetStage
-                  ? `确认闸门「${blockedGateName}」通过后点击「继续流水线（从 ${resumeTargetStage}）」`
-                  : `请确认闸门「${blockedGateName}」完成人工复核`;
+                  ? `在下方确认「${gateLabel}」通过后，点击「从「${resumeLabel}」继续自动生成」`
+                  : `请在下方确认「${gateLabel}」完成人工复核`;
                 setPipelineMsg({
                   type: 'info',
                   text: blockedReason
                     ? `${blockedReason}（${resumeHint}）`
-                    : `流水线已在「${blockedStage}」阶段暂停，${resumeHint}。`,
+                    : `自动流程已在「${blockedLabel}」阶段暂停，${resumeHint}。`,
                 });
               } else if (failed) {
                 setPipelineResumeStage(firstErrStage);
@@ -1927,13 +2287,13 @@ export default function GeneratePage() {
                   type: 'error',
                   text:
                     firstErrMsg ||
-                    String(r.error || '智能流水线未完全通过，请查看具体阶段报错后重试。'),
+                    String(r.error || '全流程自动生成未完全通过，请查看具体阶段报错后重试。'),
                 });
               } else {
                 setPipelineResumeStage(null);
                 setPipelineMsg({
                   type: 'success',
-                  text: '一键智能流水线执行完成！已同步刷新大纲、章节与闸门状态。',
+                  text: '全流程自动生成已完成！已同步刷新标书目录与章节正文。',
                 });
               }
 
@@ -2765,7 +3125,7 @@ export default function GeneratePage() {
       setStreamContent('');
       setContentDirty(false);
       setManualEditMode(false);
-      setShowVersionDrawer(false);
+      setActiveToolDrawer((prev) => (prev === 'versions' ? 'none' : prev));
       setPreviewVersionId(null);
       setChapterSaveMsg(null);
       setExpandLoading(false);
@@ -3107,14 +3467,16 @@ export default function GeneratePage() {
           if (latestPipe && !isTaskConsumed(latestPipe.task_id)) {
             if (latestPipe.gate_blocked) {
               setShowPipelinePanel(true);
+              setPipelineSkipGates(false);
               setPipelineResumeStage(latestPipe.resume_stage || null);
+              const resumeLabel = getPipelineStageLabel(latestPipe.resume_stage);
               setPipelineMsg({
                 type: 'info',
                 text:
                   latestPipe.error ||
                   (latestPipe.resume_stage
-                    ? `流水线已在人工审核闸门暂停，确认通过后可点击「继续流水线（从 ${latestPipe.resume_stage}）」。`
-                    : '流水线已在人工审核闸门暂停，请确认闸门后继续。'),
+                    ? `自动流程已在人工确认节点暂停，确认通过后可点击「从「${resumeLabel}」继续自动生成」。`
+                    : '自动流程已在人工确认节点暂停，请确认通过后继续。'),
               });
             } else if (!latestPipe.success && latestPipe.status !== 'cancelled') {
               setShowPipelinePanel(true);
@@ -3127,7 +3489,7 @@ export default function GeneratePage() {
                   : '';
               setPipelineMsg({
                 type: 'error',
-                text: latestPipe.error || firstErr || '智能流水线执行未通过，请查看后重试。',
+                text: latestPipe.error || firstErr || '全流程自动生成未通过，请查看后重试。',
               });
             } else if (latestPipe.status === 'completed') {
               shouldSyncWorkflow = true;
@@ -3459,7 +3821,6 @@ export default function GeneratePage() {
     setRevisionHistory([]);
     setChapterVersions([]);
     setApplyRevisionHistory(usePreferencesStore.getState().defaultApplyRevisionHistory);
-    setShowVersionDrawer(false);
     setPreviewVersionId(null);
     setRestoringVersionId(null);
     setRevisionBusy(false);
@@ -3480,7 +3841,7 @@ export default function GeneratePage() {
           expandPreview?: ChapterExpandData | null;
           expandSelectionRange?: { start: number; end: number } | null;
           expandMode?: 'expand' | 'polish' | 'condense' | 'quantify';
-          activeToolDrawer?: 'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration';
+          activeToolDrawer?: 'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration' | 'versions';
           showPipelinePanel?: boolean;
           genMode?: string;
           enableIllustration?: boolean;
@@ -3699,7 +4060,7 @@ export default function GeneratePage() {
       setChapterIllustrationUrl('');
       setRevisionHistory([]);
       setChapterVersions([]);
-      setShowVersionDrawer(false);
+      setActiveToolDrawer('none');
       setPreviewVersionId(null);
       setRestoringVersionId(null);
       setContentDirty(false);
@@ -3770,7 +4131,6 @@ export default function GeneratePage() {
     setRevisionHistory([]);
     setChapterVersions([]);
     setApplyRevisionHistory(usePreferencesStore.getState().defaultApplyRevisionHistory);
-    setShowVersionDrawer(false);
     setPreviewVersionId(null);
     setRestoringVersionId(null);
     setContentDirty(false);
@@ -3784,7 +4144,9 @@ export default function GeneratePage() {
     setExpandPreview(null);
     setExpandSelectionRange(null);
     setChapterLint(null);
-    setActiveToolDrawer((prev) => (prev === 'hints' ? 'none' : prev));
+    setActiveToolDrawer((prev) =>
+      prev === 'expand' && completedExpandByChapterRef.current[reqChapterId] ? 'expand' : 'none',
+    );
     setChapterLoading(true);
 
     generateApi
@@ -4445,6 +4807,9 @@ export default function GeneratePage() {
     setOutlineDirty(true);
     setEditingNode(newId);
     setEditText('新章节');
+    setTimeout(() => {
+      outlineBottomAddRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 40);
   };
 
   // Outline tree mutation helpers
@@ -4998,7 +5363,7 @@ export default function GeneratePage() {
         task_type: 'batch_chapter_gen',
         status: (res.data?.status as BackgroundTaskResponse['status']) || 'pending',
         progress: 0,
-        progress_message: `已启动后台批量撰写任务（共 ${totalChapters} 章，正在后台同时编写 ${effConcurrency} 个章节）...`,
+        progress_message: `正在批量生成章节正文（已完成 0/${totalChapters} 章）...`,
         meta: {
           total_chapters: totalChapters,
           completed_count: 0,
@@ -5173,10 +5538,14 @@ export default function GeneratePage() {
     return null;
   };
 
-  const handleGenerateAiImage = async () => {
+  const handleGenerateAiImage = async (promptOverride?: string) => {
     const reqChapterId = selectedChapterId;
     const chapterKey = reqChapterId || '__project__';
-    const rawPrompt = (aiImagePromptsByChapterRef.current[chapterKey] || '').trim();
+    const overrideText = (promptOverride || '').trim();
+    if (overrideText) {
+      setAiImagePromptsByChapter((prev) => ({ ...prev, [chapterKey]: overrideText }));
+    }
+    const rawPrompt = overrideText || (aiImagePromptsByChapterRef.current[chapterKey] || '').trim();
     const promptText =
       rawPrompt ||
       (selectedChapter?.title
@@ -5228,7 +5597,7 @@ export default function GeneratePage() {
             task_type: 'chapter_image_gen',
             status: (body.status as BackgroundTaskResponse['status']) || 'pending',
             progress: 0.08,
-            progress_message: '已提交云端 AI 配图任务，正在准备生图...',
+            progress_message: '正在生成本章配图...',
             meta: { chapter_id: reqChapterId || '', prompt: promptText.slice(0, 80) },
           },
           promptText,
@@ -5291,9 +5660,103 @@ export default function GeneratePage() {
     }
   };
 
-  const renderOutlineNode = (node: OutlineNode, depth: number = 0) => {
+  const handleSelectHistoryImage = async (url: string) => {
+    if (!url) return;
+    const reqChapterId = selectedChapterId;
+    const chapterKey = reqChapterId || '__project__';
+    setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: url }));
+    setChapterIllustrationUrl(url);
+    setChapterHasIllustration(true);
+    if (selectedProjectId && reqChapterId) {
+      try {
+        await generateApi.saveChapterIllustration(
+          selectedProjectId,
+          reqChapterId,
+          url.startsWith('data:') ? { base64: url } : { image_url: url },
+        );
+        void loadChapters(selectedProjectId);
+      } catch {
+        /* 历史切换保存失败不阻断预览 */
+      }
+    }
+  };
+
+  const handleInsertIllustrationPlaceholder = () => {
+    const marker = `\n[插图位置：${selectedChapter?.title || '核心架构'}示意图]\n`;
+    const textarea = manualEditorRef.current;
+    if (textarea) {
+      const start = textarea.selectionStart ?? streamContent.length;
+      const end = textarea.selectionEnd ?? streamContent.length;
+      const next = streamContent.slice(0, start) + marker + streamContent.slice(end);
+      setStreamContent(next);
+      setContentDirty(true);
+      setTimeout(() => {
+        textarea.focus();
+        const cursorPos = start + marker.length;
+        textarea.setSelectionRange(cursorPos, cursorPos);
+      }, 0);
+    } else {
+      setStreamContent((prev) => `${prev}${marker}`);
+      setContentDirty(true);
+    }
+  };
+
+  const handleOutlineDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const next = reorderOutlineSiblings(outlineNodes, String(active.id), String(over.id));
+    if (next) {
+      setOutlineNodes(next);
+      setOutlineDirty(true);
+      setOutlineCoverageStale(true);
+    }
+  };
+
+  const handleMoveOutlineNode = (nodeId: string, offset: -1 | 1) => {
+    const next = moveOutlineNodeByOffset(outlineNodes, nodeId, offset);
+    if (next) {
+      setOutlineNodes(next);
+      setOutlineDirty(true);
+      setOutlineCoverageStale(true);
+    }
+  };
+
+  const outlineParentIds = useMemo(() => {
+    const ids: string[] = [];
+    const walk = (nodes: OutlineNode[]) => {
+      for (const n of nodes) {
+        if (n.children && n.children.length > 0) {
+          ids.push(n.id);
+          walk(n.children);
+        }
+      }
+    };
+    walk(outlineNodes);
+    return ids;
+  }, [outlineNodes]);
+
+  const allOutlineCollapsed =
+    outlineParentIds.length > 0 && outlineParentIds.every((id) => Boolean(collapsedOutlineIds[id]));
+
+  const handleToggleAllOutlineCollapse = () => {
+    if (allOutlineCollapsed) {
+      setCollapsedOutlineIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const id of outlineParentIds) next[id] = true;
+      setCollapsedOutlineIds(next);
+    }
+  };
+
+  const renderOutlineNode = (
+    node: OutlineNode,
+    depth: number = 0,
+    siblingIndex: number = 0,
+    siblingCount: number = 1,
+  ) => {
     const isEditing = editingNode === node.id;
     const hasChildren = Boolean(node.children && node.children.length > 0);
+    const isCollapsed = Boolean(collapsedOutlineIds[node.id]);
 
     // 合并节点自带 score_mapping（兼容 string 与 C4 {sp_id, score} 对象）与实时覆盖诊断返回的对应评分项名称
     const coverageMatched = sectionScoreMap.get(node.title.trim().toLowerCase()) || [];
@@ -5309,182 +5772,272 @@ export default function GeneratePage() {
     const mergedScores = Array.from(new Set([...nodeScoreLabels, ...coverageMatched]));
 
     return (
-      <div key={node.id}>
-        <div
-          className={`bm-outline-row${isEditing ? ' is-editing' : ''}`}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            minHeight: '36px',
-            padding: '5px 10px',
-            borderRadius: '7px',
-            fontSize: depth === 0 ? '13.5px' : '13px',
-          }}
-        >
-          <GripVertical
-            size={14}
-            color="var(--color-text-muted)"
-            style={{ flexShrink: 0, opacity: 0.7 }}
-          />
-
-          {hasChildren ? (
-            <ChevronDown size={14} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />
-          ) : (
-            <ChevronRight size={14} color="var(--color-border-strong)" style={{ flexShrink: 0 }} />
-          )}
-
-          {isEditing ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: 1 }}>
-              <input
-                value={editText}
-                onChange={(e) => setEditText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSaveEdit(node.id);
-                  if (e.key === 'Escape') handleCancelEdit();
-                }}
-                className="bm-input bm-input-sm"
-                style={{ flex: 1, height: '28px' }}
-                autoFocus
-              />
+      <SortableOutlineItemWrapper key={node.id} id={node.id} disabled={isEditing}>
+        {({ attributes, listeners, isDragging }) => (
+          <div>
+            <div
+              className={`bm-outline-row${isEditing ? ' is-editing' : ''}`}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                minHeight: '36px',
+                padding: '5px 10px',
+                borderRadius: '7px',
+                fontSize: depth === 0 ? '13.5px' : '13px',
+                background: isDragging ? 'var(--color-primary-light)' : undefined,
+                borderColor: isDragging ? 'var(--color-primary-border)' : undefined,
+              }}
+            >
               <button
                 type="button"
-                onClick={() => handleSaveEdit(node.id)}
-                className="bm-btn bm-btn-primary bm-btn-sm bm-btn-icon"
-                style={{ width: '28px', height: '28px' }}
-                title="确认修改"
-              >
-                <Check size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={handleCancelEdit}
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                style={{ width: '28px', height: '28px' }}
-                title="取消"
-              >
-                <X size={13} />
-              </button>
-            </div>
-          ) : (
-            <>
-              <span
+                {...attributes}
+                {...listeners}
+                disabled={isEditing}
+                title="按住上下拖动调整顺序"
+                aria-label={`拖动排序 ${node.title}`}
                 style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontWeight: depth === 0 ? 600 : depth === 1 ? 500 : 400,
-                  color: depth === 0 ? 'var(--color-text)' : 'var(--color-text-body)',
-                  lineHeight: 1.45,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '2px',
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--color-text-muted)',
+                  cursor: isEditing ? 'default' : isDragging ? 'grabbing' : 'grab',
+                  flexShrink: 0,
+                  touchAction: 'none',
                 }}
               >
-                {node.title}
-              </span>
+                <GripVertical size={14} style={{ opacity: 0.8 }} />
+              </button>
 
-              {mergedScores.length > 0 && (
-                <span
-                  className="bm-badge bm-badge-success"
-                  title={`关联评分项：${mergedScores.join('、')}`}
+              {hasChildren ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedOutlineIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
+                  }
+                  title={isCollapsed ? '展开子章节' : '收起子章节'}
                   style={{
-                    maxWidth: '260px',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    height: '22px',
-                    fontSize: '11.5px',
-                  }}
-                >
-                  <Target size={11} style={{ flexShrink: 0 }} />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {mergedScores[0]}
-                    {mergedScores.length > 1 ? ` 等${mergedScores.length}项` : ''}
-                  </span>
-                </span>
-              )}
-
-              {node.page_target && (
-                <span
-                  className="bm-badge bm-badge-neutral"
-                  style={{
-                    height: '22px',
-                    fontSize: '11.5px',
-                    fontVariantNumeric: 'tabular-nums',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: '2px',
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--color-text-secondary)',
+                    cursor: 'pointer',
                     flexShrink: 0,
                   }}
                 >
-                  ~{node.page_target}页
-                </span>
+                  {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                </button>
+              ) : (
+                <span style={{ width: '18px', flexShrink: 0 }} />
               )}
 
-              <div className="bm-outline-actions">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingNode(node.id);
-                    setEditText(node.title);
-                  }}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{ width: '26px', height: '26px' }}
-                  title="重命名章节"
-                >
-                  <Edit3 size={13} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const childId = `new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-                    const child: OutlineNode = {
-                      id: childId,
-                      title: '新子章节',
-                      level: node.level + 1,
-                      children: [],
-                      status: 'pending',
-                    };
-                    setOutlineNodes((prev) => addChildNode(prev, node.id, child));
-                    setOutlineDirty(true);
-                    setEditingNode(childId);
-                    setEditText('新子章节');
-                  }}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{ width: '26px', height: '26px' }}
-                  title="添加子章节"
-                >
-                  <Plus size={13} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = removeNode(outlineNodes, node.id);
-                    setOutlineNodes(next);
-                    if (next.length === 0) {
-                      setOutlineResult(null);
-                      setOutlineBasis(null);
-                    }
-                    setOutlineDirty(true);
-                  }}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon bm-outline-delete-btn"
-                  style={{ width: '26px', height: '26px' }}
-                  title="删除章节"
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            </>
-          )}
-        </div>
+              {isEditing ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: 1 }}>
+                  <input
+                    value={editText}
+                    onChange={(e) => setEditText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSaveEdit(node.id);
+                      if (e.key === 'Escape') handleCancelEdit();
+                    }}
+                    className="bm-input bm-input-sm"
+                    style={{ flex: 1, height: '28px' }}
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSaveEdit(node.id)}
+                    className="bm-btn bm-btn-primary bm-btn-sm bm-btn-icon"
+                    style={{ width: '28px', height: '28px' }}
+                    title="确认修改"
+                  >
+                    <Check size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                    style={{ width: '28px', height: '28px' }}
+                    title="取消"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <span
+                    onClick={() => {
+                      flushInlineOutlineEdit();
+                      setEditingNode(node.id);
+                      setEditText(node.title);
+                    }}
+                    title="点击修改章节名称"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontWeight: depth === 0 ? 600 : depth === 1 ? 500 : 400,
+                      color: depth === 0 ? 'var(--color-text)' : 'var(--color-text-body)',
+                      lineHeight: 1.45,
+                      cursor: 'text',
+                    }}
+                  >
+                    {node.title}
+                    {hasChildren && isCollapsed && (
+                      <span
+                        style={{
+                          marginLeft: '6px',
+                          fontSize: '11.5px',
+                          fontWeight: 400,
+                          color: 'var(--color-text-muted)',
+                        }}
+                      >
+                        （已折叠 {node.children!.length} 节）
+                      </span>
+                    )}
+                  </span>
 
-        {hasChildren && (
-          <div
-            style={{
-              marginLeft: '19px',
-              paddingLeft: '12px',
-              borderLeft: '1px solid var(--color-border)',
-              marginTop: '2px',
-              marginBottom: '4px',
-            }}
-          >
-            {node.children!.map((child) => renderOutlineNode(child, depth + 1))}
+                  {mergedScores.length > 0 && (
+                    <span
+                      className="bm-badge bm-badge-success"
+                      title={`关联评分项：${mergedScores.join('、')}`}
+                      style={{
+                        maxWidth: '240px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        height: '22px',
+                        fontSize: '11.5px',
+                      }}
+                    >
+                      <Target size={11} style={{ flexShrink: 0 }} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {mergedScores[0]}
+                        {mergedScores.length > 1 ? ` 等${mergedScores.length}项` : ''}
+                      </span>
+                    </span>
+                  )}
+
+                  {node.page_target && (
+                    <span
+                      className="bm-badge bm-badge-neutral"
+                      style={{
+                        height: '22px',
+                        fontSize: '11.5px',
+                        fontVariantNumeric: 'tabular-nums',
+                        flexShrink: 0,
+                      }}
+                    >
+                      ~{node.page_target}页
+                    </span>
+                  )}
+
+                  <div className="bm-outline-actions">
+                    <button
+                      type="button"
+                      disabled={siblingIndex === 0}
+                      onClick={() => handleMoveOutlineNode(node.id, -1)}
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                      style={{ width: '24px', height: '24px' }}
+                      title="上移"
+                    >
+                      <ArrowUp size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={siblingIndex >= siblingCount - 1}
+                      onClick={() => handleMoveOutlineNode(node.id, 1)}
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                      style={{ width: '24px', height: '24px' }}
+                      title="下移"
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        flushInlineOutlineEdit();
+                        setEditingNode(node.id);
+                        setEditText(node.title);
+                      }}
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                      style={{ width: '26px', height: '26px' }}
+                      title="重命名章节"
+                    >
+                      <Edit3 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const childId = `new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+                        const child: OutlineNode = {
+                          id: childId,
+                          title: '新子章节',
+                          level: node.level + 1,
+                          children: [],
+                          status: 'pending',
+                        };
+                        setCollapsedOutlineIds((prev) => ({ ...prev, [node.id]: false }));
+                        setOutlineNodes((prev) => addChildNode(prev, node.id, child));
+                        setOutlineDirty(true);
+                        setEditingNode(childId);
+                        setEditText('新子章节');
+                      }}
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                      style={{ width: '26px', height: '26px' }}
+                      title="添加子章节"
+                    >
+                      <Plus size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = removeNode(outlineNodes, node.id);
+                        setOutlineNodes(next);
+                        if (next.length === 0) {
+                          setOutlineResult(null);
+                          setOutlineBasis(null);
+                        }
+                        setOutlineDirty(true);
+                      }}
+                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon bm-outline-delete-btn"
+                      style={{ width: '26px', height: '26px' }}
+                      title="删除章节"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {hasChildren && !isCollapsed && (
+              <div
+                style={{
+                  marginLeft: '19px',
+                  paddingLeft: '12px',
+                  borderLeft: '1px solid var(--color-border)',
+                  marginTop: '2px',
+                  marginBottom: '4px',
+                }}
+              >
+                <SortableContext
+                  items={node.children!.map((c) => c.id)}
+                  strategy={verticalListSortingStrategy}
+                >
+                  {node.children!.map((child, cIdx) =>
+                    renderOutlineNode(child, depth + 1, cIdx, node.children!.length),
+                  )}
+                </SortableContext>
+              </div>
+            )}
           </div>
         )}
-      </div>
+      </SortableOutlineItemWrapper>
     );
   };
 
@@ -5555,12 +6108,13 @@ export default function GeneratePage() {
     const isStale = () =>
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== runProjectId;
     const effectiveStartStage = startStage || nextPipelineStartStage || 'interpret';
+    const stageLabel = getPipelineStageLabel(effectiveStartStage);
 
     setPipelineRunning(true);
     setPipelineMsg(null);
     setPipelineProgress({
       progress: 5,
-      message: `正在从「${effectiveStartStage}」阶段启动智能流水线...`,
+      message: `正在从「${stageLabel}」开始自动生成...`,
       status: 'running',
     });
 
@@ -5573,7 +6127,7 @@ export default function GeneratePage() {
       if (isStale()) return;
       const taskId = startRes.data?.task_id;
       if (!taskId) {
-        setPipelineMsg({ type: 'success', text: '流水线已执行完成' });
+        setPipelineMsg({ type: 'success', text: '全流程自动生成已完成' });
         setPipelineRunning(false);
         await loadPipelineGates(runProjectId);
         if (isStale()) return;
@@ -5587,11 +6141,11 @@ export default function GeneratePage() {
         task_type: 'multi_agent_pipeline',
         status: (startRes.data?.status as BackgroundTaskResponse['status']) || 'running',
         progress: 0.05,
-        progress_message: `正在从「${effectiveStartStage}」阶段推进智能流水线...`,
+        progress_message: `正在推进「${stageLabel}」...`,
       });
     } catch (e: unknown) {
       if (!isStale()) {
-        setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '启动智能流水线失败') });
+        setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '启动全流程自动生成失败') });
         setPipelineRunning(false);
       }
     }
@@ -5614,10 +6168,13 @@ export default function GeneratePage() {
       if (isStale()) return;
       await Promise.all([loadPipelineGates(projectId), loadGates(projectId)]);
       if (isStale()) return;
-      setPipelineMsg({ type: 'success', text: `阶段闸门「${stage}」已批准通过，可点击「继续流水线」推进下一阶段` });
+      setPipelineMsg({
+        type: 'success',
+        text: `已确认「${getPipelineGateLabel(stage)}」通过，可点击上方继续按钮推进下一阶段`,
+      });
     } catch (e: unknown) {
       if (isStale()) return;
-      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '审批闸门失败') });
+      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '确认阶段审核失败') });
     }
   };
 
@@ -5635,7 +6192,7 @@ export default function GeneratePage() {
             .filter((g) => g.status === 'confirmed')
             .map((g) => g.stage);
       if (stagesToReset.length === 0) {
-        setPipelineMsg({ type: 'info', text: '当前所有闸门均处于待审核状态，无需重置' });
+        setPipelineMsg({ type: 'info', text: '当前所有审核节点均处于待审核状态，无需重置' });
         return;
       }
       for (const st of stagesToReset) {
@@ -5650,11 +6207,13 @@ export default function GeneratePage() {
       if (isStale()) return;
       setPipelineMsg({
         type: 'info',
-        text: stage ? `已重置闸门「${stage}」为待审核` : `已重置 ${stagesToReset.length} 个流水线人工审核闸门`,
+        text: stage
+          ? `已将「${getPipelineGateLabel(stage)}」重置为待审核`
+          : `已重置 ${stagesToReset.length} 个阶段审核状态`,
       });
     } catch (e: unknown) {
       if (isStale()) return;
-      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置闸门失败') });
+      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置阶段审核失败') });
     }
   };
 
@@ -5878,12 +6437,12 @@ export default function GeneratePage() {
         </div>
       )}
 
-      {/* 统一工作台阶段切换器 + 右侧次要「阶段闸门确认」 */}
+      {/* 统一工作台阶段切换器 + 右侧全流程自动生成入口 */}
       <div className="bm-toolbar">
         <div className="bm-segmented" role="tablist" aria-label="投标生成工作阶段">
           <Tooltip
-            title="大纲编排与评分覆盖"
-            content="生成或调整标书目录，并核验评分项覆盖率。"
+            title="编排标书目录"
+            content="生成或拖动调整标书目录，并核对评分项是否漏项。"
           >
             <button
               type="button"
@@ -5893,7 +6452,7 @@ export default function GeneratePage() {
               className={`bm-segmented-item ${activeSection === 'outline' ? 'is-active' : ''}`}
             >
               <ListTree size={14} />
-              <span>① 大纲编排与评分覆盖</span>
+              <span>① 编排标书目录</span>
               {liveCoverageRate !== null && (
                 <span
                   className="bm-tab-count"
@@ -5912,11 +6471,11 @@ export default function GeneratePage() {
           </Tooltip>
 
           <Tooltip
-            title="章节正文生成与精修"
+            title="撰写章节正文"
             content={
               !chaptersLoading && chapters.length === 0 && activeSection !== 'generate'
-                ? '请先保存标书大纲后再生成正文。'
-                : '逐章或批量撰写、改写、精修正文并配图。'
+                ? '请先保存标书目录后再撰写正文。'
+                : '逐章或批量生成、改写、精修正文并配置插图。'
             }
           >
             <button
@@ -5938,7 +6497,7 @@ export default function GeneratePage() {
               ) : (
                 <PenTool size={14} />
               )}
-              <span>② 章节正文生成与精修</span>
+              <span>② 撰写章节正文</span>
               {chapters.length > 0 && (
                 <span className="bm-tab-count">
                   {completedChaptersCount}/{chapters.length} 章
@@ -5950,8 +6509,8 @@ export default function GeneratePage() {
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <Tooltip
-            title="一键智能流水线"
-            content="串联执行解读、大纲、正文与自检，支持分阶段人工确认。"
+            title="全流程自动生成"
+            content="自动连续完成「招标解读 → 生成目录 → 批量写正文 → 合规自检」，可选每阶段暂停人工复核。"
           >
             <button
               type="button"
@@ -5963,36 +6522,8 @@ export default function GeneratePage() {
               className={`bm-btn bm-btn-sm ${showPipelinePanel ? 'bm-btn-primary' : 'bm-btn-soft'}`}
             >
               <Workflow size={13} />
-              <span>一键智能流水线</span>
+              <span>全流程自动生成</span>
               {pipelineRunning && <Loader2 size={12} className="animate-spin" />}
-            </button>
-          </Tooltip>
-
-          <Tooltip
-            title="阶段闸门确认"
-            content="记录解读、大纲、正文、终审的人工确认状态（可选）。"
-          >
-            <button
-              type="button"
-              onClick={() => requestSectionChange('gate')}
-              className={`bm-btn bm-btn-sm ${
-                activeSection === 'gate' ? 'bm-btn-soft' : 'bm-btn-secondary'
-              }`}
-            >
-              <Shield size={13} />
-              <span>阶段闸门确认</span>
-              {gates.length > 0 && (
-                <span
-                  className="bm-tab-count"
-                  style={
-                    activeSection === 'gate'
-                      ? { background: '#ffffff', color: 'var(--color-primary)' }
-                      : undefined
-                  }
-                >
-                  {confirmedGatesCount}/{gates.length}
-                </span>
-              )}
             </button>
           </Tooltip>
         </div>
@@ -6019,30 +6550,30 @@ export default function GeneratePage() {
         </div>
       )}
 
-      {/* 一键智能流水线抽屉面板（解读→大纲→正文→审查 + 人工审核闸门） */}
+      {/* 全流程自动生成抽屉面板 */}
       {showPipelinePanel && selectedProjectId && (
         <section
-          aria-label="一键智能流水线"
+          aria-label="全流程自动生成"
           className="bm-card bm-card-pad"
           style={{ border: '1.5px solid var(--color-primary-border)', background: '#fbfdff' }}
         >
-          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+          <div className="bm-card-header" style={{ marginBottom: '10px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <h3 className="bm-section-title">
                 <Workflow size={16} color="var(--color-primary)" />
-                <span>一键智能流水线（含人工审核闸门）</span>
+                <span>全流程自动生成</span>
               </h3>
-              <span className="bm-badge bm-badge-primary">解读 → 大纲 → 正文 → 审查</span>
+              <span className="bm-badge bm-badge-primary">解读 → 生成目录 → 批量写正文 → 合规自检</span>
             </div>
             <div className="bm-filter-bar">
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer' }}>
                 <input
                   type="checkbox"
-                  checked={pipelineSkipGates}
-                  onChange={(e) => setPipelineSkipGates(e.target.checked)}
+                  checked={!pipelineSkipGates}
+                  onChange={(e) => setPipelineSkipGates(!e.target.checked)}
                   style={{ accentColor: 'var(--color-primary)' }}
                 />
-                <span>跳过人工闸门全自动运行</span>
+                <span>每完成一阶段暂停，经人工确认后再继续</span>
               </label>
               <button
                 type="button"
@@ -6053,30 +6584,49 @@ export default function GeneratePage() {
                 {pipelineRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
                 <span>
                   {pipelineRunning
-                    ? '流水线运行中...'
+                    ? '自动生成中...'
                     : nextPipelineStartStage === 'interpret'
-                      ? '启动智能流水线'
-                      : `继续流水线（从 ${nextPipelineStartStage}）`}
+                      ? '开始全流程自动生成'
+                      : `从「${getPipelineStageLabel(nextPipelineStartStage)}」继续自动生成`}
                 </span>
               </button>
-              <button
-                type="button"
-                disabled={pipelineRunning}
-                onClick={() => void handleResetPipelineGates()}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <RotateCcw size={12} />
-                <span>重置闸门</span>
-              </button>
+              {(!pipelineSkipGates || Boolean(pipelineResumeStage)) && (
+                <button
+                  type="button"
+                  disabled={pipelineRunning}
+                  onClick={() => void handleResetPipelineGates()}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <RotateCcw size={12} />
+                  <span>重置审核</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowPipelinePanel(false)}
                 className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                title="收起流水线面板"
+                title="收起面板"
               >
                 <X size={14} />
               </button>
             </div>
+          </div>
+
+          <div
+            style={{
+              fontSize: '12.5px',
+              color: 'var(--color-text-secondary)',
+              lineHeight: 1.6,
+              padding: '8px 12px',
+              borderRadius: '8px',
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              marginBottom: '12px',
+            }}
+          >
+            <strong style={{ color: 'var(--color-text)' }}>适用场景：</strong>
+            适合想一次性快速出标书初稿时使用——系统会从当前未完成步骤起，连续推进目录编排、全书正文撰写与合规自检。
+            若希望精雕细琢，可不点此按钮，直接在下方「① 编排标书目录」和「② 撰写章节正文」分步操作；如需每步把关，勾选右侧「每完成一阶段暂停」即可逐项人工审核放行。
           </div>
 
           {pipelineProgress && (
@@ -6107,92 +6657,235 @@ export default function GeneratePage() {
                     ? 'bm-callout-danger'
                     : 'bm-callout-info'
               }`}
-              style={{ marginBottom: '12px', padding: '9px 12px' }}
+              style={{ marginBottom: !pipelineSkipGates || Boolean(pipelineResumeStage) ? '12px' : 0, padding: '9px 12px' }}
             >
               <span>{pipelineMsg.text}</span>
             </div>
           )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
-            {(
-              pipelineGates.length > 0
-                ? pipelineGates
-                : [
-                    { stage: 'interpret_review', label: '1. 招标解读审核', status: 'pending' as const },
-                    { stage: 'outline_review', label: '2. 标书大纲审核', status: 'pending' as const },
-                    { stage: 'content_review', label: '3. 标书内容审核', status: 'pending' as const },
-                    { stage: 'check_review', label: '4. 质量检查审核', status: 'pending' as const },
-                  ]
-            ).map((g) => {
-              const isConfirmed = g.status === 'confirmed';
-              return (
-                <div
-                  key={g.stage}
-                  style={{
-                    padding: '11px 13px',
-                    borderRadius: '9px',
-                    border: `1px solid ${isConfirmed ? 'var(--color-success-border)' : 'var(--color-border)'}`,
-                    background: isConfirmed ? '#f7fdf9' : 'var(--color-surface)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '8px',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                    <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                      {g.label || g.stage}
-                    </span>
-                    <span className={`bm-badge ${isConfirmed ? 'bm-badge-success' : 'bm-badge-warning'}`}>
-                      {isConfirmed ? '已通过' : '待审核'}
-                    </span>
+          {(!pipelineSkipGates || Boolean(pipelineResumeStage)) && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+              {(
+                pipelineGates.length > 0
+                  ? pipelineGates
+                  : [
+                      { stage: 'interpret_review', label: '招标解读结果确认', status: 'pending' as const },
+                      { stage: 'outline_review', label: '标书目录确认', status: 'pending' as const },
+                      { stage: 'content_review', label: '章节正文确认', status: 'pending' as const },
+                      { stage: 'check_review', label: '合规自检确认', status: 'pending' as const },
+                    ]
+              ).map((g) => {
+                const isConfirmed = g.status === 'confirmed';
+                return (
+                  <div
+                    key={g.stage}
+                    style={{
+                      padding: '11px 13px',
+                      borderRadius: '9px',
+                      border: `1px solid ${isConfirmed ? 'var(--color-success-border)' : 'var(--color-border)'}`,
+                      background: isConfirmed ? '#f7fdf9' : 'var(--color-surface)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        {getPipelineGateLabel(g.stage, g.label)}
+                      </span>
+                      <span className={`bm-badge ${isConfirmed ? 'bm-badge-success' : 'bm-badge-warning'}`}>
+                        {isConfirmed ? '已通过' : '待审核'}
+                      </span>
+                    </div>
+                    {isConfirmed ? (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          onClick={() => void handleResetPipelineGates(g.stage)}
+                          className="bm-btn bm-btn-ghost bm-btn-sm"
+                          style={{ height: '24px', fontSize: '11.5px' }}
+                        >
+                          <RotateCcw size={11} />
+                          <span>重置</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', gap: '6px' }}>
+                        <input
+                          type="text"
+                          value={pipelineGateNotes[g.stage] || ''}
+                          onChange={(e) => setPipelineGateNotes((prev) => ({ ...prev, [g.stage]: e.target.value }))}
+                          placeholder="审核意见（可选）"
+                          className="bm-input bm-input-sm"
+                          style={{ flex: 1, height: '28px', fontSize: '12px' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleApprovePipelineGate(g.stage)}
+                          className="bm-btn bm-btn-soft bm-btn-sm"
+                          style={{ height: '28px', flexShrink: 0 }}
+                        >
+                          <Check size={12} />
+                          <span>批准通过</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {isConfirmed ? (
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <button
-                        type="button"
-                        onClick={() => void handleResetPipelineGates(g.stage)}
-                        className="bm-btn bm-btn-ghost bm-btn-sm"
-                        style={{ height: '24px', fontSize: '11.5px' }}
-                      >
-                        <RotateCcw size={11} />
-                        <span>重置</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', gap: '6px' }}>
-                      <input
-                        type="text"
-                        value={pipelineGateNotes[g.stage] || ''}
-                        onChange={(e) => setPipelineGateNotes((prev) => ({ ...prev, [g.stage]: e.target.value }))}
-                        placeholder="审核意见（可选）"
-                        className="bm-input bm-input-sm"
-                        style={{ flex: 1, height: '28px', fontSize: '12px' }}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleApprovePipelineGate(g.stage)}
-                        className="bm-btn bm-btn-soft bm-btn-sm"
-                        style={{ height: '28px', flexShrink: 0 }}
-                      >
-                        <Check size={12} />
-                        <span>批准通过</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
-          Tab 1: ① 大纲编排与评分覆盖
+          Tab 1: ① 大纲编排与评分覆盖（三区职责分层：顶栏状态推进 / 核对诊断条 / 目录树贴身工具栏）
       ══════════════════════════════════════════════════════════════════ */}
-      {activeSection === 'outline' && (
+      {activeSection === 'outline' && (() => {
+        const hasUnsavedOutline = outlineDirty || Boolean(editingNode);
+        const templateDrawerPanel = showTemplateDrawer ? (
+          <div
+            style={{
+              padding: '14px 16px',
+              background: 'var(--color-surface-subtle)',
+              borderBottom: outlineNodes.length > 0 ? '1px solid var(--color-border)' : undefined,
+              border: outlineNodes.length === 0 ? '1px solid var(--color-border)' : undefined,
+              borderRadius: outlineNodes.length === 0 ? '10px' : 0,
+              marginBottom: outlineNodes.length === 0 ? '14px' : 0,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'flex-start',
+                gap: '10px',
+                marginBottom: '8px',
+              }}
+            >
+              <div>
+                <div
+                  style={{
+                    fontSize: '13.5px',
+                    fontWeight: 600,
+                    color: 'var(--color-text)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <Layers size={15} color="var(--color-primary)" />
+                  常用标书分册模板
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+                  快速补全标书常见分册骨架：点击<strong>「追加到末尾」</strong>会在现有目录后新增这些章节，点击<strong>「替换目录」</strong>会清空当前目录并改用该模板（均会自动保存）。
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTemplateDrawer(false)}
+                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                title="收起"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))',
+                gap: '10px',
+                marginTop: '12px',
+              }}
+            >
+              {STRUCTURE_TEMPLATES.map((tpl) => {
+                const isAppending = structureLoadingKey === `${tpl.key}:append`;
+                const isReplacing = structureLoadingKey === `${tpl.key}:replace`;
+                const busy = structureLoadingKey !== null;
+                return (
+                  <div
+                    key={tpl.key}
+                    style={{
+                      padding: '12px 14px',
+                      background: 'var(--color-surface)',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: '8px',
+                      boxShadow: 'var(--shadow-xs)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                    }}
+                  >
+                    <div>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          fontSize: '13px',
+                          color: 'var(--color-text)',
+                          marginBottom: '4px',
+                        }}
+                      >
+                        {tpl.label}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--color-text-secondary)',
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {tpl.desc}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '11.5px',
+                          color: 'var(--color-text-muted)',
+                          marginTop: '6px',
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        含：{tpl.examples}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        disabled={busy || !selectedProjectId}
+                        onClick={() => void handleApplyStructureTemplate(tpl.key, 'append')}
+                        className="bm-btn bm-btn-soft bm-btn-sm"
+                        style={{ flex: 1, height: '28px', padding: '0 8px' }}
+                      >
+                        {isAppending ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Plus size={12} />
+                        )}
+                        {isAppending ? '追加中...' : '追加到末尾'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !selectedProjectId}
+                        onClick={() => void handleApplyStructureTemplate(tpl.key, 'replace')}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        style={{ height: '28px', padding: '0 8px' }}
+                      >
+                        {isReplacing ? '替换中...' : '替换目录'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null;
+
+        return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-          {/* Card 1: 大纲编辑器 + 内置可折叠标准章节目录库 */}
+          {/* Card 1: 大纲编排工作区 */}
           <div className="bm-card bm-card-pad">
+            {/* Zone 1: 顶部极简标题栏（按当前状态最多展示 2 个主操作，不再堆砌 7 个控件） */}
             <div className="bm-card-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <h3 className="bm-section-title">
@@ -6207,85 +6900,157 @@ export default function GeneratePage() {
                     {outlineNodes.length} 个一级章 · 共 {countOutlineNodes(outlineNodes)} 节
                   </span>
                 )}
-                {outlineDirty && <span className="bm-badge bm-badge-warning">有未保存修改</span>}
+                {hasUnsavedOutline ? (
+                  <span className="bm-badge bm-badge-warning">有未保存修改</span>
+                ) : outlineNodes.length > 0 && chapters.length > 0 ? (
+                  <span className="bm-badge bm-badge-success">
+                    <CheckCircle2 size={11} /> 已同步
+                  </span>
+                ) : null}
               </div>
 
-              {/* 严格单一主按钮层级：未修改时 AI 生成大纲为主按钮，有未保存修改时 保存大纲修改 升级为主按钮 */}
               <div className="bm-filter-bar">
-                <Tooltip
-                  title="大纲生成方式"
-                  content="对齐评分项模式按打分表编排目录（推荐）；自由模式按通用结构生成。"
-                >
+                {outlineNodes.length === 0 ? (
+                  <>
+                    <Tooltip
+                      title="目录生成方式"
+                      content="按招标评分项生成可确保每项打分点都有对应章节；按通用结构生成适合无评分表的项目。"
+                    >
+                      <select
+                        value={outlineMode}
+                        onChange={(e) => setOutlineMode(e.target.value)}
+                        className="bm-select bm-select-sm"
+                        style={{ width: 'auto', minWidth: '188px' }}
+                      >
+                        <option value="aligned">按招标评分项生成目录（推荐）</option>
+                        <option value="free">按通用标书结构生成</option>
+                      </select>
+                    </Tooltip>
+                    <button
+                      type="button"
+                      onClick={handleGenerateOutline}
+                      disabled={loading || !selectedProjectId}
+                      className="bm-btn bm-btn-primary bm-btn-sm"
+                    >
+                      {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                      {loading ? generatingProgress || '生成中...' : 'AI 生成目录'}
+                    </button>
+                  </>
+                ) : hasUnsavedOutline ? (
+                  <>
+                    {(hasSavedOutline || chapters.length > 0) && selectedProjectId && (
+                      <button
+                        type="button"
+                        onClick={() => void loadOutline(selectedProjectId, true)}
+                        disabled={outlineSaving || loading}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        <RotateCcw size={13} />
+                        放弃修改
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSaveOutline}
+                      disabled={outlineSaving || !selectedProjectId}
+                      className="bm-btn bm-btn-primary bm-btn-sm"
+                    >
+                      {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                      {outlineSaving ? '保存中...' : '保存目录修改'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowRegenBar((v) => !v)}
+                      disabled={loading || !selectedProjectId}
+                      className={`bm-btn bm-btn-sm ${showRegenBar ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                    >
+                      {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                      <span>{loading ? generatingProgress || '生成中...' : '重新生成目录'}</span>
+                      {!loading && (showRegenBar ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                    </button>
+                    {chapters.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => requestSectionChange('generate')}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        进入撰写正文 <ArrowRight size={13} />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleSaveOutline}
+                        disabled={outlineSaving || !selectedProjectId}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                        {outlineSaving ? '保存中...' : '保存并同步目录'}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 按需展开的「重新生成目录」设置条（平时隐藏，避免占满顶栏或误点覆盖） */}
+            {showRegenBar && outlineNodes.length > 0 && !hasUnsavedOutline && (
+              <div
+                style={{
+                  marginBottom: '12px',
+                  padding: '10px 14px',
+                  borderRadius: '9px',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    重新生成方式
+                  </span>
                   <select
                     value={outlineMode}
                     onChange={(e) => setOutlineMode(e.target.value)}
                     className="bm-select bm-select-sm"
-                    style={{ width: 'auto', minWidth: '172px' }}
+                    style={{ width: 'auto', minWidth: '188px' }}
                   >
-                    <option value="aligned">对齐评分项模式（推荐）</option>
-                    <option value="free">自由模式</option>
+                    <option value="aligned">按招标评分项生成目录（推荐）</option>
+                    <option value="free">按通用标书结构生成</option>
                   </select>
-                </Tooltip>
-                <Tooltip
-                  title="AI 生成大纲"
-                  content="按招标解读结果自动生成多级目录。"
-                >
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    重新生成将覆盖当前目录结构
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <button
                     type="button"
-                    onClick={handleGenerateOutline}
+                    onClick={() => setShowRegenBar(false)}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowRegenBar(false);
+                      void handleGenerateOutline();
+                    }}
                     disabled={loading || !selectedProjectId}
-                    className={`bm-btn bm-btn-sm ${
-                      outlineDirty ? 'bm-btn-secondary' : 'bm-btn-primary'
-                    }`}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
                   >
-                    {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                    {loading ? generatingProgress || '生成中...' : 'AI 生成大纲'}
+                    <Sparkles size={13} />
+                    <span>开始重新生成</span>
                   </button>
-                </Tooltip>
-                <Tooltip
-                  title="标准章节目录库"
-                  content="内置 5 套常用标书分册结构，可追加或替换。"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setShowTemplateDrawer((v) => !v)}
-                    disabled={!selectedProjectId}
-                    className={`bm-btn bm-btn-sm ${
-                      showTemplateDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
-                    }`}
-                  >
-                    <Layers size={13} />
-                    标准章节目录库
-                    {showTemplateDrawer ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  </button>
-                </Tooltip>
-                <Tooltip title="手动添加一级章节" content="在大纲末尾新增一级章节。">
-                  <button
-                    type="button"
-                    onClick={handleAddRootOutlineNode}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                  >
-                    <Plus size={13} /> 添加章节
-                  </button>
-                </Tooltip>
-                <Tooltip
-                  title="保存标书大纲"
-                  content="保存目录并同步更新正文列表与评分覆盖率。"
-                >
-                  <button
-                    type="button"
-                    onClick={handleSaveOutline}
-                    disabled={outlineSaving || outlineNodes.length === 0 || !selectedProjectId}
-                    className={`bm-btn bm-btn-sm ${
-                      outlineDirty || Boolean(editingNode) ? 'bm-btn-primary' : 'bm-btn-secondary'
-                    }`}
-                  >
-                    {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                    {outlineSaving ? '保存中...' : outlineDirty || Boolean(editingNode) ? '保存大纲修改' : '保存大纲'}
-                  </button>
-                </Tooltip>
+                </div>
               </div>
-            </div>
+            )}
 
             {outlineSaveMsg && (
               <div
@@ -6303,7 +7068,6 @@ export default function GeneratePage() {
               </div>
             )}
 
-            {/* 可折叠「插入标准标书分册目录（原结构模板）」面板 */}
             {/* 标准目录骨架后台异步生成实时进度条 */}
             {structureProgress && (
               <div
@@ -6369,127 +7133,6 @@ export default function GeneratePage() {
               </div>
             )}
 
-            {showTemplateDrawer && (
-              <div
-                style={{
-                  marginBottom: '16px',
-                  padding: '16px',
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '10px',
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'flex-start',
-                    gap: '10px',
-                    marginBottom: '12px',
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: '14px',
-                      fontWeight: 600,
-                      color: 'var(--color-text)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                    }}
-                  >
-                    <Layers size={15} color="var(--color-primary)" />
-                    标准分册目录模板
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowTemplateDrawer(false)}
-                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                    title="收起"
-                  >
-                    <X size={15} />
-                  </button>
-                </div>
-
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))',
-                    gap: '10px',
-                  }}
-                >
-                  {STRUCTURE_TEMPLATES.map((tpl) => {
-                    const isAppending = structureLoadingKey === `${tpl.key}:append`;
-                    const isReplacing = structureLoadingKey === `${tpl.key}:replace`;
-                    const busy = structureLoadingKey !== null;
-                    return (
-                      <div
-                        key={tpl.key}
-                        style={{
-                          padding: '12px 14px',
-                          background: 'var(--color-surface)',
-                          border: '1px solid var(--color-border)',
-                          borderRadius: '8px',
-                          boxShadow: 'var(--shadow-xs)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          justifyContent: 'space-between',
-                          gap: '10px',
-                        }}
-                      >
-                        <div>
-                          <div
-                            style={{
-                              fontWeight: 600,
-                              fontSize: '13px',
-                              color: 'var(--color-text)',
-                              marginBottom: '3px',
-                            }}
-                          >
-                            {tpl.label}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--color-text-secondary)',
-                              lineHeight: 1.45,
-                            }}
-                          >
-                            {tpl.desc}
-                          </div>
-                        </div>
-                        <div style={{ display: 'flex', gap: '6px' }}>
-                          <button
-                            type="button"
-                            disabled={busy || !selectedProjectId}
-                            onClick={() => void handleApplyStructureTemplate(tpl.key, 'append')}
-                            className="bm-btn bm-btn-soft bm-btn-sm"
-                            style={{ flex: 1, height: '28px', padding: '0 8px' }}
-                          >
-                            {isAppending ? (
-                              <Loader2 size={12} className="animate-spin" />
-                            ) : (
-                              <Plus size={12} />
-                            )}
-                            {isAppending ? '追加中...' : '追加到大纲'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy || !selectedProjectId}
-                            onClick={() => void handleApplyStructureTemplate(tpl.key, 'replace')}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                            style={{ height: '28px', padding: '0 8px' }}
-                          >
-                            {isReplacing ? '替换中...' : '替换当前大纲'}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {/* 大纲调整后的覆盖率过期提示 */}
             {(outlineCoverageStale || outlineDirty) && outlineNodes.length > 0 && coverageStatus !== 'loading' && (
               <div
@@ -6505,7 +7148,7 @@ export default function GeneratePage() {
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
                   <Info size={14} style={{ flexShrink: 0 }} />
-                  <span>大纲已调整，请重新评估评分覆盖率。</span>
+                  <span>目录已调整，请点击右上角「保存目录修改」同步至正文页，或重新核对评分覆盖率。</span>
                 </div>
                 {selectedProjectId && (
                   <button
@@ -6515,128 +7158,340 @@ export default function GeneratePage() {
                     className="bm-btn bm-btn-soft bm-btn-sm"
                     style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                   >
-                    <RefreshCw size={12} /> 重新评估覆盖率
+                    <RefreshCw size={12} /> 重新核对覆盖率
                   </button>
                 )}
               </div>
             )}
 
-            {/* 大纲 coverage 映射覆盖告警（未映射评分项 / ★条款 / 缺失格式锚点） */}
-            {outlineRootCoverage && (
-              <div
-                className="bm-callout bm-callout-warning"
-                style={{ marginBottom: '12px', flexDirection: 'column', gap: '6px' }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, fontSize: '13px' }}>
-                  <AlertTriangle size={15} />
-                  <span>大纲映射覆盖提醒：存在尚未映射到章节的招标关键项</span>
+            {/* 评分项漏项核对（防丢分检查）：置于目录树上方，生成大纲后首屏立即可见 */}
+            {selectedProjectId &&
+              (outlineNodes.length > 0 ||
+                Boolean(scoreCoverage) ||
+                coverageStatus === 'loading' ||
+                coverageStatus === 'no_matrix' ||
+                coverageStatus === 'error') && (
+                <div style={{ marginBottom: '12px' }}>
+                  {scoreCoverage ? (
+                    <ScoreCoveragePanel
+                      scoreCoverage={scoreCoverage}
+                      outlineNodes={outlineNodes}
+                      syncing={coverageSyncing}
+                      feedbackMsg={coverageFeedbackMsg}
+                      onAddSectionToOutline={handleAddCoverageSection}
+                      onAddAllUncovered={handleAddAllUncoveredSections}
+                      onRecheck={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
+                      rechecking={coverageStatus === 'loading'}
+                    />
+                  ) : coverageStatus === 'loading' ? (
+                    <div
+                      className="bm-callout bm-callout-info"
+                      style={{ alignItems: 'center', padding: '9px 12px', gap: '8px' }}
+                    >
+                      <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                      <span>正在对照招标评分表核对目录漏项...</span>
+                    </div>
+                  ) : coverageStatus === 'no_matrix' ? (
+                    <div
+                      className="bm-callout bm-callout-info"
+                      style={{
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                        padding: '9px 12px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 280px' }}>
+                        <Info size={15} style={{ flexShrink: 0 }} />
+                        <span>
+                          {coverageInfoMsg || '暂未提取评分细则，完成「招标解读」后将自动核对目录漏项。'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/interpret')}
+                        className="bm-btn bm-btn-soft bm-btn-sm"
+                      >
+                        去「招标解读」提取评分细则 <ArrowRight size={12} />
+                      </button>
+                    </div>
+                  ) : coverageStatus === 'error' ? (
+                    <div
+                      className="bm-callout bm-callout-warning"
+                      style={{
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                        padding: '9px 12px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                        <span>{coverageInfoMsg || '评分漏项核对暂时不可用，请稍后重试'}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
+                        disabled={coverageSyncing}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        <RefreshCw size={12} /> 重新核对
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
-                {Array.isArray(outlineRootCoverage.unmapped_sp) && outlineRootCoverage.unmapped_sp.length > 0 && (
-                  <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
-                    <strong>未映射评分项（{outlineRootCoverage.unmapped_sp.length}）：</strong>
-                    {outlineRootCoverage.unmapped_sp
-                      .slice(0, 6)
-                      .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).item || (x as Record<string, unknown>).sp_id || JSON.stringify(x))))
-                      .join('、')}
-                  </div>
-                )}
-                {Array.isArray(outlineRootCoverage.unmapped_req) && outlineRootCoverage.unmapped_req.length > 0 && (
-                  <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
-                    <strong>未映射 ★/强制条款（{outlineRootCoverage.unmapped_req.length}）：</strong>
-                    {outlineRootCoverage.unmapped_req
-                      .slice(0, 6)
-                      .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).clause_no || (x as Record<string, unknown>).req_id || JSON.stringify(x))))
-                      .join('、')}
-                  </div>
-                )}
-                {Array.isArray(outlineRootCoverage.format_missing) && outlineRootCoverage.format_missing.length > 0 && (
-                  <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
-                    <strong>缺失投标文件组成锚点（{outlineRootCoverage.format_missing.length}）：</strong>
-                    {outlineRootCoverage.format_missing
-                      .slice(0, 6)
-                      .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
-                      .join('、')}
-                  </div>
-                )}
-              </div>
-            )}
+              )}
 
-            {/* 大纲树 */}
+            {/* 补充条款与格式查漏提醒（已有上方评分核对时不再重复展示评分项） */}
+            {outlineRootCoverage && (() => {
+              const unmappedSp = !scoreCoverage && Array.isArray(outlineRootCoverage.unmapped_sp) ? outlineRootCoverage.unmapped_sp : [];
+              const unmappedReq = Array.isArray(outlineRootCoverage.unmapped_req) ? outlineRootCoverage.unmapped_req : [];
+              const formatMissing = Array.isArray(outlineRootCoverage.format_missing) ? outlineRootCoverage.format_missing : [];
+              if (unmappedSp.length === 0 && unmappedReq.length === 0 && formatMissing.length === 0) {
+                return null;
+              }
+              const summaryParts: string[] = [];
+              if (unmappedSp.length > 0) summaryParts.push(`未对应评分项 ${unmappedSp.length} 项`);
+              if (unmappedReq.length > 0) summaryParts.push(`未对应 ★/强制条款 ${unmappedReq.length} 项`);
+              if (formatMissing.length > 0) summaryParts.push(`疑似缺失标书组成 ${formatMissing.length} 项`);
+              return (
+                <details
+                  className="bm-callout bm-callout-warning"
+                  style={{ marginBottom: '12px', display: 'block', padding: '9px 12px' }}
+                >
+                  <summary
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      fontWeight: 600,
+                      fontSize: '12.5px',
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                      listStyle: 'none',
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>
+                      强制条款与组成查漏提醒：{summaryParts.join(' · ')}（点击展开明细）
+                    </span>
+                  </summary>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '8px', paddingLeft: '20px' }}>
+                    {unmappedSp.length > 0 && (
+                      <div style={{ fontSize: '12px', lineHeight: 1.55 }}>
+                        <strong>尚未对应的评分项（{unmappedSp.length}）：</strong>
+                        {unmappedSp
+                          .slice(0, 6)
+                          .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).item || (x as Record<string, unknown>).sp_id || JSON.stringify(x))))
+                          .join('、')}
+                      </div>
+                    )}
+                    {unmappedReq.length > 0 && (
+                      <div style={{ fontSize: '12px', lineHeight: 1.55 }}>
+                        <strong>尚未对应的 ★/强制条款（{unmappedReq.length}）：</strong>
+                        {unmappedReq
+                          .slice(0, 6)
+                          .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).clause_no || (x as Record<string, unknown>).req_id || JSON.stringify(x))))
+                          .join('、')}
+                      </div>
+                    )}
+                    {formatMissing.length > 0 && (
+                      <div style={{ fontSize: '12px', lineHeight: 1.55 }}>
+                        <strong>可能缺失的标书必备组成（{formatMissing.length}）：</strong>
+                        {formatMissing
+                          .slice(0, 6)
+                          .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
+                          .join('、')}
+                      </div>
+                    )}
+                  </div>
+                </details>
+              );
+            })()}
+
+            {/* Zone 3: 大纲树容器（自带贴身结构工具栏 + 末尾新增行，避免所有操作堆在页面顶栏） */}
             {outlineNodes.length > 0 ? (
               <div
                 style={{
                   border: '1px solid var(--color-border)',
                   borderRadius: '10px',
-                  padding: '8px',
-                  maxHeight: '440px',
-                  overflowY: 'auto',
+                  overflow: 'hidden',
                   background: 'var(--color-surface)',
                 }}
               >
-                {outlineNodes.map((node) => renderOutlineNode(node))}
-              </div>
-            ) : (
-              <div
-                className="bm-empty"
-                style={{
-                  background: 'var(--color-surface-subtle)',
-                  borderRadius: '10px',
-                  border: '1px dashed var(--color-border-strong)',
-                  gap: '10px',
-                }}
-              >
-                <ListTree size={28} color="var(--color-text-muted)" />
-                <div style={{ fontSize: '13px', maxWidth: '540px', lineHeight: 1.6 }}>
-                  {outlineResult
-                    ? '大纲格式异常，请展开下方原始结果排查'
-                    : outlineDirty && (hasSavedOutline || chapters.length > 0)
-                      ? '编辑区大纲已清空（未保存），可重新加载或重新生成'
-                      : '暂无标书大纲，可 AI 生成、手动添加或从目录库插入'}
-                </div>
-                {selectedProjectId && (
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
-                    <button
-                      type="button"
-                      onClick={() => void handleGenerateOutline()}
-                      disabled={loading}
-                      className="bm-btn bm-btn-primary bm-btn-sm"
+                {/* 目录树贴身子工具栏：常用模板 / 添加章节 / 折叠展开子节 */}
+                <div
+                  style={{
+                    padding: '8px 12px',
+                    background: 'var(--color-surface-subtle)',
+                    borderBottom: '1px solid var(--color-border)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>
+                    章节结构
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    <Tooltip
+                      title="常用章节模板"
+                      content="内置商务、技术、实施、报价、资质 5 套常见标书分册模板，可一键追加到当前目录或替换整个目录。"
                     >
-                      {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                      AI 生成大纲
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowTemplateDrawer((v) => !v)}
+                        disabled={!selectedProjectId}
+                        className={`bm-btn bm-btn-sm ${
+                          showTemplateDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
+                        }`}
+                        style={{ height: '26px', padding: '0 9px', fontSize: '12px' }}
+                      >
+                        <Layers size={12} />
+                        常用章节模板
+                        {showTemplateDrawer ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      </button>
+                    </Tooltip>
                     <button
                       type="button"
                       onClick={handleAddRootOutlineNode}
                       className="bm-btn bm-btn-secondary bm-btn-sm"
+                      style={{ height: '26px', padding: '0 9px', fontSize: '12px' }}
                     >
-                      <Plus size={13} />
-                      添加章节
+                      <Plus size={12} /> 添加章节
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void loadOutline(selectedProjectId, true)}
-                      disabled={loading}
-                      className="bm-btn bm-btn-soft bm-btn-sm"
-                    >
-                      <RotateCcw size={13} />
-                      重新加载已存大纲
-                    </button>
-                    {!showTemplateDrawer && (
+                    {outlineParentIds.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setShowTemplateDrawer(true)}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        onClick={handleToggleAllOutlineCollapse}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px' }}
+                        title={allOutlineCollapsed ? '展开全部子章节' : '折叠全部子章节'}
                       >
-                        <Layers size={13} />
-                        展开标准章节目录库
+                        {allOutlineCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                        {allOutlineCollapsed ? '展开子节' : '折叠子节'}
                       </button>
                     )}
                   </div>
-                )}
+                </div>
+
+                {/* 点击「常用章节模板」直接在此处展开，所见即所得 */}
+                {templateDrawerPanel}
+
+                <div style={{ padding: '8px' }}>
+                  <DndContext
+                    sensors={outlineSensors}
+                    collisionDetection={closestCenter}
+                    onDragEnd={handleOutlineDragEnd}
+                  >
+                    <SortableContext
+                      items={outlineNodes.map((n) => n.id)}
+                      strategy={verticalListSortingStrategy}
+                    >
+                      {outlineNodes.map((node, idx) =>
+                        renderOutlineNode(node, 0, idx, outlineNodes.length),
+                      )}
+                    </SortableContext>
+                  </DndContext>
+
+                  {/* 目录末尾就地新增入口 */}
+                  <button
+                    ref={outlineBottomAddRef}
+                    type="button"
+                    onClick={handleAddRootOutlineNode}
+                    style={{
+                      marginTop: '8px',
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      border: '1px dashed var(--color-border-strong)',
+                      background: 'var(--color-surface-subtle)',
+                      color: 'var(--color-text-secondary)',
+                      fontSize: '12.5px',
+                      fontWeight: 500,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '6px',
+                      transition: 'border-color var(--transition-fast), color var(--transition-fast)',
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>在目录末尾添加一级章节</span>
+                  </button>
+                </div>
               </div>
+            ) : (
+              <>
+                {templateDrawerPanel}
+                <div
+                  className="bm-empty"
+                  style={{
+                    background: 'var(--color-surface-subtle)',
+                    borderRadius: '10px',
+                    border: '1px dashed var(--color-border-strong)',
+                    gap: '10px',
+                  }}
+                >
+                  <ListTree size={28} color="var(--color-text-muted)" />
+                  <div style={{ fontSize: '13px', maxWidth: '540px', lineHeight: 1.6 }}>
+                    {outlineResult
+                      ? '目录解析结果为空，请点击「AI 生成目录」重试或手动添加章节'
+                      : outlineDirty && (hasSavedOutline || chapters.length > 0)
+                        ? '编辑区目录已清空（未保存），可重新加载已存目录或重新生成'
+                        : '暂无标书目录，可点击「AI 生成目录」、手动添加或从常用模板快速套用'}
+                  </div>
+                  {selectedProjectId && (
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateOutline()}
+                        disabled={loading}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                        AI 生成目录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddRootOutlineNode}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        <Plus size={13} />
+                        添加章节
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void loadOutline(selectedProjectId, true)}
+                        disabled={loading}
+                        className="bm-btn bm-btn-soft bm-btn-sm"
+                      >
+                        <RotateCcw size={13} />
+                        重新加载已存目录
+                      </button>
+                      {!showTemplateDrawer && (
+                        <button
+                          type="button"
+                          onClick={() => setShowTemplateDrawer(true)}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <Layers size={13} />
+                          展开常用章节模板
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
             )}
 
-            {/* 底部快捷动作与折叠详情 */}
+            {/* 底部折叠依据与长目录底端快捷推进（仅大纲较长时在底端重复推进/保存，短目录不冗余） */}
+            {(outlineBasis || outlineNodes.length >= 6) && (
             <div className="bm-toolbar" style={{ marginTop: '14px' }}>
               <div style={{ display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap' }}>
                 {outlineBasis && (
@@ -6650,7 +7505,7 @@ export default function GeneratePage() {
                         fontWeight: 500,
                       }}
                     >
-                      查看生成依据（{outlineBasis.mode === 'aligned' ? '对齐评分项模式' : '自由模式'} · 匹配{' '}
+                      查看生成依据（{outlineBasis.mode === 'aligned' ? '按评分项生成' : '通用结构'} · 匹配{' '}
                       {outlineBasis.matchedCount} 项）
                     </summary>
                     <div
@@ -6695,136 +7550,41 @@ export default function GeneratePage() {
                         </div>
                       ) : (
                         <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                          自由模式或自定义大纲：未绑定初始评分映射，请结合下方「大纲评分项覆盖诊断」查漏补缺。
+                          通用结构或自定义目录：未绑定初始评分映射，请结合上方「评分项漏项核对」查漏补缺。
                         </div>
                       )}
                     </div>
                   </details>
                 )}
-                {outlineResult && (
-                  <details>
-                    <summary
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-text-secondary)',
-                        cursor: 'pointer',
-                        userSelect: 'none',
-                      }}
-                    >
-                      查看原始 JSON
-                    </summary>
-                    <CopyableJson data={outlineResult} maxheight="180px" />
-                  </details>
-                )}
               </div>
 
-              {chapters.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => requestSectionChange('generate')}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
-                >
-                  大纲就绪，进入「② 章节正文生成与精修」 <ArrowRight size={13} />
-                </button>
+              {outlineNodes.length >= 6 && (
+                hasUnsavedOutline ? (
+                  <button
+                    type="button"
+                    onClick={handleSaveOutline}
+                    disabled={outlineSaving || !selectedProjectId}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
+                  >
+                    {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                    {outlineSaving ? '保存中...' : '保存目录修改'}
+                  </button>
+                ) : chapters.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => requestSectionChange('generate')}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
+                  >
+                    目录就绪，进入「② 撰写章节正文」 <ArrowRight size={13} />
+                  </button>
+                ) : null
               )}
             </div>
-          </div>
-
-          {/* Card 2: 内置实时「大纲评分项覆盖诊断」 */}
-          <div className="bm-card bm-card-pad">
-            <div className="bm-card-header" style={{ alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h3 className="bm-section-title">
-                  <Target size={16} color="var(--color-success)" />
-                  大纲评分项覆盖诊断
-                </h3>
-                {coverageStatus === 'loading' && (
-                  <span
-                    className="bm-section-meta"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <Loader2 size={12} className="animate-spin" /> 诊断中...
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
-                disabled={coverageStatus === 'loading' || coverageSyncing || !selectedProjectId}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <RefreshCw size={13} className={coverageStatus === 'loading' ? 'animate-spin' : ''} />
-                重新诊断覆盖率
-              </button>
-            </div>
-
-            {!selectedProjectId ? (
-              <div
-                className="bm-empty"
-                style={{
-                  background: 'var(--color-surface-subtle)',
-                  borderRadius: '8px',
-                  padding: '24px',
-                }}
-              >
-                <span style={{ fontSize: '13px' }}>请先在顶部选择一个项目</span>
-              </div>
-            ) : coverageStatus === 'no_matrix' ? (
-              <div
-                className="bm-callout bm-callout-info"
-                style={{
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 320px' }}>
-                  <Info size={16} style={{ flexShrink: 0 }} />
-                  <span>
-                    {coverageInfoMsg || '暂未提取评分细则，完成「招标解读」后将自动诊断。'}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => navigate('/interpret')}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
-                >
-                  去「招标解读」提取评分细则 <ArrowRight size={12} />
-                </button>
-              </div>
-            ) : coverageStatus === 'error' ? (
-              <div className="bm-callout bm-callout-warning" style={{ alignItems: 'center' }}>
-                <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-                <span>{coverageInfoMsg || '覆盖率诊断暂时不可用，请稍后重试'}</span>
-              </div>
-            ) : scoreCoverage ? (
-              <ScoreCoveragePanel
-                scoreCoverage={scoreCoverage}
-                outlineNodes={outlineNodes}
-                syncing={coverageSyncing}
-                feedbackMsg={coverageFeedbackMsg}
-                onAddSectionToOutline={handleAddCoverageSection}
-                onAddAllUncovered={handleAddAllUncoveredSections}
-              />
-            ) : (
-              <div
-                className="bm-empty"
-                style={{
-                  background: 'var(--color-surface-subtle)',
-                  borderRadius: '8px',
-                  padding: '28px 20px',
-                }}
-              >
-                <span style={{ fontSize: '13px' }}>
-                  {coverageStatus === 'loading'
-                    ? '正在诊断覆盖率...'
-                    : '生成或保存大纲后自动展示覆盖诊断'}
-                </span>
-              </div>
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ══════════════════════════════════════════════════════════════════
           Tab 2: ② 章节正文生成与精修（左右双栏 Master-Detail 工作台）
@@ -6906,12 +7666,13 @@ export default function GeneratePage() {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: '296px minmax(0, 1fr)',
+                gridTemplateColumns: chapterSidebarCollapsed ? 'minmax(0, 1fr)' : '276px minmax(0, 1fr)',
                 gap: '16px',
                 alignItems: 'start',
               }}
             >
-              {/* 左侧栏 (296px)：章节目录、生成模式与批量生成 */}
+              {/* 左侧栏 (276px，可一键收起进入全宽专注阅读/编辑)：章节目录、生成模式与批量生成 */}
+              {!chapterSidebarCollapsed && (
               <div
                 className="bm-card"
                 style={{
@@ -6920,38 +7681,49 @@ export default function GeneratePage() {
                   overflow: 'hidden',
                 }}
               >
-                {/* 进度概览 */}
-                <div style={{ padding: '14px 16px 12px' }}>
+                {/* 进度概览 + 主批量按钮 */}
+                <div style={{ padding: '13px 14px 11px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div
                     style={{
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      marginBottom: '8px',
+                      gap: '6px',
                     }}
                   >
-                    <span
-                      style={{
-                        fontSize: '14px',
-                        fontWeight: 600,
-                        color: 'var(--color-text)',
-                      }}
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', minWidth: 0 }}>
+                      <span
+                        style={{
+                          fontSize: '14px',
+                          fontWeight: 600,
+                          color: 'var(--color-text)',
+                        }}
+                      >
+                        章节目录
+                      </span>
+                      <span
+                        style={{
+                          fontSize: '11.5px',
+                          fontWeight: 600,
+                          fontVariantNumeric: 'tabular-nums',
+                          color:
+                            completedChaptersCount === chapters.length
+                              ? 'var(--color-success)'
+                              : 'var(--color-primary)',
+                        }}
+                      >
+                        {completedChaptersCount}/{chapters.length} 章 · {totalGeneratedWords.toLocaleString()} 字
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setChapterSidebarCollapsed(true)}
+                      title="收起左侧目录栏，正文区域全宽展开"
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ height: '24px', padding: '0 6px', fontSize: '11.5px', flexShrink: 0 }}
                     >
-                      章节目录
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        fontVariantNumeric: 'tabular-nums',
-                        color:
-                          completedChaptersCount === chapters.length
-                            ? 'var(--color-success)'
-                            : 'var(--color-primary)',
-                      }}
-                    >
-                      {completedChaptersCount}/{chapters.length} 章
-                    </span>
+                      收起
+                    </button>
                   </div>
                   <div
                     style={{
@@ -6978,178 +7750,6 @@ export default function GeneratePage() {
                       }}
                     />
                   </div>
-                  <div
-                    style={{
-                      fontSize: '12px',
-                      color: 'var(--color-text-secondary)',
-                      marginTop: '6px',
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
-                  >
-                    累计正文约 {totalGeneratedWords.toLocaleString()} 字
-                  </div>
-                </div>
-
-                {/* 批量生成工具区：模式选择 + 批量生成（次级于右侧单章主操作） */}
-                <div
-                  style={{
-                    padding: '12px 14px',
-                    background: 'var(--color-surface-subtle)',
-                    borderTop: '1px solid var(--color-border)',
-                    borderBottom: '1px solid var(--color-border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '8px',
-                  }}
-                >
-                  <div>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        marginBottom: '4px',
-                      }}
-                    >
-                      <label
-                        htmlFor="bm-gen-mode-select"
-                        style={{
-                          fontSize: '11.5px',
-                          fontWeight: 500,
-                          color: 'var(--color-text-secondary)',
-                        }}
-                      >
-                        章节编写方式
-                      </label>
-                      <InfoTip
-                        title="章节编写方式"
-                        content="结合知识库+大纲：引用企业素材并按大纲撰写；严格仅用知识库：仅整理原文不发挥；按大纲编写：无知识库时按行业方案生成；自由扩充：拓展亮点方案。"
-                      />
-                    </div>
-                    <select
-                      id="bm-gen-mode-select"
-                      value={genMode}
-                      onChange={(e) => setGenMode(e.target.value)}
-                      disabled={isCurrentChapterStreaming || batchRunning}
-                      className="bm-select bm-select-sm"
-                    >
-                      <option value="A">结合企业知识库 + 大纲编写（推荐）</option>
-                      <option value="B">严格仅用企业知识库（客观资质专用）</option>
-                      <option value="C">按招标要求与大纲编写（无需知识库）</option>
-                      <option value="D">自由发散扩充构思（亮点方案适用）</option>
-                    </select>
-                  </div>
-
-                  {/* 全局 AI 配图开关（单章与一键批量生成全部章节通用） */}
-                  <div
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: '7px',
-                      background: 'var(--color-surface)',
-                      border: `1px solid ${
-                        enableIllustration && !aiImageStatus.effectiveConfigured
-                          ? 'var(--color-warning)'
-                          : 'var(--color-border)'
-                      }`,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '5px',
-                    }}
-                  >
-                    <label
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: '7px',
-                        cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        color: 'var(--color-text)',
-                        lineHeight: 1.4,
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={enableIllustration}
-                        onChange={(e) => setEnableIllustration(e.target.checked)}
-                        disabled={isCurrentChapterStreaming || batchRunning}
-                        style={{
-                          width: '14px',
-                          height: '14px',
-                          marginTop: '2px',
-                          flexShrink: 0,
-                          cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
-                        }}
-                      />
-                      <span>自动生成章节配图（全书通用）</span>
-                    </label>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '6px',
-                        flexWrap: 'wrap',
-                        paddingLeft: '21px',
-                        fontSize: '11px',
-                      }}
-                    >
-                      <span
-                        style={{
-                          color: aiImageProvidersLoading
-                            ? 'var(--color-text-muted)'
-                            : aiImageStatus.effectiveConfigured
-                              ? 'var(--color-success)'
-                              : 'var(--color-warning-hover)',
-                          lineHeight: 1.4,
-                        }}
-                      >
-                        {aiImageProvidersLoading
-                          ? '读取配图模型...'
-                          : aiImageStatus.effectiveConfigured
-                            ? `模型就绪：${
-                                aiImageStatus.selectedProviderInfo
-                                  ? aiImageStatus.selectedProviderInfo.display_name ||
-                                    aiImageStatus.selectedProviderInfo.name
-                                  : aiImageStatus.activeSummary
-                              }`
-                            : '未配置配图模型'}
-                      </span>
-                      {!aiImageProvidersLoading && !aiImageStatus.effectiveConfigured ? (
-                        <button
-                          type="button"
-                          onClick={() => navigate('/settings?tab=llm')}
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            padding: 0,
-                            color: 'var(--color-primary)',
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                            textDecoration: 'underline',
-                          }}
-                        >
-                          前往模型配置
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setActiveToolDrawer('illustration')}
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            padding: 0,
-                            color: 'var(--color-primary)',
-                            fontSize: '11px',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          配图参数
-                        </button>
-                      )}
-                    </div>
-                  </div>
 
                   {batchRunning ? (
                     <button
@@ -7162,60 +7762,270 @@ export default function GeneratePage() {
                       {batchProgress ? ` (${batchProgress.completed}/${batchProgress.total})` : ''}
                     </button>
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <Tooltip
-                        display="block"
-                        title="一键生成未完成章节"
-                        content="后台批量撰写待生成章节，不覆盖已有正文。"
+                    <Tooltip
+                      display="block"
+                      title="一键生成未完成章节"
+                      content="按当前写作设置自动生成所有尚未完成的章节，不会覆盖已有正文。"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleBatchGenerate(false)}
+                        disabled={hasActiveChapterTasks || pendingChaptersCount === 0}
+                        className={`bm-btn bm-btn-sm ${
+                          pendingChaptersCount > 0 && !hasActiveChapterTasks
+                            ? 'bm-btn-soft'
+                            : 'bm-btn-secondary'
+                        }`}
+                        style={{ width: '100%' }}
                       >
-                        <button
-                          type="button"
-                          onClick={() => void handleBatchGenerate(false)}
-                          disabled={hasActiveChapterTasks || pendingChaptersCount === 0}
-                          className={`bm-btn bm-btn-sm ${
-                            pendingChaptersCount > 0 && !hasActiveChapterTasks
-                              ? 'bm-btn-soft'
-                              : 'bm-btn-secondary'
-                          }`}
-                          style={{ width: '100%' }}
-                        >
-                          <Play size={12} />
-                          {hasActiveChapterTasks
-                            ? '单章生成中...'
-                            : pendingChaptersCount === 0
-                              ? '全部章节已生成'
-                              : `一键生成未完成章节 (${pendingChaptersCount})`}
-                        </button>
-                      </Tooltip>
+                        <Play size={12} />
+                        {hasActiveChapterTasks
+                          ? '单章生成中...'
+                          : pendingChaptersCount === 0
+                            ? '全部章节已生成'
+                            : `一键生成未完成章节 (${pendingChaptersCount})`}
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
 
-                      {completedChaptersCount > 0 && (
-                        <Tooltip
-                          display="block"
-                          title="重新生成全部章节"
-                          content="重写全书章节，旧稿自动备份至历史版本。"
+                {/* 默认折叠的写作与配图设置条（收起后左侧目录区更清爽） */}
+                <div
+                  style={{
+                    background: 'var(--color-surface-subtle)',
+                    borderTop: '1px solid var(--color-border)',
+                    borderBottom: '1px solid var(--color-border)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShowBatchSettings((prev) => !prev)}
+                    aria-expanded={showBatchSettings}
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      padding: '8px 14px',
+                      border: 'none',
+                      background: 'transparent',
+                      cursor: 'pointer',
+                      fontSize: '12px',
+                      color: 'var(--color-text-secondary)',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <SlidersHorizontal size={12} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {GEN_MODE_SHORT_LABELS[genMode] || '知识库+大纲'} · 自动配图{enableIllustration ? '开' : '关'}
+                      </span>
+                    </span>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '2px',
+                        color: 'var(--color-primary)',
+                        fontWeight: 500,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {showBatchSettings ? '收起' : '写作设置'}
+                      {showBatchSettings ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    </span>
+                  </button>
+
+                  {showBatchSettings && (
+                    <div
+                      style={{
+                        padding: '0 14px 12px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            marginBottom: '4px',
+                          }}
                         >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPendingConfirmAction({ type: 'batch_force_regenerate' });
-                              setOverwriteMsg(
-                                `确定要重新生成全部 ${chapters.length} 个章节吗？\n\n系统会在重写每一章前自动将原有正文备份至「历史版本」（可随时一键回退），并在后台异步逐章重新生成${
-                                  enableIllustration ? '（已勾选自动 AI 配图，将为全部章节逐一生成配图）' : ''
-                                }。\n生成期间每完成一章即可立即点击查看，切换其他页面后台也会继续运行。`,
-                              );
-                              setShowOverwriteConfirm(true);
-                            }}
-                            disabled={hasActiveChapterTasks || chapters.length === 0}
-                            className="bm-btn bm-btn-ghost bm-btn-sm"
+                          <label
+                            htmlFor="bm-gen-mode-select"
                             style={{
-                              width: '100%',
-                              border: '1px dashed var(--color-border-strong)',
-                              fontSize: '12px',
+                              fontSize: '11.5px',
+                              fontWeight: 500,
+                              color: 'var(--color-text-secondary)',
                             }}
                           >
-                            <RefreshCw size={12} /> 重新生成全部章节 ({chapters.length})
-                          </button>
-                        </Tooltip>
+                            章节编写方式
+                          </label>
+                          <InfoTip
+                            title="章节编写方式"
+                            content="结合知识库+大纲：引用企业素材并按大纲撰写；严格仅用知识库：仅整理原文不发挥；按大纲编写：无知识库时按行业方案生成；自由扩充：拓展亮点方案。"
+                          />
+                        </div>
+                        <select
+                          id="bm-gen-mode-select"
+                          value={genMode}
+                          onChange={(e) => setGenMode(e.target.value)}
+                          disabled={isCurrentChapterStreaming || batchRunning}
+                          className="bm-select bm-select-sm"
+                        >
+                          <option value="A">结合企业知识库 + 大纲编写（推荐）</option>
+                          <option value="B">严格仅用企业知识库（客观资质专用）</option>
+                          <option value="C">按招标要求与大纲编写（无需知识库）</option>
+                          <option value="D">自由发散扩充构思（亮点方案适用）</option>
+                        </select>
+                      </div>
+
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: '7px',
+                          background: 'var(--color-surface)',
+                          border: `1px solid ${
+                            enableIllustration && !aiImageStatus.effectiveConfigured
+                              ? 'var(--color-warning)'
+                              : 'var(--color-border)'
+                          }`,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '5px',
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: '7px',
+                            cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: 'var(--color-text)',
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={enableIllustration}
+                            onChange={(e) => setEnableIllustration(e.target.checked)}
+                            disabled={isCurrentChapterStreaming || batchRunning}
+                            style={{
+                              width: '14px',
+                              height: '14px',
+                              marginTop: '2px',
+                              flexShrink: 0,
+                              cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
+                            }}
+                          />
+                          <span>生成正文时自动配图（每章 1 张）</span>
+                        </label>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '6px',
+                            flexWrap: 'wrap',
+                            paddingLeft: '21px',
+                            fontSize: '11px',
+                          }}
+                        >
+                          <span
+                            style={{
+                              color: aiImageProvidersLoading
+                                ? 'var(--color-text-muted)'
+                                : aiImageStatus.effectiveConfigured
+                                  ? 'var(--color-success)'
+                                  : 'var(--color-warning-hover)',
+                              lineHeight: 1.4,
+                            }}
+                          >
+                            {aiImageProvidersLoading
+                              ? '读取配图模型...'
+                              : aiImageStatus.effectiveConfigured
+                                ? `已就绪：${
+                                    aiImageStatus.selectedProviderInfo
+                                      ? aiImageStatus.selectedProviderInfo.display_name ||
+                                        aiImageStatus.selectedProviderInfo.name
+                                      : aiImageStatus.activeSummary
+                                  }`
+                                : '未配置配图模型'}
+                          </span>
+                          {!aiImageProvidersLoading && !aiImageStatus.effectiveConfigured ? (
+                            <button
+                              type="button"
+                              onClick={() => navigate('/settings?tab=llm')}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                padding: 0,
+                                color: 'var(--color-primary)',
+                                fontSize: '11px',
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                                textDecoration: 'underline',
+                              }}
+                            >
+                              前往模型配置
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setActiveToolDrawer('illustration')}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                padding: 0,
+                                color: 'var(--color-primary)',
+                                fontSize: '11px',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              调整配图参数
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {!batchRunning && completedChaptersCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingConfirmAction({ type: 'batch_force_regenerate' });
+                            setOverwriteMsg(
+                              `确定要重新生成全部 ${chapters.length} 个章节吗？\n\n系统会在重写每一章前自动将原有正文备份至「历史版本」（可随时一键回退）${
+                                enableIllustration ? '，并同步重新生成各章配图' : ''
+                              }。\n生成期间每完成一章即可立即点击查看，切换其他页面后台也会继续运行。`,
+                            );
+                            setShowOverwriteConfirm(true);
+                          }}
+                          disabled={hasActiveChapterTasks || chapters.length === 0}
+                          className="bm-btn bm-btn-ghost bm-btn-sm"
+                          style={{
+                            width: '100%',
+                            border: '1px dashed var(--color-border-strong)',
+                            fontSize: '12px',
+                          }}
+                        >
+                          <RefreshCw size={12} /> 重新生成全部章节 ({chapters.length})
+                        </button>
                       )}
                     </div>
                   )}
@@ -7228,8 +8038,8 @@ export default function GeneratePage() {
                     flexDirection: 'column',
                     gap: '4px',
                     padding: '8px',
-                    maxHeight: 'calc(100vh - 340px)',
-                    minHeight: '260px',
+                    maxHeight: 'calc(100vh - 240px)',
+                    minHeight: '280px',
                     overflowY: 'auto',
                   }}
                 >
@@ -7365,28 +8175,26 @@ export default function GeneratePage() {
                                       : '待生成'}
                               </span>
                               {(isChIllustrating || showSupplementTag || showIllustrationTag || (ch.revision_count || 0) > 0) && (
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', flexShrink: 0 }}>
                                   {isChIllustrating && (
                                     <span
                                       title="后台正在为本章生成 AI 配图，正文可正常阅读与编辑"
                                       style={{
                                         display: 'inline-flex',
                                         alignItems: 'center',
-                                        gap: '3px',
-                                        fontSize: '11px',
+                                        gap: '2px',
+                                        fontSize: '10.5px',
                                         color: 'var(--color-primary)',
                                         background: 'var(--color-primary-light)',
                                         border: '1px solid var(--color-primary-border)',
-                                        padding: '0 6px',
+                                        padding: '0 5px',
                                         borderRadius: '999px',
                                         fontWeight: 500,
                                         fontVariantNumeric: 'tabular-nums',
                                       }}
                                     >
-                                      <Loader2 size={10} className="animate-spin" />
-                                      {chManualImageTask
-                                        ? `配图中 ${chManualImageTask.progress}%`
-                                        : '配图中'}
+                                      <Loader2 size={9} className="animate-spin" />
+                                      {chManualImageTask ? `${chManualImageTask.progress}%` : '配图'}
                                     </span>
                                   )}
                                   {showIllustrationTag && !isChIllustrating && (
@@ -7395,48 +8203,47 @@ export default function GeneratePage() {
                                       style={{
                                         display: 'inline-flex',
                                         alignItems: 'center',
-                                        gap: '3px',
-                                        fontSize: '11px',
+                                        gap: '2px',
+                                        fontSize: '10.5px',
                                         color: '#0369a1',
                                         background: '#e0f2fe',
-                                        border: '1px solid #bae6fd',
-                                        padding: '0 6px',
+                                        padding: '0 5px',
                                         borderRadius: '999px',
                                         fontWeight: 500,
                                       }}
                                     >
-                                      <ImageIcon size={10} /> 已配图
+                                      <ImageIcon size={9} /> 图
                                     </span>
                                   )}
                                   {showSupplementTag && (
                                     <span
+                                      title="本章已填写补充素材"
                                       style={{
-                                        fontSize: '11px',
+                                        fontSize: '10.5px',
                                         color: 'var(--color-primary)',
                                         background: 'var(--color-primary-light)',
-                                        padding: '1px 6px',
+                                        padding: '0 5px',
                                         borderRadius: '999px',
                                         fontWeight: 500,
                                       }}
                                     >
-                                      含素材
+                                      素材
                                     </span>
                                   )}
                                   {(ch.revision_count || 0) > 0 && (
                                     <span
                                       title={`本章已记录 ${ch.revision_count} 条多轮修改建议约束`}
                                       style={{
-                                        fontSize: '11px',
+                                        fontSize: '10.5px',
                                         color: '#7c3aed',
                                         background: '#f5f3ff',
-                                        border: '1px solid #ddd6fe',
-                                        padding: '0 6px',
+                                        padding: '0 5px',
                                         borderRadius: '999px',
                                         fontWeight: 500,
                                         fontVariantNumeric: 'tabular-nums',
                                       }}
                                     >
-                                      已精修 {ch.revision_count} 轮
+                                      精修{ch.revision_count}
                                     </span>
                                   )}
                                 </div>
@@ -7449,6 +8256,7 @@ export default function GeneratePage() {
                   })}
                 </div>
               </div>
+              )}
 
               {/* 右侧栏 (1fr)：专注型章节创作与精修工作台 */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
@@ -7474,14 +8282,10 @@ export default function GeneratePage() {
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
                         <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                         <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                          已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
-                          {batchActiveChapters.length > 0 ? (
+                          正在批量生成正文 · 已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
+                          {batchActiveChapters.length === 0 && batchProgress.title ? (
                             <>
-                              {' '}· 正在后台同时编写 <strong>{batchActiveChapters.length}</strong> 个章节
-                            </>
-                          ) : batchProgress.title ? (
-                            <>
-                              {' '}· 正在编写《<strong>{batchProgress.title}</strong>》
+                              {' '}· 正在撰写《<strong>{batchProgress.title}</strong>》
                             </>
                           ) : null}
                         </span>
@@ -7588,6 +8392,32 @@ export default function GeneratePage() {
                   >
                     <div style={{ minWidth: 0, flex: '1 1 280px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        {chapterSidebarCollapsed && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setChapterSidebarCollapsed(false)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                              style={{ height: '28px', padding: '0 9px', fontSize: '12px' }}
+                            >
+                              <ListTree size={13} />
+                              <span>展开目录 ({completedChaptersCount}/{chapters.length})</span>
+                            </button>
+                            <select
+                              aria-label="快速切换章节"
+                              value={selectedChapterId}
+                              onChange={(e) => requestChapterChange(e.target.value)}
+                              className="bm-select bm-select-sm"
+                              style={{ width: 'auto', maxWidth: '240px', height: '28px' }}
+                            >
+                              {chapters.map((ch, idx) => (
+                                <option key={ch.id} value={ch.id}>
+                                  {idx + 1}. {ch.title} {isChapterCompleted(ch.status) ? '✓' : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </>
+                        )}
                         <h3
                           style={{
                             fontSize: '16px',
@@ -7622,6 +8452,32 @@ export default function GeneratePage() {
                             <ImageIcon size={11} /> 已绑定配图
                           </span>
                         )}
+                        {!isSelectedChapterStreaming && (() => {
+                          const pendingCount = (streamContent.match(/【待补[^】]*】/g) || []).length;
+                          if (pendingCount === 0) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setManualEditMode(true);
+                                setTimeout(() => {
+                                  const el = manualEditorRef.current;
+                                  if (!el) return;
+                                  el.focus();
+                                  const m = el.value.match(/【待补[^】]*】/);
+                                  if (m && typeof m.index === 'number') {
+                                    el.setSelectionRange(m.index, m.index + m[0].length);
+                                  }
+                                }, 30);
+                              }}
+                              className="bm-badge bm-badge-warning"
+                              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+                              title="本章含未填写的【待补】占位项，点击切换至编辑并直接定位"
+                            >
+                              <AlertTriangle size={11} /> 待补 {pendingCount} 处（点击定位）
+                            </button>
+                          );
+                        })()}
                         {contentDirty && !isCurrentChapterStreaming && (
                           <span className="bm-badge bm-badge-warning">有未保存修改</span>
                         )}
@@ -7729,8 +8585,8 @@ export default function GeneratePage() {
                   >
                     <div className="bm-tabs-underline" style={{ borderBottom: 'none' }}>
                       <Tooltip
-                        title="招标要点"
-                        content="本章关联的评分细则与 ★/▲ 实质性要求。"
+                        title="本章得分点"
+                        content="查看本章关联的招标评分细则与 ★/▲ 实质性要求。"
                       >
                         <button
                           type="button"
@@ -7740,10 +8596,10 @@ export default function GeneratePage() {
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'hints' ? 'is-active' : ''
                           }`}
-                          style={{ padding: '10px 10px' }}
+                          style={{ padding: '10px 9px' }}
                         >
                           <Info size={13} />
-                          <span>招标要点</span>
+                          <span>本章得分点</span>
                           {hasChapterHints && (
                             <span
                               className="bm-tab-count"
@@ -7763,8 +8619,8 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="章节补充素材"
-                        content="录入产品型号、团队、承诺等自有素材，供 AI 优先采用。"
+                        title="补充素材"
+                        content="录入产品型号、团队、承诺等自有素材，AI 撰写时优先采用。"
                       >
                         <button
                           type="button"
@@ -7776,10 +8632,10 @@ export default function GeneratePage() {
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'supplement' ? 'is-active' : ''
                           }`}
-                          style={{ padding: '10px 10px' }}
+                          style={{ padding: '10px 9px' }}
                         >
                           <FileText size={13} />
-                          <span>章节补充素材</span>
+                          <span>补充素材</span>
                           {supplementDirty ? (
                             <span
                               className="bm-tab-count"
@@ -7797,8 +8653,8 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="按修改建议重写"
-                        content="输入定向修改要求，AI 基于当前正文改写。"
+                        title="按意见重写"
+                        content="输入修改意见，AI 基于当前正文定向改写。"
                       >
                         <button
                           type="button"
@@ -7810,10 +8666,10 @@ export default function GeneratePage() {
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'revision' ? 'is-active' : ''
                           }`}
-                          style={{ padding: '10px 10px' }}
+                          style={{ padding: '10px 9px' }}
                         >
                           <RefreshCw size={13} />
-                          <span>按修改建议重写</span>
+                          <span>按意见重写</span>
                           {revisionHistory.length > 0 && (
                             <span
                               className="bm-tab-count"
@@ -7826,7 +8682,7 @@ export default function GeneratePage() {
                                   : undefined
                               }
                             >
-                              {revisionHistory.length} 轮
+                              {revisionHistory.length}
                             </span>
                           )}
                           {revisionInstruction.trim() && (
@@ -7844,8 +8700,8 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="AI 精修（扩写 / 润色）"
-                        content="一键扩写、润色、精简或量化，支持对比确认。"
+                        title="扩写/润色"
+                        content="一键扩写、专业润色、精简去水或量化指标，确认后再替换正文。"
                       >
                         <button
                           type="button"
@@ -7857,10 +8713,10 @@ export default function GeneratePage() {
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'expand' ? 'is-active' : ''
                           }`}
-                          style={{ padding: '10px 10px' }}
+                          style={{ padding: '10px 9px' }}
                         >
                           <Wand2 size={13} />
-                          <span>AI 精修（扩写/润色）</span>
+                          <span>扩写/润色</span>
                           {expandPreview && (
                             <span
                               className="bm-tab-count"
@@ -7873,8 +8729,8 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="AI 智能配图"
-                        content="为章节生成架构图、流程图并自动嵌入导出文档。"
+                        title="章节配图"
+                        content="生成或更换本章示意图，直接显示在正文插图位置并随 Word/PDF 自动导出。"
                       >
                         <button
                           type="button"
@@ -7886,11 +8742,11 @@ export default function GeneratePage() {
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'illustration' ? 'is-active' : ''
                           }`}
-                          style={{ padding: '10px 10px' }}
+                          style={{ padding: '10px 9px' }}
                         >
                           <ImageIcon size={13} />
-                          <span>AI 智能配图</span>
-                          {enableIllustration && (
+                          <span>章节配图</span>
+                          {chapterHasIllustration && (
                             <span
                               className="bm-tab-count"
                               style={{
@@ -7898,14 +8754,38 @@ export default function GeneratePage() {
                                 color: 'var(--color-success)',
                               }}
                             >
-                              已开
+                              已配
                             </span>
                           )}
                         </button>
                       </Tooltip>
+
+                      {chapterVersions.length > 0 && !isCurrentChapterStreaming && (
+                        <Tooltip
+                          title="历史版本"
+                          content="保留最近 5 版旧稿快照，支持查看全文与一键回退。"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveToolDrawer((prev) =>
+                                prev === 'versions' ? 'none' : 'versions',
+                              )
+                            }
+                            className={`bm-tab-underline ${
+                              activeToolDrawer === 'versions' ? 'is-active' : ''
+                            }`}
+                            style={{ padding: '10px 9px' }}
+                          >
+                            <History size={13} />
+                            <span>历史版本</span>
+                            <span className="bm-tab-count">{chapterVersions.length}</span>
+                          </button>
+                        </Tooltip>
+                      )}
                     </div>
 
-                    {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty || chapterVersions.length > 0) && (
+                    {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty) && (
                       <div
                         style={{
                           display: 'flex',
@@ -7915,61 +8795,27 @@ export default function GeneratePage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        {(streamContent || manualEditMode || contentDirty) && (
-                          <>
-                            <span
-                              style={{
-                                fontSize: '12px',
-                                color: 'var(--color-text-secondary)',
-                                fontVariantNumeric: 'tabular-nums',
-                              }}
-                            >
-                              {streamContent.trim().length.toLocaleString()} 字
-                            </span>
-
-                            <div className="bm-segmented" style={{ padding: '2px' }}>
-                              <button
-                                type="button"
-                                onClick={() => setManualEditMode(false)}
-                                className={`bm-segmented-item ${!manualEditMode ? 'is-active' : ''}`}
-                                style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                              >
-                                <Eye size={12} /> 预览
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setManualEditMode(true);
-                                  setTimeout(() => manualEditorRef.current?.focus(), 0);
-                                }}
-                                className={`bm-segmented-item ${manualEditMode ? 'is-active' : ''}`}
-                                style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                              >
-                                <Edit3 size={12} /> 编辑
-                              </button>
-                            </div>
-                          </>
-                        )}
-
-                        {chapterVersions.length > 0 && (
-                          <Tooltip
-                            title="历史版本回退"
-                            content="保留最近 5 版旧稿快照，支持预览与一键回退。"
+                        <div className="bm-segmented" style={{ padding: '2px' }}>
+                          <button
+                            type="button"
+                            onClick={() => setManualEditMode(false)}
+                            className={`bm-segmented-item ${!manualEditMode ? 'is-active' : ''}`}
+                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                           >
-                            <button
-                              type="button"
-                              onClick={() => setShowVersionDrawer((prev) => !prev)}
-                              className={`bm-btn bm-btn-sm ${
-                                showVersionDrawer ? 'bm-btn-soft' : 'bm-btn-secondary'
-                              }`}
-                              style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
-                            >
-                              <History size={13} />
-                              <span>历史版本 ({chapterVersions.length})</span>
-                              {showVersionDrawer ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                            </button>
-                          </Tooltip>
-                        )}
+                            <Eye size={12} /> 预览
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setManualEditMode(true);
+                              setTimeout(() => manualEditorRef.current?.focus(), 0);
+                            }}
+                            className={`bm-segmented-item ${manualEditMode ? 'is-active' : ''}`}
+                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                          >
+                            <Edit3 size={12} /> 编辑
+                          </button>
+                        </div>
 
                         {streamContent && (
                           <button
@@ -8335,26 +9181,26 @@ export default function GeneratePage() {
                         </div>
                       </div>
 
-                      {/* 多轮建议上下文记忆区 */}
+                      {/* 多轮建议上下文记忆区（默认折叠为单行摘要，避免压低输入框） */}
                       {revisionHistory.length > 0 ? (
-                        <div
+                        <details
                           style={{
-                            padding: '10px 12px',
+                            padding: '8px 12px',
                             background: 'var(--color-surface)',
                             border: '1px solid var(--color-border)',
                             borderRadius: '8px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '8px',
                           }}
                         >
-                          <div
+                          <summary
                             style={{
                               display: 'flex',
                               justifyContent: 'space-between',
                               alignItems: 'center',
                               gap: '10px',
                               flexWrap: 'wrap',
+                              cursor: 'pointer',
+                              userSelect: 'none',
+                              listStyle: 'none',
                             }}
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
@@ -8366,21 +9212,26 @@ export default function GeneratePage() {
                                   color: 'var(--color-text)',
                                 }}
                               >
-                                多轮建议上下文记忆（共 {revisionHistory.length} 条）
+                                多轮建议上下文记忆（共 {revisionHistory.length} 条 ·{' '}
+                                {applyRevisionHistory ? '重写时自动携带' : '已暂停携带'}）
                               </span>
-                              {!applyRevisionHistory && (
-                                <span
-                                  style={{
-                                    fontSize: '11.5px',
-                                    color: 'var(--color-warning-hover)',
-                                  }}
-                                >
-                                  已暂停携带
-                                </span>
-                              )}
                             </div>
+                            <span style={{ fontSize: '11.5px', color: 'var(--color-primary)', fontWeight: 500 }}>
+                              展开查看 / 管理
+                            </span>
+                          </summary>
 
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '8px',
+                              marginTop: '10px',
+                              paddingTop: '8px',
+                              borderTop: '1px solid var(--color-border)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
                               <label
                                 title="勾选后，AI 在落实本轮新建议时将持续遵守下方所有历史修改约束（仅与本轮直接冲突处以最新建议为准）"
                                 style={{
@@ -8419,7 +9270,6 @@ export default function GeneratePage() {
                                 清空全部
                               </button>
                             </div>
-                          </div>
 
                           <div
                             style={{
@@ -8517,7 +9367,8 @@ export default function GeneratePage() {
                               </div>
                             ))}
                           </div>
-                        </div>
+                          </div>
+                        </details>
                       ) : null}
 
                       {/* 快捷修改建议胶囊 */}
@@ -8838,10 +9689,10 @@ export default function GeneratePage() {
                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                                 <ImageIcon size={15} color="var(--color-primary)" />
                                 <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                                  AI 配图设置
+                                  章节配图设置
                                 </span>
                                 <span className="bm-badge bm-badge-neutral">
-                                  {aiImageProvidersLoading ? '读取默认配置...' : `默认：${activeSummary}`}
+                                  {aiImageProvidersLoading ? '读取默认配置...' : `当前模型：${activeSummary}`}
                                 </span>
                               </div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
@@ -8869,7 +9720,7 @@ export default function GeneratePage() {
                                     onChange={(e) => setEnableIllustration(e.target.checked)}
                                     style={{ width: '15px', height: '15px', cursor: 'pointer' }}
                                   />
-                                  自动生成章节配图（全书通用）
+                                  生成正文时自动配图
                                 </label>
                                 <button
                                   type="button"
@@ -8880,6 +9731,20 @@ export default function GeneratePage() {
                                   <X size={14} />
                                 </button>
                               </div>
+                            </div>
+
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-text-secondary)',
+                                background: 'var(--color-surface)',
+                                border: '1px solid var(--color-border)',
+                                borderRadius: '7px',
+                                padding: '7px 11px',
+                                lineHeight: 1.5,
+                              }}
+                            >
+                              每章支持绑定 <strong>1 张</strong>核心示意图（架构图、流程图等）；生成后会直接嵌入正文预览的「插图位置」处（正文中未标注位置时自动附于章末），导出 Word / PDF 时保持完全一致。
                             </div>
 
                             <div
@@ -9108,12 +9973,7 @@ export default function GeneratePage() {
                                           key={idx}
                                           src={item.url}
                                           alt={item.prompt}
-                                          onClick={() =>
-                                            setAiImageResultByChapter((prev) => ({
-                                              ...prev,
-                                              [currentAiImageKey]: item.url,
-                                            }))
-                                          }
+                                          onClick={() => void handleSelectHistoryImage(item.url)}
                                           style={{
                                             width: '48px',
                                             height: '34px',
@@ -9241,8 +10101,8 @@ export default function GeneratePage() {
                     </div>
                   )}
 
-                  {/* 4.5 可折叠历史版本快照与一键回退面板 */}
-                  {showVersionDrawer && chapterVersions.length > 0 && !isCurrentChapterStreaming && (
+                  {/* 4.5 可折叠历史版本快照与一键回退面板（与工具栏抽屉互斥） */}
+                  {activeToolDrawer === 'versions' && chapterVersions.length > 0 && !isCurrentChapterStreaming && (
                     <div
                       style={{
                         padding: '14px 20px',
@@ -9274,7 +10134,7 @@ export default function GeneratePage() {
                         <button
                           type="button"
                           onClick={() => {
-                            setShowVersionDrawer(false);
+                            setActiveToolDrawer('none');
                             setPreviewVersionId(null);
                           }}
                           className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
@@ -9455,81 +10315,18 @@ export default function GeneratePage() {
                       </div>
                     )}
 
-                  {/* 4.8 本章已绑定 AI 配图可视化预览卡片 */}
-                  {chapterIllustrationUrl &&
-                    !isSelectedChapterBatchGenerating &&
-                    !chapterLoading &&
-                    !isSelectedChapterStreaming && (
-                      <div
-                        style={{
-                          padding: '12px 20px',
-                          background: '#f8fbff',
-                          borderBottom: '1px solid var(--color-border)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '16px',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0, flex: '1 1 320px' }}>
-                          <img
-                            src={chapterIllustrationUrl}
-                            alt="本章已绑定 AI 配图"
-                            style={{
-                              width: '188px',
-                              height: '108px',
-                              objectFit: 'cover',
-                              borderRadius: '8px',
-                              border: '1px solid var(--color-primary-border)',
-                              background: 'var(--color-surface)',
-                              flexShrink: 0,
-                              cursor: 'pointer',
-                            }}
-                            onClick={() => setActiveToolDrawer('illustration')}
-                            title="点击打开 AI 配图设置"
-                          />
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '6px',
-                              flexWrap: 'wrap',
-                              fontSize: '13.5px',
-                              fontWeight: 600,
-                              color: 'var(--color-text)',
-                            }}
-                          >
-                            <ImageIcon size={14} color="var(--color-primary)" />
-                            <span>本章已绑定 AI 配图</span>
-                            <span className="bm-badge bm-badge-success">导出自动嵌入</span>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setActiveToolDrawer('illustration')}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                          style={{ flexShrink: 0 }}
-                        >
-                          <ImageIcon size={13} /> 替换 / 自定义配图
-                        </button>
-                      </div>
-                    )}
-
                   {/* 5. 正文阅读与编辑主体区 */}
                   {isSelectedChapterBatchGenerating && !isSelectedChapterStreaming ? (
                     <div className="bm-empty" style={{ padding: '76px 24px', gap: '12px' }}>
                       <Loader2 size={24} className="animate-spin" color="var(--color-primary)" />
                       <div style={{ fontSize: '14.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                         {(selectedBatchActiveChapter?.chars || 0) > 0
-                          ? `后台撰写中 · 已产出 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字`
-                          : '后台撰写中...'}
+                          ? `正在撰写本章 · 已产出 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字`
+                          : '正在撰写本章正文...'}
                       </div>
-                      {batchProgress?.message && (
-                        <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '500px', lineHeight: 1.6 }}>
-                          {batchProgress.message}
-                        </span>
-                      )}
+                      <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', maxWidth: '460px', lineHeight: 1.6 }}>
+                        生成完成后将自动展示正文内容，期间您可以随时点击左侧查看其他已完成章节。
+                      </span>
                     </div>
                   ) : chapterLoading && !isSelectedChapterStreaming ? (
                     <div className="bm-empty" style={{ padding: '76px 24px', gap: '10px' }}>
@@ -9594,7 +10391,28 @@ export default function GeneratePage() {
                       </div>
                     </div>
                   ) : manualEditMode && !isSelectedChapterStreaming ? (
-                    <div style={{ padding: '20px 24px' }}>
+                    <div style={{ padding: '16px 24px 20px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                          编辑正文源码；需要指定插图位置时，可将光标定位到段落间点击右侧按钮插入占位标记。
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleInsertIllustrationPlaceholder}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                        >
+                          <ImageIcon size={12} /> 在光标处插入 [插图位置]
+                        </button>
+                      </div>
                       <textarea
                         ref={manualEditorRef}
                         value={streamContent}
@@ -9614,7 +10432,7 @@ export default function GeneratePage() {
                         }}
                       />
                     </div>
-                  ) : (
+                  ) : isSelectedChapterStreaming ? (
                     <div
                       style={{
                         padding: '24px 28px',
@@ -9629,11 +10447,32 @@ export default function GeneratePage() {
                       }}
                     >
                       {streamContent}
-                      {isSelectedChapterStreaming && (
-                        <span style={{ animation: 'blink 1s infinite', color: 'var(--color-primary)' }}>
-                          ▊
-                        </span>
-                      )}
+                      <span style={{ animation: 'blink 1s infinite', color: 'var(--color-primary)' }}>
+                        ▊
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        padding: '22px 28px',
+                        minHeight: '440px',
+                        maxHeight: '720px',
+                        overflowY: 'auto',
+                        color: 'var(--color-text-body)',
+                        letterSpacing: '0.01em',
+                      }}
+                    >
+                      <ChapterRichPreview
+                        content={streamContent}
+                        chapterTitle={selectedChapter?.title || ''}
+                        illustrationUrl={chapterIllustrationUrl}
+                        aiImageLoading={aiImageLoading}
+                        onGenerateForPlaceholder={(title) => {
+                          setActiveToolDrawer('illustration');
+                          void handleGenerateAiImage(title);
+                        }}
+                        onOpenIllustrationSettings={() => setActiveToolDrawer('illustration')}
+                      />
                     </div>
                   )}
                 </div>

@@ -75,6 +75,8 @@ def _get_embedder() -> Embedder:
             "api_key": api_key,
             "api_base": api_base,
             "custom_headers": cfg.custom_headers,
+            "provider_id": cfg.provider_id,
+            "provider_name": cfg.provider_name,
         })
     return _embedder_instance
 
@@ -379,7 +381,7 @@ async def _do_kb_upload_task(
     total_chunks = len(chunks)
     task.meta.update({"chunks_done": 0, "chunks_total": total_chunks})
     task.progress = 0.25
-    task.progress_message = f"共切分 {total_chunks} 段，正在调用向量模型入库..."
+    task.progress_message = f"共整理 {total_chunks} 段资料，正在建立检索索引..."
 
     chunk_ids = [f"{uuid.uuid4().hex}" for _ in chunks]
     chunk_metadatas = [{"source": source_name, "kb_id": kb_id} for _ in chunks]
@@ -398,12 +400,12 @@ async def _do_kb_upload_task(
             all_embeddings.extend(batch_vecs)
             task.meta.update({"chunks_done": end, "chunks_total": total_chunks})
             task.progress = round(0.25 + 0.60 * (end / total_chunks), 3)
-            task.progress_message = f"已向量化 {end}/{total_chunks} 段..."
+            task.progress_message = f"正在建立资料检索索引（{end}/{total_chunks} 段）..."
 
         if task.cancel_event.is_set():
             raise asyncio.CancelledError()
         task.progress = 0.88
-        task.progress_message = "正在写入向量索引并清理同名旧切片..."
+        task.progress_message = "正在保存检索索引并更新同名文件..."
         await asyncio.sleep(0)
 
         existing_ids = _find_existing_source_chunk_ids(vs, collection_name, kb_id, source_name)
@@ -420,11 +422,11 @@ async def _do_kb_upload_task(
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        logger.error(f"向量入库失败 [{source_name}]: {e}", exc_info=True)
-        raise RuntimeError(f"向量入库失败: {e}")
+        logger.error(f"资料建立索引失败 [{source_name}]: {e}", exc_info=True)
+        raise RuntimeError(f"资料入库失败: {e}")
 
     task.progress = 0.95
-    task.progress_message = "正在更新知识库切片统计..."
+    task.progress_message = "正在更新知识库资料统计..."
     total_docs = total_chunks
     async with async_session()() as bg_db:
         kb_row = (
@@ -435,7 +437,7 @@ async def _do_kb_upload_task(
             total_docs = kb_row.doc_count
             await bg_db.commit()
 
-    task.progress_message = f"入库完成（新增 {total_chunks} 个切片）"
+    task.progress_message = f"资料入库完成（共 {total_chunks} 段内容）"
     response: dict = {
         "success": True,
         "kb_id": kb_id,

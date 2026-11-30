@@ -72,15 +72,15 @@ const TASK_TYPE_ROUTE_MAP: Record<string, string> = {
 const TASK_TYPE_STAGE_FALLBACK: Record<string, string> = {
   tender_parse: '招标文件解析中',
   tender_interpret: '全量AI解读中',
-  interpret_key_points: '重点条款提炼中',
-  interpret_scoring_matrix: '评分矩阵重构中',
+  interpret_key_points: '核心要点提炼中',
+  interpret_scoring_matrix: '评分细则提取中',
   interpret_risk_alert: '深度风险扫描中',
-  mandatory_extract: '实质性条款扫描中',
-  outline_gen: '大纲生成中',
-  structure_gen: '目录骨架套用中',
-  multi_agent_pipeline: '智能流水线执行中',
-  agent_pipeline: '智能流水线执行中',
-  agent_pipeline_resume: '智能流水线恢复执行中',
+  mandatory_extract: '废标红线核查中',
+  outline_gen: '标书目录生成中',
+  structure_gen: '套用章节模板中',
+  multi_agent_pipeline: '全流程自动生成中',
+  agent_pipeline: '全流程自动生成中',
+  agent_pipeline_resume: '继续自动生成中',
   batch_chapter_gen: '批量撰写章节中',
   chapter_gen: '章节撰写中',
   chapter_expand: '章节扩写润色中',
@@ -95,7 +95,7 @@ const TASK_TYPE_STAGE_FALLBACK: Record<string, string> = {
   news_crawl: '商机资讯采集中',
   news_ai_pick: 'AI筛选商机中',
   news_task_run: '监控任务采集中',
-  news_semantic_filter: 'AI语义筛选商机中',
+  news_semantic_filter: 'AI筛选高匹配商机中',
   news_refresh_hot: '刷新今日热点商机中',
   news_to_project: '商机一键立项中',
 };
@@ -962,7 +962,7 @@ export default function Header() {
                 }}
               />
               {authRequired ? <Server size={13} /> : <Laptop size={13} />}
-              <span>{authRequired ? '团队服务端' : `本地单机 · ${dbLabel}`}</span>
+              <span>{authRequired ? '团队服务端' : '本地单机'}</span>
             </button>
 
             <span
@@ -992,18 +992,6 @@ export default function Header() {
             }}
           >
             <Bell size={16} />
-            <span
-              style={{
-                position: 'absolute',
-                top: '6px',
-                right: '7px',
-                width: '6px',
-                height: '6px',
-                borderRadius: '50%',
-                background: 'var(--color-danger)',
-                border: '1.5px solid var(--color-surface)',
-              }}
-            />
           </button>
 
           {showNotif && (
@@ -1116,7 +1104,7 @@ export default function Header() {
                       本地单机模式（免登录）
                     </div>
                     <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-                      本地数据存储 · {dbLabel}
+                      数据保存在本机
                     </div>
                   </div>
                   <div style={{ padding: '6px' }}>

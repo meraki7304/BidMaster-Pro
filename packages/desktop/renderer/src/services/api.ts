@@ -1951,6 +1951,113 @@ export interface KnowledgeSearchResult {
   };
 }
 
+export interface ModelUsageLlmSummary {
+  requests: number;
+  stream_requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_requests: number;
+  total_latency_ms: number;
+  avg_latency_ms: number;
+  unit?: string;
+}
+
+export interface ModelUsageEmbeddingSummary {
+  requests: number;
+  input_texts: number;
+  prompt_tokens: number;
+  total_tokens: number;
+  estimated_requests: number;
+  total_latency_ms: number;
+  avg_latency_ms: number;
+  unit?: string;
+  chunk_unit?: string;
+}
+
+export interface ModelUsageImageSummary {
+  requests: number;
+  images_generated: number;
+  total_tokens: number;
+  sizes: Record<string, number>;
+  total_latency_ms: number;
+  avg_latency_ms: number;
+  unit?: string;
+}
+
+export interface ModelUsageModelItem {
+  key: string;
+  capability: ModelCapability;
+  provider_id: string;
+  provider_name: string;
+  model: string;
+  protocol: string;
+  requests: number;
+  stream_requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  input_texts: number;
+  dimension: number;
+  images_generated: number;
+  sizes: Record<string, number>;
+  estimated_requests: number;
+  total_latency_ms: number;
+  avg_latency_ms: number;
+  last_used_at: string;
+}
+
+export interface ModelUsageRecentCallItem {
+  timestamp: string;
+  capability: ModelCapability;
+  provider_id: string;
+  provider_name: string;
+  model: string;
+  protocol: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  input_texts: number;
+  dimension: number;
+  images_generated: number;
+  image_size: string;
+  latency_ms: number;
+  is_stream: boolean;
+  estimated: boolean;
+}
+
+export interface ModelUsageOverview {
+  total_calls: number;
+  llm_calls: number;
+  embedding_calls: number;
+  image_calls: number;
+  language_and_embedding_tokens: number;
+  llm_total_tokens: number;
+  embedding_total_tokens: number;
+  embedding_input_texts: number;
+  images_generated: number;
+  active_models_count: number;
+}
+
+export interface ModelUsageReportResponse {
+  // 兼容旧版顶层字段（大语言模型累计值）
+  total_requests: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  // 新版统一分模型统计
+  since_at?: string;
+  updated_at?: string;
+  overview?: ModelUsageOverview;
+  by_capability?: {
+    llm: ModelUsageLlmSummary;
+    embedding: ModelUsageEmbeddingSummary;
+    image: ModelUsageImageSummary;
+  };
+  models?: ModelUsageModelItem[];
+  recent_calls?: ModelUsageRecentCallItem[];
+}
+
 export const llmApi = {
   // 统一供应商池与能力默认路由（Model Hub）
   getModelHub: () => api.get<ModelHubResponse>('/llm/model-hub'),
@@ -1985,7 +2092,8 @@ export const llmApi = {
   listProviders: () => api.get<LlmProvidersResponse>('/llm/providers'),
   testConnection: (config: TestLlmConnectionRequest) =>
     api.post<{ success: boolean; protocol?: LlmProtocol; response?: string; error?: string }>('/llm/test', config),
-  getUsage: () => api.get('/llm/usage'),
+  getUsage: () => api.get<ModelUsageReportResponse>('/llm/usage'),
+  resetUsage: () => api.delete<ModelUsageReportResponse>('/llm/usage'),
   listAgentModels: () => api.get<{ agents: AgentModelConfig[] }>('/llm/agent-models'),
   updateAgentModel: (name: string, config: Partial<AgentModelConfig> & Record<string, unknown>) =>
     api.put(`/llm/agent-models/${encodeURIComponent(name)}`, config),

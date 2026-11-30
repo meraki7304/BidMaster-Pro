@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, Copy, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock, Trash2, Eye } from 'lucide-react';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock, Trash2, Eye } from 'lucide-react';
 import { checkApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
@@ -373,66 +373,6 @@ function unwrapCheckPayload(raw: unknown): {
       : [];
   const warnings = rawWarnings.map((w) => String(w)).filter(Boolean);
   return { payload, failed, errorMessage, warnings };
-}
-
-function JsonCopyBox({ data, maxHeight = '420px' }: { data: unknown; maxHeight?: string }) {
-  const [copied, setCopied] = useState(false);
-  const jsonText = JSON.stringify(data, null, 2);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(jsonText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = jsonText;
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
-  };
-
-  return (
-    <div style={{ position: 'relative', marginTop: '10px' }}>
-      <button
-        type="button"
-        onClick={handleCopy}
-        className={`bm-btn bm-btn-sm ${copied ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-        style={{
-          position: 'absolute',
-          top: '8px',
-          right: '8px',
-          zIndex: 1,
-          height: '26px',
-          padding: '0 9px',
-        }}
-      >
-        {copied ? <CheckCircle2 size={12} /> : <Copy size={12} />}
-        <span>{copied ? '已复制' : '复制 JSON'}</span>
-      </button>
-      <pre
-        style={{
-          background: 'var(--color-surface-subtle)',
-          padding: '14px',
-          paddingRight: '96px',
-          borderRadius: '8px',
-          fontSize: '12px',
-          fontFamily: 'var(--font-mono)',
-          lineHeight: 1.55,
-          color: 'var(--color-text-body)',
-          overflow: 'auto',
-          maxHeight,
-          border: '1px solid var(--color-border)',
-        }}
-      >
-        {jsonText}
-      </pre>
-    </div>
-  );
 }
 
 type StatusBucket = 'fail' | 'partial' | 'pass';
@@ -908,15 +848,9 @@ function StructuredCheckView({
   // ── 渲染错误态 ──
   if (failed && errorMessage && Object.keys(payload).length === 0) {
     return (
-      <div>
-        <div className="bm-callout bm-callout-danger">
-          <XCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>执行失败：{errorMessage}</span>
-        </div>
-        <details style={{ marginTop: '12px' }}>
-          <summary style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>查看原始 JSON 数据</summary>
-          <JsonCopyBox data={raw} />
-        </details>
+      <div className="bm-callout bm-callout-danger">
+        <XCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+        <span>执行失败：{errorMessage}</span>
       </div>
     );
   }
@@ -1069,19 +1003,19 @@ function StructuredCheckView({
             {/* 四态统计 KPI */}
             <div className="bm-kpi-grid">
               <div className="bm-kpi-card bm-kpi-accent-success">
-                <span className="bm-kpi-label">已通过 (pass)</span>
+                <span className="bm-kpi-label">已通过</span>
                 <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>{passCnt}</div>
               </div>
               <div className={`bm-kpi-card ${failCnt > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
-                <span className="bm-kpi-label">不通过 (fail)</span>
+                <span className="bm-kpi-label">不通过</span>
                 <div className="bm-kpi-value" style={{ color: failCnt > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>{failCnt}</div>
               </div>
               <div className={`bm-kpi-card ${pendingCnt > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
-                <span className="bm-kpi-label">待检测 (pending)</span>
+                <span className="bm-kpi-label">待检测</span>
                 <div className="bm-kpi-value" style={{ color: pendingCnt > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>{pendingCnt}</div>
               </div>
               <div className="bm-kpi-card bm-kpi-accent-primary">
-                <span className="bm-kpi-label">人工确认 (manual)</span>
+                <span className="bm-kpi-label">人工确认</span>
                 <div className="bm-kpi-value" style={{ color: 'var(--color-primary)' }}>{manualCnt}</div>
               </div>
             </div>
@@ -1146,10 +1080,10 @@ function StructuredCheckView({
                     const statusText = it.isManualItem
                       ? (isManualConfirmed ? '已人工确认' : '待人工确认')
                       : it.status === 'pass'
-                        ? '通过 (pass)'
+                        ? '已通过'
                         : it.status === 'fail'
-                          ? '不通过 (fail)'
-                          : '待检测 (pending)';
+                          ? '不通过'
+                          : '待检测';
                     return (
                       <tr key={it.id} style={it.status === 'fail' ? { background: '#fffafa' } : undefined}>
                         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{it.id}</td>
@@ -1841,7 +1775,7 @@ function StructuredCheckView({
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14.5px', color: '#b91c1c' }}>
                   <XCircle size={18} />
-                  <span>触发废标一票否决（Veto）—— 综合风险分已锁定 ≥ 80 分</span>
+                  <span>触发废标一票否决 —— 综合风险分已锁定 ≥ 80 分</span>
                 </div>
                 {vetoReasons.length > 0 && (
                   <ul style={{ margin: '2px 0 0 18px', padding: 0, fontSize: '13px', color: '#991b1b', lineHeight: 1.6 }}>
@@ -1902,7 +1836,16 @@ function StructuredCheckView({
                         </span>
                       )}
                       {typeof payload.method === 'string' && (
-                        <span className="bm-badge bm-badge-neutral">检测模式：{payload.method}</span>
+                        <span className="bm-badge bm-badge-neutral">
+                          核查方式：
+                          {payload.method.toLowerCase() === 'llm'
+                            ? 'AI 深度核查'
+                            : payload.method.toLowerCase() === 'rule'
+                              ? '规则核查'
+                              : payload.method.toLowerCase() === 'hybrid'
+                                ? '规则 + AI 联合核查'
+                                : payload.method}
+                        </span>
                       )}
                     </div>
                     <div style={{ height: '8px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden' }}>
@@ -2212,14 +2155,6 @@ function StructuredCheckView({
           </div>
         );
       })()}
-
-      {/* 统一折叠原始 JSON */}
-      <details style={{ marginTop: '14px' }}>
-        <summary style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
-          查看原始 JSON 数据
-        </summary>
-        <JsonCopyBox data={raw} />
-      </details>
     </div>
   );
 }
@@ -2268,6 +2203,9 @@ export default function CheckPage() {
   const [loadingReportId, setLoadingReportId] = useState<string | null>(null);
   const [fullCheckFilter, setFullCheckFilter] = useState<'all' | 'risk'>('all');
   const [expandedChecks, setExpandedChecks] = useState<Record<string, boolean>>({});
+  const [showSpecialistGrid, setShowSpecialistGrid] = useState(false);
+  const [setupCollapsed, setSetupCollapsed] = useState(false);
+  const [showHistoryTable, setShowHistoryTable] = useState(false);
   const [error, setError] = useState<string>('');
   const [activeCheck, setActiveCheck] = useState<CheckType>('fullCheck');
   const [reports, setReports] = useState<Array<{ id: string; type: string; risk_level: string; created_at: string }>>([]);
@@ -3888,13 +3826,6 @@ export default function CheckPage() {
             <span>当前没有高风险或异常检查项，全部检查均已通过！</span>
           </div>
         )}
-
-        <details style={{ marginTop: '14px' }}>
-          <summary style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
-            查看全面检查完整原始 JSON 数据
-          </summary>
-          <JsonCopyBox data={fullRaw} />
-        </details>
       </div>
     );
   };
@@ -3919,12 +3850,24 @@ export default function CheckPage() {
     (checkMode === 'upload' && needsTenderCheck(activeCheck) && !tenderFile);
 
   const quickPresets: Array<{ key: CheckType; label: string }> = [
-    { key: 'fullCheck', label: '全面检查' },
     { key: 'disqualification', label: '废标红线' },
     { key: 'mandatoryReq', label: '★▲强制参数' },
     { key: 'pricing', label: '报价核查' },
     { key: 'duplicate', label: '标书查重' },
   ];
+
+  const prevHasResultsRef = useRef(false);
+  useEffect(() => {
+    const hasNow = Boolean(results);
+    if (hasNow && !prevHasResultsRef.current) {
+      setSetupCollapsed(true);
+    } else if (!hasNow && prevHasResultsRef.current) {
+      setSetupCollapsed(false);
+    }
+    prevHasResultsRef.current = hasNow;
+  }, [results]);
+
+  const showCompactSetupBar = Boolean(results && setupCollapsed && !effectiveLoading);
 
   return (
     <div className="bm-page">
@@ -4006,6 +3949,53 @@ export default function CheckPage() {
         </div>
       </div>
 
+      {/* 已有审查结果时支持将配置区折叠为单行摘要条，让审查报告直接呈现于首屏 */}
+      {showCompactSetupBar ? (
+        <section
+          aria-label="审查配置摘要"
+          className="bm-card bm-card-pad-sm"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px' }}>
+            <ShieldCheck size={15} color="var(--color-primary)" />
+            <span style={{ color: 'var(--color-text-secondary)' }}>审查对象：</span>
+            <strong style={{ color: 'var(--color-text)' }}>
+              {checkMode === 'project'
+                ? selectedProject?.name || '当前项目标书'
+                : bidFile?.name || uploadFileHints.bidFileName || '本地上传文件'}
+            </strong>
+            <span className="bm-badge bm-badge-primary">
+              {activeCheckOption?.label || activeCheck}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setSetupCollapsed(false)}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              <ChevronRight size={13} />
+              <span>展开修改范围 / 文件</span>
+            </button>
+            <button
+              type="button"
+              disabled={runDisabled}
+              onClick={() => void handleCheck()}
+              className="bm-btn bm-btn-primary bm-btn-sm"
+            >
+              <ShieldCheck size={13} />
+              <span>重新执行检查</span>
+            </button>
+          </div>
+        </section>
+      ) : (
+      <>
       {/* 审查对象上下文 / 文件上传区 */}
       {checkMode === 'upload' && (
         <section aria-label="上传待审查标书文件" className="bm-card bm-card-pad">
@@ -4114,18 +4104,28 @@ export default function CheckPage() {
         </section>
       )}
 
-      {/* 21 项分类审查选择器 + 全页唯一主行动点 */}
-      <section aria-label="21 项审查选择器" className="bm-card bm-card-pad">
-        <div className="bm-card-header" style={{ marginBottom: '16px' }}>
+      {/* 审查范围选择器：突出「全面检查（推荐）」+ 快捷预设，20 项专项默认折叠 */}
+      <section aria-label="审查范围选择器" className="bm-card bm-card-pad">
+        <div className="bm-card-header" style={{ marginBottom: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <ShieldCheck size={16} color="var(--color-primary)" />
               <span>选择审查范围</span>
             </h3>
-            <span className="bm-badge bm-badge-neutral">21 项专项能力</span>
+            {results && !effectiveLoading && (
+              <button
+                type="button"
+                onClick={() => setSetupCollapsed(true)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+              >
+                <ChevronDown size={12} />
+                <span>收起配置区</span>
+              </button>
+            )}
           </div>
           <div className="bm-filter-bar">
-            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>快捷预设：</span>
+            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>常用单项：</span>
             {quickPresets.map((preset) => {
               const presetDisabled = checkMode === 'upload' && needsTenderCheck(preset.key) && !tenderFile;
               const isCurrent = activeCheck === preset.key;
@@ -4135,8 +4135,7 @@ export default function CheckPage() {
                   type="button"
                   disabled={presetDisabled}
                   onClick={() => handleSelectActiveCheck(preset.key)}
-                  className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-secondary' : 'bm-btn-ghost'}`}
-                  style={isCurrent ? { borderColor: 'var(--color-primary)', color: 'var(--color-primary)' } : undefined}
+                  className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
                 >
                   {preset.label}
                 </button>
@@ -4145,126 +4144,235 @@ export default function CheckPage() {
           </div>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-          {checkGroups.map((group) => {
-            const groupOptions = group.keys
-              .map((k) => checkOptions.find((o) => o.key === k))
-              .filter((o): o is CheckOption => Boolean(o));
-
-            return (
-              <div key={group.key}>
-                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
-                  <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                    {group.title}
+        {/* 推荐入口卡片：全面检查 */}
+        {(() => {
+          const fullOpt = checkOptions.find((o) => o.key === 'fullCheck');
+          const isFullSelected = activeCheck === 'fullCheck';
+          return (
+            <button
+              type="button"
+              onClick={() => handleSelectActiveCheck('fullCheck')}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '14px',
+                padding: '13px 16px',
+                borderRadius: '10px',
+                border: isFullSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                background: isFullSelected ? '#f8fbff' : 'var(--color-surface)',
+                boxShadow: isFullSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
+                cursor: 'pointer',
+                textAlign: 'left',
+                marginBottom: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '14px', fontWeight: 700, color: isFullSelected ? 'var(--color-primary)' : 'var(--color-text)' }}>
+                    全面检查（推荐）
                   </span>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    {group.subtitle}（{groupOptions.length} 项）
-                  </span>
+                  <span className="bm-badge bm-badge-primary">交标前必做</span>
                 </div>
+                <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                  {fullOpt?.description || '一次扫描 15 项核心废标红线、资质、保证金、签章、报价与一致性问题'}
+                </span>
+              </div>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '15px',
+                  height: '15px',
+                  borderRadius: '50%',
+                  border: isFullSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                  background: 'var(--color-surface)',
+                  flexShrink: 0,
+                }}
+              />
+            </button>
+          );
+        })()}
 
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(212px, 1fr))',
-                    gap: '10px',
-                  }}
-                >
-                  {groupOptions.map((opt) => {
-                    const disabled = checkMode === 'upload' && needsTenderCheck(opt.key) && !tenderFile;
-                    const isSelected = activeCheck === opt.key;
+        {/* 20 项专项检查默认折叠，按需展开 */}
+        <div
+          style={{
+            border: '1px solid var(--color-border)',
+            borderRadius: '10px',
+            background: 'var(--color-surface-subtle)',
+            overflow: 'hidden',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setShowSpecialistGrid((prev) => !prev)}
+            aria-expanded={showSpecialistGrid}
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              padding: '10px 14px',
+              border: 'none',
+              background: 'transparent',
+              cursor: 'pointer',
+              textAlign: 'left',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {showSpecialistGrid ? (
+                <ChevronDown size={14} color="var(--color-primary)" />
+              ) : (
+                <ChevronRight size={14} color="var(--color-text-secondary)" />
+              )}
+              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                按专项单独勾选检查（共 20 项，可选展开）
+              </span>
+              {activeCheck !== 'fullCheck' && activeCheckOption && (
+                <span className="bm-badge bm-badge-primary">
+                  当前已选：{activeCheckOption.label}
+                </span>
+              )}
+            </div>
+            <span style={{ fontSize: '12px', color: 'var(--color-primary)', fontWeight: 500, flexShrink: 0 }}>
+              {showSpecialistGrid ? '收起列表' : '展开选择'}
+            </span>
+          </button>
 
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
-                        style={{
-                          width: '100%',
-                          height: '100%',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'flex-start',
-                          gap: '4px',
-                          padding: '11px 13px',
-                          borderRadius: '9px',
-                          border: isSelected
-                            ? '1.5px solid var(--color-primary)'
-                            : '1px solid var(--color-border)',
-                          background: isSelected
-                            ? '#f8fbff'
-                            : disabled
-                              ? 'var(--color-surface-subtle)'
-                              : 'var(--color-surface)',
-                          boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                          cursor: disabled ? 'not-allowed' : 'pointer',
-                          textAlign: 'left',
-                          opacity: disabled ? 0.58 : 1,
-                          transition: 'all var(--transition-fast)',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
-                          <span
+          {showSpecialistGrid && (
+            <div
+              style={{
+                padding: '14px',
+                borderTop: '1px solid var(--color-border)',
+                background: 'var(--color-surface)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '16px',
+              }}
+            >
+              {checkGroups.map((group) => {
+                const groupOptions = group.keys
+                  .filter((k) => k !== 'fullCheck')
+                  .map((k) => checkOptions.find((o) => o.key === k))
+                  .filter((o): o is CheckOption => Boolean(o));
+
+                return (
+                  <div key={group.key}>
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        {group.title}
+                      </span>
+                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                        {group.subtitle}（{groupOptions.length} 项）
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(212px, 1fr))',
+                        gap: '10px',
+                      }}
+                    >
+                      {groupOptions.map((opt) => {
+                        const disabled = checkMode === 'upload' && needsTenderCheck(opt.key) && !tenderFile;
+                        const isSelected = activeCheck === opt.key;
+
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
                             style={{
-                              fontSize: '13px',
-                              fontWeight: 600,
-                              color: isSelected
-                                ? 'var(--color-primary)'
+                              width: '100%',
+                              height: '100%',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'flex-start',
+                              gap: '4px',
+                              padding: '11px 13px',
+                              borderRadius: '9px',
+                              border: isSelected
+                                ? '1.5px solid var(--color-primary)'
+                                : '1px solid var(--color-border)',
+                              background: isSelected
+                                ? '#f8fbff'
                                 : disabled
-                                  ? 'var(--color-text-muted)'
-                                  : 'var(--color-text)',
+                                  ? 'var(--color-surface-subtle)'
+                                  : 'var(--color-surface)',
+                              boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
+                              cursor: disabled ? 'not-allowed' : 'pointer',
+                              textAlign: 'left',
+                              opacity: disabled ? 0.58 : 1,
+                              transition: 'all var(--transition-fast)',
                             }}
                           >
-                            {opt.label}
-                          </span>
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              width: '13px',
-                              height: '13px',
-                              borderRadius: '50%',
-                              border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                              background: 'var(--color-surface)',
-                              flexShrink: 0,
-                            }}
-                          />
-                        </div>
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
-                          {opt.description}
-                        </div>
-                        {disabled && (
-                          <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
-                            需先上传招标文件
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          })}
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                              <span
+                                style={{
+                                  fontSize: '13px',
+                                  fontWeight: 600,
+                                  color: isSelected
+                                    ? 'var(--color-primary)'
+                                    : disabled
+                                      ? 'var(--color-text-muted)'
+                                      : 'var(--color-text)',
+                                }}
+                              >
+                                {opt.label}
+                              </span>
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: '13px',
+                                  height: '13px',
+                                  borderRadius: '50%',
+                                  border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                                  background: 'var(--color-surface)',
+                                  flexShrink: 0,
+                                }}
+                              />
+                            </div>
+                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                              {opt.description}
+                            </div>
+                            {disabled && (
+                              <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
+                                需先上传招标文件
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* 底部统一主行动栏（全页唯一 .bm-btn-primary） */}
         <div
           className="bm-toolbar"
           style={{
-            marginTop: '18px',
-            paddingTop: '16px',
+            marginTop: '14px',
+            paddingTop: '14px',
             borderTop: '1px solid var(--color-border)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
             <span>已选审查项：</span>
             <span className="bm-badge bm-badge-primary">{activeCheckOption?.label || activeCheck}</span>
-            {activeCheckOption?.description && (
-              <span style={{ fontSize: '12.5px' }}>{activeCheckOption.description}</span>
-            )}
           </div>
           <button
             type="button"
-            onClick={handleCheck}
+            onClick={() => {
+              setShowSpecialistGrid(false);
+              void handleCheck();
+            }}
             disabled={runDisabled}
             className="bm-btn bm-btn-primary bm-btn-lg"
           >
@@ -4279,6 +4387,8 @@ export default function CheckPage() {
           </button>
         </div>
       </section>
+      </>
+      )}
 
       {!taskProgress && isBgSingleCheckRunning && (
         <section aria-label="单项审查后台执行中" className="bm-card bm-card-pad">
@@ -4363,6 +4473,54 @@ export default function CheckPage() {
                 </span>
               )}
             </div>
+            {checkMode === 'project' && reportMeta?.reportId && (
+              <details style={{ position: 'relative' }}>
+                <summary
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ listStyle: 'none', cursor: 'pointer', userSelect: 'none' }}
+                >
+                  <Download size={12} />
+                  <span>导出当前报告</span>
+                  <ChevronDown size={12} />
+                </summary>
+                <div
+                  className="bm-popover"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 'calc(100% + 6px)',
+                    minWidth: '150px',
+                    padding: '6px',
+                    zIndex: 40,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleExportReport(reportMeta.reportId!, 'pdf')}
+                    className="bm-menu-item"
+                  >
+                    <Download size={12} />
+                    <span>PDF 报告</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportReport(reportMeta.reportId!, 'html')}
+                    className="bm-menu-item"
+                  >
+                    <Download size={12} />
+                    <span>HTML 网页报告</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportReport(reportMeta.reportId!, 'markdown')}
+                    className="bm-menu-item"
+                  >
+                    <Download size={12} />
+                    <span>Markdown 报告</span>
+                  </button>
+                </div>
+              </details>
+            )}
           </div>
 
           {resultCheckType === 'fullCheck' && typeof results === 'object' && results !== null && 'data' in results && results.data && typeof results.data === 'object' && !Array.isArray(results.data)
@@ -4371,12 +4529,28 @@ export default function CheckPage() {
         </section>
       )}
 
-      {checkMode === 'project' && reports.length > 0 && (
+      {checkMode === 'project' && reports.length > 0 && (() => {
+        const isHistoryOpen = showHistoryTable || !results;
+        return (
         <section aria-label="历史检查报告" className="bm-card bm-card-pad">
-          <div className="bm-card-header">
-            <h3 className="bm-section-title">历史检查报告</h3>
-            <span className="bm-badge bm-badge-neutral">{reports.length} 份</span>
+          <div className="bm-card-header" style={{ marginBottom: isHistoryOpen ? '12px' : 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <h3 className="bm-section-title">历史检查报告</h3>
+              <span className="bm-badge bm-badge-neutral">{reports.length} 份</span>
+            </div>
+            {results && (
+              <button
+                type="button"
+                onClick={() => setShowHistoryTable((prev) => !prev)}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                {isHistoryOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <span>{isHistoryOpen ? '收起历史列表' : '展开历史报告'}</span>
+              </button>
+            )}
           </div>
+          {isHistoryOpen && (
+          <>
           {reportExportMsg && (
             <div
               className={`bm-callout ${reportExportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
@@ -4386,14 +4560,14 @@ export default function CheckPage() {
               <span>{reportExportMsg.text}</span>
             </div>
           )}
-          <div className="bm-table-wrap">
+          <div className="bm-table-wrap" style={{ overflow: 'visible' }}>
             <table className="bm-table">
               <thead>
                 <tr>
                   <th>检查类型</th>
                   <th style={{ width: '110px' }}>风险等级</th>
-                  <th style={{ width: '200px' }}>生成时间</th>
-                  <th style={{ width: '360px', textAlign: 'right' }}>操作</th>
+                  <th style={{ width: '190px' }}>生成时间</th>
+                  <th style={{ width: '210px', textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -4422,7 +4596,7 @@ export default function CheckPage() {
                         {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'flex-end' }}>
                           <button
                             type="button"
                             disabled={isRowLoading}
@@ -4430,32 +4604,55 @@ export default function CheckPage() {
                             className={`bm-btn bm-btn-sm ${isCurrentViewed ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
                           >
                             {isRowLoading ? <Loader2 size={12} className="animate-spin" /> : <Eye size={12} />}
-                            <span>{isRowLoading ? '加载中...' : '查看详情'}</span>
+                            <span>{isRowLoading ? '加载中...' : '查看'}</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleExportReport(report.id, 'markdown')}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                          >
-                            <Download size={12} />
-                            <span>Markdown</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleExportReport(report.id, 'html')}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                          >
-                            <Download size={12} />
-                            <span>HTML</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleExportReport(report.id, 'pdf')}
-                            className="bm-btn bm-btn-soft bm-btn-sm"
-                          >
-                            <Download size={12} />
-                            <span>PDF</span>
-                          </button>
+                          <details style={{ position: 'relative' }}>
+                            <summary
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                              style={{ listStyle: 'none', cursor: 'pointer', userSelect: 'none' }}
+                            >
+                              <Download size={12} />
+                              <span>导出</span>
+                              <ChevronDown size={11} />
+                            </summary>
+                            <div
+                              className="bm-popover"
+                              style={{
+                                position: 'absolute',
+                                right: 0,
+                                top: 'calc(100% + 4px)',
+                                minWidth: '132px',
+                                padding: '5px',
+                                zIndex: 40,
+                                textAlign: 'left',
+                              }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void handleExportReport(report.id, 'pdf')}
+                                className="bm-menu-item"
+                              >
+                                <Download size={12} />
+                                <span>PDF</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleExportReport(report.id, 'html')}
+                                className="bm-menu-item"
+                              >
+                                <Download size={12} />
+                                <span>HTML</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleExportReport(report.id, 'markdown')}
+                                className="bm-menu-item"
+                              >
+                                <Download size={12} />
+                                <span>Markdown</span>
+                              </button>
+                            </div>
+                          </details>
                         </div>
                       </td>
                     </tr>
@@ -4464,8 +4661,11 @@ export default function CheckPage() {
               </tbody>
             </table>
           </div>
+          </>
+          )}
         </section>
-      )}
+        );
+      })()}
     </div>
   );
 }

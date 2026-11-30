@@ -21,6 +21,7 @@ from core.settings import (
     normalize_llm_protocol,
     redact_custom_header_secrets,
 )
+from core.usage_tracker import clear_usage_stats, get_usage_report
 from services.database import async_session, get_db, is_db_ready
 from services.llm_factory import (
     AGENT_KEYS,
@@ -921,8 +922,12 @@ async def test_model_provider(
         try:
             gateway = LLMGateway({
                 "protocol": protocol,
+                "provider_id": provider.id if provider is not None else "",
+                "provider_name": provider.name if provider is not None else "",
                 "providers": [{
                     "protocol": protocol,
+                    "provider_id": provider.id if provider is not None else "",
+                    "provider_name": provider.name if provider is not None else "",
                     "api_key": api_key,
                     "api_base": raw_base,
                     "custom_headers": custom_headers,
@@ -1345,8 +1350,12 @@ async def test_model_binding(req: ModelBindingTestRequest):
 
             gateway = LLMGateway({
                 "protocol": effective_llm_proto,
+                "provider_id": resolved.provider_id,
+                "provider_name": resolved.provider_name,
                 "providers": [{
                     "protocol": effective_llm_proto,
+                    "provider_id": resolved.provider_id,
+                    "provider_name": resolved.provider_name,
                     "api_key": effective_key,
                     "api_base": effective_base,
                     "custom_headers": effective_headers,
@@ -1381,6 +1390,8 @@ async def test_model_binding(req: ModelBindingTestRequest):
                 "api_base": _normalize_openai_base(effective_base),
                 "api_key": effective_key,
                 "custom_headers": effective_headers,
+                "provider_id": resolved.provider_id,
+                "provider_name": resolved.provider_name,
             })
             vectors = await embedder.embed(["招投标知识库向量连通性测试"])
             if not vectors or not vectors[0]:
@@ -1740,9 +1751,18 @@ async def test_connection(config: dict):
         else:
             protocol = "openai"
 
+        same_host = not raw_api_base or _is_same_host(raw_api_base, saved_base)
         gateway = LLMGateway({
             "protocol": protocol,
-            "providers": [{"protocol": protocol, "api_key": api_key, "api_base": api_base}],
+            "provider_id": resolved.provider_id if same_host else "",
+            "provider_name": resolved.provider_name if same_host else "",
+            "providers": [{
+                "protocol": protocol,
+                "provider_id": resolved.provider_id if same_host else "",
+                "provider_name": resolved.provider_name if same_host else "",
+                "api_key": api_key,
+                "api_base": api_base,
+            }],
             "default_model": model,
             "fallback_models": [],
             "max_retries": 1,
@@ -1758,8 +1778,17 @@ async def test_connection(config: dict):
 
 @router.get("/usage")
 async def get_token_usage():
-    gateway = get_llm_gateway()
-    return gateway.get_token_summary()
+    return get_usage_report()
+
+
+@router.delete("/usage")
+async def reset_token_usage():
+    return clear_usage_stats()
+
+
+@router.post("/usage/reset")
+async def reset_token_usage_post():
+    return clear_usage_stats()
 
 
 @router.put("/default-model")
@@ -1919,11 +1948,14 @@ async def test_embedding(req: EmbeddingTestRequest):
             return {"success": False, "error": "请先填写 Embedding API Key"}
         effective_base = _normalize_openai_base(api_base)
 
+        same_host = not raw_api_base or _is_same_host(raw_api_base, saved_base)
         embedder = Embedder({
             "protocol": protocol,
             "model": model,
             "api_base": effective_base,
             "api_key": api_key,
+            "provider_id": resolved.provider_id if same_host else "",
+            "provider_name": resolved.provider_name if same_host else "",
         })
         vectors = await embedder.embed(["招投标知识库向量连通性测试"])
         if not vectors or not vectors[0]:

@@ -18,6 +18,8 @@ import {
   Stamp,
   Loader2,
   X,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import {
   generateApi,
@@ -151,6 +153,7 @@ export default function ExportPage() {
   const [chaptersLoading, setChaptersLoading] = useState(false);
   const [chaptersError, setChaptersError] = useState('');
   const [chaptersLoaded, setChaptersLoaded] = useState(false);
+  const [showChapterDetails, setShowChapterDetails] = useState(false);
 
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
   const [exportTemplate, setExportTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
@@ -183,6 +186,8 @@ export default function ExportPage() {
   const [exportTaskProgress, setExportTaskProgress] = useState<ExportTaskProgressState | null>(null);
   const [readyExportDownload, setReadyExportDownload] = useState<ReadyExportDownloadState | null>(null);
   const [downloadingReadyFile, setDownloadingReadyFile] = useState(false);
+  const [showCoverForm, setShowCoverForm] = useState(false);
+  const [showTemplateGrid, setShowTemplateGrid] = useState(false);
 
   // 项目切换竞态令牌（防止快速切换项目或卸载重挂时旧异步响应覆盖新项目状态）
   const projectSeqRef = useRef(0);
@@ -1467,93 +1472,73 @@ export default function ExportPage() {
           </div>
         ) : (
           <>
-            {/* 3 张纯白人因 KPI 指标卡 */}
-            <div className="bm-kpi-grid bm-kpi-grid-3" style={{ marginBottom: '16px' }}>
-              <div className={`bm-kpi-card ${completionPct === 100 ? 'bm-kpi-accent-success' : 'bm-kpi-accent-primary'}`}>
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">已生成章节</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{
-                      background: completionPct === 100 ? 'var(--color-success-light)' : 'var(--color-primary-light)',
-                      color: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
-                    }}
-                  >
-                    <CheckCircle2 size={15} />
+            {/* 单行紧凑章节进度摘要条（替代 3 张大型 KPI 卡片） */}
+            <div
+              style={{
+                padding: '12px 16px',
+                borderRadius: '10px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '12px',
+                marginBottom: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap', fontSize: '13px', fontVariantNumeric: 'tabular-nums' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  <CheckCircle2
+                    size={15}
+                    color={completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)'}
+                  />
+                  <span>
+                    已生成 <strong style={{ color: 'var(--color-text)' }}>{generatedCount}</strong> / {totalChapters} 章
                   </span>
-                </div>
-                <div className="bm-kpi-value">
-                  {generatedCount}{' '}
-                  <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
-                    / {totalChapters} 章
-                  </span>
-                </div>
-                <div
-                  style={{
-                    height: '5px',
-                    background: 'var(--color-surface-muted)',
-                    borderRadius: '999px',
-                    overflow: 'hidden',
-                    marginTop: '2px',
-                  }}
-                >
                   <div
                     style={{
-                      width: `${completionPct}%`,
-                      height: '100%',
+                      width: '80px',
+                      height: '6px',
+                      background: 'var(--color-surface-muted)',
                       borderRadius: '999px',
-                      background: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
-                      transition: 'width 0.25s ease',
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="bm-kpi-card bm-kpi-accent-neutral">
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">累计正文字数</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-body)' }}
-                  >
-                    <FileText size={15} />
-                  </span>
-                </div>
-                <div className="bm-kpi-value">
-                  {totalWords.toLocaleString()}{' '}
-                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>字</span>
-                </div>
-                <div className="bm-kpi-meta">
-                  {generatedCount > 0
-                    ? `平均每章约 ${Math.round(totalWords / generatedCount).toLocaleString()} 字`
-                    : '暂无已生成正文'}
-                </div>
-              </div>
-
-              <div className={`bm-kpi-card ${pendingCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-success'}`}>
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">待完成章节</span>
-                  <span
-                    className="bm-kpi-icon"
-                    style={{
-                      background: pendingCount > 0 ? 'var(--color-warning-light)' : 'var(--color-success-light)',
-                      color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)',
+                      overflow: 'hidden',
                     }}
                   >
-                    {pendingCount > 0 ? <Clock size={15} /> : <CheckCircle2 size={15} />}
-                  </span>
+                    <div
+                      style={{
+                        width: `${completionPct}%`,
+                        height: '100%',
+                        borderRadius: '999px',
+                        background: completionPct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
+                        transition: 'width 0.25s ease',
+                      }}
+                    />
+                  </div>
                 </div>
-                <div
-                  className="bm-kpi-value"
-                  style={{ color: pendingCount > 0 ? 'var(--color-warning)' : 'var(--color-success)' }}
+                <span style={{ color: 'var(--color-text-secondary)' }}>
+                  累计正文 <strong style={{ color: 'var(--color-text)' }}>{totalWords.toLocaleString()}</strong> 字
+                </span>
+                <span
+                  style={{
+                    color: pendingCount > 0 ? 'var(--color-warning-hover)' : 'var(--color-success)',
+                    fontWeight: 600,
+                  }}
                 >
-                  {pendingCount}{' '}
-                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>章</span>
-                </div>
-                <div className="bm-kpi-meta">
-                  {pendingCount > 0 ? '仅导出已生成章节' : '全部章节已就绪'}
-                </div>
+                  {pendingCount > 0 ? `待完成 ${pendingCount} 章` : '全部章节已就绪'}
+                </span>
               </div>
+              {generatedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowChapterDetails((prev) => !prev)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                >
+                  {showChapterDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>{showChapterDetails ? '收起章节明细' : `展开章节明细 (${totalChapters}章)`}</span>
+                </button>
+              )}
             </div>
 
             {generatedCount === 0 ? (
@@ -1585,14 +1570,22 @@ export default function ExportPage() {
             ) : (
               <>
                 {pendingCount > 0 && (
-                  <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
-                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div
+                    className="bm-callout bm-callout-warning"
+                    style={{
+                      marginBottom: showChapterDetails ? '12px' : 0,
+                      alignItems: 'center',
+                      padding: '8px 12px',
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
                     <span>
-                      还有 {pendingCount} 章待生成，当前导出仅包含已生成的 {generatedCount} 章。
+                      还有 {pendingCount} 章待生成，当前导出仅包含已生成的 {generatedCount} 章（点击右上角「展开章节明细」可逐章核对）。
                     </span>
                   </div>
                 )}
 
+                {showChapterDetails && (
                 <div className="bm-table-wrap" style={{ maxHeight: '280px', overflowY: 'auto' }}>
                   <table className="bm-table">
                     <thead>
@@ -1642,45 +1635,67 @@ export default function ExportPage() {
                     </tbody>
                   </table>
                 </div>
+                )}
               </>
             )}
           </>
         )}
       </section>
 
-      {/* Section A2: 投标封面信息配置 */}
+      {/* Section A2: 投标封面信息配置（默认折叠为单行摘要，暗标模式自动隐藏表单） */}
       {selectedProjectId && (
         <section aria-label="投标封面信息配置" className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="bm-card-header" style={{ marginBottom: showCoverForm && exportTemplate !== '技术标暗标' ? '12px' : 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
               <h3 className="bm-section-title">
                 <Stamp size={16} color="var(--color-primary)" />
-                <span>投标封面配置</span>
+                <span>二、投标封面信息配置</span>
               </h3>
-              {coverDirty && (
-                <span className="bm-badge bm-badge-warning">未保存（导出时自动保存）</span>
+              {exportTemplate === '技术标暗标' ? (
+                <span className="bm-badge bm-badge-warning">暗标模式自动省略封面与作者信息</span>
+              ) : (
+                <span className="bm-section-meta" style={{ fontSize: '12px' }}>
+                  投标人：{coverConfig.bidder_name || '未填写'} · 版本：{coverConfig.copy_type || '正本'}
+                  {coverConfig.project_code ? ` · 编号：${coverConfig.project_code}` : ''}
+                </span>
+              )}
+              {coverDirty && exportTemplate !== '技术标暗标' && (
+                <span className="bm-badge bm-badge-warning">未保存</span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => void handleSaveCover()}
-              disabled={coverSaving || coverLoading}
-              className="bm-btn bm-btn-primary bm-btn-sm"
-            >
-              <Save size={13} />
-              <span>{coverSaving ? '保存中...' : '保存封面配置'}</span>
-            </button>
+            {exportTemplate !== '技术标暗标' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                {showCoverForm && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveCover()}
+                    disabled={coverSaving || coverLoading}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
+                  >
+                    <Save size={13} />
+                    <span>{coverSaving ? '保存中...' : '保存封面配置'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowCoverForm((prev) => !prev)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  {showCoverForm ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>{showCoverForm ? '收起封面表单' : '展开填写 / 修改封面'}</span>
+                </button>
+              </div>
+            )}
           </div>
 
-          {exportTemplate === '技术标暗标' && (
-            <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
-              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          {exportTemplate === '技术标暗标' ? (
+            <div className="bm-callout bm-callout-warning" style={{ marginTop: '10px', padding: '8px 12px' }}>
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
               <span>
-                已选用「技术标暗标」：导出将自动省略封面、页眉页脚、页码及文档作者信息。
+                已选用「技术标暗标」：导出将自动省略封面、页眉页脚、页码及文档作者信息，无需填写封面。
               </span>
             </div>
-          )}
-
+          ) : showCoverForm ? (
           <div
             style={{
               display: 'grid',
@@ -1775,6 +1790,7 @@ export default function ExportPage() {
               </div>
             </div>
           </div>
+          ) : null}
 
           {coverMsg && (
             <div
@@ -1793,7 +1809,7 @@ export default function ExportPage() {
         <div className="bm-card-header" style={{ marginBottom: '8px' }}>
           <h3 className="bm-section-title">
             <Download size={16} color="var(--color-primary)" />
-            <span>二、选择排版样式与一键导出</span>
+            <span>三、选择排版样式与导出</span>
           </h3>
           <div className="bm-filter-bar">
             {isProjectCompleted && (
@@ -1846,89 +1862,285 @@ export default function ExportPage() {
           </div>
         </div>
 
-        {/* 版式模板卡片单选组 */}
-        <div style={{ marginBottom: '18px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
-            <span className="bm-label" style={{ marginBottom: 0 }}>
-              排版样式模板
-            </span>
-            {templateSyncMsg && (
-              <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{templateSyncMsg}</span>
-            )}
-          </div>
-          <div
-            role="radiogroup"
-            aria-label="排版样式模板"
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))',
-              gap: '10px',
-            }}
-          >
-            {templateOptions.map((opt) => {
-              const isSelected = exportTemplate === opt.value;
-              return (
+        {/* 版式模板紧凑摘要条（默认收起多卡片网格，让首屏直接呈现导出按钮） */}
+        {(() => {
+          const activeOpt =
+            templateOptions.find((o) => o.value === exportTemplate) || templateOptions[0];
+          return (
+            <div style={{ marginBottom: '16px' }}>
+              <div
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: '9px',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+                  <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>当前排版样式：</span>
+                  <strong style={{ fontSize: '13.5px', color: 'var(--color-primary)' }}>
+                    {activeOpt?.title || exportTemplate}
+                  </strong>
+                  {activeOpt?.tag && (
+                    <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>
+                      {activeOpt.tag}
+                    </span>
+                  )}
+                  {activeOpt?.desc && (
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                      {activeOpt.desc}
+                    </span>
+                  )}
+                  {templateSyncMsg && (
+                    <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{templateSyncMsg}</span>
+                  )}
+                </div>
                 <button
-                  key={opt.value}
                   type="button"
-                  role="radio"
-                  aria-checked={isSelected}
-                  onClick={() => void handleSelectExportTemplate(opt.value)}
+                  onClick={() => setShowTemplateGrid((prev) => !prev)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ flexShrink: 0 }}
+                >
+                  {showTemplateGrid ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>
+                    {showTemplateGrid ? '收起模板列表' : `更换排版样式 (${templateOptions.length}款)`}
+                  </span>
+                </button>
+              </div>
+
+              {showTemplateGrid && (
+                <div
+                  role="radiogroup"
+                  aria-label="排版样式模板"
                   style={{
-                    width: '100%',
-                    height: '100%',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
-                    padding: '12px 14px',
-                    borderRadius: '10px',
-                    border: isSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                    background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                    boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'var(--shadow-xs)',
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    transition: 'all var(--transition-fast)',
+                    marginTop: '10px',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))',
+                    gap: '10px',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                      <span
-                        aria-hidden="true"
+                  {templateOptions.map((opt) => {
+                    const isSelected = exportTemplate === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => {
+                          void handleSelectExportTemplate(opt.value);
+                          setShowTemplateGrid(false);
+                        }}
                         style={{
-                          width: '15px',
-                          height: '15px',
-                          borderRadius: '50%',
-                          border: isSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                          background: 'var(--color-surface)',
-                          flexShrink: 0,
+                          width: '100%',
+                          height: '100%',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px',
+                          padding: '12px 14px',
+                          borderRadius: '10px',
+                          border: isSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                          background: isSelected ? '#f8fbff' : 'var(--color-surface)',
+                          boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'var(--shadow-xs)',
+                          cursor: 'pointer',
+                          textAlign: 'left',
                           transition: 'all var(--transition-fast)',
                         }}
-                      />
-                      <span
-                        style={{
-                          fontSize: '13.5px',
-                          fontWeight: 600,
-                          color: isSelected ? 'var(--color-primary)' : 'var(--color-text)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
                       >
-                        {opt.title}
-                      </span>
-                    </div>
-                    <span className={`bm-badge ${isSelected ? 'bm-badge-primary' : 'bm-badge-neutral'}`} style={{ height: '20px', fontSize: '11.5px' }}>
-                      {opt.tag}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '15px',
+                                height: '15px',
+                                borderRadius: '50%',
+                                border: isSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
+                                background: 'var(--color-surface)',
+                                flexShrink: 0,
+                                transition: 'all var(--transition-fast)',
+                              }}
+                            />
+                            <span
+                              style={{
+                                fontSize: '13.5px',
+                                fontWeight: 600,
+                                color: isSelected ? 'var(--color-primary)' : 'var(--color-text)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {opt.title}
+                            </span>
+                          </div>
+                          <span className={`bm-badge ${isSelected ? 'bm-badge-primary' : 'bm-badge-neutral'}`} style={{ height: '20px', fontSize: '11.5px' }}>
+                            {opt.tag}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5, paddingLeft: '23px' }}>
+                          {opt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* 版式合规预检进度与结果（紧跟预检按钮下方、导出按钮上方展示，避免落在页底被忽略） */}
+        {formatChecking && (() => {
+          const pct = Math.min(100, Math.max(8, Math.round((formatCheckProgress?.progress ?? 0.2) * 100)));
+          return (
+            <div
+              style={{
+                marginBottom: '14px',
+                padding: '14px 16px',
+                borderRadius: '10px',
+                border: '1px solid var(--color-primary-border)',
+                background: '#f8fbff',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+                  <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                  <span>{formatCheckProgress?.message || '正在执行一键版式合规预检...'}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {pct}%
+                  </span>
+                  {typeof formatCheckProgress?.elapsedSeconds === 'number' && formatCheckProgress.elapsedSeconds > 0 && (
+                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                      已耗时 {formatCheckProgress.elapsedSeconds.toFixed(1)}s
                     </span>
-                  </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5, paddingLeft: '23px' }}>
-                    {opt.desc}
-                  </div>
-                </button>
-              );
-            })}
+                  )}
+                  {formatCheckProgress?.taskId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelExportPageTask(formatCheckProgress.taskId, 'format_check')}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                      style={{ height: '24px', padding: '0 8px' }}
+                    >
+                      <X size={12} />
+                      <span>取消预检</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div
+                role="progressbar"
+                aria-valuenow={pct}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                style={{ width: '100%', height: '7px', borderRadius: '999px', background: 'var(--color-surface-muted)', overflow: 'hidden' }}
+              >
+                <div style={{ width: `${pct}%`, height: '100%', borderRadius: '999px', background: 'var(--color-primary)', transition: 'width 240ms ease' }} />
+              </div>
+            </div>
+          );
+        })()}
+
+        {formatCheckError && (
+          <div className="bm-callout bm-callout-danger" style={{ marginBottom: '14px' }}>
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{formatCheckError}</span>
           </div>
-        </div>
+        )}
+
+        {formatCheckResult && (
+          <div
+            style={{
+              marginBottom: '16px',
+              padding: '14px 16px',
+              borderRadius: '10px',
+              border: '1px solid var(--color-border)',
+              background: 'var(--color-surface-subtle)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px' }}>
+                <FileCheck2 size={15} color="var(--color-primary)" />
+                <span>版式合规预检结果（模板：{formatCheckResult.template}）</span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                <span className={`bm-badge ${formatCheckResult.compliance_rate >= 95 ? 'bm-badge-success' : 'bm-badge-warning'}`}>
+                  合规率 {formatCheckResult.compliance_rate}% · 问题 {formatCheckResult.total_issues} 处
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFormatCheckResult(null)}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  title="收起预检结果"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+              <span>字体偏差：<strong>{formatCheckResult.font_issues}</strong></span>
+              <span>字号偏差：<strong>{formatCheckResult.size_issues}</strong></span>
+              <span>缩进缺失：<strong>{formatCheckResult.indent_issues}</strong></span>
+              <span>边距偏差：<strong>{formatCheckResult.margin_issues}</strong></span>
+            </div>
+            {formatCheckResult.issues.length > 0 && (
+              <div className="bm-table-wrap" style={{ maxHeight: '220px', overflowY: 'auto' }}>
+                <table className="bm-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: '90px' }}>类型</th>
+                      <th style={{ width: '120px' }}>期望值</th>
+                      <th style={{ width: '120px' }}>实际值</th>
+                      <th>位置预览</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {formatCheckResult.issues.slice(0, 30).map((iss, idx) => {
+                      const issueTypeMap: Record<string, string> = {
+                        font: '字体偏差',
+                        font_name: '字体偏差',
+                        font_size: '字号偏差',
+                        size: '字号偏差',
+                        indent: '首行缩进',
+                        first_line_indent: '首行缩进',
+                        line_spacing: '行距偏差',
+                        spacing: '段间距偏差',
+                        margin: '页边距偏差',
+                        page_margin: '页边距偏差',
+                        heading: '标题样式',
+                        table: '表格格式',
+                        header_footer: '页眉页脚',
+                        page_number: '页码格式',
+                      };
+                      const typeLabel = issueTypeMap[String(iss.type || '').toLowerCase()] || iss.type;
+                      return (
+                        <tr key={idx}>
+                          <td><span className="bm-badge bm-badge-warning">{typeLabel}</span></td>
+                          <td>{iss.expected}</td>
+                          <td style={{ color: 'var(--color-danger)' }}>{iss.actual}</td>
+                          <td>{iss.text_preview || iss.detail || '-'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 投递门禁风险提示 */}
         {needsRiskConfirm && (
@@ -2232,62 +2444,6 @@ export default function ExportPage() {
           </div>
         )}
 
-        {/* 版式合规预检进度条 */}
-        {formatChecking && (() => {
-          const pct = Math.min(100, Math.max(8, Math.round((formatCheckProgress?.progress ?? 0.2) * 100)));
-          return (
-            <div
-              style={{
-                marginTop: '14px',
-                padding: '14px 16px',
-                borderRadius: '10px',
-                border: '1px solid var(--color-primary-border)',
-                background: '#f8fbff',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
-                  <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
-                  <span>{formatCheckProgress?.message || '正在执行一键版式合规预检...'}</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                    {pct}%
-                  </span>
-                  {typeof formatCheckProgress?.elapsedSeconds === 'number' && formatCheckProgress.elapsedSeconds > 0 && (
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                      已耗时 {formatCheckProgress.elapsedSeconds.toFixed(1)}s
-                    </span>
-                  )}
-                  {formatCheckProgress?.taskId && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCancelExportPageTask(formatCheckProgress.taskId, 'format_check')}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
-                      style={{ height: '24px', padding: '0 8px' }}
-                    >
-                      <X size={12} />
-                      <span>取消预检</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div
-                role="progressbar"
-                aria-valuenow={pct}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                style={{ width: '100%', height: '7px', borderRadius: '999px', background: 'var(--color-surface-muted)', overflow: 'hidden' }}
-              >
-                <div style={{ width: `${pct}%`, height: '100%', borderRadius: '999px', background: 'var(--color-primary)', transition: 'width 240ms ease' }} />
-              </div>
-            </div>
-          );
-        })()}
-
         {exportMsg && (
           <div
             className={`bm-callout ${exportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
@@ -2302,139 +2458,40 @@ export default function ExportPage() {
           </div>
         )}
 
-        {formatCheckError && (
-          <div className="bm-callout bm-callout-danger" style={{ marginTop: '14px' }}>
-            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{formatCheckError}</span>
-          </div>
-        )}
-
-        {formatCheckResult && (
-          <div
-            style={{
-              marginTop: '16px',
-              padding: '14px 16px',
-              borderRadius: '10px',
-              border: '1px solid var(--color-border)',
-              background: 'var(--color-surface-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px' }}>
-                <FileCheck2 size={15} color="var(--color-primary)" />
-                <span>版式合规预检结果（模板：{formatCheckResult.template}）</span>
-              </div>
-              <span className={`bm-badge ${formatCheckResult.compliance_rate >= 95 ? 'bm-badge-success' : 'bm-badge-warning'}`}>
-                合规率 {formatCheckResult.compliance_rate}% · 问题 {formatCheckResult.total_issues} 处
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-              <span>字体偏差：<strong>{formatCheckResult.font_issues}</strong></span>
-              <span>字号偏差：<strong>{formatCheckResult.size_issues}</strong></span>
-              <span>缩进缺失：<strong>{formatCheckResult.indent_issues}</strong></span>
-              <span>边距偏差：<strong>{formatCheckResult.margin_issues}</strong></span>
-            </div>
-            {formatCheckResult.issues.length > 0 && (
-              <div className="bm-table-wrap" style={{ maxHeight: '220px', overflowY: 'auto' }}>
-                <table className="bm-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: '90px' }}>类型</th>
-                      <th style={{ width: '120px' }}>期望值</th>
-                      <th style={{ width: '120px' }}>实际值</th>
-                      <th>位置预览</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {formatCheckResult.issues.slice(0, 30).map((iss, idx) => (
-                      <tr key={idx}>
-                        <td><span className="bm-badge bm-badge-warning">{iss.type}</span></td>
-                        <td>{iss.expected}</td>
-                        <td style={{ color: 'var(--color-danger)' }}>{iss.actual}</td>
-                        <td>{iss.text_preview || iss.detail || '-'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* Section C: 紧凑清爽的交标前合规体检关联卡片 */}
-      <section
-        aria-label="交标前合规体检"
-        className="bm-card bm-card-pad-sm"
-        style={{
-          position: 'relative',
-          overflow: 'hidden',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '16px',
-          flexWrap: 'wrap',
-        }}
-      >
+        {/* 交标前合规体检轻量底栏（并入导出卡片内，避免额外独立卡片） */}
         <div
-          aria-hidden="true"
           style={{
-            position: 'absolute',
-            left: 0,
-            top: 0,
-            bottom: 0,
-            width: '3px',
-            background: 'var(--color-warning)',
+            marginTop: '16px',
+            paddingTop: '12px',
+            borderTop: '1px dashed var(--color-border)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
           }}
-        />
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 280px', minWidth: 0 }}>
-          <div
-            style={{
-              width: '34px',
-              height: '34px',
-              borderRadius: '9px',
-              background: 'var(--color-warning-light)',
-              border: '1px solid var(--color-warning-border)',
-              color: 'var(--color-warning)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}
-          >
-            <ShieldCheck size={17} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '2px' }}>
-              <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                交标前合规体检（可选）
-              </span>
-              <span className="bm-badge bm-badge-neutral">不阻塞直接导出</span>
-            </div>
-            <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0, lineHeight: 1.5 }}>
-              递交前核查强制参数响应、废标红线与跨章一致性
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (selectedProjectId) {
-              setCurrentProject(selectedProjectId);
-              navigate(`/check?mode=project&projectId=${encodeURIComponent(selectedProjectId)}`);
-            } else {
-              navigate('/check?mode=project');
-            }
-          }}
-          className="bm-btn bm-btn-secondary bm-btn-sm"
-          style={{ flexShrink: 0 }}
         >
-          <span>审查本项目已生成标书</span>
-          <ArrowRight size={13} />
-        </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+            <ShieldCheck size={15} color="var(--color-warning)" style={{ flexShrink: 0 }} />
+            <span>交标前可选体检：核查强制参数响应、废标红线与跨章一致性（不阻塞直接导出）</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (selectedProjectId) {
+                setCurrentProject(selectedProjectId);
+                navigate(`/check?mode=project&projectId=${encodeURIComponent(selectedProjectId)}`);
+              } else {
+                navigate('/check?mode=project');
+              }
+            }}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
+            style={{ color: 'var(--color-primary)', flexShrink: 0 }}
+          >
+            <span>审查本项目标书</span>
+            <ArrowRight size={13} />
+          </button>
+        </div>
       </section>
     </div>
   );

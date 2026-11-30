@@ -19,6 +19,11 @@ from core.agent_framework.types import ToolCallItem, ToolCallResponse
 from core.exceptions import LLMGatewayError
 from core.llm_gateway.json_repair import JsonRepairEngine
 from core.settings import merge_http_headers, normalize_custom_headers, normalize_llm_protocol
+from core.usage_tracker import (
+    estimate_messages_tokens,
+    estimate_tokens_from_text,
+    record_llm_usage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +137,8 @@ class LLMGateway:
 
         self._api_key = (provider0.get("api_key") or "").strip()
         self._api_base = (provider0.get("api_base") or "").strip() or _DEFAULT_PROTOCOL_BASES[self.protocol]
+        self._provider_id = str(config.get("provider_id") or provider0.get("provider_id") or "").strip()
+        self._provider_name = str(config.get("provider_name") or provider0.get("provider_name") or "").strip()
         self._custom_headers = normalize_custom_headers(
             provider0.get("custom_headers") or config.get("custom_headers")
         )
@@ -489,9 +496,28 @@ class LLMGateway:
         for _ in range(3):
             try:
                 if stream:
-                    response = await client.chat.completions.create(**kwargs, stream=True)
+                    try:
+                        response = await client.chat.completions.create(
+                            **kwargs,
+                            stream=True,
+                            stream_options={"include_usage": True},
+                        )
+                    except (APIError, TypeError) as stream_opt_err:
+                        if self._is_stream_options_error(stream_opt_err):
+                            logger.debug(
+                                "[LLM] 服务端或客户端不支持 stream_options.include_usage，回退标准流式 model=%s",
+                                model,
+                            )
+                            response = await client.chat.completions.create(**kwargs, stream=True)
+                        else:
+                            raise
                     logger.info(f"[LLM] 流式响应开始 protocol=openai, model={model}")
-                    return self._stream_response(response)
+                    return self._stream_response(
+                        response,
+                        model=model,
+                        messages=messages,
+                        t0=t0,
+                    )
 
                 response = await client.chat.completions.create(**kwargs)
                 choice = response.choices[0]
@@ -503,16 +529,38 @@ class LLMGateway:
                         f"输出被max_tokens截断(finish_reason=length)，输出长度={len(content)}字符"
                     )
 
+                elapsed = time.monotonic() - t0
+                latency_ms = max(0, int(elapsed * 1000))
                 if response.usage:
-                    self._record_usage(model, response.usage)
+                    self._record_usage(
+                        model,
+                        response.usage,
+                        protocol="openai",
+                        latency_ms=latency_ms,
+                        is_stream=False,
+                        estimated=False,
+                    )
                     usage_info = (
                         f"prompt_tokens={response.usage.prompt_tokens}, "
                         f"completion_tokens={response.usage.completion_tokens}"
                     )
                 else:
-                    usage_info = "usage=N/A"
+                    est_p = estimate_messages_tokens(messages)
+                    est_c = estimate_tokens_from_text(content)
+                    self._record_usage(
+                        model,
+                        {
+                            "prompt_tokens": est_p,
+                            "completion_tokens": est_c,
+                            "total_tokens": est_p + est_c,
+                        },
+                        protocol="openai",
+                        latency_ms=latency_ms,
+                        is_stream=False,
+                        estimated=True,
+                    )
+                    usage_info = f"usage=estimated({est_p}+{est_c})"
 
-                elapsed = time.monotonic() - t0
                 logger.info(
                     f"[LLM] 请求完成 protocol=openai, model={model}, "
                     f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符, {usage_info}"
@@ -553,6 +601,7 @@ class LLMGateway:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
 
+        t0 = time.monotonic()
         for _ in range(2):
             try:
                 response = await client.chat.completions.create(**kwargs)
@@ -564,8 +613,37 @@ class LLMGateway:
                     continue
                 raise
 
+        latency_ms = max(0, int((time.monotonic() - t0) * 1000))
         msg = response.choices[0].message
-        self._record_usage(model, response.usage)
+        if response.usage:
+            self._record_usage(
+                model,
+                response.usage,
+                protocol="openai",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=False,
+            )
+        else:
+            est_p = estimate_messages_tokens(messages)
+            tool_out_text = msg.content or ""
+            if msg.tool_calls:
+                tool_out_text += "".join(
+                    f"{tc.function.name}{tc.function.arguments}" for tc in msg.tool_calls
+                )
+            est_c = estimate_tokens_from_text(tool_out_text)
+            self._record_usage(
+                model,
+                {
+                    "prompt_tokens": est_p,
+                    "completion_tokens": est_c,
+                    "total_tokens": est_p + est_c,
+                },
+                protocol="openai",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=True,
+            )
 
         if msg.tool_calls:
             calls = [
@@ -758,7 +836,13 @@ class LLMGateway:
                         await client.aclose()
                         raise _ProtocolHTTPError(resp.status_code, body)
                     logger.info(f"[LLM] 流式响应开始 protocol=openai_responses, model={model}")
-                    return self._stream_responses_sse(client, resp, model)
+                    return self._stream_responses_sse(
+                        client,
+                        resp,
+                        model,
+                        messages=messages,
+                        t0=t0,
+                    )
 
                 async with httpx.AsyncClient(timeout=300.0) as client:
                     resp = await client.post(url, headers=headers, json=payload)
@@ -774,11 +858,34 @@ class LLMGateway:
                         f"输出被max_output_tokens截断(status=incomplete)，输出长度={len(content)}字符"
                     )
 
+                elapsed = time.monotonic() - t0
+                latency_ms = max(0, int(elapsed * 1000))
                 usage = self._extract_responses_usage(data)
                 if usage:
-                    self._record_usage(model, usage)
+                    self._record_usage(
+                        model,
+                        usage,
+                        protocol="openai_responses",
+                        latency_ms=latency_ms,
+                        is_stream=False,
+                        estimated=False,
+                    )
+                else:
+                    est_p = estimate_messages_tokens(messages)
+                    est_c = estimate_tokens_from_text(content)
+                    self._record_usage(
+                        model,
+                        {
+                            "prompt_tokens": est_p,
+                            "completion_tokens": est_c,
+                            "total_tokens": est_p + est_c,
+                        },
+                        protocol="openai_responses",
+                        latency_ms=latency_ms,
+                        is_stream=False,
+                        estimated=True,
+                    )
 
-                elapsed = time.monotonic() - t0
                 logger.info(
                     f"[LLM] 请求完成 protocol=openai_responses, model={model}, "
                     f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符"
@@ -803,8 +910,13 @@ class LLMGateway:
         client: httpx.AsyncClient,
         resp: httpx.Response,
         model: str,
+        *,
+        messages: list[dict] | None = None,
+        t0: float | None = None,
     ) -> AsyncGenerator[str, None]:
         current_event = ""
+        recorded_usage = False
+        output_parts: list[str] = []
         try:
             async for raw_line in resp.aiter_lines():
                 line = raw_line.strip()
@@ -829,16 +941,42 @@ class LLMGateway:
                 if ev_type == "response.output_text.delta":
                     delta = event_obj.get("delta")
                     if isinstance(delta, str) and delta:
+                        output_parts.append(delta)
                         yield delta
                 elif ev_type == "response.completed":
                     resp_obj = event_obj.get("response")
                     if isinstance(resp_obj, dict):
                         usage = self._extract_responses_usage(resp_obj)
                         if usage:
-                            self._record_usage(model, usage)
+                            latency_ms = max(0, int((time.monotonic() - t0) * 1000)) if t0 is not None else 0
+                            self._record_usage(
+                                model,
+                                usage,
+                                protocol="openai_responses",
+                                latency_ms=latency_ms,
+                                is_stream=True,
+                                estimated=False,
+                            )
+                            recorded_usage = True
                 elif ev_type in ("error", "response.failed"):
                     raise LLMGatewayError(f"Responses 流式返回错误: {event_obj}")
         finally:
+            if not recorded_usage and output_parts:
+                latency_ms = max(0, int((time.monotonic() - t0) * 1000)) if t0 is not None else 0
+                est_p = estimate_messages_tokens(messages)
+                est_c = estimate_tokens_from_text("".join(output_parts))
+                self._record_usage(
+                    model,
+                    {
+                        "prompt_tokens": est_p,
+                        "completion_tokens": est_c,
+                        "total_tokens": est_p + est_c,
+                    },
+                    protocol="openai_responses",
+                    latency_ms=latency_ms,
+                    is_stream=True,
+                    estimated=True,
+                )
             await resp.aclose()
             await client.aclose()
 
@@ -875,6 +1013,7 @@ class LLMGateway:
             payload["tools"] = self._convert_tools_for_responses(tools)
             payload["tool_choice"] = tool_choice
 
+        t0 = time.monotonic()
         data: dict[str, Any] = {}
         for _ in range(2):
             try:
@@ -891,11 +1030,33 @@ class LLMGateway:
                     continue
                 raise
 
+        latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+        content = self._extract_responses_text(data)
         usage = self._extract_responses_usage(data)
         if usage:
-            self._record_usage(model, usage)
-
-        content = self._extract_responses_text(data)
+            self._record_usage(
+                model,
+                usage,
+                protocol="openai_responses",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=False,
+            )
+        else:
+            est_p = estimate_messages_tokens(messages)
+            est_c = estimate_tokens_from_text(content or json.dumps(data.get("output") or "", ensure_ascii=False))
+            self._record_usage(
+                model,
+                {
+                    "prompt_tokens": est_p,
+                    "completion_tokens": est_c,
+                    "total_tokens": est_p + est_c,
+                },
+                protocol="openai_responses",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=True,
+            )
         calls: list[ToolCallItem] = []
         for idx, item in enumerate(data.get("output") or []):
             if not isinstance(item, dict):
@@ -1077,7 +1238,13 @@ class LLMGateway:
                 await client.aclose()
                 raise _ProtocolHTTPError(resp.status_code, body)
             logger.info(f"[LLM] 流式响应开始 protocol=anthropic, model={model}")
-            return self._stream_anthropic_sse(client, resp, model)
+            return self._stream_anthropic_sse(
+                client,
+                resp,
+                model,
+                messages=messages,
+                t0=t0,
+            )
 
         async with httpx.AsyncClient(timeout=300.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
@@ -1097,17 +1264,40 @@ class LLMGateway:
                 f"输出被max_tokens截断(stop_reason=max_tokens)，输出长度={len(content)}字符"
             )
 
+        elapsed = time.monotonic() - t0
+        latency_ms = max(0, int(elapsed * 1000))
         usage = data.get("usage")
         if isinstance(usage, dict):
             inp = int(usage.get("input_tokens", 0) or 0)
             out = int(usage.get("output_tokens", 0) or 0)
-            self._record_usage(model, {
-                "prompt_tokens": inp,
-                "completion_tokens": out,
-                "total_tokens": inp + out,
-            })
+            self._record_usage(
+                model,
+                {
+                    "prompt_tokens": inp,
+                    "completion_tokens": out,
+                    "total_tokens": inp + out,
+                },
+                protocol="anthropic",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=False,
+            )
+        else:
+            est_p = estimate_messages_tokens(messages)
+            est_c = estimate_tokens_from_text(content)
+            self._record_usage(
+                model,
+                {
+                    "prompt_tokens": est_p,
+                    "completion_tokens": est_c,
+                    "total_tokens": est_p + est_c,
+                },
+                protocol="anthropic",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=True,
+            )
 
-        elapsed = time.monotonic() - t0
         logger.info(
             f"[LLM] 请求完成 protocol=anthropic, model={model}, "
             f"耗时={elapsed:.2f}s, 输出长度={len(content)}字符"
@@ -1119,9 +1309,13 @@ class LLMGateway:
         client: httpx.AsyncClient,
         resp: httpx.Response,
         model: str,
+        *,
+        messages: list[dict] | None = None,
+        t0: float | None = None,
     ) -> AsyncGenerator[str, None]:
         input_tokens = 0
         output_tokens = 0
+        output_parts: list[str] = []
         try:
             async for raw_line in resp.aiter_lines():
                 line = raw_line.strip()
@@ -1145,6 +1339,7 @@ class LLMGateway:
                     if delta.get("type") == "text_delta":
                         text = delta.get("text")
                         if isinstance(text, str) and text:
+                            output_parts.append(text)
                             yield text
                 elif ev_type == "message_delta":
                     delta_usage = event.get("usage") or {}
@@ -1152,13 +1347,36 @@ class LLMGateway:
                         output_tokens = int(delta_usage.get("output_tokens", 0) or 0)
                 elif ev_type == "error":
                     raise LLMGatewayError(f"Anthropic 流式返回错误: {event}")
-            if input_tokens or output_tokens:
-                self._record_usage(model, {
-                    "prompt_tokens": input_tokens,
-                    "completion_tokens": output_tokens,
-                    "total_tokens": input_tokens + output_tokens,
-                })
         finally:
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000)) if t0 is not None else 0
+            if input_tokens or output_tokens:
+                self._record_usage(
+                    model,
+                    {
+                        "prompt_tokens": input_tokens,
+                        "completion_tokens": output_tokens,
+                        "total_tokens": input_tokens + output_tokens,
+                    },
+                    protocol="anthropic",
+                    latency_ms=latency_ms,
+                    is_stream=True,
+                    estimated=False,
+                )
+            elif output_parts:
+                est_p = estimate_messages_tokens(messages)
+                est_c = estimate_tokens_from_text("".join(output_parts))
+                self._record_usage(
+                    model,
+                    {
+                        "prompt_tokens": est_p,
+                        "completion_tokens": est_c,
+                        "total_tokens": est_p + est_c,
+                    },
+                    protocol="anthropic",
+                    latency_ms=latency_ms,
+                    is_stream=True,
+                    estimated=True,
+                )
             await resp.aclose()
             await client.aclose()
 
@@ -1197,21 +1415,45 @@ class LLMGateway:
             if mapped_choice:
                 payload["tool_choice"] = mapped_choice
 
+        t0 = time.monotonic()
         async with httpx.AsyncClient(timeout=300.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code >= 400:
                 raise _ProtocolHTTPError(resp.status_code, resp.text)
             data = resp.json()
 
+        latency_ms = max(0, int((time.monotonic() - t0) * 1000))
         usage = data.get("usage")
         if isinstance(usage, dict):
             inp = int(usage.get("input_tokens", 0) or 0)
             out = int(usage.get("output_tokens", 0) or 0)
-            self._record_usage(model, {
-                "prompt_tokens": inp,
-                "completion_tokens": out,
-                "total_tokens": inp + out,
-            })
+            self._record_usage(
+                model,
+                {
+                    "prompt_tokens": inp,
+                    "completion_tokens": out,
+                    "total_tokens": inp + out,
+                },
+                protocol="anthropic",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=False,
+            )
+        else:
+            est_p = estimate_messages_tokens(messages)
+            est_c = estimate_tokens_from_text(json.dumps(data.get("content") or "", ensure_ascii=False))
+            self._record_usage(
+                model,
+                {
+                    "prompt_tokens": est_p,
+                    "completion_tokens": est_c,
+                    "total_tokens": est_p + est_c,
+                },
+                protocol="anthropic",
+                latency_ms=latency_ms,
+                is_stream=False,
+                estimated=True,
+            )
 
         text_parts: list[str] = []
         calls: list[ToolCallItem] = []
@@ -1313,15 +1555,80 @@ class LLMGateway:
             )
         )
 
-    async def _stream_response(self, response) -> AsyncGenerator[str, None]:
-        async for chunk in response:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if delta and delta.content:
-                yield delta.content
+    @staticmethod
+    def _is_stream_options_error(error: Exception | str) -> bool:
+        """检查服务端或客户端是否不支持 stream_options / include_usage 参数。"""
+        error_str = str(error).lower()
+        if isinstance(error, TypeError) and "stream_options" in error_str:
+            return True
+        return any(
+            keyword in error_str
+            for keyword in (
+                "stream_options",
+                "include_usage",
+            )
+        )
+
+    async def _stream_response(
+        self,
+        response,
+        *,
+        model: str = "",
+        messages: list[dict] | None = None,
+        t0: float | None = None,
+    ) -> AsyncGenerator[str, None]:
+        captured_usage = None
+        output_parts: list[str] = []
+        try:
+            async for chunk in response:
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage:
+                    captured_usage = chunk_usage
+                choices = getattr(chunk, "choices", None)
+                delta = choices[0].delta if choices else None
+                if delta and getattr(delta, "content", None):
+                    output_parts.append(delta.content)
+                    yield delta.content
+        finally:
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000)) if t0 is not None else 0
+            target_model = model or self._resolved_model
+            if captured_usage:
+                self._record_usage(
+                    target_model,
+                    captured_usage,
+                    protocol="openai",
+                    latency_ms=latency_ms,
+                    is_stream=True,
+                    estimated=False,
+                )
+            elif output_parts:
+                est_p = estimate_messages_tokens(messages)
+                est_c = estimate_tokens_from_text("".join(output_parts))
+                self._record_usage(
+                    target_model,
+                    {
+                        "prompt_tokens": est_p,
+                        "completion_tokens": est_c,
+                        "total_tokens": est_p + est_c,
+                    },
+                    protocol="openai",
+                    latency_ms=latency_ms,
+                    is_stream=True,
+                    estimated=True,
+                )
 
     _MAX_USAGE_RECORDS = 1000
 
-    def _record_usage(self, model: str, usage: Any):
+    def _record_usage(
+        self,
+        model: str,
+        usage: Any,
+        *,
+        protocol: str | None = None,
+        latency_ms: int = 0,
+        is_stream: bool = False,
+        estimated: bool = False,
+    ):
         if not usage:
             return
         if isinstance(usage, dict):
@@ -1344,6 +1651,24 @@ class LLMGateway:
         })
         if len(self._token_usage) > self._MAX_USAGE_RECORDS:
             del self._token_usage[: len(self._token_usage) - self._MAX_USAGE_RECORDS]
+
+        record_llm_usage(
+            model=model,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=total,
+            provider_id=self._provider_id,
+            provider_name=self._provider_name,
+            api_base=self._api_base,
+            protocol=protocol or self.protocol,
+            latency_ms=latency_ms,
+            is_stream=is_stream,
+            estimated=estimated,
+        )
+
+    def reset_local_usage(self) -> None:
+        self._token_usage.clear()
+        self._usage_totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
     def get_token_summary(self) -> dict:
         total_prompt = self._usage_totals["prompt_tokens"]

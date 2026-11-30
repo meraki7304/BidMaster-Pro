@@ -55,6 +55,22 @@ async def lifespan(app: FastAPI):
     ):
         data_dir.mkdir(parents=True, exist_ok=True)
 
+    # 外网认证安全配置自检提示
+    startup_logger = logging.getLogger(__name__)
+    if settings.feishu_enabled:
+        if not settings.is_auth_required():
+            startup_logger.info("当前为免登录单机模式，已配置的飞书登录仅在团队服务端鉴权模式生效")
+        elif not settings.is_feishu_configured():
+            startup_logger.warning(
+                "已设置 BMP_FEISHU_ENABLED=true，但未完整配置 BMP_FEISHU_APP_ID / "
+                "BMP_FEISHU_APP_SECRET / 合法的 BMP_FEISHU_REDIRECT_URI，飞书登录暂未启用"
+            )
+        elif not settings.get_feishu_allowed_tenant_keys():
+            startup_logger.warning(
+                "飞书登录已启用，但未配置 BMP_FEISHU_ALLOWED_TENANT_KEY；"
+                "外网部署强烈建议配置本企业 tenant_key 限制登录来源"
+            )
+
     from services.skill_bootstrap import register_builtin_skills
     register_builtin_skills()
     await init_db()
@@ -105,8 +121,8 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     # 认证走 Authorization 头而非 cookie，无需 allow_credentials；
-    # "*" 源 + credentials 组合违反 CORS 规范且会被浏览器拒绝
-    allow_origins=["*"],
+    # 外网同源部署可通过 BMP_CORS_ORIGINS 收缩允许源
+    allow_origins=get_settings().get_cors_origins(),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -122,6 +138,18 @@ app.add_middleware(
         "X-Pdf-Method",
     ],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.url.path.startswith("/api/auth/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
 @app.exception_handler(AgentDisabledError)

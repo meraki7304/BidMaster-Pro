@@ -5,6 +5,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings
 
@@ -132,6 +133,23 @@ class Settings(BaseSettings):
 
     db_type: str = "sqlite"
     auth_enabled: str = "auto"
+    session_ttl_seconds: int = 86400
+    password_login_enabled: bool = True
+    cors_origins: str = "*"
+
+    # 飞书 OAuth 2.0 网页应用登录配置（仅团队服务端鉴权模式生效）
+    feishu_enabled: bool = False
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_redirect_uri: str = ""
+    feishu_allowed_tenant_key: str = ""
+    feishu_auto_provision: bool = True
+    feishu_auto_link_email: bool = False
+    feishu_default_role: str = "writer"
+    feishu_scope: str = ""
+    feishu_authorize_url: str = "https://accounts.feishu.cn/open-apis/authen/v1/authorize"
+    feishu_api_base: str = "https://open.feishu.cn"
+
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster"
     sqlite_path: str = "./data/bidmaster.db"
 
@@ -204,6 +222,55 @@ class Settings(BaseSettings):
         if raw in ("false", "0", "no", "off"):
             return False
         return self.effective_db_type() != "sqlite"
+
+    def get_session_ttl_seconds(self) -> int:
+        """返回合法范围内的会话有效期（最少 5 分钟，最多 30 天，默认 24 小时）。"""
+        raw = int(self.session_ttl_seconds or 86400)
+        return max(300, min(raw, 86400 * 30))
+
+    def get_cors_origins(self) -> list[str]:
+        """解析允许的 CORS 源列表（默认 ['*']，外网部署建议配置为实际访问域名）。"""
+        raw = (self.cors_origins or "").strip()
+        if not raw or raw == "*":
+            return ["*"]
+        origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+        return origins or ["*"]
+
+    def get_feishu_allowed_tenant_keys(self) -> set[str]:
+        """返回允许登录的飞书企业 tenant_key 白名单集合（逗号分隔）。"""
+        raw = (self.feishu_allowed_tenant_key or "").strip()
+        if not raw:
+            return set()
+        return {item.strip() for item in raw.split(",") if item.strip()}
+
+    def is_feishu_configured(self) -> bool:
+        """判断飞书 OAuth2 基础凭证与回调地址是否配置完整且格式合法。"""
+        if not self.feishu_enabled:
+            return False
+        if not (self.feishu_app_id or "").strip() or not (self.feishu_app_secret or "").strip():
+            return False
+        redirect_uri = (self.feishu_redirect_uri or "").strip()
+        if not redirect_uri:
+            return False
+        parsed = urlparse(redirect_uri)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+    def is_feishu_login_active(self) -> bool:
+        """飞书登录仅在开启鉴权模式且凭证配置完整时启用。"""
+        return self.is_auth_required() and self.is_feishu_configured()
+
+    def is_password_login_active(self) -> bool:
+        """是否开放邮箱密码登录；仅当飞书登录已有效启用时才允许关闭密码登录，防止管理员被锁死。"""
+        if self.password_login_enabled:
+            return True
+        return not self.is_feishu_login_active()
+
+    def get_feishu_frontend_origin(self) -> str:
+        """从已配置的 BMP_FEISHU_REDIRECT_URI 提取受信任的前端源（防 Host 注入与开放重定向）。"""
+        parsed = urlparse((self.feishu_redirect_uri or "").strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return ""
 
     def get_database_url(self) -> str:
         db_type = self.effective_db_type()

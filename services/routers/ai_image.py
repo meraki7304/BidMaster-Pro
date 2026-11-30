@@ -14,7 +14,11 @@ from core.task_manager import TaskManager
 from services.database import get_db
 from services.generate.skills.ai_image_skill import AiImageSkill
 from services.llm_factory import get_llm_gateway
-from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    load_project_with_access,
+    require_permission,
+)
 from services.models import Chapter, User
 
 try:
@@ -357,7 +361,7 @@ async def list_providers():
     }
 
 
-@router.put("/config")
+@router.put("/config", dependencies=[Depends(require_permission("settings.llm"))])
 async def save_provider_config(config: ProviderConfig):
     volcengine_val = config.volcengine_api_key
     other_provider_key: tuple[str, str] | None = None

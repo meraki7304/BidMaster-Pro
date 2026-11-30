@@ -43,7 +43,7 @@ from services.llm_factory import (
     normalize_skill_names,
     resolve_effective_agent_skills,
 )
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, require_permission
 from services.model_hub import (
     CAPABILITIES,
     DEFAULT_EMBEDDING_API_BASE,
@@ -169,7 +169,7 @@ async def list_agent_models(db: AsyncSession = Depends(get_db)):
     return {"agents": agents}
 
 
-@router.put("/agent-models/{agent_name}")
+@router.put("/agent-models/{agent_name}", dependencies=[Depends(require_permission("settings.agent"))])
 async def update_agent_model(
     agent_name: str,
     config: AgentModelConfig,
@@ -386,7 +386,7 @@ async def update_agent_model(
     }
 
 
-@router.post("/agent-models/reset")
+@router.post("/agent-models/reset", dependencies=[Depends(require_permission("settings.agent"))])
 async def reset_agent_models(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(AgentConfig))
     agents = result.scalars().all()
@@ -998,7 +998,7 @@ async def _ensure_hub_seeded(db: AsyncSession) -> None:
 
 # ==================== Model Hub REST API（两层解耦新架构） ====================
 
-@router.get("/model-hub")
+@router.get("/model-hub", dependencies=[Depends(require_permission("settings.llm"))])
 async def get_model_hub(db: AsyncSession = Depends(get_db)):
     await _ensure_hub_seeded(db)
     providers = (
@@ -1020,7 +1020,7 @@ async def get_model_hub(db: AsyncSession = Depends(get_db)):
     }
 
 
-@router.post("/model-providers")
+@router.post("/model-providers", dependencies=[Depends(require_permission("settings.llm"))])
 async def create_model_provider(
     req: ModelProviderCreate,
     db: AsyncSession = Depends(get_db),
@@ -1076,7 +1076,7 @@ async def create_model_provider(
     return {"success": True, "provider": _serialize_provider(provider)}
 
 
-@router.post("/model-providers/test")
+@router.post("/model-providers/test", dependencies=[Depends(require_permission("settings.llm"))])
 async def test_model_provider(
     req: ProviderTestRequest,
     db: AsyncSession = Depends(get_db),
@@ -1190,7 +1190,7 @@ async def test_model_provider(
     }
 
 
-@router.post("/model-providers/fetch-models")
+@router.post("/model-providers/fetch-models", dependencies=[Depends(require_permission("settings.llm"))])
 async def fetch_draft_provider_models(
     req: ProviderFetchModelsRequest,
     db: AsyncSession = Depends(get_db),
@@ -1268,7 +1268,7 @@ async def fetch_draft_provider_models(
     }
 
 
-@router.put("/model-providers/{provider_id}")
+@router.put("/model-providers/{provider_id}", dependencies=[Depends(require_permission("settings.llm"))])
 async def update_model_provider(
     provider_id: str,
     req: ModelProviderUpdate,
@@ -1331,7 +1331,7 @@ async def update_model_provider(
     return {"success": True, "provider": _serialize_provider(provider)}
 
 
-@router.delete("/model-providers/{provider_id}")
+@router.delete("/model-providers/{provider_id}", dependencies=[Depends(require_permission("settings.llm"))])
 async def delete_model_provider(
     provider_id: str,
     db: AsyncSession = Depends(get_db),
@@ -1379,7 +1379,7 @@ async def delete_model_provider(
     return {"success": True}
 
 
-@router.post("/model-providers/{provider_id}/fetch-models")
+@router.post("/model-providers/{provider_id}/fetch-models", dependencies=[Depends(require_permission("settings.llm"))])
 async def fetch_provider_models(
     provider_id: str,
     req: ProviderFetchModelsRequest,
@@ -1462,7 +1462,7 @@ async def fetch_provider_models(
     }
 
 
-@router.put("/model-bindings/{capability}")
+@router.put("/model-bindings/{capability}", dependencies=[Depends(require_permission("settings.llm"))])
 async def update_model_binding(
     capability: str,
     req: ModelBindingUpdate,
@@ -1529,7 +1529,7 @@ async def update_model_binding(
     }
 
 
-@router.post("/model-bindings/test")
+@router.post("/model-bindings/test", dependencies=[Depends(require_permission("settings.llm"))])
 async def test_model_binding(req: ModelBindingTestRequest):
     cap = (req.capability or "").strip().lower()
     if cap not in CAPABILITIES:
@@ -1854,7 +1854,7 @@ async def list_providers():
     }
 
 
-@router.post("/fetch-models")
+@router.post("/fetch-models", dependencies=[Depends(require_permission("settings.llm"))])
 async def fetch_models(req: FetchModelsRequest):
     kind = (req.kind or "llm").strip().lower()
     if kind not in ("llm", "embedding", "image"):
@@ -1950,7 +1950,7 @@ async def fetch_models(req: FetchModelsRequest):
     }
 
 
-@router.post("/test")
+@router.post("/test", dependencies=[Depends(require_permission("settings.llm"))])
 async def test_connection(config: dict):
     try:
         from core.llm_gateway import LLMGateway
@@ -2005,17 +2005,17 @@ async def get_token_usage():
     return get_usage_report()
 
 
-@router.delete("/usage")
+@router.delete("/usage", dependencies=[Depends(require_permission("settings.llm"))])
 async def reset_token_usage():
     return clear_usage_stats()
 
 
-@router.post("/usage/reset")
+@router.post("/usage/reset", dependencies=[Depends(require_permission("settings.llm"))])
 async def reset_token_usage_post():
     return clear_usage_stats()
 
 
-@router.put("/default-model")
+@router.put("/default-model", dependencies=[Depends(require_permission("settings.llm"))])
 async def set_default_model(config: dict, db: AsyncSession = Depends(get_db)):
     model = (config.get("model") or "").strip()
     api_key = (config.get("api_key") or "").strip()
@@ -2082,7 +2082,7 @@ async def get_embedding_config():
     }
 
 
-@router.put("/embedding-config")
+@router.put("/embedding-config", dependencies=[Depends(require_permission("settings.llm"))])
 async def update_embedding_config(
     req: EmbeddingConfigUpdate,
     db: AsyncSession = Depends(get_db),
@@ -2138,7 +2138,7 @@ async def update_embedding_config(
     }
 
 
-@router.post("/embedding-test")
+@router.post("/embedding-test", dependencies=[Depends(require_permission("settings.llm"))])
 async def test_embedding(req: EmbeddingTestRequest):
     try:
         resolved = resolve_capability("embedding")

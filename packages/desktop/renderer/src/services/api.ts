@@ -285,7 +285,10 @@ api.interceptors.response.use(
     }
     if (error.response?.status === 401) {
       const requestUrl = String(error.config?.url || '');
-      const isLoginRequest = requestUrl.includes('/auth/login');
+      const isLoginRequest =
+        requestUrl.includes('/auth/login') ||
+        requestUrl.includes('/auth/feishu/exchange') ||
+        requestUrl.includes('/auth/feishu/poll');
       if (!isLoginRequest) {
         localStorage.removeItem('bidmaster_token');
         localStorage.removeItem('bidmaster_user');
@@ -648,7 +651,33 @@ export interface LoginUser {
   name: string;
   role: string;
   avatar: string | null;
+  is_active?: boolean;
+  has_password?: boolean;
+  auth_providers?: string[];
   roles: Array<{ id: string; name: string; display_name: string }>;
+  permissions?: string[];
+}
+
+export interface AuthProvidersResponse {
+  auth_required: boolean;
+  password_enabled: boolean;
+  feishu_enabled: boolean;
+  feishu_misconfigured?: boolean;
+  session_ttl_seconds?: number;
+}
+
+export interface FeishuStartResponse {
+  authorize_url: string;
+  state: string;
+  poll_secret?: string;
+  expires_in: number;
+}
+
+export interface FeishuPollResponse {
+  status: 'pending' | 'completed' | 'failed' | 'expired';
+  detail?: string;
+  token?: string;
+  user?: LoginUser;
 }
 
 /** 从 axios 错误中提取后端返回的 detail（FastAPI HTTPException），避免只显示 "Request failed with status code xxx" */
@@ -670,30 +699,22 @@ export function getApiErrorMessage(e: unknown, fallback = '请求失败'): strin
 }
 
 export const authApi = {
+  getProviders: () => api.get<AuthProvidersResponse>('/auth/providers'),
   login: (email: string, password: string) =>
     api.post<{ token: string; user: LoginUser }>('/auth/login', { email, password }),
-  me: () => {
-    const token = getValidStoredToken();
-    const query = token ? `?token=${encodeURIComponent(token)}` : '';
-    return api.get<LoginUser & { auth_required?: boolean }>(`/auth/me${query}`);
-  },
-  logout: () => {
-    const token = getValidStoredToken();
-    const query = token ? `?token=${encodeURIComponent(token)}` : '';
-    return api.post(`/auth/logout${query}`);
-  },
-  changePassword: (oldPassword: string, newPassword: string) => {
-    const token = getValidStoredToken();
-    const params = new URLSearchParams({
+  startFeishuLogin: (clientType: 'web' | 'desktop' = 'web') =>
+    api.post<FeishuStartResponse>('/auth/feishu/start', { client_type: clientType }),
+  exchangeFeishuTicket: (ticket: string) =>
+    api.post<{ token: string; user: LoginUser }>('/auth/feishu/exchange', { ticket }),
+  pollFeishuLogin: (state: string, pollSecret: string) =>
+    api.post<FeishuPollResponse>('/auth/feishu/poll', { state, poll_secret: pollSecret }),
+  me: () => api.get<LoginUser & { auth_required?: boolean }>('/auth/me'),
+  logout: () => api.post('/auth/logout'),
+  changePassword: (oldPassword: string, newPassword: string) =>
+    api.put('/auth/change-password', {
       old_password: oldPassword,
       new_password: newPassword,
-    });
-    if (token) {
-      params.set('token', token);
-    }
-    // 后端 change-password 收 query 参数（非 JSON body）
-    return api.put(`/auth/change-password?${params.toString()}`);
-  },
+    }),
 };
 
 export const projectApi = {
@@ -2761,9 +2782,15 @@ export const rbacApi = {
   listUsers: () => api.get('/rbac/users'),
   createUser: (data: { email: string; name: string; password: string; role_name?: string; role_ids?: string[] }) =>
     api.post('/rbac/users', data),
-  updateUser: (id: string, data: { name?: string; email?: string; password?: string; role_ids?: string[] }) =>
-    api.put(`/rbac/users/${id}`, data),
+  updateUser: (
+    id: string,
+    data: { name?: string; email?: string; password?: string; role_ids?: string[]; is_active?: boolean },
+  ) => api.put(`/rbac/users/${id}`, data),
   deleteUser: (id: string) => api.delete(`/rbac/users/${id}`),
+  revokeUserSessions: (userId: string) =>
+    api.post<{ success: boolean; user_id: string; revoked_count: number }>(`/rbac/users/${userId}/revoke-sessions`),
+  unbindUserIdentity: (userId: string, provider: string) =>
+    api.delete<{ success: boolean; revoked_sessions: number }>(`/rbac/users/${userId}/identities/${encodeURIComponent(provider)}`),
   assignRoles: (userId: string, roleIds: string[]) => api.post(`/rbac/users/${userId}/roles`, { role_ids: roleIds }),
   removeRole: (userId: string, roleId: string) => api.delete(`/rbac/users/${userId}/roles/${roleId}`),
   checkPermission: (userId: string, permissionCode: string) => api.post('/rbac/check-permission', { user_id: userId, permission_code: permissionCode }),

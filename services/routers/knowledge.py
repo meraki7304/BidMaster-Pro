@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from core.task_manager import AsyncTask, TaskManager
 from services.database import async_session, get_db
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, require_permission
 from services.models import KnowledgeBase as KnowledgeBaseModel, User
 from services.llm_factory import get_llm_gateway
 from services.model_hub import resolve_capability
@@ -213,7 +213,7 @@ async def list_knowledge_bases(db: AsyncSession = Depends(get_db)):
     ]}
 
 
-@router.post("/")
+@router.post("/", dependencies=[Depends(require_permission("knowledge.create"))])
 async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depends(get_db)):
     collection_name = f"kb_{uuid.uuid4().hex[:12]}"
     resolved_emb = resolve_capability("embedding")
@@ -240,7 +240,7 @@ async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depe
     }
 
 
-@router.delete("/{kb_id}")
+@router.delete("/{kb_id}", dependencies=[Depends(require_permission("knowledge.delete"))])
 async def delete_knowledge_base(kb_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
@@ -457,7 +457,7 @@ async def upload_documents(
     file: UploadFile = File(...),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("knowledge.upload")),
 ):
     from pathlib import Path
     import tempfile
@@ -579,7 +579,7 @@ async def upload_documents(
     return response
 
 
-@router.post("/{kb_id}/search")
+@router.post("/{kb_id}/search", dependencies=[Depends(require_permission("knowledge.search"))])
 async def search_knowledge_base(
     kb_id: str,
     query: str,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import enum
 import sqlalchemy as sql
-from sqlalchemy import Column, String, Integer, Float, Boolean, Text, DateTime, ForeignKey, Enum, JSON
+from sqlalchemy import Column, String, Integer, Float, Boolean, Text, DateTime, ForeignKey, Enum, JSON, UniqueConstraint, Index
 # PostgreSQL 与 SQLite 的 Text 均无长度上限，保留 LONGTEXT 别名便于统一引用
 LONGTEXT = Text()
 from sqlalchemy.orm import DeclarativeBase, relationship
@@ -77,10 +77,59 @@ class User(Base):
     role = Column(String(20), default=UserRole.WRITER.value)
     avatar = Column(String(500), nullable=True)
     password_hash = Column(String(255), nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.now)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
     projects = relationship("Project", back_populates="user")
+
+
+class UserIdentity(Base):
+    __tablename__ = "user_identities"
+    __table_args__ = (
+        UniqueConstraint("provider", "external_open_id", name="uq_user_identities_provider_open_id"),
+        Index("ix_user_identities_provider_union_id", "provider", "external_union_id"),
+    )
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    provider = Column(String(32), nullable=False)
+    tenant_key = Column(String(128), default="", nullable=False)
+    external_open_id = Column(String(128), nullable=False)
+    external_union_id = Column(String(128), default="", nullable=False)
+    external_name = Column(String(100), default="")
+    external_email = Column(String(255), default="")
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    token_hash = Column(String(64), primary_key=True)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    auth_method = Column(String(32), default="password", nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    last_seen_at = Column(DateTime, default=datetime.now, nullable=False)
+    client_ip = Column(String(64), default="")
+    user_agent = Column(String(255), default="")
+
+
+class OAuthState(Base):
+    __tablename__ = "oauth_states"
+
+    state = Column(String(64), primary_key=True)
+    provider = Column(String(32), default="feishu", nullable=False)
+    client_type = Column(String(20), default="web", nullable=False)
+    code_verifier = Column(String(128), nullable=False)
+    status = Column(String(20), default="pending", nullable=False, index=True)
+    ticket_hash = Column(String(64), nullable=True, index=True)
+    poll_secret_hash = Column(String(64), nullable=True)
+    user_id = Column(String(36), nullable=True)
+    error_message = Column(String(500), default="")
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
 
 
 class Project(Base):

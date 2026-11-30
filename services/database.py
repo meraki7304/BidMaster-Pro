@@ -89,6 +89,9 @@ def is_db_ready() -> bool:
 
 # 既有库平滑增量补列清单：(列名, SQLite定义, PostgreSQL定义, MySQL定义, 是否创建索引)
 _SCHEMA_COLUMN_SPECS: dict[str, tuple[tuple[str, str, str, str, bool], ...]] = {
+    "users": (
+        ("is_active", "BOOLEAN NOT NULL DEFAULT 1", "BOOLEAN NOT NULL DEFAULT TRUE", "TINYINT(1) NOT NULL DEFAULT 1", False),
+    ),
     "monitoring_tasks": (
         ("biz_nets", "JSON DEFAULT '[]'", "JSON DEFAULT '[]'", "JSON NULL", False),
         ("lookback_hours", "INTEGER DEFAULT 72", "INTEGER DEFAULT 72", "INT DEFAULT 72", False),

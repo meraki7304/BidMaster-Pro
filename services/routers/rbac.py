@@ -3,22 +3,25 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, delete as sa_delete
+from sqlalchemy import delete as sa_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
 from services.database import get_db
 from services.middleware.rbac_middleware import require_permission
 from services.models import (
-    User,
-    UserRole,
-    RBACRole,
     RBACPermission,
-    RBACUserRole,
+    RBACRole,
     RBACRolePermission,
+    RBACUserRole,
+    User,
+    UserIdentity,
+    UserRole,
+    UserSession,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,6 +55,7 @@ class UserUpdate(BaseModel):
     email: str | None = None
     password: str | None = None
     role_ids: list[str] | None = None
+    is_active: bool | None = None
 
 
 class PermissionAssign(BaseModel):
@@ -254,6 +258,12 @@ async def delete_role(role_id: str, db: AsyncSession = Depends(get_db)):
     if role.is_system:
         raise HTTPException(status_code=400, detail="系统角色不可删除")
 
+    affected_user_ids = [
+        str(row[0])
+        for row in (
+            await db.execute(select(RBACUserRole.user_id).where(RBACUserRole.role_id == role.id))
+        ).all()
+    ]
     await db.execute(
         sa_delete(RBACRolePermission).where(
             RBACRolePermission.role_id == role.id
@@ -264,6 +274,13 @@ async def delete_role(role_id: str, db: AsyncSession = Depends(get_db)):
     )
     await db.delete(role)
     await db.flush()
+    if affected_user_ids:
+        affected_users = (
+            await db.execute(select(User).where(User.id.in_(affected_user_ids)))
+        ).scalars().all()
+        for affected_user in affected_users:
+            await _sync_primary_user_role(db, affected_user)
+        await db.flush()
     return {"success": True}
 
 
@@ -341,6 +358,66 @@ async def remove_permission(
     return {"success": True}
 
 
+_PRIMARY_ROLE_PRIORITY = (
+    UserRole.ADMIN.value,
+    UserRole.PROJECT_MANAGER.value,
+    UserRole.WRITER.value,
+    UserRole.REVIEWER.value,
+)
+
+
+def _derive_primary_role(role_names: list[str]) -> str:
+    normalized = {str(name or "").strip().lower() for name in role_names if name}
+    for candidate in _PRIMARY_ROLE_PRIORITY:
+        if candidate in normalized:
+            return candidate
+    return UserRole.WRITER.value
+
+
+async def _sync_primary_user_role(db: AsyncSession, user: User) -> str:
+    """根据用户当前绑定的 RBAC 角色重算并同步 User.role，防止双轨权限不一致。"""
+    rows = (
+        await db.execute(
+            select(RBACRole.name)
+            .join(RBACUserRole, RBACUserRole.role_id == RBACRole.id)
+            .where(RBACUserRole.user_id == user.id)
+        )
+    ).all()
+    primary = _derive_primary_role([str(r[0]) for r in rows])
+    user.role = primary
+    return primary
+
+
+async def _count_other_active_admins(db: AsyncSession, exclude_user_id: str) -> int:
+    """统计除指定用户之外仍处于启用状态的管理员数量（兼容 User.role 与 RBAC admin 角色）。"""
+    admin_role_id = (
+        await db.execute(select(RBACRole.id).where(RBACRole.name == UserRole.ADMIN.value))
+    ).scalar_one_or_none()
+
+    active_users = (
+        await db.execute(
+            select(User).where(User.id != exclude_user_id, User.is_active.is_(True))
+        )
+    ).scalars().all()
+    if not active_users:
+        return 0
+
+    rbac_admin_user_ids: set[str] = set()
+    if admin_role_id:
+        ur_rows = (
+            await db.execute(
+                select(RBACUserRole.user_id).where(RBACUserRole.role_id == admin_role_id)
+            )
+        ).all()
+        rbac_admin_user_ids = {str(r[0]) for r in ur_rows}
+
+    count = 0
+    for u in active_users:
+        if str(u.role or "").strip().lower() == UserRole.ADMIN.value or str(u.id) in rbac_admin_user_ids:
+            count += 1
+    return count
+
+
 @router.get("/users")
 async def list_users(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(User).order_by(User.created_at))
@@ -363,13 +440,39 @@ async def list_users(db: AsyncSession = Depends(get_db)):
                 "display_name": r.display_name,
             })
 
+    id_rows = (await db.execute(select(UserIdentity))).scalars().all()
+    user_providers: dict[str, list[str]] = defaultdict(list)
+    user_feishu_tenant: dict[str, str] = {}
+    for ident in id_rows:
+        uid = str(ident.user_id)
+        if ident.provider not in user_providers[uid]:
+            user_providers[uid].append(ident.provider)
+        if ident.provider == "feishu" and ident.tenant_key:
+            user_feishu_tenant[uid] = ident.tenant_key
+
+    now = datetime.now()
+    session_counts_rows = (
+        await db.execute(
+            select(UserSession.user_id, func.count(UserSession.token_hash))
+            .where(UserSession.expires_at > now)
+            .group_by(UserSession.user_id)
+        )
+    ).all()
+    active_sessions_map = {str(uid): int(cnt or 0) for uid, cnt in session_counts_rows}
+
     return {
         "users": [
             {
                 "id": str(u.id),
                 "email": u.email,
                 "name": u.name,
+                "role": u.role,
                 "avatar": u.avatar,
+                "is_active": bool(getattr(u, "is_active", True)),
+                "has_password": bool((u.password_hash or "").strip()),
+                "auth_providers": user_providers.get(str(u.id), []),
+                "feishu_tenant_key": user_feishu_tenant.get(str(u.id), ""),
+                "active_sessions": active_sessions_map.get(str(u.id), 0),
                 "roles": user_roles.get(str(u.id), []),
                 "created_at": u.created_at.isoformat() if u.created_at else None,
             }
@@ -427,16 +530,20 @@ async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=400, detail="姓名和邮箱不能为空")
 
     existing = await db.execute(
-        select(User).where(User.email == email)
+        select(User).where(func.lower(User.email) == email.lower())
     )
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="邮箱已存在")
+
+    if data.password and len(data.password) < 8:
+        raise HTTPException(status_code=400, detail="密码长度至少为 8 位")
 
     pw_hash = _hash_password(data.password) if data.password else None
     user = User(
         email=email,
         name=name,
         password_hash=pw_hash,
+        is_active=True,
     )
     db.add(user)
     await db.flush()
@@ -458,24 +565,58 @@ async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
                 "display_name": role.display_name,
             })
 
+    await _sync_primary_user_role(db, user)
+    await db.flush()
+
     return {
         "id": str(user.id),
         "email": user.email,
         "name": user.name,
+        "role": user.role,
+        "is_active": bool(user.is_active),
         "roles": bound_roles,
     }
 
 
 @router.put("/users/{user_id}")
 async def update_user(
-    user_id: str, data: UserUpdate, db: AsyncSession = Depends(get_db)
+    user_id: str,
+    data: UserUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.rbac")),
 ):
+    from services.routers.auth import revoke_user_sessions
+
     result = await db.execute(
         select(User).where(User.id == user_id)
     )
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
+
+    if data.is_active is False and str(user.id) == str(current_user.id):
+        raise HTTPException(status_code=400, detail="不能停用当前正在登录的管理员账号")
+
+    # 预判本次更新后是否会导致系统中不存在任何启用状态的管理员
+    will_be_active = bool(user.is_active) if data.is_active is None else bool(data.is_active)
+    if data.role_ids is not None:
+        target_role_names = [
+            str(r[0])
+            for r in (
+                await db.execute(select(RBACRole.name).where(RBACRole.id.in_(data.role_ids)))
+            ).all()
+        ] if data.role_ids else []
+        will_be_admin = _derive_primary_role(target_role_names) == UserRole.ADMIN.value
+    else:
+        will_be_admin = str(user.role or "").strip().lower() == UserRole.ADMIN.value
+
+    was_active_admin = bool(getattr(user, "is_active", True)) and (
+        str(user.role or "").strip().lower() == UserRole.ADMIN.value
+    )
+    if was_active_admin and (not will_be_active or not will_be_admin):
+        other_admins = await _count_other_active_admins(db, str(user.id))
+        if other_admins == 0:
+            raise HTTPException(status_code=400, detail="系统至少需要保留一名启用状态的管理员")
 
     if data.name is not None:
         cleaned_name = data.name.strip()
@@ -487,24 +628,38 @@ async def update_user(
         if not cleaned_email:
             raise HTTPException(status_code=400, detail="邮箱不能为空")
         existing = await db.execute(
-            select(User).where(User.email == cleaned_email, User.id != user.id)
+            select(User).where(func.lower(User.email) == cleaned_email.lower(), User.id != user.id)
         )
         if existing.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="邮箱已被使用")
         user.email = cleaned_email
+    password_updated = False
     if data.password:
+        if len(data.password) < 8:
+            raise HTTPException(status_code=400, detail="密码长度至少为 8 位")
         user.password_hash = _hash_password(data.password)
+        password_updated = True
+    if data.is_active is not None:
+        user.is_active = bool(data.is_active)
 
     bound_roles: list[dict] | None = None
     if data.role_ids is not None:
         bound_roles = await _sync_user_roles(db, str(user.id), data.role_ids)
-    else:
-        await db.flush()
+        await _sync_primary_user_role(db, user)
+
+    revoked_sessions = 0
+    if data.is_active is False or password_updated:
+        revoked_sessions = await revoke_user_sessions(db, str(user.id))
+
+    await db.flush()
 
     resp = {
         "id": str(user.id),
         "email": user.email,
         "name": user.name,
+        "role": user.role,
+        "is_active": bool(user.is_active),
+        "revoked_sessions": revoked_sessions,
     }
     if bound_roles is not None:
         resp["roles"] = bound_roles
@@ -512,7 +667,11 @@ async def update_user(
 
 
 @router.delete("/users/{user_id}")
-async def delete_user(user_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_user(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.rbac")),
+):
     from services.models import CrawlResult, MonitoringTask, Notification, Project
 
     result = await db.execute(
@@ -521,6 +680,17 @@ async def delete_user(user_id: str, db: AsyncSession = Depends(get_db)):
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
+
+    if str(user.id) == str(current_user.id):
+        raise HTTPException(status_code=400, detail="不能删除当前正在登录的账号")
+
+    if (
+        bool(getattr(user, "is_active", True))
+        and str(user.role or "").strip().lower() == UserRole.ADMIN.value
+    ):
+        other_admins = await _count_other_active_admins(db, str(user.id))
+        if other_admins == 0:
+            raise HTTPException(status_code=400, detail="系统至少需要保留一名启用状态的管理员")
 
     proj_exists = (
         await db.execute(select(Project.id).where(Project.user_id == user.id).limit(1))
@@ -538,6 +708,8 @@ async def delete_user(user_id: str, db: AsyncSession = Depends(get_db)):
         await db.execute(sa_delete(CrawlResult).where(CrawlResult.task_id.in_(task_ids)))
         await db.execute(sa_delete(MonitoringTask).where(MonitoringTask.user_id == user.id))
     await db.execute(sa_delete(Notification).where(Notification.user_id == user.id))
+    await db.execute(sa_delete(UserSession).where(UserSession.user_id == user.id))
+    await db.execute(sa_delete(UserIdentity).where(UserIdentity.user_id == user.id))
     await db.execute(
         sa_delete(RBACUserRole).where(
             RBACUserRole.user_id == user.id
@@ -548,6 +720,49 @@ async def delete_user(user_id: str, db: AsyncSession = Depends(get_db)):
     return {"success": True}
 
 
+@router.post("/users/{user_id}/revoke-sessions")
+async def revoke_target_user_sessions(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    from services.routers.auth import revoke_user_sessions
+
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    revoked_count = await revoke_user_sessions(db, str(user.id))
+    return {"success": True, "user_id": str(user.id), "revoked_count": revoked_count}
+
+
+@router.delete("/users/{user_id}/identities/{provider}")
+async def unbind_user_identity(
+    user_id: str,
+    provider: str,
+    db: AsyncSession = Depends(get_db),
+):
+    from services.routers.auth import revoke_user_sessions
+
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    cleaned_provider = (provider or "").strip().lower()
+    del_res = await db.execute(
+        sa_delete(UserIdentity).where(
+            UserIdentity.user_id == user.id,
+            UserIdentity.provider == cleaned_provider,
+        )
+    )
+    if not del_res.rowcount:
+        raise HTTPException(status_code=404, detail="未找到对应的第三方登录绑定")
+    revoked_count = await revoke_user_sessions(db, str(user.id))
+    await db.flush()
+    return {"success": True, "revoked_sessions": revoked_count}
+
+
 @router.post("/users/{user_id}/roles")
 async def assign_roles(
     user_id: str, data: RoleAssign, db: AsyncSession = Depends(get_db)
@@ -555,7 +770,8 @@ async def assign_roles(
     result = await db.execute(
         select(User).where(User.id == user_id)
     )
-    if not result.scalar_one_or_none():
+    user = result.scalar_one_or_none()
+    if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
     for rid_str in data.role_ids:
@@ -582,13 +798,31 @@ async def assign_roles(
         )
 
     await db.flush()
-    return {"success": True}
+    await _sync_primary_user_role(db, user)
+    await db.flush()
+    return {"success": True, "role": user.role}
 
 
 @router.delete("/users/{user_id}/roles/{role_id}")
 async def remove_role(
     user_id: str, role_id: str, db: AsyncSession = Depends(get_db)
 ):
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
+    role = (
+        await db.execute(select(RBACRole).where(RBACRole.id == role_id))
+    ).scalar_one_or_none()
+    if (
+        user
+        and role
+        and role.name == UserRole.ADMIN.value
+        and bool(getattr(user, "is_active", True))
+    ):
+        other_admins = await _count_other_active_admins(db, str(user.id))
+        if other_admins == 0:
+            raise HTTPException(status_code=400, detail="系统至少需要保留一名启用状态的管理员")
+
     await db.execute(
         sa_delete(RBACUserRole).where(
             RBACUserRole.user_id == user_id,
@@ -596,6 +830,9 @@ async def remove_role(
         )
     )
     await db.flush()
+    if user:
+        await _sync_primary_user_role(db, user)
+        await db.flush()
     return {"success": True}
 
 

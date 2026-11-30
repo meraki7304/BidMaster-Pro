@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { AlertCircle, Laptop, Loader2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { AlertCircle, ExternalLink, Laptop, Loader2, ShieldCheck } from 'lucide-react';
 import logoImg from '../assets/logo.png';
 import WindowControls from '../components/layout/WindowControls';
 import {
@@ -8,19 +8,203 @@ import {
   getApiErrorMessage,
   isElectronApp,
   setApiBase,
+  type LoginUser,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
 
+// 防止 React StrictMode 双重触发把一次性 feishu_ticket 重复提交消费
+const consumedFeishuTickets = new Set<string>();
+
+function FeishuLogoIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M4.2 5.2L15.4 10.7L11.2 14.3L4.2 5.2Z"
+        fill="#00D6B9"
+      />
+      <path
+        d="M4.2 5.2L11.2 14.3L8.2 18.8C6.1 15.1 4.6 10.6 4.2 5.2Z"
+        fill="#3370FF"
+      />
+      <path
+        d="M19.8 8.3L11.2 14.3L8.2 18.8C12.8 18.5 16.9 15.6 19.8 8.3Z"
+        fill="#1456F0"
+      />
+    </svg>
+  );
+}
+
 export default function LoginPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { setUser, setToken, setAuthRequired, setDbType, resetProjects, logout } = useAppStore();
 
   const isElectron = isElectronApp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [feishuLoading, setFeishuLoading] = useState(false);
   const [switchingLocal, setSwitchingLocal] = useState(false);
   const [error, setError] = useState('');
+
+  const [providersLoaded, setProvidersLoaded] = useState(false);
+  const [passwordEnabled, setPasswordEnabled] = useState(true);
+  const [feishuEnabled, setFeishuEnabled] = useState(false);
+
+  // Electron 远程模式系统浏览器登录轮询状态
+  const [desktopPollSession, setDesktopPollSession] = useState<{
+    state: string;
+    pollSecret: string;
+    authorizeUrl: string;
+  } | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const completeLogin = useCallback(
+    (nextToken: string, nextUser: LoginUser) => {
+      clearPollTimer();
+      setDesktopPollSession(null);
+      resetProjects();
+      localStorage.setItem('bidmaster_token', nextToken);
+      localStorage.setItem('bidmaster_user', JSON.stringify(nextUser));
+      setToken(nextToken);
+      setUser(nextUser);
+      navigate('/dashboard', { replace: true });
+    },
+    [clearPollTimer, navigate, resetProjects, setToken, setUser],
+  );
+
+  // 探测服务端开放的认证方式（邮箱密码 / 飞书 OAuth2）
+  useEffect(() => {
+    let cancelled = false;
+    authApi
+      .getProviders()
+      .then((res) => {
+        if (cancelled) return;
+        setPasswordEnabled(res.data?.password_enabled !== false);
+        setFeishuEnabled(Boolean(res.data?.feishu_enabled));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPasswordEnabled(true);
+        setFeishuEnabled(false);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setProvidersLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 处理飞书 OAuth2 回调参数（Web 端一次性 ticket 兑换或错误展示）
+  useEffect(() => {
+    const feishuError = (searchParams.get('feishu_error') || '').trim();
+    const feishuTicket = (searchParams.get('feishu_ticket') || '').trim();
+
+    if (feishuError) {
+      setError(feishuError);
+      const next = new URLSearchParams(searchParams);
+      next.delete('feishu_error');
+      setSearchParams(next, { replace: true });
+      return;
+    }
+
+    if (feishuTicket) {
+      if (consumedFeishuTickets.has(feishuTicket)) {
+        return;
+      }
+      consumedFeishuTickets.add(feishuTicket);
+
+      // 立即从地址栏移除一次性票据，避免滞留浏览器历史记录
+      const next = new URLSearchParams(searchParams);
+      next.delete('feishu_ticket');
+      setSearchParams(next, { replace: true });
+
+      let cancelled = false;
+      setError('');
+      setFeishuLoading(true);
+      authApi
+        .exchangeFeishuTicket(feishuTicket)
+        .then((res) => {
+          if (cancelled) return;
+          completeLogin(res.data.token, res.data.user);
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          setError(getApiErrorMessage(err, '飞书登录验证失败，请重试'));
+          setFeishuLoading(false);
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [completeLogin, searchParams, setSearchParams]);
+
+  // Electron 远程模式轮询飞书授权结果
+  useEffect(() => {
+    if (!desktopPollSession) {
+      clearPollTimer();
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await authApi.pollFeishuLogin(
+          desktopPollSession.state,
+          desktopPollSession.pollSecret,
+        );
+        if (cancelled) return;
+        const data = res.data;
+        if (data.status === 'completed' && data.token && data.user) {
+          completeLogin(data.token, data.user);
+          return;
+        }
+        if (data.status === 'failed' || data.status === 'expired') {
+          clearPollTimer();
+          setDesktopPollSession(null);
+          setFeishuLoading(false);
+          setError(data.detail || '飞书登录未完成，请重试');
+        }
+      } catch (err: unknown) {
+        if (cancelled) return;
+        clearPollTimer();
+        setDesktopPollSession(null);
+        setFeishuLoading(false);
+        setError(getApiErrorMessage(err, '获取飞书登录状态失败，请重试'));
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    pollTimerRef.current = window.setInterval(() => {
+      void pollOnce();
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      clearPollTimer();
+    };
+  }, [clearPollTimer, completeLogin, desktopPollSession]);
+
+  useEffect(() => {
+    return () => {
+      clearPollTimer();
+    };
+  }, [clearPollTimer]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -30,26 +214,51 @@ export default function LoginPage() {
     try {
       const res = await authApi.login(email.trim(), password);
       const { token: nextToken, user: nextUser } = res.data;
-      resetProjects();
-      localStorage.setItem('bidmaster_token', nextToken);
-      localStorage.setItem('bidmaster_user', JSON.stringify(nextUser));
-      setToken(nextToken);
-      setUser(nextUser);
-      navigate('/dashboard', { replace: true });
+      completeLogin(nextToken, nextUser);
     } catch (err: unknown) {
-      if (err && typeof err === 'object' && 'response' in err) {
-        const axiosErr = err as { response?: { data?: { detail?: string } } };
-        setError(axiosErr.response?.data?.detail || '登录失败');
-      } else {
-        setError('登录失败，请检查网络连接或服务端状态');
-      }
+      setError(getApiErrorMessage(err, '登录失败，请检查网络连接或服务端状态'));
     } finally {
       setLoading(false);
     }
   };
 
+  const handleFeishuLogin = async () => {
+    if (feishuLoading || loading || switchingLocal) return;
+    setError('');
+    setFeishuLoading(true);
+    try {
+      const clientType = isElectron ? 'desktop' : 'web';
+      const res = await authApi.startFeishuLogin(clientType);
+      const { authorize_url: authorizeUrl, state, poll_secret: pollSecret } = res.data;
+
+      if (isElectron && pollSecret) {
+        setDesktopPollSession({ state, pollSecret, authorizeUrl });
+        if (window.electronAPI?.openExternal) {
+          await window.electronAPI.openExternal(authorizeUrl);
+        } else {
+          window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
+        }
+      } else {
+        window.location.assign(authorizeUrl);
+      }
+    } catch (err: unknown) {
+      setFeishuLoading(false);
+      setDesktopPollSession(null);
+      setError(getApiErrorMessage(err, '发起飞书登录失败，请检查服务端配置'));
+    }
+  };
+
+  const handleCancelDesktopPoll = () => {
+    clearPollTimer();
+    setDesktopPollSession(null);
+    setFeishuLoading(false);
+  };
+
   const handleReturnToLocalMode = async () => {
     if (!window.electronAPI?.saveConfig || switchingLocal) return;
+    clearPollTimer();
+    setDesktopPollSession(null);
+    setFeishuLoading(false);
     setError('');
     setSwitchingLocal(true);
     try {
@@ -193,56 +402,182 @@ export default function LoginPage() {
           </p>
         </div>
 
-        <form onSubmit={handleLogin}>
-          <div style={{ marginBottom: '16px' }}>
-            <label className="bm-label" htmlFor="login-email">
-              邮箱
-            </label>
-            <input
-              id="login-email"
-              type="email"
-              autoComplete="username"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="请输入账号邮箱"
-              required
-              className="bm-input bm-input-lg"
-            />
+        {error && (
+          <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
+            <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{error}</span>
           </div>
+        )}
 
-          <div style={{ marginBottom: '20px' }}>
-            <label className="bm-label" htmlFor="login-password">
-              密码
-            </label>
-            <input
-              id="login-password"
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="请输入登录密码"
-              required
-              className="bm-input bm-input-lg"
-            />
+        {/* 飞书 OAuth 2.0 登录入口 */}
+        {feishuEnabled && (
+          <div style={{ marginBottom: passwordEnabled ? '18px' : '6px' }}>
+            {desktopPollSession ? (
+              <div
+                style={{
+                  border: '1px solid #bfdbfe',
+                  background: '#eff6ff',
+                  borderRadius: '12px',
+                  padding: '16px',
+                  textAlign: 'center',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    fontSize: '13.5px',
+                    fontWeight: 600,
+                    color: '#1d4ed8',
+                    marginBottom: '6px',
+                  }}
+                >
+                  <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                  <span>正在等待浏览器完成飞书授权...</span>
+                </div>
+                <p style={{ fontSize: '12px', color: '#475569', margin: '0 0 12px', lineHeight: 1.5 }}>
+                  请在已打开的系统浏览器中完成飞书扫码或授权确认，完成后本窗口将自动登录。
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.electronAPI?.openExternal) {
+                        void window.electronAPI.openExternal(desktopPollSession.authorizeUrl);
+                      } else {
+                        window.open(desktopPollSession.authorizeUrl, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <ExternalLink size={13} />
+                    <span>重新打开授权页</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelDesktopPoll}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleFeishuLogin()}
+                disabled={feishuLoading || loading || switchingLocal}
+                className={passwordEnabled ? 'bm-btn bm-btn-secondary bm-btn-lg' : 'bm-btn bm-btn-primary bm-btn-lg'}
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  ...(passwordEnabled
+                    ? {
+                        borderColor: '#cbd5e1',
+                        background: '#ffffff',
+                        color: '#0f172a',
+                        fontWeight: 600,
+                      }
+                    : {
+                        background: '#3370ff',
+                        borderColor: '#3370ff',
+                        color: '#ffffff',
+                        fontWeight: 600,
+                      }),
+                }}
+              >
+                {feishuLoading ? (
+                  <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <FeishuLogoIcon size={17} />
+                )}
+                <span>{feishuLoading ? '正在连接飞书登录...' : '使用飞书登录'}</span>
+              </button>
+            )}
+
+            {!passwordEnabled && providersLoaded && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '6px',
+                  marginTop: '12px',
+                  fontSize: '12px',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <ShieldCheck size={13} color="var(--color-primary)" />
+                <span>已启用企业飞书统一身份认证</span>
+              </div>
+            )}
           </div>
+        )}
 
-          {error && (
-            <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
-              <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={loading || switchingLocal}
-            className="bm-btn bm-btn-primary bm-btn-lg"
-            style={{ width: '100%' }}
+        {feishuEnabled && passwordEnabled && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+              margin: '16px 0',
+              color: 'var(--color-text-muted)',
+              fontSize: '12px',
+            }}
           >
-            {loading && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
-            <span>{loading ? '登录中...' : '登 录'}</span>
-          </button>
-        </form>
+            <span style={{ flex: 1, height: '1px', background: 'var(--color-border)' }} />
+            <span>或使用账号密码登录</span>
+            <span style={{ flex: 1, height: '1px', background: 'var(--color-border)' }} />
+          </div>
+        )}
+
+        {passwordEnabled && (
+          <form onSubmit={handleLogin}>
+            <div style={{ marginBottom: '16px' }}>
+              <label className="bm-label" htmlFor="login-email">
+                邮箱
+              </label>
+              <input
+                id="login-email"
+                type="email"
+                autoComplete="username"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="请输入账号邮箱"
+                required
+                className="bm-input bm-input-lg"
+              />
+            </div>
+
+            <div style={{ marginBottom: '20px' }}>
+              <label className="bm-label" htmlFor="login-password">
+                密码
+              </label>
+              <input
+                id="login-password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="请输入登录密码"
+                required
+                className="bm-input bm-input-lg"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading || feishuLoading || switchingLocal}
+              className="bm-btn bm-btn-primary bm-btn-lg"
+              style={{ width: '100%' }}
+            >
+              {loading && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
+              <span>{loading ? '登录中...' : '登 录'}</span>
+            </button>
+          </form>
+        )}
 
         {isElectron && (
           <div style={{ marginTop: '14px', textAlign: 'center' }}>

@@ -1065,10 +1065,17 @@ export default function Header() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                overflow: 'hidden',
                 flexShrink: 0,
               }}
             >
-              {authRequired ? (
+              {authRequired && user?.avatar ? (
+                <img
+                  src={user.avatar}
+                  alt={user.name || '用户头像'}
+                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                />
+              ) : authRequired ? (
                 <User size={13} color="var(--color-primary)" />
               ) : (
                 <Laptop size={13} color="var(--color-success)" />

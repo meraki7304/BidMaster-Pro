@@ -92,17 +92,19 @@ def _extract_request_token(request: Request) -> str:
 async def get_current_user(
     request: Request, db: AsyncSession = Depends(get_db)
 ) -> User:
-    from services.routers.auth import verify_token
+    from services.routers.auth import verify_session_token
 
     auth_required = get_settings().is_auth_required()
     token = _extract_request_token(request)
-    session = verify_token(token) if token else None
+    session = await verify_session_token(db, token) if token else None
 
     if session:
-        user_id_str = session["user_id"]
+        user_id_str = str(session.user_id)
         result = await db.execute(select(User).where(User.id == user_id_str))
         user = result.scalar_one_or_none()
         if user:
+            if auth_required and not bool(getattr(user, "is_active", True)):
+                raise HTTPException(status_code=401, detail="该账号已被停用，请联系管理员")
             return user
         if auth_required:
             raise HTTPException(status_code=401, detail="用户不存在")

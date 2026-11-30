@@ -87,6 +87,23 @@ function useBackendAuthSync() {
           });
       } else if (!store.token && !getValidStoredToken() && store.user) {
         store.setUser(null);
+      } else if (store.token || getValidStoredToken()) {
+        // 鉴权模式下刷新最新用户信息与权限码，停用或会话吊销时由 401 拦截器自动退出
+        authApi
+          .me()
+          .then((res) => {
+            if (cancelled) return;
+            const latest = useAppStore.getState();
+            if (latest.authRequired && res.data?.id) {
+              latest.setUser(res.data);
+              try {
+                localStorage.setItem('bidmaster_user', JSON.stringify(res.data));
+              } catch {
+                // 忽略存储异常
+              }
+            }
+          })
+          .catch(() => undefined);
       }
 
       const latest = useAppStore.getState();

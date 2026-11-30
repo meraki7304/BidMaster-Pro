@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS users (
     role VARCHAR(20) DEFAULT 'writer',                 -- 内置角色标识：admin(管理员)/project_manager(项目经理)/writer(撰写员)/reviewer(审核员)
     avatar VARCHAR(500),                               -- 用户头像 URL 地址
     password_hash VARCHAR(255),                        -- 密码哈希值，使用加盐 PBKDF2-HMAC-SHA256 加密（兼容历史 SHA-256）
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,           -- 账号是否启用（停用后拒绝登录与业务访问并吊销会话）
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,    -- 用户创建时间
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP     -- 用户信息最后更新时间
 );
@@ -38,8 +39,54 @@ COMMENT ON COLUMN users.name IS '用户姓名，显示名称';
 COMMENT ON COLUMN users.role IS '内置角色标识：admin/project_manager/writer/reviewer';
 COMMENT ON COLUMN users.avatar IS '用户头像 URL 地址';
 COMMENT ON COLUMN users.password_hash IS '密码哈希值，使用加盐 PBKDF2-HMAC-SHA256 加密（兼容历史 SHA-256）';
+COMMENT ON COLUMN users.is_active IS '账号是否启用（FALSE 表示已停用）';
 COMMENT ON COLUMN users.created_at IS '用户创建时间';
 COMMENT ON COLUMN users.updated_at IS '用户信息最后更新时间';
+
+-- 1.1.1 外部身份绑定表 - 关联飞书等第三方 OAuth2 身份
+CREATE TABLE IF NOT EXISTS user_identities (
+    id VARCHAR(36) PRIMARY KEY,
+    user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider VARCHAR(32) NOT NULL,                     -- 身份提供商标识：feishu
+    tenant_key VARCHAR(128) NOT NULL DEFAULT '',       -- 飞书企业 tenant_key
+    external_open_id VARCHAR(128) NOT NULL,            -- 飞书应用内用户 open_id
+    external_union_id VARCHAR(128) NOT NULL DEFAULT '', -- 飞书跨应用用户 union_id
+    external_name VARCHAR(100) DEFAULT '',
+    external_email VARCHAR(255) DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_user_identities_provider_open_id UNIQUE (provider, external_open_id)
+);
+COMMENT ON TABLE user_identities IS '外部身份绑定表 - 关联第三方 SSO/OAuth 身份与本地用户';
+
+-- 1.1.2 持久化会话表 - 存储会话令牌 SHA-256 哈希，支持重启保活与强制下线
+CREATE TABLE IF NOT EXISTS user_sessions (
+    token_hash VARCHAR(64) PRIMARY KEY,
+    user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    auth_method VARCHAR(32) NOT NULL DEFAULT 'password',
+    expires_at TIMESTAMP NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    client_ip VARCHAR(64) DEFAULT '',
+    user_agent VARCHAR(255) DEFAULT ''
+);
+COMMENT ON TABLE user_sessions IS '用户会话表 - 仅存储令牌 SHA-256 摘要，支持吊销与多实例共享';
+
+-- 1.1.3 OAuth 授权状态表 - 存储一次性 state、PKCE 校验码与回调兑换 ticket
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state VARCHAR(64) PRIMARY KEY,
+    provider VARCHAR(32) NOT NULL DEFAULT 'feishu',
+    client_type VARCHAR(20) NOT NULL DEFAULT 'web',
+    code_verifier VARCHAR(128) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    ticket_hash VARCHAR(64),
+    poll_secret_hash VARCHAR(64),
+    user_id VARCHAR(36),
+    error_message VARCHAR(500) DEFAULT '',
+    expires_at TIMESTAMP NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+COMMENT ON TABLE oauth_states IS 'OAuth 授权临时状态表 - 防 CSRF/重放并承接 Web 票据兑换与桌面端轮询';
 
 -- 1.2 RBAC 角色表 - 权限角色定义
 CREATE TABLE IF NOT EXISTS rbac_roles (
@@ -527,6 +574,15 @@ CREATE INDEX IF NOT EXISTS idx_rbac_user_roles_user ON rbac_user_roles(user_id);
 CREATE INDEX IF NOT EXISTS idx_rbac_user_roles_role ON rbac_user_roles(role_id);
 CREATE INDEX IF NOT EXISTS idx_rbac_role_permissions_role ON rbac_role_permissions(role_id);
 CREATE INDEX IF NOT EXISTS idx_rbac_role_permissions_perm ON rbac_role_permissions(permission_id);
+
+-- 身份与会话索引
+CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(user_id);
+CREATE INDEX IF NOT EXISTS ix_user_identities_provider_union_id ON user_identities(provider, external_union_id);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_status ON oauth_states(status);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_ticket_hash ON oauth_states(ticket_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
 
 -- 监控任务索引
 CREATE INDEX IF NOT EXISTS idx_monitoring_tasks_user ON monitoring_tasks(user_id);

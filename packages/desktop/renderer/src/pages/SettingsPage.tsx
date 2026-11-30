@@ -558,6 +558,13 @@ interface RbacUser {
   id: string;
   name: string;
   email: string;
+  role?: string;
+  avatar?: string | null;
+  is_active?: boolean;
+  has_password?: boolean;
+  auth_providers?: string[];
+  feishu_tenant_key?: string;
+  active_sessions?: number;
   roles?: Array<{ id: string; name: string; display_name: string }>;
 }
 
@@ -565,6 +572,7 @@ export default function SettingsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const {
+    user: currentUser,
     authRequired,
     dbType,
     setAuthRequired,
@@ -574,6 +582,22 @@ export default function SettingsPage() {
     resetProjects,
     logout,
   } = useAppStore();
+
+  const hasPermission = useCallback(
+    (code: string): boolean => {
+      if (!authRequired) return true;
+      if (!currentUser) return false;
+      if (String(currentUser.role || '').toLowerCase() === 'admin') return true;
+      if (Array.isArray(currentUser.permissions)) {
+        return currentUser.permissions.includes(code);
+      }
+      return false;
+    },
+    [authRequired, currentUser],
+  );
+  const canManageLlm = hasPermission('settings.llm');
+  const canManageAgents = hasPermission('settings.agent');
+  const canManageRbac = authRequired && hasPermission('settings.rbac');
 
   // 服务连接页签状态（仅 Electron 桌面端可见）
   const isElectron = isElectronApp();
@@ -760,7 +784,9 @@ export default function SettingsPage() {
   const [editingUserId, setEditingUserId] = useState<string>('');
   const [editUserName, setEditUserName] = useState('');
   const [editUserEmail, setEditUserEmail] = useState('');
+  const [editUserPassword, setEditUserPassword] = useState('');
   const [editUserRoleIds, setEditUserRoleIds] = useState<string[]>([]);
+  const [userActionBusyId, setUserActionBusyId] = useState<string>('');
   const [deleteConfirmId, setDeleteConfirmId] = useState<string>('');
 
   const clearConnPollTimer = useCallback(() => {
@@ -1037,7 +1063,9 @@ export default function SettingsPage() {
   const loadData = useCallback(async (forceSync = false) => {
     try {
       const [, skillsRes, usageRes, agentsRes, templatesRes] = await Promise.allSettled([
-        loadModelHub({ forceSyncBindings: forceSync, syncEditorDraft: forceSync }),
+        canManageLlm
+          ? loadModelHub({ forceSyncBindings: forceSync, syncEditorDraft: forceSync })
+          : Promise.resolve(),
         skillApi.list(),
         llmApi.getUsage(),
         llmApi.listAgentModels(),
@@ -1066,7 +1094,7 @@ export default function SettingsPage() {
     } catch (e) {
       console.error('加载配置失败', e);
     }
-  }, [loadModelHub]);
+  }, [canManageLlm, loadModelHub]);
 
   const refreshAgentsAndSkills = useCallback(async () => {
     const [agentsRes, skillsRes] = await Promise.allSettled([
@@ -1159,13 +1187,22 @@ export default function SettingsPage() {
   }, [searchParams, authRequired, isElectron, setSearchParams]);
 
   useEffect(() => {
-    if (
-      (!authRequired && (activeTab === 'users' || activeTab === 'rbac')) ||
-      (!isElectron && activeTab === 'connection')
-    ) {
-      setActiveTab('agents');
+    const isAllowedTab = (tab: SettingsTab): boolean => {
+      if (tab === 'llm') return canManageLlm;
+      if (tab === 'agents') return canManageAgents;
+      if (tab === 'users' || tab === 'rbac') return canManageRbac;
+      if (tab === 'connection') return isElectron;
+      return true;
+    };
+    if (!isAllowedTab(activeTab)) {
+      const fallback: SettingsTab = canManageLlm
+        ? 'llm'
+        : canManageAgents
+          ? 'agents'
+          : 'preferences';
+      setActiveTab(fallback);
     }
-  }, [authRequired, isElectron, activeTab]);
+  }, [canManageLlm, canManageAgents, canManageRbac, isElectron, activeTab]);
 
   useEffect(() => {
     loadData();
@@ -1178,16 +1215,16 @@ export default function SettingsPage() {
   }, [activeTab, refreshTokenUsage]);
 
   useEffect(() => {
-    if (activeTab === 'agents') {
+    if (activeTab === 'agents' && canManageAgents) {
       void refreshAgentsAndSkills();
     }
-  }, [activeTab, refreshAgentsAndSkills]);
+  }, [activeTab, canManageAgents, refreshAgentsAndSkills]);
 
   useEffect(() => {
-    if ((activeTab === 'users' || activeTab === 'rbac') && authRequired) {
+    if ((activeTab === 'users' || activeTab === 'rbac') && canManageRbac) {
       void loadRbacData();
     }
-  }, [activeTab, authRequired, loadRbacData]);
+  }, [activeTab, canManageRbac, loadRbacData]);
 
   useEffect(() => {
     if (isElectron && activeTab === 'connection') {
@@ -2165,6 +2202,7 @@ export default function SettingsPage() {
     setEditingUserId('');
     setEditUserName('');
     setEditUserEmail('');
+    setEditUserPassword('');
     setEditUserRoleIds([]);
   };
 
@@ -2196,11 +2234,15 @@ export default function SettingsPage() {
     if (!editingUserId || !name || !email) return;
     setUserSaving(true);
     try {
-      await rbacApi.updateUser(editingUserId, {
+      const payload: { name: string; email: string; role_ids: string[]; password?: string } = {
         name,
         email,
         role_ids: editUserRoleIds,
-      });
+      };
+      if (editUserPassword.trim()) {
+        payload.password = editUserPassword;
+      }
+      await rbacApi.updateUser(editingUserId, payload);
       closeEditUserDialog();
       setRbacMessage({ type: 'success', text: '用户更新成功' });
       void loadRbacData();
@@ -2208,6 +2250,56 @@ export default function SettingsPage() {
       setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '更新用户失败') });
     } finally {
       setUserSaving(false);
+    }
+  };
+
+  const handleToggleUserActive = async (target: RbacUser) => {
+    const nextActive = target.is_active === false;
+    setUserActionBusyId(target.id);
+    try {
+      const res = await rbacApi.updateUser(target.id, { is_active: nextActive });
+      const revoked = Number(res.data?.revoked_sessions || 0);
+      setRbacMessage({
+        type: 'success',
+        text: nextActive
+          ? `已重新启用账号「${target.name}」`
+          : `已停用账号「${target.name}」${revoked > 0 ? `并强制下线 ${revoked} 个会话` : ''}`,
+      });
+      void loadRbacData();
+    } catch (e: unknown) {
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, nextActive ? '启用账号失败' : '停用账号失败') });
+    } finally {
+      setUserActionBusyId('');
+    }
+  };
+
+  const handleRevokeUserSessions = async (target: RbacUser) => {
+    setUserActionBusyId(target.id);
+    try {
+      const res = await rbacApi.revokeUserSessions(target.id);
+      const count = Number(res.data?.revoked_count || 0);
+      setRbacMessage({
+        type: 'success',
+        text: count > 0 ? `已强制下线「${target.name}」的 ${count} 个会话` : `「${target.name}」当前无活跃会话`,
+      });
+      void loadRbacData();
+    } catch (e: unknown) {
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '强制下线失败') });
+    } finally {
+      setUserActionBusyId('');
+    }
+  };
+
+  const handleUnbindFeishu = async (target: RbacUser) => {
+    setUserActionBusyId(target.id);
+    try {
+      await rbacApi.unbindUserIdentity(target.id, 'feishu');
+      setRbacMessage({ type: 'success', text: `已解除「${target.name}」的飞书登录绑定并吊销旧会话` });
+      void loadRbacData();
+    } catch (e: unknown) {
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '解绑飞书身份失败') });
+    } finally {
+      setUserActionBusyId('');
     }
   };
 
@@ -3943,7 +4035,7 @@ export default function SettingsPage() {
                     {usageLoading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
                     <span>刷新统计</span>
                   </button>
-                  {confirmResetUsage ? (
+                  {canManageLlm && (confirmResetUsage ? (
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                       <button
                         type="button"
@@ -3979,7 +4071,7 @@ export default function SettingsPage() {
                       <Trash2 size={13} />
                       <span>清空统计</span>
                     </button>
-                  )}
+                  ))}
                 </div>
               </div>
 
@@ -5373,72 +5465,158 @@ export default function SettingsPage() {
                 <thead>
                   <tr>
                     <th>姓名</th>
-                    <th>邮箱</th>
+                    <th>邮箱 / 账号标识</th>
+                    <th>登录方式</th>
+                    <th>状态与会话</th>
                     <th>角色</th>
                     <th style={{ textAlign: 'right' }}>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredUsers.map((user) => (
-                    <tr key={user.id}>
-                      <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
-                      <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
-                      <td>
-                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                          {(user.roles || []).map((role) => (
-                            <span key={role.id} className="bm-badge bm-badge-primary">
-                              {role.display_name}
-                            </span>
-                          ))}
-                          {(user.roles || []).length === 0 && (
-                            <span className="bm-badge bm-badge-neutral">无角色</span>
-                          )}
-                        </div>
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '6px', justifyContent: 'flex-end' }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingUserId(user.id);
-                              setEditUserName(user.name);
-                              setEditUserEmail(user.email);
-                              setEditUserRoleIds((user.roles || []).map((r) => r.id));
-                            }}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                          >
-                            编辑
-                          </button>
-                          {deleteConfirmId === user.id ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteUser(user.id)}
-                                className="bm-btn bm-btn-danger bm-btn-sm"
-                              >
-                                确认
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setDeleteConfirmId('')}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                取消
-                              </button>
-                            </>
+                  {filteredUsers.map((user) => {
+                    const isActive = user.is_active !== false;
+                    const isSelf = currentUser?.id === user.id;
+                    const hasFeishu = (user.auth_providers || []).includes('feishu');
+                    const isPlaceholderEmail = (user.email || '').endsWith('@feishu.local');
+                    const activeSessions = Number(user.active_sessions || 0);
+                    const isBusy = userActionBusyId === user.id;
+                    return (
+                      <tr key={user.id} style={{ opacity: isActive ? 1 : 0.65 }}>
+                        <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <span>{user.name}</span>
+                            {isSelf && (
+                              <span className="bm-badge bm-badge-neutral" style={{ fontSize: '10.5px' }}>
+                                当前账号
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ color: 'var(--color-text-secondary)' }}>
+                          {isPlaceholderEmail ? (
+                            <span title={user.email}>飞书账号（未同步邮箱）</span>
                           ) : (
+                            user.email
+                          )}
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                            {hasFeishu && (
+                              <span
+                                className="bm-badge"
+                                style={{
+                                  background: '#eff6ff',
+                                  color: '#1d4ed8',
+                                  border: '1px solid #bfdbfe',
+                                }}
+                                title={user.feishu_tenant_key ? `企业标识: ${user.feishu_tenant_key}` : '飞书 OAuth2 登录'}
+                              >
+                                飞书
+                              </span>
+                            )}
+                            {user.has_password && (
+                              <span className="bm-badge bm-badge-neutral">本地密码</span>
+                            )}
+                            {!hasFeishu && !user.has_password && (
+                              <span className="bm-badge bm-badge-neutral">未设凭证</span>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span className={`bm-badge ${isActive ? 'bm-badge-success' : 'bm-badge-danger'}`}>
+                              {isActive ? '启用' : '已停用'}
+                            </span>
+                            {activeSessions > 0 && (
+                              <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                                {activeSessions} 个在线会话
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                            {(user.roles || []).map((role) => (
+                              <span key={role.id} className="bm-badge bm-badge-primary">
+                                {role.display_name}
+                              </span>
+                            ))}
+                            {(user.roles || []).length === 0 && (
+                              <span className="bm-badge bm-badge-neutral">无角色</span>
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                             <button
                               type="button"
-                              onClick={() => setDeleteConfirmId(user.id)}
-                              className="bm-btn bm-btn-danger bm-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setEditingUserId(user.id);
+                                setEditUserName(user.name);
+                                setEditUserEmail(user.email);
+                                setEditUserPassword('');
+                                setEditUserRoleIds((user.roles || []).map((r) => r.id));
+                              }}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
                             >
-                              删除
+                              编辑
                             </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            {activeSessions > 0 && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleRevokeUserSessions(user)}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                                title="立即令该用户的所有登录令牌失效"
+                              >
+                                强制下线
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isBusy || isSelf}
+                              onClick={() => void handleToggleUserActive(user)}
+                              className={`bm-btn bm-btn-sm ${isActive ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
+                              title={isSelf ? '不能停用当前登录账号' : isActive ? '停用账号并立即踢下线' : '恢复该账号登录权限'}
+                            >
+                              {isActive ? '停用' : '启用'}
+                            </button>
+                            {deleteConfirmId === user.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleDeleteUser(user.id)}
+                                  className="bm-btn bm-btn-danger bm-btn-sm"
+                                >
+                                  确认
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setDeleteConfirmId('')}
+                                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy || isSelf}
+                                onClick={() => setDeleteConfirmId(user.id)}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
+                                title={isSelf ? '不能删除当前登录账号' : undefined}
+                              >
+                                删除
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -5582,6 +5760,47 @@ export default function SettingsPage() {
                     className="bm-input"
                   />
                 </div>
+                <div>
+                  <label className="bm-label">重置本地密码（可选，至少 8 位）</label>
+                  <input
+                    type="password"
+                    value={editUserPassword}
+                    onChange={(e) => setEditUserPassword(e.target.value)}
+                    placeholder="留空则保持原有密码配置不变"
+                    className="bm-input"
+                  />
+                </div>
+                {(() => {
+                  const target = rbacUsers.find((u) => u.id === editingUserId);
+                  const hasFeishu = Boolean(target?.auth_providers?.includes('feishu'));
+                  if (!target || !hasFeishu) return null;
+                  return (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        background: '#f8fafc',
+                        border: '1px solid var(--color-border)',
+                      }}
+                    >
+                      <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+                        已绑定飞书身份{target.feishu_tenant_key ? `（企业 ${target.feishu_tenant_key}）` : ''}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={userActionBusyId === target.id}
+                        onClick={() => void handleUnbindFeishu(target)}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                      >
+                        解绑飞书
+                      </button>
+                    </div>
+                  );
+                })()}
                 {renderRoleSelector(editUserRoleIds, (roleId) =>
                   toggleRoleSelection(setEditUserRoleIds, roleId),
                 )}
@@ -6748,12 +6967,16 @@ export default function SettingsPage() {
   };
 
   const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
-    { key: 'llm', label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined },
+    ...(canManageLlm
+      ? [{ key: 'llm' as SettingsTab, label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined }]
+      : []),
     { key: 'usage', label: '调用与用量统计', icon: <BarChart3 size={14} /> },
     { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
     { key: 'templates', label: '样式模板', icon: <BookOpen size={14} />, count: templateCount || undefined },
-    { key: 'agents', label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined },
-    ...(authRequired
+    ...(canManageAgents
+      ? [{ key: 'agents' as SettingsTab, label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined }]
+      : []),
+    ...(canManageRbac
       ? [
           { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} />, count: rbacUsers.length || undefined },
           { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} />, count: rbacRoles.length || undefined },
@@ -6804,9 +7027,9 @@ export default function SettingsPage() {
         })}
       </div>
 
-      {activeTab === 'users' && authRequired && renderUsersTab()}
-      {activeTab === 'rbac' && authRequired && renderRbacTab()}
-      {activeTab === 'agents' && (
+      {activeTab === 'users' && canManageRbac && renderUsersTab()}
+      {activeTab === 'rbac' && canManageRbac && renderRbacTab()}
+      {activeTab === 'agents' && canManageAgents && (
         <AgentSkillSettingsPanel
           agents={agents}
           skills={skills}
@@ -6820,7 +7043,7 @@ export default function SettingsPage() {
           onNavigateToLlm={() => handleSelectTab('llm')}
         />
       )}
-      {activeTab === 'llm' && renderLLMTab()}
+      {activeTab === 'llm' && canManageLlm && renderLLMTab()}
       {activeTab === 'usage' && renderUsageTab()}
       {activeTab === 'templates' && (
         <StyleTemplateSettingsPanel

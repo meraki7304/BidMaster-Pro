@@ -28,6 +28,7 @@ services:
     env_file:
       - .env
     environment:
+      BMP_DB_TYPE: ${BMP_DB_TYPE:-postgresql}
       BMP_CHROMA_DIR: /app/chroma_db
       BMP_PROJECTS_ROOT: /app/projects
       BMP_UPLOADS_DIR: /app/uploads

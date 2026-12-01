@@ -19,7 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db
-from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    has_permission,
+    load_project_with_access,
+)
 from services.models import Project, Document, Analysis, Outline, Chapter, ProjectStatus, User
 from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.generate.persistence import (
@@ -2165,7 +2169,8 @@ async def _stream_generate_chapter_impl(
     current_user: User,
 ) -> StreamingResponse:
     """流式生成/按建议重写章节正文的核心实现（后台独立完成 + 可重连流式缓冲）。"""
-    project = await load_project_with_access(db, project_id, current_user)
+    # GET EventSource 端点也会写库并触发 LLM 生成，必须显式按 write 鉴权
+    project = await load_project_with_access(db, project_id, current_user, access="write")
 
     chapter_result = await db.execute(
         select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
@@ -4025,8 +4030,15 @@ async def reset_pipeline_gate(
     return {"success": True, "stage": stage, "gates": keeper.list_gates(project_id)}
 
 
-async def _mark_project_completed_on_export(db: AsyncSession, project: Project) -> None:
-    """导出标书成功后自动推进项目至 completed 终态（已归档或已完成项目保持原状态）。"""
+async def _mark_project_completed_on_export(
+    db: AsyncSession,
+    project: Project,
+    current_user: User | None = None,
+) -> None:
+    """导出标书成功后自动推进项目至 completed 终态（跨用户只读审阅下载不改写项目状态）。"""
+    if current_user is not None and str(project.user_id) != str(current_user.id):
+        if not await has_permission(db, current_user, "admin.projects.manage"):
+            return
     cur = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
     if cur not in (ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value):
         project.status = ProjectStatus.COMPLETED.value
@@ -4088,7 +4100,7 @@ async def export_bid_docx(
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
 
-    await _mark_project_completed_on_export(db, project)
+    await _mark_project_completed_on_export(db, project, current_user)
 
     data = result.data or {}
     headers = {"X-Generated-Chapters": data.get("generated_chapters", "")}
@@ -4173,7 +4185,7 @@ async def export_bid_pdf(
     if not pdf_res.success:
         raise HTTPException(status_code=500, detail=pdf_res.error or "导出PDF失败")
 
-    await _mark_project_completed_on_export(db, project)
+    await _mark_project_completed_on_export(db, project, current_user)
 
     pdf_data = pdf_res.data or {}
     docx_filename = str(docx_data.get("filename") or "投标文件.docx")
@@ -4250,7 +4262,7 @@ async def export_bid_package(
             raise HTTPException(status_code=400, detail=error)
         raise HTTPException(status_code=500, detail=error)
 
-    await _mark_project_completed_on_export(db, project)
+    await _mark_project_completed_on_export(db, project, current_user)
 
     pkg_data = pkg_res.data or {}
     headers = {

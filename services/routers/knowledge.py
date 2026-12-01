@@ -5,12 +5,13 @@ import logging
 import re
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from core.task_manager import AsyncTask, TaskManager
+from services.audit import record_audit
 from services.database import async_session, get_db
 from services.middleware.rbac_middleware import get_current_user, require_permission
 from services.models import KnowledgeBase as KnowledgeBaseModel, User
@@ -213,8 +214,13 @@ async def list_knowledge_bases(db: AsyncSession = Depends(get_db)):
     ]}
 
 
-@router.post("/", dependencies=[Depends(require_permission("knowledge.create"))])
-async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depends(get_db)):
+@router.post("/")
+async def create_knowledge_base(
+    kb: KnowledgeBaseCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("knowledge.create")),
+):
     collection_name = f"kb_{uuid.uuid4().hex[:12]}"
     resolved_emb = resolve_capability("embedding")
     effective_embedding_model = (
@@ -233,6 +239,23 @@ async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depe
     vs = _get_vector_store()
     vs.get_or_create_collection(collection_name)
 
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="knowledge",
+        action="knowledge.create",
+        target_type="knowledge_base",
+        target_id=str(new_kb.id),
+        target_name=new_kb.name or "",
+        result="success",
+        detail={
+            "embedding_model": effective_embedding_model,
+            "collection_name": collection_name,
+        },
+    )
+    await db.flush()
+
     return {
         "id": str(new_kb.id),
         "name": new_kb.name,
@@ -240,8 +263,13 @@ async def create_knowledge_base(kb: KnowledgeBaseCreate, db: AsyncSession = Depe
     }
 
 
-@router.delete("/{kb_id}", dependencies=[Depends(require_permission("knowledge.delete"))])
-async def delete_knowledge_base(kb_id: str, db: AsyncSession = Depends(get_db)):
+@router.delete("/{kb_id}")
+async def delete_knowledge_base(
+    kb_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("knowledge.delete")),
+):
     result = await db.execute(
         select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
     )
@@ -249,11 +277,27 @@ async def delete_knowledge_base(kb_id: str, db: AsyncSession = Depends(get_db)):
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
 
+    kb_name = kb.name or ""
+    doc_count = int(kb.doc_count or 0)
+    collection_name = kb.collection_name or ""
+
     if kb.collection_name:
         vs = _get_vector_store()
         await vs.delete_collection(kb.collection_name)
 
     await db.delete(kb)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="knowledge",
+        action="knowledge.delete",
+        target_type="knowledge_base",
+        target_id=str(kb_id),
+        target_name=kb_name,
+        result="success",
+        detail={"doc_count": doc_count, "collection_name": collection_name},
+    )
     await db.flush()
     return {"success": True}
 

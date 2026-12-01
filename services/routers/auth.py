@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.security import hash_password, is_legacy_hash, verify_password
 from core.settings import get_settings
+from services.audit import record_audit, record_audit_detached
 from services.database import get_db
 from services.middleware.rbac_middleware import (
     _extract_request_token,
@@ -695,6 +696,20 @@ async def get_auth_providers():
     }
 
 
+def _mask_email_for_audit(email: str) -> str:
+    raw = (email or "").strip().lower()
+    if "@" not in raw:
+        return "***" if raw else ""
+    local, domain = raw.split("@", 1)
+    if len(local) <= 1:
+        masked_local = "*"
+    elif len(local) == 2:
+        masked_local = f"{local[0]}*"
+    else:
+        masked_local = f"{local[0]}***{local[-1]}"
+    return f"{masked_local}@{domain}"
+
+
 @router.post("/login")
 async def login(
     data: LoginRequest,
@@ -706,6 +721,7 @@ async def login(
         raise HTTPException(status_code=403, detail="当前系统已关闭邮箱密码登录，请使用飞书登录")
 
     cleaned_email = (data.email or "").strip().lower()
+    masked_email = _mask_email_for_audit(cleaned_email)
     client_ip = _extract_client_ip(request)
     _check_login_rate_limit(client_ip, cleaned_email)
 
@@ -716,17 +732,60 @@ async def login(
 
     if not user:
         _record_login_failure(client_ip, cleaned_email)
+        await record_audit_detached(
+            request=request,
+            actor_email=masked_email,
+            category="auth",
+            action="auth.login.failure",
+            target_type="user",
+            target_name=masked_email,
+            result="failure",
+            detail={"email": masked_email, "reason": "user_not_found"},
+        )
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
 
     if not bool(getattr(user, "is_active", True)):
+        await record_audit_detached(
+            actor=user,
+            request=request,
+            category="auth",
+            action="auth.login.failure",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.name or "",
+            result="denied",
+            detail={"email": masked_email, "reason": "user_disabled"},
+        )
         raise HTTPException(status_code=403, detail="该账号已被停用，请联系管理员")
 
     if not (user.password_hash or "").strip():
         _record_login_failure(client_ip, cleaned_email)
+        await record_audit_detached(
+            actor=user,
+            request=request,
+            category="auth",
+            action="auth.login.failure",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.name or "",
+            result="failure",
+            detail={"email": masked_email, "reason": "no_local_password"},
+        )
         raise HTTPException(status_code=401, detail="该账户未设置本地密码，请使用飞书登录或联系管理员")
 
     if not verify_password(data.password, user.password_hash):
         _record_login_failure(client_ip, cleaned_email)
+        await record_audit_detached(
+            actor=user,
+            request=request,
+            category="auth",
+            action="auth.login.failure",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.name or "",
+            result="failure",
+            detail={"email": masked_email, "reason": "invalid_password"},
+        )
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
 
     _clear_login_failures(cleaned_email)
@@ -737,6 +796,18 @@ async def login(
         await db.flush()
 
     token = await create_session(db, user, auth_method="password", request=request)
+    await record_audit(
+        db,
+        actor=user,
+        request=request,
+        category="auth",
+        action="auth.login.success",
+        target_type="user",
+        target_id=str(user.id),
+        target_name=user.name or "",
+        result="success",
+        detail={"auth_method": "password"},
+    )
     profile = await build_user_profile(db, user, auth_required=settings.is_auth_required())
 
     return {
@@ -801,6 +872,7 @@ async def redirect_feishu_oauth(db: AsyncSession = Depends(get_db)):
 
 @router.get("/feishu/callback")
 async def feishu_oauth_callback(
+    request: Request,
     code: str = "",
     state: str = "",
     error: str = "",
@@ -878,6 +950,15 @@ async def feishu_oauth_callback(
         state_row.error_message = err_text[:500]
         state_row.expires_at = now + timedelta(seconds=_OAUTH_TICKET_TTL_SECONDS)
         await db.flush()
+        await record_audit_detached(
+            request=request,
+            category="auth",
+            action="auth.feishu.login.failure",
+            target_type="user",
+            target_name="feishu_oauth",
+            result="failure",
+            detail={"client_type": client_type, "reason": err_text[:200]},
+        )
         return _fail_response(err_text)
     except httpx.HTTPError as exc:
         logger.warning("调用飞书开放平台网络失败: %s", exc)
@@ -960,9 +1041,32 @@ async def exchange_feishu_ticket(
     if not user:
         raise HTTPException(status_code=401, detail="用户不存在")
     if not bool(getattr(user, "is_active", True)):
+        await record_audit_detached(
+            actor=user,
+            request=request,
+            category="auth",
+            action="auth.feishu.login.failure",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.name or "",
+            result="denied",
+            detail={"client_type": "web", "reason": "user_disabled"},
+        )
         raise HTTPException(status_code=403, detail="该账号已被停用，请联系管理员")
 
     token = await create_session(db, user, auth_method="feishu", request=request)
+    await record_audit(
+        db,
+        actor=user,
+        request=request,
+        category="auth",
+        action="auth.feishu.login.success",
+        target_type="user",
+        target_id=str(user.id),
+        target_name=user.name or "",
+        result="success",
+        detail={"auth_method": "feishu", "client_type": "web"},
+    )
     profile = await build_user_profile(db, user, auth_required=settings.is_auth_required())
     return {"token": token, "user": profile}
 
@@ -1033,6 +1137,18 @@ async def poll_feishu_desktop_login(
             return {"status": "failed", "detail": "该账号不可用或已被停用"}
 
         token = await create_session(db, user, auth_method="feishu", request=request)
+        await record_audit(
+            db,
+            actor=user,
+            request=request,
+            category="auth",
+            action="auth.feishu.login.success",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.name or "",
+            result="success",
+            detail={"auth_method": "feishu", "client_type": "desktop"},
+        )
         profile = await build_user_profile(db, user, auth_required=settings.is_auth_required())
         return {"status": "completed", "token": token, "user": profile}
 
@@ -1090,7 +1206,27 @@ async def logout(
 ):
     target_token = _extract_request_token(request) or (token or "").strip()
     if target_token:
-        await revoke_session_token(db, target_token)
+        session = await verify_session_token(db, target_token)
+        actor = None
+        if session:
+            actor = (
+                await db.execute(select(User).where(User.id == session.user_id))
+            ).scalar_one_or_none()
+        revoked = await revoke_session_token(db, target_token)
+        if revoked:
+            await record_audit(
+                db,
+                actor=actor,
+                actor_id=str(session.user_id) if (session and actor is None) else None,
+                request=request,
+                category="auth",
+                action="auth.logout",
+                target_type="user",
+                target_id=str(actor.id) if actor else (str(session.user_id) if session else ""),
+                target_name=(actor.name if actor else "") or "",
+                result="success",
+                detail={"auth_method": session.auth_method if session else ""},
+            )
     return {"success": True}
 
 
@@ -1130,6 +1266,18 @@ async def change_password(
     user.password_hash = hash_password(effective_new)
     await db.flush()
     # 修改密码后吊销其他终端会话，仅保留当前会话
-    await revoke_user_sessions(db, str(user.id), except_token_hash=session.token_hash)
+    revoked_others = await revoke_user_sessions(db, str(user.id), except_token_hash=session.token_hash)
+    await record_audit(
+        db,
+        actor=user,
+        request=request,
+        category="auth",
+        action="auth.password.change",
+        target_type="user",
+        target_id=str(user.id),
+        target_name=user.name or "",
+        result="success",
+        detail={"revoked_other_sessions": revoked_others},
+    )
 
     return {"success": True}

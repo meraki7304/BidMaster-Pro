@@ -42,7 +42,11 @@ from services.check.skills._passage_matcher import extract_analysis_context
 from services.check.skills.selfcheck_list_skill import REQUIRED_AUTO_CHECK_TYPES
 from services.database import async_session, get_db
 from services.llm_factory import get_agent_llm, get_llm_gateway
-from services.middleware.rbac_middleware import get_current_user, load_project_with_access
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    has_permission,
+    load_project_with_access,
+)
 from services.models import (
     Analysis,
     Chapter,
@@ -115,12 +119,6 @@ def _record_task_owner(task_id: str, user_id: str) -> None:
     for tid in stale:
         _TASK_OWNERS.pop(tid, None)
     _TASK_OWNERS[task_id] = str(user_id)
-
-
-def _is_admin_user(user: User) -> bool:
-    role = getattr(user, "role", "")
-    role_val = role.value if isinstance(role, UserRole) else str(role or "")
-    return role_val.strip().lower() == UserRole.ADMIN.value
 
 
 class SelfcheckRequest(BaseModel):
@@ -923,8 +921,10 @@ async def get_check_task_status(
         raise HTTPException(status_code=404, detail="检查任务不存在或已过期")
 
     owner_id = task.owner_id or _TASK_OWNERS.get(task_id)
-    if not _is_admin_user(current_user) and owner_id != str(current_user.id):
-        raise HTTPException(status_code=403, detail="无权查看他人的检查任务")
+    if owner_id != str(current_user.id):
+        can_view_all = await has_permission(db, current_user, "admin.projects.read")
+        if not can_view_all:
+            raise HTTPException(status_code=403, detail="无权查看他人的检查任务")
     await ensure_task_access(task, db, current_user)
 
     return task.to_dict()

@@ -540,6 +540,12 @@ class AgentScopedLLM:
         merged_top_p = self._merge_top_p(req_top_p)
         if merged_top_p is not None and _callable_declares_kwarg(self._gateway.chat, "top_p"):
             call_kwargs["top_p"] = merged_top_p
+        from core.usage_context import current_usage_context, usage_scope
+
+        cur = current_usage_context()
+        if self.agent_key and (cur is None or not cur.action):
+            with usage_scope(action=self.agent_key):
+                return await self._gateway.chat(**call_kwargs)
         return await self._gateway.chat(**call_kwargs)
 
     async def collect_json(
@@ -578,6 +584,12 @@ class AgentScopedLLM:
             self._gateway.collect_json, "top_p"
         ):
             call_kwargs["top_p"] = merged_top_p
+        from core.usage_context import current_usage_context, usage_scope
+
+        cur = current_usage_context()
+        if self.agent_key and (cur is None or not cur.action):
+            with usage_scope(action=self.agent_key):
+                return await self._gateway.collect_json(**call_kwargs)
         return await self._gateway.collect_json(**call_kwargs)
 
     async def stream_chat(
@@ -640,6 +652,12 @@ class AgentScopedLLM:
             self._gateway.chat_with_tools, "top_p"
         ):
             call_kwargs["top_p"] = merged_top_p
+        from core.usage_context import current_usage_context, usage_scope
+
+        cur = current_usage_context()
+        if self.agent_key and (cur is None or not cur.action):
+            with usage_scope(action=self.agent_key):
+                return await self._gateway.chat_with_tools(**call_kwargs)
         return await self._gateway.chat_with_tools(**call_kwargs)
 
     def __getattr__(self, name: str) -> Any:

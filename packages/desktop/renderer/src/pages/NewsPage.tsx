@@ -65,6 +65,7 @@ import {
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { usePreferencesStore } from '../stores/preferencesStore';
+import { useResponsive } from '../hooks/useResponsive';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 
@@ -543,6 +544,7 @@ function renderCleanedNoticeContent(content: string): ReactNode {
 
 export default function NewsPage() {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const setCurrentProject = useAppStore((s) => s.setCurrentProject);
 
   const initialNewsSnap = useTaskStore
@@ -3717,8 +3719,20 @@ export default function NewsPage() {
         <div className="bm-card bm-card-pad">
           {/* 首行：核心关键词检索 + 单一主按钮 + 次级操作 */}
           <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 340px', minWidth: 0 }}>
-              <div className="bm-search-box" style={{ flex: 1, minWidth: '220px' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flex: isMobile ? '1 1 100%' : '1 1 340px',
+                minWidth: 0,
+                flexWrap: isMobile ? 'wrap' : undefined,
+              }}
+            >
+              <div
+                className="bm-search-box"
+                style={{ flex: isMobile ? '1 1 100%' : 1, minWidth: isMobile ? 0 : '220px' }}
+              >
                 <span className="bm-search-icon">
                   <Search size={15} />
                 </span>
@@ -3841,7 +3855,7 @@ export default function NewsPage() {
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(176px, 1fr))',
+                    gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(100%, 176px), 1fr))',
                     gap: '10px',
                     alignItems: 'center',
                   }}
@@ -3924,7 +3938,7 @@ export default function NewsPage() {
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(168px, 1fr))',
+                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(100%, 168px), 1fr))',
                       gap: '10px',
                       alignItems: 'center',
                       padding: '10px 12px',
@@ -4120,14 +4134,19 @@ export default function NewsPage() {
                       key={reg.region}
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: '88px minmax(0, 1fr)',
-                        gap: '10px',
+                        gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '88px minmax(0, 1fr)',
+                        gap: isMobile ? '6px' : '10px',
                         alignItems: 'start',
                       }}
                     >
                       <span
                         className="bm-badge bm-badge-primary"
-                        style={{ justifyContent: 'center', height: '26px', marginTop: '2px' }}
+                        style={{
+                          justifyContent: 'center',
+                          height: '26px',
+                          marginTop: '2px',
+                          justifySelf: isMobile ? 'start' : undefined,
+                        }}
                       >
                         <MapPin size={11} /> {reg.region}
                       </span>
@@ -4370,7 +4389,7 @@ export default function NewsPage() {
                             flexWrap: 'wrap',
                           }}
                         >
-                          <div style={{ flex: '1 1 360px', minWidth: 0 }}>
+                          <div style={{ flex: isMobile ? '1 1 100%' : '1 1 360px', minWidth: 0 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '6px' }}>
                               <span
                                 className="bm-badge bm-badge-success"
@@ -4574,7 +4593,7 @@ export default function NewsPage() {
                         flexWrap: 'wrap',
                       }}
                     >
-                      <div style={{ flex: '1 1 420px', minWidth: 0 }}>
+                      <div style={{ flex: isMobile ? '1 1 100%' : '1 1 420px', minWidth: 0 }}>
                         {/* 元信息标签行 */}
                         <div
                           style={{
@@ -4760,13 +4779,18 @@ export default function NewsPage() {
                       <div
                         style={{
                           display: 'flex',
-                          flexDirection: 'column',
-                          gap: '6px',
-                          alignItems: 'flex-end',
+                          flexDirection: isMobile ? 'row' : 'column',
+                          flexWrap: isMobile ? 'wrap' : undefined,
+                          justifyContent: isMobile ? 'space-between' : undefined,
+                          gap: isMobile ? '8px' : '6px',
+                          alignItems: isMobile ? 'center' : 'flex-end',
+                          width: isMobile ? '100%' : undefined,
+                          paddingTop: isMobile ? '8px' : undefined,
+                          borderTop: isMobile ? '1px solid var(--color-surface-muted)' : undefined,
                           flexShrink: 0,
                         }}
                       >
-                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                           <button
                             type="button"
                             onClick={() => void openNoticeDrawer(item)}
@@ -4791,7 +4815,7 @@ export default function NewsPage() {
                           </button>
                         </div>
 
-                        <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' }}>
                           {isPublicExternalUrl(item.url) && (
                             <button
                               type="button"
@@ -4852,7 +4876,7 @@ export default function NewsPage() {
               color: 'var(--color-text-secondary)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontVariantNumeric: 'tabular-nums' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontVariantNumeric: 'tabular-nums' }}>
               <span>
                 共 {noticesTotal} 条，第 {searchPage} / {totalPages} 页
               </span>
@@ -4974,7 +4998,7 @@ export default function NewsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'minmax(180px, 230px) minmax(0, 1fr) auto',
+              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'minmax(180px, 230px) minmax(0, 1fr) auto',
               gap: '12px',
               alignItems: 'end',
               marginBottom: '8px',
@@ -5019,7 +5043,11 @@ export default function NewsPage() {
               type="button"
               onClick={() => setShowAdvCrawl((prev) => !prev)}
               className="bm-btn bm-btn-secondary"
-              style={{ whiteSpace: 'nowrap' }}
+              style={{
+                whiteSpace: isMobile ? 'normal' : 'nowrap',
+                width: isMobile ? '100%' : undefined,
+                justifyContent: isMobile ? 'center' : undefined,
+              }}
             >
               {showAdvCrawl ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               <span>{showAdvCrawl ? '收起高级过滤与抓取参数' : '展开高级过滤与抓取参数'}</span>
@@ -5064,7 +5092,9 @@ export default function NewsPage() {
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(186px, 1fr))',
+                  gridTemplateColumns: isMobile
+                    ? 'minmax(0, 1fr)'
+                    : 'repeat(auto-fit, minmax(min(100%, 186px), 1fr))',
                   gap: '12px',
                 }}
               >
@@ -5171,12 +5201,27 @@ export default function NewsPage() {
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap' }}>
             <span
               className="bm-section-meta"
-              style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px', paddingTop: '7px' }}
+              style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px', paddingTop: isMobile ? '2px' : '7px' }}
             >
               <MapPin size={13} color="var(--color-primary)" />
               <span>地区范围</span>
             </span>
-            <div className="bm-segmented" role="tablist" aria-label="按地区筛选采集源" style={{ flexWrap: 'wrap', flex: 1 }}>
+            <div
+              className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+              role="tablist"
+              aria-label="按地区筛选采集源"
+              style={
+                isMobile
+                  ? {
+                      width: '100%',
+                      maxWidth: '100%',
+                      overflowX: 'auto',
+                      flexWrap: 'nowrap',
+                      whiteSpace: 'nowrap',
+                    }
+                  : { flexWrap: 'wrap', flex: 1 }
+              }
+            >
               <button
                 type="button"
                 role="tab"
@@ -5845,7 +5890,13 @@ export default function NewsPage() {
                     borderTop: '1px solid var(--color-border)',
                   }}
                 >
-                  <div className="bm-search-box" style={{ flex: '1 1 240px', maxWidth: '360px' }}>
+                  <div
+                    className="bm-search-box"
+                    style={{
+                      flex: isMobile ? '1 1 100%' : '1 1 240px',
+                      maxWidth: isMobile ? '100%' : '360px',
+                    }}
+                  >
                     <span className="bm-search-icon">
                       <Search size={13} />
                     </span>
@@ -5960,7 +6011,7 @@ export default function NewsPage() {
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))',
                         gap: '12px',
                       }}
                     >
@@ -6024,7 +6075,7 @@ export default function NewsPage() {
                                   className="bm-callout bm-callout-danger"
                                   style={{ marginTop: '10px', padding: '8px 10px', flexDirection: 'column', gap: '6px', fontSize: '12px' }}
                                 >
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', width: '100%' }}>
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
                                     <span style={{ fontWeight: 600 }}>
                                       站点访问受限冷却中（连续失败 {src.breaker?.failures} 次，预计 {formatOpenUntil(src.breaker?.open_until)} 恢复）
                                     </span>
@@ -6053,6 +6104,7 @@ export default function NewsPage() {
                                 justifyContent: 'space-between',
                                 alignItems: 'center',
                                 gap: '8px',
+                                flexWrap: 'wrap',
                                 paddingTop: '10px',
                                 borderTop: '1px solid var(--color-surface-muted)',
                               }}
@@ -6105,8 +6157,13 @@ export default function NewsPage() {
             borderBottom: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <div className="bm-segmented" role="tablist" aria-label="今日热点分类筛选">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '100%' }}>
+            <div
+              className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+              role="tablist"
+              aria-label="今日热点分类筛选"
+              style={isMobile ? { maxWidth: '100%' } : undefined}
+            >
               {(
                 [
                   { key: 'all' as HotCategory, label: '全部', count: hotStats.total, icon: <Newspaper size={13} /> },
@@ -6301,7 +6358,7 @@ export default function NewsPage() {
                   />
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', flexWrap: 'wrap' }}>
-                    <div style={{ flex: '1 1 420px', minWidth: 0 }}>
+                    <div style={{ flex: isMobile ? '1 1 100%' : '1 1 420px', minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '7px' }}>
                         <span
                           style={{
@@ -6429,8 +6486,21 @@ export default function NewsPage() {
                       </div>
                     </div>
 
-                    <div style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '10px' }}>
-                      <div style={{ textAlign: 'right' }}>
+                    <div
+                      style={{
+                        flexShrink: 0,
+                        display: 'flex',
+                        flexDirection: isMobile ? 'row' : 'column',
+                        flexWrap: isMobile ? 'wrap' : undefined,
+                        justifyContent: isMobile ? 'space-between' : undefined,
+                        alignItems: isMobile ? 'center' : 'flex-end',
+                        gap: '10px',
+                        width: isMobile ? '100%' : undefined,
+                        paddingTop: isMobile ? '8px' : undefined,
+                        borderTop: isMobile ? '1px solid var(--color-surface-muted)' : undefined,
+                      }}
+                    >
+                      <div style={{ textAlign: isMobile ? 'left' : 'right' }}>
                         <div
                           style={{
                             fontSize: '20px',
@@ -6447,7 +6517,7 @@ export default function NewsPage() {
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                         <button
                           type="button"
                           onClick={() => void openNoticeDrawer(item)}
@@ -6661,7 +6731,7 @@ export default function NewsPage() {
                       flexWrap: 'wrap',
                     }}
                   >
-                    <div style={{ flex: '1 1 340px', minWidth: 0 }}>
+                    <div style={{ flex: isMobile ? '1 1 100%' : '1 1 340px', minWidth: 0 }}>
                       <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '6px' }}>
                         {renderNoticeTypeBadge(item.notice_type)}
                         {item.area && (
@@ -6720,7 +6790,7 @@ export default function NewsPage() {
                         </div>
                       )}
                     </div>
-                    <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                    <div style={{ display: 'flex', gap: '6px', flexShrink: 0, flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         onClick={() => void openNoticeDrawer(item)}
@@ -6814,7 +6884,16 @@ export default function NewsPage() {
             }}
           >
             {/* 基础必填项与频次 */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px', marginBottom: '12px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: isMobile
+                  ? 'minmax(0, 1fr)'
+                  : 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
+                gap: '12px',
+                marginBottom: '12px',
+              }}
+            >
               <div>
                 <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
                   任务名称 *
@@ -6927,7 +7006,15 @@ export default function NewsPage() {
               </summary>
 
               <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: isMobile
+                      ? 'minmax(0, 1fr)'
+                      : 'repeat(auto-fit, minmax(min(100%, 190px), 1fr))',
+                    gap: '12px',
+                  }}
+                >
                   <div>
                     <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
                       必含关键词（可选）
@@ -6990,7 +7077,7 @@ export default function NewsPage() {
                       value={newTaskSiteRegionFilter}
                       onChange={(e) => setNewTaskSiteRegionFilter(e.target.value)}
                       className="bm-select bm-select-sm"
-                      style={{ width: 'auto' }}
+                      style={{ width: isMobile ? '100%' : 'auto', maxWidth: '100%' }}
                     >
                       <option value="all">全部地区站点</option>
                       {regionList.map((reg) => (
@@ -7003,7 +7090,9 @@ export default function NewsPage() {
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(225px, 1fr))',
+                      gridTemplateColumns: isMobile
+                        ? 'minmax(0, 1fr)'
+                        : 'repeat(auto-fill, minmax(min(100%, 225px), 1fr))',
                       gap: '6px',
                       maxHeight: '220px',
                       overflowY: 'auto',
@@ -7052,7 +7141,15 @@ export default function NewsPage() {
                 </div>
 
                 {/* 附加自定义网址与群机器人 Webhook */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px' }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: isMobile
+                      ? 'minmax(0, 1fr)'
+                      : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
+                    gap: '12px',
+                  }}
+                >
                   <div>
                     <label className="bm-label" style={{ fontSize: '12px', marginBottom: '5px' }}>
                       自定义监控网址（可选）
@@ -7389,8 +7486,9 @@ export default function NewsPage() {
         <div
           onClick={(e) => e.stopPropagation()}
           style={{
-            width: 'min(800px, 94vw)',
-            height: '100vh',
+            width: isMobile ? '100vw' : 'min(800px, 94vw)',
+            maxWidth: '100vw',
+            height: '100dvh',
             background: 'var(--color-surface)',
             boxShadow: '-12px 0 36px rgba(15, 23, 42, 0.16)',
             display: 'flex',
@@ -7401,7 +7499,7 @@ export default function NewsPage() {
           {/* 抽屉固定头部 */}
           <div
             style={{
-              padding: '18px 24px 16px',
+              padding: isMobile ? '14px 16px 12px' : '18px 24px 16px',
               borderBottom: '1px solid var(--color-border)',
               background: 'var(--color-surface-subtle)',
               flexShrink: 0,
@@ -7442,12 +7540,13 @@ export default function NewsPage() {
 
             <h3
               style={{
-                fontSize: '17px',
+                fontSize: isMobile ? '15.5px' : '17px',
                 fontWeight: 700,
                 color: 'var(--color-text)',
                 lineHeight: 1.45,
                 marginTop: '10px',
                 marginBottom: 0,
+                wordBreak: 'break-word',
               }}
             >
               {drawerNotice.title}
@@ -7455,7 +7554,17 @@ export default function NewsPage() {
           </div>
 
           {/* 抽屉滚动内容区 */}
-          <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div
+            style={{
+              flex: 1,
+              overflowY: 'auto',
+              WebkitOverflowScrolling: 'touch',
+              padding: isMobile ? '16px' : '20px 24px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: isMobile ? '16px' : '20px',
+            }}
+          >
             {drawerLoading && (
               <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                 <Loader2 size={15} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
@@ -7490,7 +7599,7 @@ export default function NewsPage() {
                 <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '12px' }}>
                   手动补充/修正信息
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr', gap: '10px' }}>
                   <div>
                     <label className="bm-label" style={{ fontSize: '12px', marginBottom: '4px' }}>
                       公告类型
@@ -7627,9 +7736,9 @@ export default function NewsPage() {
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                  gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
                   gap: '10px 18px',
-                  padding: '14px 16px',
+                  padding: isMobile ? '12px 14px' : '14px 16px',
                   background: 'var(--color-surface-subtle)',
                   borderRadius: '10px',
                   border: '1px solid var(--color-border)',
@@ -7738,7 +7847,14 @@ export default function NewsPage() {
                   )}
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px 18px', fontSize: '13px' }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
+                    gap: '12px 18px',
+                    fontSize: '13px',
+                  }}
+                >
                   <div>
                     <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginBottom: '3px' }}>采购人</div>
                     <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{drawerNotice.purchaser || '—'}</div>
@@ -7922,28 +8038,43 @@ export default function NewsPage() {
               </div>
               <div
                 className="bm-card"
-                style={{ padding: '18px 20px', boxShadow: 'none' }}
+                style={{
+                  padding: isMobile ? '14px' : '18px 20px',
+                  boxShadow: 'none',
+                  overflowWrap: 'anywhere',
+                }}
               >
                 {renderCleanedNoticeContent(drawerNotice.content || drawerNotice.brief_text || '')}
               </div>
             </section>
           </div>
 
-          {/* 抽屉底部操作栏（唯一主按钮原则） */}
+          {/* 抽屉底部操作栏（唯一主按钮原则，移动端预留安全区内边距） */}
           <div
             style={{
-              padding: '14px 24px',
+              padding: isMobile
+                ? '12px 16px calc(14px + env(safe-area-inset-bottom, 0px))'
+                : '14px 24px calc(14px + env(safe-area-inset-bottom, 0px))',
               borderTop: '1px solid var(--color-border)',
               background: 'var(--color-surface)',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              gap: '12px',
+              gap: isMobile ? '10px' : '12px',
               flexWrap: 'wrap',
               flexShrink: 0,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: isMobile ? '10px' : '12px',
+                flexWrap: 'wrap',
+                width: isMobile ? '100%' : undefined,
+                justifyContent: isMobile ? 'space-between' : undefined,
+              }}
+            >
               <label
                 style={{
                   display: 'inline-flex',
@@ -7975,7 +8106,15 @@ export default function NewsPage() {
               )}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                width: isMobile ? '100%' : undefined,
+              }}
+            >
               {isConverting && convertProgress && (
                 <button
                   type="button"
@@ -7990,6 +8129,7 @@ export default function NewsPage() {
                 onClick={() => void handleConvertToProject(drawerNotice, downloadAnnexOnConvert)}
                 disabled={Boolean(convertingId) || !drawerNotice.id}
                 className="bm-btn bm-btn-primary"
+                style={isMobile ? { flex: 1, justifyContent: 'center', minHeight: '40px' } : undefined}
               >
                 {isConverting ? (
                   <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
@@ -8024,7 +8164,7 @@ export default function NewsPage() {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          padding: '16px',
+          padding: isMobile ? '12px' : '16px',
         }}
         onClick={() => setManualModalOpen(false)}
       >
@@ -8032,8 +8172,9 @@ export default function NewsPage() {
           onClick={(e) => e.stopPropagation()}
           className="bm-popover"
           style={{
-            width: 'min(660px, 95vw)',
-            maxHeight: '90vh',
+            width: 'min(660px, calc(100vw - 24px))',
+            maxWidth: 'calc(100vw - 24px)',
+            maxHeight: '90dvh',
             display: 'flex',
             flexDirection: 'column',
           }}
@@ -8041,7 +8182,7 @@ export default function NewsPage() {
           {/* 弹窗固定头部 */}
           <div
             style={{
-              padding: '18px 22px 14px',
+              padding: isMobile ? '14px 16px 12px' : '18px 22px 14px',
               borderBottom: '1px solid var(--color-border)',
               display: 'flex',
               justifyContent: 'space-between',
@@ -8065,7 +8206,16 @@ export default function NewsPage() {
           </div>
 
           {/* 弹窗滚动表单区 */}
-          <div style={{ flex: 1, overflowY: 'auto', padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div
+            style={{
+              flex: 1,
+              overflowY: 'auto',
+              padding: isMobile ? '14px 16px' : '18px 22px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+            }}
+          >
             <div>
               <label className="bm-label" style={{ fontSize: '12.5px' }}>
                 公告标题（留空取正文首行）
@@ -8093,7 +8243,7 @@ export default function NewsPage() {
               />
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr', gap: '12px' }}>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                   <label className="bm-label" style={{ fontSize: '12.5px', marginBottom: 0 }}>
@@ -8160,7 +8310,13 @@ export default function NewsPage() {
               />
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: manualSourceId === 'custom' ? '1fr 1fr' : '1fr', gap: '12px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: !isMobile && manualSourceId === 'custom' ? '1fr 1fr' : 'minmax(0, 1fr)',
+                gap: '12px',
+              }}
+            >
               {manualSourceId === 'custom' && (
                 <div>
                   <label className="bm-label" style={{ fontSize: '12.5px' }}>
@@ -8193,11 +8349,14 @@ export default function NewsPage() {
           {/* 弹窗固定底栏 */}
           <div
             style={{
-              padding: '14px 22px',
+              padding: isMobile
+                ? '12px 16px calc(12px + env(safe-area-inset-bottom, 0px))'
+                : '14px 22px',
               borderTop: '1px solid var(--color-border)',
               background: 'var(--color-surface-subtle)',
               display: 'flex',
               justifyContent: 'flex-end',
+              flexWrap: 'wrap',
               gap: '8px',
               flexShrink: 0,
             }}
@@ -8439,7 +8598,23 @@ export default function NewsPage() {
       )}
 
       {/* 四大核心标签页导航（悬停 Tooltip 完整说明数据来源与模块衔接） */}
-      <div className="bm-segmented" role="tablist" aria-label="资讯中心功能模块" style={{ flexWrap: 'wrap' }}>
+      <div
+        className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+        role="tablist"
+        aria-label="资讯中心功能模块"
+        style={
+          isMobile
+            ? {
+                alignSelf: 'stretch',
+                width: '100%',
+                maxWidth: '100%',
+                overflowX: 'auto',
+                flexWrap: 'nowrap',
+                whiteSpace: 'nowrap',
+              }
+            : { flexWrap: 'wrap' }
+        }
+      >
         {(
           [
             {

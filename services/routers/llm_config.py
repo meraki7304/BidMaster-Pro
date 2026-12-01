@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +22,7 @@ from core.settings import (
     redact_custom_header_secrets,
 )
 from core.usage_tracker import clear_usage_stats, get_usage_report
+from services.audit import record_audit, record_audit_detached
 from services.database import async_session, get_db, is_db_ready
 from services.llm_factory import (
     AGENT_KEYS,
@@ -62,7 +63,7 @@ from services.model_hub import (
     reload_model_hub,
     resolve_capability,
 )
-from services.models import AgentConfig, ModelBinding, ModelProvider
+from services.models import AgentConfig, ModelBinding, ModelProvider, User
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -169,11 +170,13 @@ async def list_agent_models(db: AsyncSession = Depends(get_db)):
     return {"agents": agents}
 
 
-@router.put("/agent-models/{agent_name}", dependencies=[Depends(require_permission("settings.agent"))])
+@router.put("/agent-models/{agent_name}")
 async def update_agent_model(
     agent_name: str,
     config: AgentModelConfig,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.agent")),
 ):
     if agent_name not in AGENT_KEYS:
         raise HTTPException(
@@ -377,6 +380,24 @@ async def update_agent_model(
         )
         db.add(agent)
 
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.agent.update",
+        target_type="agent",
+        target_id=agent_name,
+        target_name=display_name,
+        result="success",
+        detail={
+            "provider_id": pid,
+            "model": model_val,
+            "enabled": enabled_val,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        },
+    )
     await db.flush()
 
     return {
@@ -386,14 +407,30 @@ async def update_agent_model(
     }
 
 
-@router.post("/agent-models/reset", dependencies=[Depends(require_permission("settings.agent"))])
-async def reset_agent_models(db: AsyncSession = Depends(get_db)):
+@router.post("/agent-models/reset")
+async def reset_agent_models(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.agent")),
+):
     result = await db.execute(select(AgentConfig))
     agents = result.scalars().all()
     for agent in agents:
         agent.config = {}
         agent.skills = []
         agent.enabled = True
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.agent.reset",
+        target_type="agent",
+        target_id="*",
+        target_name="全部智能体配置",
+        result="success",
+        detail={"reset_count": len(agents)},
+    )
     await db.flush()
 
     return {"success": True, "message": "已重置所有Agent模型配置为默认值"}
@@ -1020,10 +1057,12 @@ async def get_model_hub(db: AsyncSession = Depends(get_db)):
     }
 
 
-@router.post("/model-providers", dependencies=[Depends(require_permission("settings.llm"))])
+@router.post("/model-providers")
 async def create_model_provider(
     req: ModelProviderCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.llm")),
 ):
     await _ensure_hub_seeded(db)
     name = (req.name or "").strip()
@@ -1071,6 +1110,23 @@ async def create_model_provider(
         extra=merged_extra,
     )
     db.add(provider)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.provider.create",
+        target_type="model_provider",
+        target_id=pid,
+        target_name=name,
+        result="success",
+        detail={
+            "api_base": provider.api_base,
+            "llm_protocol": llm_proto,
+            "capabilities": caps,
+            "enabled": bool(provider.enabled),
+        },
+    )
     await db.flush()
     await reload_model_hub(db=db)
     return {"success": True, "provider": _serialize_provider(provider)}
@@ -1268,11 +1324,13 @@ async def fetch_draft_provider_models(
     }
 
 
-@router.put("/model-providers/{provider_id}", dependencies=[Depends(require_permission("settings.llm"))])
+@router.put("/model-providers/{provider_id}")
 async def update_model_provider(
     provider_id: str,
     req: ModelProviderUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.llm")),
 ):
     await _ensure_hub_seeded(db)
     provider = (
@@ -1325,16 +1383,36 @@ async def update_model_provider(
         provider.extra = _merge_provider_extra(provider.extra, req.extra, req.custom_headers)
 
     provider.updated_at = datetime.now()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.provider.update",
+        target_type="model_provider",
+        target_id=str(provider.id),
+        target_name=provider.name or "",
+        result="success",
+        detail={
+            "api_base": provider.api_base,
+            "llm_protocol": provider.llm_protocol,
+            "capabilities": provider.capabilities,
+            "enabled": bool(provider.enabled),
+            "api_key_updated": bool(req.clear_api_key or (req.api_key and req.api_key.strip())),
+        },
+    )
     await db.flush()
     await reload_model_hub(db=db)
 
     return {"success": True, "provider": _serialize_provider(provider)}
 
 
-@router.delete("/model-providers/{provider_id}", dependencies=[Depends(require_permission("settings.llm"))])
+@router.delete("/model-providers/{provider_id}")
 async def delete_model_provider(
     provider_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.llm")),
 ):
     await _ensure_hub_seeded(db)
     provider = (
@@ -1373,7 +1451,20 @@ async def delete_model_provider(
             detail=f"该供应商正被 Agent「{'、'.join(referencing_agents)}」引用，请先切换或清空对应 Agent 的供应商配置后再删除",
         )
 
+    provider_name = provider.name or ""
     await db.delete(provider)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.provider.delete",
+        target_type="model_provider",
+        target_id=str(provider_id),
+        target_name=provider_name,
+        result="success",
+        detail={"provider_id": str(provider_id), "name": provider_name},
+    )
     await db.flush()
     await reload_model_hub(db=db)
     return {"success": True}
@@ -1462,11 +1553,13 @@ async def fetch_provider_models(
     }
 
 
-@router.put("/model-bindings/{capability}", dependencies=[Depends(require_permission("settings.llm"))])
+@router.put("/model-bindings/{capability}")
 async def update_model_binding(
     capability: str,
     req: ModelBindingUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.llm")),
 ):
     cap = (capability or "").strip().lower()
     if cap not in CAPABILITIES:
@@ -1520,6 +1613,23 @@ async def update_model_binding(
         binding.config = merged_config
         binding.updated_at = datetime.now()
 
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.binding.update",
+        target_type="model_binding",
+        target_id=cap,
+        target_name=_CAPABILITY_LABELS.get(cap, cap),
+        result="success",
+        detail={
+            "capability": cap,
+            "provider_id": provider.id,
+            "provider_name": provider.name,
+            "model": model,
+        },
+    )
     await db.flush()
     await reload_model_hub(db=db)
 
@@ -2005,18 +2115,55 @@ async def get_token_usage():
     return get_usage_report()
 
 
-@router.delete("/usage", dependencies=[Depends(require_permission("settings.llm"))])
-async def reset_token_usage():
-    return clear_usage_stats()
+@router.delete("/usage")
+async def reset_token_usage(
+    request: Request,
+    current_user: User = Depends(require_permission("settings.llm")),
+):
+    prev_overview = (get_usage_report(recent_limit=0) or {}).get("overview") or {}
+    report = clear_usage_stats()
+    await record_audit_detached(
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.usage.reset",
+        target_type="usage_stats",
+        target_id="model_usage_stats",
+        target_name="全局历史调用统计",
+        result="success",
+        detail={"previous_overview": prev_overview},
+    )
+    return report
 
 
-@router.post("/usage/reset", dependencies=[Depends(require_permission("settings.llm"))])
-async def reset_token_usage_post():
-    return clear_usage_stats()
+@router.post("/usage/reset")
+async def reset_token_usage_post(
+    request: Request,
+    current_user: User = Depends(require_permission("settings.llm")),
+):
+    prev_overview = (get_usage_report(recent_limit=0) or {}).get("overview") or {}
+    report = clear_usage_stats()
+    await record_audit_detached(
+        actor=current_user,
+        request=request,
+        category="llm_config",
+        action="llm.usage.reset",
+        target_type="usage_stats",
+        target_id="model_usage_stats",
+        target_name="全局历史调用统计",
+        result="success",
+        detail={"previous_overview": prev_overview},
+    )
+    return report
 
 
-@router.put("/default-model", dependencies=[Depends(require_permission("settings.llm"))])
-async def set_default_model(config: dict, db: AsyncSession = Depends(get_db)):
+@router.put("/default-model")
+async def set_default_model(
+    config: dict,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.llm")),
+):
     model = (config.get("model") or "").strip()
     api_key = (config.get("api_key") or "").strip()
     api_base = (config.get("api_base") or "").strip()
@@ -2054,6 +2201,22 @@ async def set_default_model(config: dict, db: AsyncSession = Depends(get_db)):
         )
 
     resolved = resolve_capability("llm")
+    if db is not None:
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="llm_config",
+            action="llm.binding.update",
+            target_type="model_binding",
+            target_id="llm",
+            target_name="默认对话模型",
+            result="success",
+            detail={
+                "model": resolved.model or DEFAULT_LLM_MODEL,
+                "protocol": normalize_llm_protocol(resolved.llm_protocol),
+            },
+        )
     return {
         "success": True,
         "protocol": normalize_llm_protocol(resolved.llm_protocol),
@@ -2082,10 +2245,12 @@ async def get_embedding_config():
     }
 
 
-@router.put("/embedding-config", dependencies=[Depends(require_permission("settings.llm"))])
+@router.put("/embedding-config")
 async def update_embedding_config(
     req: EmbeddingConfigUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("settings.llm")),
 ):
     model = (req.model or "").strip()
     if not model:
@@ -2128,6 +2293,22 @@ async def update_embedding_config(
         if isinstance(resolved.binding_config, dict)
         else effective_proto
     )
+    if db is not None:
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="llm_config",
+            action="llm.embedding.update",
+            target_type="model_binding",
+            target_id="embedding",
+            target_name="向量模型配置",
+            result="success",
+            detail={
+                "model": resolved.model or DEFAULT_EMBEDDING_MODEL,
+                "protocol": protocol,
+            },
+        )
     return {
         "success": True,
         "protocol": protocol,

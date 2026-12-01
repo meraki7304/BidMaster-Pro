@@ -4,14 +4,19 @@ import logging
 import os
 from collections import defaultdict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import delete as sa_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
+from services.audit import record_audit
 from services.database import get_db
-from services.middleware.rbac_middleware import require_permission
+from services.middleware.rbac_middleware import (
+    check_user_permission,
+    get_current_user,
+    require_permission,
+)
 from services.models import (
     RBACPermission,
     RBACRole,
@@ -119,7 +124,23 @@ DEFAULT_PERMISSIONS = {
         ("settings.agent", "配置Agent"),
         ("settings.rbac", "管理权限"),
     ],
+    "admin": [
+        ("admin.console.view", "进入管理中心与数据总览"),
+        ("admin.projects.read", "跨用户项目只读审阅"),
+        ("admin.projects.manage", "跨用户项目治理"),
+        ("admin.usage.read", "全平台 Token 用量与账单"),
+        ("admin.members.read", "团队成员效能画像"),
+        ("admin.sessions.manage", "在线会话查看与强制下线"),
+        ("admin.audit.read", "安全操作审计日志"),
+    ],
 }
+
+# 已下线废弃的管理中心权限码，启动 seed 时幂等清理对应角色关联与权限定义
+_DEPRECATED_PERMISSION_CODES: tuple[str, ...] = (
+    "admin.quota.manage",
+    "admin.resources.read",
+    "admin.resources.manage",
+)
 
 DEFAULT_ROLES = {
     "admin": {
@@ -130,7 +151,14 @@ DEFAULT_ROLES = {
     "project_manager": {
         "display_name": "项目经理",
         "is_system": False,
-        "excluded": ["settings.rbac", "settings.agent"],
+        "excluded": [
+            "settings.rbac",
+            "settings.agent",
+            "admin.projects.manage",
+            "admin.usage.read",
+            "admin.sessions.manage",
+            "admin.audit.read",
+        ],
     },
     "writer": {
         "display_name": "撰写员",
@@ -207,7 +235,12 @@ async def list_roles(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/roles")
-async def create_role(data: RoleCreate, db: AsyncSession = Depends(get_db)):
+async def create_role(
+    data: RoleCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     existing = await db.execute(
         select(RBACRole).where(RBACRole.name == data.name)
     )
@@ -221,6 +254,17 @@ async def create_role(data: RoleCreate, db: AsyncSession = Depends(get_db)):
     )
     db.add(role)
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="rbac",
+        action="role.create",
+        target_type="role",
+        target_id=str(role.id),
+        target_name=role.name,
+        detail={"display_name": role.display_name, "description": role.description},
+    )
     return {
         "id": str(role.id),
         "name": role.name,
@@ -230,7 +274,11 @@ async def create_role(data: RoleCreate, db: AsyncSession = Depends(get_db)):
 
 @router.put("/roles/{role_id}")
 async def update_role(
-    role_id: str, data: RoleUpdate, db: AsyncSession = Depends(get_db)
+    role_id: str,
+    data: RoleUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
         select(RBACRole).where(RBACRole.id == role_id)
@@ -239,11 +287,26 @@ async def update_role(
     if not role:
         raise HTTPException(status_code=404, detail="角色不存在")
 
+    before = {"display_name": role.display_name, "description": role.description}
     if data.display_name is not None:
         role.display_name = data.display_name
     if data.description is not None:
         role.description = data.description
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="rbac",
+        action="role.update",
+        target_type="role",
+        target_id=str(role.id),
+        target_name=role.name,
+        detail={
+            "before": before,
+            "after": {"display_name": role.display_name, "description": role.description},
+        },
+    )
 
     return {
         "id": str(role.id),
@@ -254,7 +317,12 @@ async def update_role(
 
 
 @router.delete("/roles/{role_id}")
-async def delete_role(role_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_role(
+    role_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(
         select(RBACRole).where(RBACRole.id == role_id)
     )
@@ -264,6 +332,8 @@ async def delete_role(role_id: str, db: AsyncSession = Depends(get_db)):
     if role.is_system:
         raise HTTPException(status_code=400, detail="系统角色不可删除")
 
+    role_name = role.name
+    role_display_name = role.display_name
     affected_user_ids = [
         str(row[0])
         for row in (
@@ -287,6 +357,20 @@ async def delete_role(role_id: str, db: AsyncSession = Depends(get_db)):
         for affected_user in affected_users:
             await _sync_primary_user_role(db, affected_user)
         await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="rbac",
+        action="role.delete",
+        target_type="role",
+        target_id=str(role_id),
+        target_name=role_name,
+        detail={
+            "display_name": role_display_name,
+            "affected_users": len(affected_user_ids),
+        },
+    )
     return {"success": True}
 
 
@@ -312,7 +396,11 @@ async def list_permissions(db: AsyncSession = Depends(get_db)):
 
 @router.post("/roles/{role_id}/permissions")
 async def assign_permissions(
-    role_id: str, data: PermissionAssign, db: AsyncSession = Depends(get_db)
+    role_id: str,
+    data: PermissionAssign,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
         select(RBACRole).where(RBACRole.id == role_id)
@@ -321,13 +409,15 @@ async def assign_permissions(
     if not role:
         raise HTTPException(status_code=404, detail="角色不存在")
 
+    added_codes: list[str] = []
     for pid_str in data.permission_ids:
         perm_result = await db.execute(
             select(RBACPermission).where(
                 RBACPermission.id == pid_str
             )
         )
-        if not perm_result.scalar_one_or_none():
+        perm = perm_result.scalar_one_or_none()
+        if not perm:
             continue
 
         existing = await db.execute(
@@ -345,15 +435,37 @@ async def assign_permissions(
                 permission_id=pid_str,
             )
         )
+        added_codes.append(perm.code)
 
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="rbac",
+        action="role.permissions.assign",
+        target_type="role",
+        target_id=str(role.id),
+        target_name=role.name,
+        detail={"added_codes": added_codes, "requested_count": len(data.permission_ids)},
+    )
     return {"success": True}
 
 
 @router.delete("/roles/{role_id}/permissions/{permission_id}")
 async def remove_permission(
-    role_id: str, permission_id: str, db: AsyncSession = Depends(get_db)
+    role_id: str,
+    permission_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+    role = (
+        await db.execute(select(RBACRole).where(RBACRole.id == role_id))
+    ).scalar_one_or_none()
+    perm = (
+        await db.execute(select(RBACPermission).where(RBACPermission.id == permission_id))
+    ).scalar_one_or_none()
     await db.execute(
         sa_delete(RBACRolePermission).where(
             RBACRolePermission.role_id == role_id,
@@ -361,6 +473,20 @@ async def remove_permission(
         )
     )
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="rbac",
+        action="role.permissions.remove",
+        target_type="role",
+        target_id=str(role_id),
+        target_name=role.name if role else str(role_id),
+        detail={
+            "removed_code": perm.code if perm else "",
+            "permission_id": str(permission_id),
+        },
+    )
     return {"success": True}
 
 
@@ -518,7 +644,12 @@ async def _sync_user_roles(
 
 
 @router.post("/users")
-async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
+async def create_user(
+    data: UserCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     email = data.email.strip()
     name = data.name.strip()
     if not email or not name:
@@ -563,6 +694,23 @@ async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
     await _sync_primary_user_role(db, user)
     await db.flush()
 
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="user",
+        action="user.create",
+        target_type="user",
+        target_id=str(user.id),
+        target_name=user.email,
+        detail={
+            "name": user.name,
+            "role": user.role,
+            "roles": [r["name"] for r in bound_roles],
+            "has_password": bool(pw_hash),
+        },
+    )
+
     return {
         "id": str(user.id),
         "email": user.email,
@@ -577,6 +725,7 @@ async def create_user(data: UserCreate, db: AsyncSession = Depends(get_db)):
 async def update_user(
     user_id: str,
     data: UserUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("settings.rbac")),
 ):
@@ -588,6 +737,11 @@ async def update_user(
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
+
+    old_name = user.name
+    old_email = user.email
+    old_role = user.role
+    old_is_active = bool(getattr(user, "is_active", True))
 
     if data.is_active is False and str(user.id) == str(current_user.id):
         raise HTTPException(status_code=400, detail="不能停用当前正在登录的管理员账号")
@@ -648,6 +802,63 @@ async def update_user(
 
     await db.flush()
 
+    recorded_specific = False
+    if data.is_active is not None and bool(data.is_active) != old_is_active:
+        recorded_specific = True
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="user",
+            action="user.enable" if user.is_active else "user.disable",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.email,
+            detail={
+                "before_is_active": old_is_active,
+                "after_is_active": bool(user.is_active),
+                "revoked_sessions": revoked_sessions,
+            },
+        )
+    if bound_roles is not None:
+        recorded_specific = True
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="user",
+            action="user.roles.update",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.email,
+            detail={
+                "before_role": old_role,
+                "after_role": user.role,
+                "roles": [r["name"] for r in bound_roles],
+            },
+        )
+
+    profile_changed = (
+        user.name != old_name or user.email != old_email or password_updated
+    )
+    if profile_changed or not recorded_specific:
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="user",
+            action="user.update",
+            target_type="user",
+            target_id=str(user.id),
+            target_name=user.email,
+            detail={
+                "before": {"name": old_name, "email": old_email},
+                "after": {"name": user.name, "email": user.email},
+                "password_updated": password_updated,
+                "revoked_sessions": revoked_sessions,
+            },
+        )
+
     resp = {
         "id": str(user.id),
         "email": user.email,
@@ -664,6 +875,7 @@ async def update_user(
 @router.delete("/users/{user_id}")
 async def delete_user(
     user_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("settings.rbac")),
 ):
@@ -693,6 +905,11 @@ async def delete_user(
     if proj_exists:
         raise HTTPException(status_code=400, detail="该用户下仍有关联项目，请先删除或转移项目后再删除用户")
 
+    deleted_uid = str(user.id)
+    deleted_email = user.email
+    deleted_name = user.name
+    deleted_role = user.role
+
     task_ids = [
         row[0]
         for row in (
@@ -712,6 +929,17 @@ async def delete_user(
     )
     await db.delete(user)
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="user",
+        action="user.delete",
+        target_type="user",
+        target_id=deleted_uid,
+        target_name=deleted_email,
+        detail={"name": deleted_name, "role": deleted_role},
+    )
     return {"success": True}
 
 
@@ -719,7 +947,9 @@ async def delete_user(
 async def unbind_user_identity(
     user_id: str,
     provider: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     from services.routers.auth import revoke_user_sessions
 
@@ -739,12 +969,27 @@ async def unbind_user_identity(
         raise HTTPException(status_code=404, detail="未找到对应的第三方登录绑定")
     revoked_count = await revoke_user_sessions(db, str(user.id))
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="user",
+        action="user.identity.unbind",
+        target_type="user",
+        target_id=str(user.id),
+        target_name=user.email,
+        detail={"provider": cleaned_provider, "revoked_sessions": revoked_count},
+    )
     return {"success": True, "revoked_sessions": revoked_count}
 
 
 @router.post("/users/{user_id}/roles")
 async def assign_roles(
-    user_id: str, data: RoleAssign, db: AsyncSession = Depends(get_db)
+    user_id: str,
+    data: RoleAssign,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
         select(User).where(User.id == user_id)
@@ -753,11 +998,14 @@ async def assign_roles(
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
+    old_role = user.role
+    added_roles: list[str] = []
     for rid_str in data.role_ids:
         role_result = await db.execute(
             select(RBACRole).where(RBACRole.id == rid_str)
         )
-        if not role_result.scalar_one_or_none():
+        role_obj = role_result.scalar_one_or_none()
+        if not role_obj:
             continue
 
         existing = await db.execute(
@@ -775,16 +1023,37 @@ async def assign_roles(
                 role_id=rid_str,
             )
         )
+        added_roles.append(role_obj.name)
 
     await db.flush()
     await _sync_primary_user_role(db, user)
     await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="user",
+        action="user.roles.update",
+        target_type="user",
+        target_id=str(user.id),
+        target_name=user.email,
+        detail={
+            "operation": "assign",
+            "added_roles": added_roles,
+            "before_role": old_role,
+            "after_role": user.role,
+        },
+    )
     return {"success": True, "role": user.role}
 
 
 @router.delete("/users/{user_id}/roles/{role_id}")
 async def remove_role(
-    user_id: str, role_id: str, db: AsyncSession = Depends(get_db)
+    user_id: str,
+    role_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     user = (
         await db.execute(select(User).where(User.id == user_id))
@@ -802,6 +1071,7 @@ async def remove_role(
         if other_admins == 0:
             raise HTTPException(status_code=400, detail="系统至少需要保留一名启用状态的管理员")
 
+    old_role = user.role if user else ""
     await db.execute(
         sa_delete(RBACUserRole).where(
             RBACUserRole.user_id == user_id,
@@ -812,6 +1082,22 @@ async def remove_role(
     if user:
         await _sync_primary_user_role(db, user)
         await db.flush()
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="user",
+        action="user.roles.update",
+        target_type="user",
+        target_id=str(user_id),
+        target_name=user.email if user else str(user_id),
+        detail={
+            "operation": "remove",
+            "removed_role": role.name if role else str(role_id),
+            "before_role": old_role,
+            "after_role": user.role if user else "",
+        },
+    )
     return {"success": True}
 
 
@@ -828,28 +1114,7 @@ async def check_permission(
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
-    perm_result = await db.execute(
-        select(RBACPermission).where(RBACPermission.code == data.permission_code)
-    )
-    perm = perm_result.scalar_one_or_none()
-    if not perm:
-        return {"has_permission": False, "permission_code": data.permission_code}
-
-    ur_result = await db.execute(
-        select(RBACUserRole.role_id).where(RBACUserRole.user_id == user_id)
-    )
-    role_ids = [row[0] for row in ur_result.all()]
-
-    if not role_ids:
-        return {"has_permission": False, "permission_code": data.permission_code}
-
-    rp_result = await db.execute(
-        select(RBACRolePermission).where(
-            RBACRolePermission.role_id.in_(role_ids),
-            RBACRolePermission.permission_id == perm.id,
-        )
-    )
-    has_perm = rp_result.scalar_one_or_none() is not None
+    has_perm = await check_user_permission(user_id, data.permission_code, db)
 
     return {
         "has_permission": has_perm,
@@ -898,7 +1163,31 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
     - 本地单机免登录模式（auth_required=False）：若显式配置了 BMP_ADMIN_EMAIL 与
       BMP_ADMIN_PASSWORD 则按配置创建，否则在空库时仅创建无密码本地用户供外键关联。
     """
+    removed_permissions: list[str] = []
+    deprecated_rows = (
+        await db.execute(
+            select(RBACPermission.id, RBACPermission.code).where(
+                RBACPermission.code.in_(_DEPRECATED_PERMISSION_CODES)
+            )
+        )
+    ).all()
+    if deprecated_rows:
+        deprecated_ids = [row[0] for row in deprecated_rows]
+        removed_permissions = sorted(str(row[1]) for row in deprecated_rows)
+        await db.execute(
+            sa_delete(RBACRolePermission).where(
+                RBACRolePermission.permission_id.in_(deprecated_ids)
+            )
+        )
+        await db.execute(
+            sa_delete(RBACPermission).where(
+                RBACPermission.id.in_(deprecated_ids)
+            )
+        )
+        await db.flush()
+
     perm_map: dict[str, str] = {}
+    newly_created_codes: set[str] = set()
 
     for category, perms in DEFAULT_PERMISSIONS.items():
         for code, name in perms:
@@ -907,6 +1196,10 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
             )
             perm = existing.scalar_one_or_none()
             if perm:
+                if perm.name != name:
+                    perm.name = name
+                if perm.category != category:
+                    perm.category = category
                 perm_map[code] = perm.id
             else:
                 perm = RBACPermission(
@@ -917,14 +1210,14 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
                 db.add(perm)
                 await db.flush()
                 perm_map[code] = perm.id
-
-    all_perm_ids = list(perm_map.values())
+                newly_created_codes.add(code)
 
     for role_name, role_def in DEFAULT_ROLES.items():
         existing = await db.execute(
             select(RBACRole).where(RBACRole.name == role_name)
         )
         role = existing.scalar_one_or_none()
+        role_newly_created = False
         if not role:
             role = RBACRole(
                 name=role_name,
@@ -933,22 +1226,34 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
             )
             db.add(role)
             await db.flush()
+            role_newly_created = True
 
-        if role_def.get("permissions") == "ALL":
-            target_perm_ids = all_perm_ids
+        is_all_role = role_def.get("permissions") == "ALL"
+        if is_all_role:
+            default_codes = list(perm_map.keys())
         elif "excluded" in role_def:
             excluded_codes = set(role_def["excluded"])
-            target_perm_ids = [
-                pid for code, pid in perm_map.items()
+            default_codes = [
+                code for code in perm_map
                 if code not in excluded_codes
             ]
         else:
             explicit_codes = role_def.get("permissions", [])
-            target_perm_ids = [
-                perm_map[code] for code in explicit_codes if code in perm_map
+            default_codes = [
+                code for code in explicit_codes if code in perm_map
             ]
 
-        for pid in target_perm_ids:
+        # 增量同步语义：
+        # 1) admin（ALL）每次启动仍补齐全部权限，防止误操作导致管理员锁死；
+        # 2) 非 admin 角色仅在「角色本轮新建」时授予全部默认权限，或在「权限本轮新建」时仅增量授予新权限，
+        #    避免管理员手工取消勾选的存量默认权限在重启后被静默复活。
+        if is_all_role or role_newly_created:
+            codes_to_grant = default_codes
+        else:
+            codes_to_grant = [c for c in default_codes if c in newly_created_codes]
+
+        for code in codes_to_grant:
+            pid = perm_map[code]
             existing_rp = await db.execute(
                 select(RBACRolePermission).where(
                     RBACRolePermission.role_id == role.id,
@@ -1056,6 +1361,8 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
         "success": True,
         "message": "RBAC默认角色和权限初始化完成",
         "permissions_count": len(perm_map),
+        "new_permissions": sorted(newly_created_codes),
+        "removed_permissions": removed_permissions,
         "roles_count": len(DEFAULT_ROLES),
         "admin_seeded": admin_seeded,
         "admin_config_missing": admin_config_missing,

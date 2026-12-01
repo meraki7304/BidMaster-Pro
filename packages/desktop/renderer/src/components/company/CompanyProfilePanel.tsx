@@ -36,6 +36,7 @@ import {
   type ShareholderItem,
 } from '../../services/companyApi';
 import { useAppStore } from '../../stores/appStore';
+import { useResponsive } from '../../hooks/useResponsive';
 
 interface CompanyProfilePanelProps {
   profiles: CompanyProfile[];
@@ -202,6 +203,7 @@ export default function CompanyProfilePanel({
   onSwitchToAssets,
   onOpenAdvisor,
 }: CompanyProfilePanelProps) {
+  const { isMobile } = useResponsive();
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
 
@@ -506,7 +508,7 @@ export default function CompanyProfilePanel({
       {/* 顶部主体切换与操作栏 */}
       <section className="bm-card bm-card-pad-sm">
         <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: '1 1 320px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: isMobile ? '1 1 100%' : '1 1 320px', minWidth: 0 }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
               <Building2 size={16} color="var(--color-primary)" />
               <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
@@ -524,7 +526,12 @@ export default function CompanyProfilePanel({
                   onSelectProfile(e.target.value);
                 }}
                 className="bm-select bm-select-sm"
-                style={{ width: 'auto', minWidth: '220px', maxWidth: '360px', fontWeight: 600 }}
+                style={{
+                  width: isMobile ? '100%' : 'auto',
+                  minWidth: isMobile ? 0 : '220px',
+                  maxWidth: isMobile ? '100%' : '360px',
+                  fontWeight: 600,
+                }}
               >
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -692,11 +699,11 @@ export default function CompanyProfilePanel({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))',
+                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 230px), 1fr))',
                 gap: '14px',
               }}
             >
-              <div style={{ gridColumn: 'span 2' }}>
+              <div style={{ gridColumn: isMobile ? '1 / -1' : 'span 2' }}>
                 <label className="bm-label">
                   企业全称 <span style={{ color: 'var(--color-danger)' }}>*</span>
                 </label>
@@ -849,11 +856,11 @@ export default function CompanyProfilePanel({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
+              gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
               gap: '16px',
             }}
           >
-            <section className="bm-card bm-card-pad">
+            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
               <div className="bm-card-header">
                 <h3 className="bm-section-title">
                   <Landmark size={15} color="var(--color-primary)" />
@@ -888,7 +895,7 @@ export default function CompanyProfilePanel({
               </div>
             </section>
 
-            <section className="bm-card bm-card-pad">
+            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
               <div className="bm-card-header">
                 <h3 className="bm-section-title">
                   <UserCheck size={15} color="var(--color-primary)" />
@@ -899,7 +906,7 @@ export default function CompanyProfilePanel({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                  gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))',
                   gap: '10px',
                 }}
               >
@@ -1017,13 +1024,13 @@ export default function CompanyProfilePanel({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
                 gap: '14px',
                 marginBottom: '18px',
               }}
             >
-              <div>
-                <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ minWidth: 0 }}>
+                <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
                   <span>法定代表人身份证号</span>
                   <code style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
                     {'{{legal_rep.id_no}}'}
@@ -1052,8 +1059,8 @@ export default function CompanyProfilePanel({
                 </div>
               </div>
 
-              <div>
-                <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ minWidth: 0 }}>
+                <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
                   <span>授权代表身份证号</span>
                   <code style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
                     {'{{authorized_rep.id_no}}'}
@@ -1095,7 +1102,7 @@ export default function CompanyProfilePanel({
                   marginBottom: '10px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <Users size={15} color="var(--color-warning-hover)" />
                   <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                     股东名单及出资结构
@@ -1132,8 +1139,105 @@ export default function CompanyProfilePanel({
                 >
                   暂无股东信息。填写后，标书中写入 <code>{'{{shareholders.table}}'}</code> 将在导出时自动生成规范的 Word 股东结构表。
                 </div>
+              ) : isMobile ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {form.shareholders.map((sh, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '12px',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--color-border)',
+                        background: 'var(--color-surface-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                        <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                          股东 #{idx + 1}
+                        </span>
+                        {canWrite && canSensitive && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveShareholder(idx)}
+                            title="移除该股东"
+                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                          >
+                            <Trash2 size={13} color="var(--color-danger)" />
+                          </button>
+                        )}
+                      </div>
+                      <div>
+                        <label className="bm-label">股东名称 / 姓名</label>
+                        <input
+                          type="text"
+                          value={sh.name}
+                          disabled={!canWrite || !canSensitive}
+                          onChange={(e) => handleUpdateShareholder(idx, 'name', e.target.value)}
+                          placeholder="姓名或机构全称"
+                          className="bm-input bm-input-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="bm-label">股东类型</label>
+                        <select
+                          value={sh.shareholder_type || '自然人'}
+                          disabled={!canWrite || !canSensitive}
+                          onChange={(e) =>
+                            handleUpdateShareholder(idx, 'shareholder_type', e.target.value)
+                          }
+                          className="bm-select bm-select-sm"
+                        >
+                          {SHAREHOLDER_TYPES.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="bm-label">证件号码 / 信用代码</label>
+                        <input
+                          type="text"
+                          value={sh.id_no}
+                          disabled={!canWrite || !canSensitive}
+                          onChange={(e) => handleUpdateShareholder(idx, 'id_no', e.target.value)}
+                          placeholder="身份证号或统一信用代码"
+                          className="bm-input bm-input-sm"
+                          style={{ fontFamily: 'var(--font-mono)' }}
+                        />
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px' }}>
+                        <div>
+                          <label className="bm-label">持股比例</label>
+                          <input
+                            type="text"
+                            value={sh.ratio}
+                            disabled={!canWrite || !canSensitive}
+                            onChange={(e) => handleUpdateShareholder(idx, 'ratio', e.target.value)}
+                            placeholder="如 60%"
+                            className="bm-input bm-input-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="bm-label">认缴出资额</label>
+                          <input
+                            type="text"
+                            value={sh.capital}
+                            disabled={!canWrite || !canSensitive}
+                            onChange={(e) => handleUpdateShareholder(idx, 'capital', e.target.value)}
+                            placeholder="如 3000万元"
+                            className="bm-input bm-input-sm"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               ) : (
-                <div className="bm-table-wrap">
+                <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
                   <table className="bm-table">
                     <thead>
                       <tr>
@@ -1272,6 +1376,51 @@ export default function CompanyProfilePanel({
                   </div>
                 ) : (
                   form.extraFields.map((row, idx) => (
+                    isMobile ? (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                          padding: '10px',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1px solid var(--color-border)',
+                          background: 'var(--color-surface-subtle)',
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={row.key}
+                          disabled={!canWrite}
+                          onChange={(e) => handleUpdateExtraField(idx, 'key', e.target.value)}
+                          placeholder="字段名，如：资质等级"
+                          className="bm-input bm-input-sm"
+                        />
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <input
+                            type="text"
+                            value={row.value}
+                            disabled={!canWrite}
+                            onChange={(e) => handleUpdateExtraField(idx, 'value', e.target.value)}
+                            placeholder="字段值"
+                            className="bm-input bm-input-sm"
+                            style={{ flex: 1, minWidth: 0 }}
+                          />
+                          {canWrite && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveExtraField(idx)}
+                              title="删除字段"
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              style={{ flexShrink: 0 }}
+                            >
+                              <Trash2 size={13} color="var(--color-danger)" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
                     <div
                       key={idx}
                       style={{
@@ -1308,6 +1457,7 @@ export default function CompanyProfilePanel({
                         </button>
                       )}
                     </div>
+                    )
                   ))
                 )}
               </div>
@@ -1360,6 +1510,8 @@ export default function CompanyProfilePanel({
                               padding: '5px 10px',
                               fontSize: '12px',
                               gap: '6px',
+                              maxWidth: '100%',
+                              flexWrap: 'wrap',
                               borderColor: isCopied
                                 ? 'var(--color-success-border)'
                                 : spec.sensitive
@@ -1441,7 +1593,7 @@ export default function CompanyProfilePanel({
 
                 {!creatingNew && selectedProfileId && (
                   confirmDelete ? (
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '12px', color: 'var(--color-danger)', fontWeight: 500 }}>
                         将同步删除该企业全部证照原件，确认删除？
                       </span>
@@ -1475,7 +1627,7 @@ export default function CompanyProfilePanel({
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', width: isMobile ? '100%' : undefined }}>
                 {creatingNew && profiles.length > 0 && (
                   <button
                     type="button"
@@ -1491,6 +1643,7 @@ export default function CompanyProfilePanel({
                   onClick={() => void handleSave()}
                   disabled={saving || !form.name.trim()}
                   className="bm-btn bm-btn-primary"
+                  style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
                 >
                   {saving ? (
                     <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />

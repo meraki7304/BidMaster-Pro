@@ -74,9 +74,16 @@ import {
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
 import {
+  ADMIN_PERMISSION_META,
+  getPermissionCategoryMeta,
+  hasPermission as checkUserPermission,
+  type AdminPermissionCode,
+} from '../utils/permissions';
+import {
   usePreferencesStore,
   type DefaultGenMode,
 } from '../stores/preferencesStore';
+import { useResponsive } from '../hooks/useResponsive';
 import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
 import Tooltip from '../components/common/Tooltip';
 import StyleTemplateSettingsPanel from '../components/settings/StyleTemplateSettingsPanel';
@@ -569,6 +576,7 @@ interface RbacUser {
 
 export default function SettingsPage() {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const {
     user: currentUser,
@@ -583,15 +591,7 @@ export default function SettingsPage() {
   } = useAppStore();
 
   const hasPermission = useCallback(
-    (code: string): boolean => {
-      if (!authRequired) return true;
-      if (!currentUser) return false;
-      if (String(currentUser.role || '').toLowerCase() === 'admin') return true;
-      if (Array.isArray(currentUser.permissions)) {
-        return currentUser.permissions.includes(code);
-      }
-      return false;
-    },
+    (code: string): boolean => checkUserPermission(currentUser, code, authRequired),
     [authRequired, currentUser],
   );
   const canManageLlm = hasPermission('settings.llm');
@@ -2167,16 +2167,33 @@ export default function SettingsPage() {
       if (currentlyAssigned) {
         await rbacApi.removePermission(roleId, permissionId);
       } else {
-        const role = rbacRoles.find(r => r.id === roleId);
-        const currentPermIds = (role?.permissions || []).map(p => p.id);
-        const newPermIds = currentlyAssigned
-          ? currentPermIds.filter(id => id !== permissionId)
-          : [...currentPermIds, permissionId];
-        await rbacApi.assignPermissions(roleId, newPermIds);
+        await rbacApi.assignPermissions(roleId, [permissionId]);
       }
       void loadRbacData();
     } catch (e: unknown) {
       setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '权限操作失败') });
+    }
+  };
+
+  const handleToggleCategoryPermissions = async (
+    roleId: string,
+    perms: RbacPermission[],
+    allSelected: boolean,
+  ) => {
+    try {
+      if (allSelected) {
+        await Promise.all(perms.map((p) => rbacApi.removePermission(roleId, p.id)));
+      } else {
+        const missingIds = perms
+          .filter((p) => !selectedRolePermissionIds.has(p.id))
+          .map((p) => p.id);
+        if (missingIds.length > 0) {
+          await rbacApi.assignPermissions(roleId, missingIds);
+        }
+      }
+      void loadRbacData();
+    } catch (e: unknown) {
+      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '批量调整分组权限失败') });
     }
   };
 
@@ -2660,7 +2677,7 @@ export default function SettingsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
               gap: '16px',
               alignItems: 'stretch',
             }}
@@ -2732,6 +2749,7 @@ export default function SettingsPage() {
                   style={{
                     display: 'flex',
                     alignItems: 'center',
+                    flexWrap: 'wrap',
                     gap: '10px',
                     width: '100%',
                   }}
@@ -2787,9 +2805,16 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '296px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
-            {/* 左侧：供应商列表 + 新增自定义供应商 */}
-            <div className="bm-card bm-card-pad-sm">
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '296px minmax(0, 1fr)',
+              gap: isMobile ? '14px' : '18px',
+              alignItems: 'start',
+            }}
+          >
+            {/* 左侧：供应商列表 + 新增自定义供应商（移动端为顶部紧凑横向选择器） */}
+            <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
               <div className="bm-card-header" style={{ marginBottom: '12px' }}>
                 <span className="bm-section-title" style={{ fontSize: '14px' }}>
                   <span>供应商列表</span>
@@ -2805,7 +2830,20 @@ export default function SettingsPage() {
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '860px', overflowY: 'auto' }}>
+              <div
+                style={
+                  isMobile
+                    ? {
+                        display: 'flex',
+                        flexDirection: 'row',
+                        gap: '8px',
+                        overflowX: 'auto',
+                        paddingBottom: '4px',
+                        WebkitOverflowScrolling: 'touch',
+                      }
+                    : { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '860px', overflowY: 'auto' }
+                }
+              >
                 {hubProviders.map((p) => {
                   const isSelected = !isCreatingProvider && p.id === selectedProviderId;
                   const isBoundLlm = hubBindings.llm.provider_id === p.id;
@@ -2822,7 +2860,7 @@ export default function SettingsPage() {
                       key={p.id}
                       onClick={() => handleSelectProviderInPool(p.id)}
                       style={{
-                        padding: '10px 12px',
+                        padding: isMobile ? '8px 10px' : '10px 12px',
                         borderRadius: 'var(--radius-md)',
                         cursor: 'pointer',
                         border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
@@ -2832,6 +2870,7 @@ export default function SettingsPage() {
                         background: isSelected ? '#f8fbff' : 'var(--color-surface)',
                         opacity: p.enabled ? 1 : 0.65,
                         transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
+                        ...(isMobile ? { minWidth: '196px', maxWidth: '230px', flexShrink: 0 } : {}),
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
@@ -2879,7 +2918,15 @@ export default function SettingsPage() {
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '7px', paddingLeft: '32px' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: '4px',
+                          flexWrap: 'wrap',
+                          marginTop: '7px',
+                          paddingLeft: isMobile ? 0 : '32px',
+                        }}
+                      >
                         {p.capabilities.map((cap) => {
                           const meta = CAPABILITY_META[cap];
                           const isDefaultBound =
@@ -2929,9 +2976,16 @@ export default function SettingsPage() {
                       paddingBottom: '14px',
                     }}
                   >
-                    <div style={{ flex: 1, minWidth: '220px' }}>
+                    <div style={{ flex: 1, minWidth: isMobile ? 0 : '220px' }}>
                       {isCreatingProvider ? (
-                        <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '12px', alignItems: 'start' }}>
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1.2fr 1fr',
+                            gap: '12px',
+                            alignItems: 'start',
+                          }}
+                        >
                           <div>
                             <label className="bm-label" style={{ fontSize: '12px' }}>
                               自定义供应商名称
@@ -3156,7 +3210,14 @@ export default function SettingsPage() {
                   </div>
 
                   {/* 统一连接凭据：API Base URL + API Key */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', alignItems: 'start' }}>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
+                      gap: '14px',
+                      alignItems: 'start',
+                    }}
+                  >
                     <div>
                       <label className="bm-label" style={{ fontSize: '12px' }}>
                         API Base URL
@@ -3364,9 +3425,11 @@ export default function SettingsPage() {
                           style={{
                             display: 'grid',
                             gridTemplateColumns:
-                              providerDraft.capabilities.includes('llm') && providerDraft.capabilities.includes('image')
+                              !isMobile &&
+                              providerDraft.capabilities.includes('llm') &&
+                              providerDraft.capabilities.includes('image')
                                 ? '1fr 1fr'
-                                : '1fr',
+                                : 'minmax(0, 1fr)',
                             gap: '12px',
                           }}
                         >
@@ -3477,9 +3540,17 @@ export default function SettingsPage() {
                                   key={entry.id}
                                   style={{
                                     display: 'grid',
-                                    gridTemplateColumns: '1fr 1.4fr auto',
+                                    gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1.4fr auto',
                                     gap: '8px',
                                     alignItems: 'center',
+                                    ...(isMobile
+                                      ? {
+                                          padding: '8px',
+                                          borderRadius: 'var(--radius-sm)',
+                                          background: 'var(--color-surface)',
+                                          border: '1px solid var(--color-border)',
+                                        }
+                                      : {}),
                                   }}
                                 >
                                   <input
@@ -3503,7 +3574,12 @@ export default function SettingsPage() {
                                     onClick={() => handleRemoveCustomHeaderRow(entry.id)}
                                     title="移除该请求头"
                                     className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                                    style={{ width: '28px', height: '28px', color: 'var(--color-danger)' }}
+                                    style={{
+                                      width: '28px',
+                                      height: '28px',
+                                      color: 'var(--color-danger)',
+                                      justifySelf: isMobile ? 'end' : undefined,
+                                    }}
                                   >
                                     <Trash2 size={13} />
                                   </button>
@@ -3558,7 +3634,13 @@ export default function SettingsPage() {
                           className={`bm-callout ${
                             providerFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
                           }`}
-                          style={{ flex: 1, minWidth: '220px', padding: '7px 12px', fontSize: '12px', alignItems: 'center' }}
+                          style={{
+                            flex: 1,
+                            minWidth: isMobile ? 0 : '220px',
+                            padding: '7px 12px',
+                            fontSize: '12px',
+                            alignItems: 'center',
+                          }}
                         >
                           {providerFeedback.type === 'success' ? (
                             <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
@@ -3677,7 +3759,12 @@ export default function SettingsPage() {
                         <>
                       {/* 分类子标签页：统一 .bm-segmented + 筛选框 */}
                       <div className="bm-toolbar">
-                        <div className="bm-segmented" role="tablist" aria-label="模型能力分类">
+                        <div
+                          className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+                          role="tablist"
+                          aria-label="模型能力分类"
+                          style={isMobile ? { maxWidth: '100%' } : undefined}
+                        >
                           {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
                             const active = providerModelTab === cap;
                             const meta = CAPABILITY_META[cap];
@@ -3701,7 +3788,13 @@ export default function SettingsPage() {
                           })}
                         </div>
 
-                        <div className="bm-search-box" style={{ minWidth: '180px', flex: '0 1 240px' }}>
+                        <div
+                          className="bm-search-box"
+                          style={{
+                            minWidth: isMobile ? 0 : '180px',
+                            flex: isMobile ? '1 1 100%' : '0 1 240px',
+                          }}
+                        >
                           <span className="bm-search-icon">
                             <Search size={13} />
                           </span>
@@ -3716,7 +3809,7 @@ export default function SettingsPage() {
                       </div>
 
                       {/* 手动添加自定义模型 ID 到当前分类 */}
-                      <div style={{ display: 'flex', gap: '8px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
                         <input
                           type="text"
                           value={newCustomModelInput}
@@ -3729,7 +3822,7 @@ export default function SettingsPage() {
                           }}
                           placeholder={`手动添加自定义模型 ID 到「${CAPABILITY_META[providerModelTab].shortLabel}」分类`}
                           className="bm-input bm-input-sm"
-                          style={{ flex: 1 }}
+                          style={{ flex: 1, minWidth: isMobile ? '160px' : 0 }}
                         />
                         <button
                           type="button"
@@ -4058,7 +4151,7 @@ export default function SettingsPage() {
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
                   gap: '12px',
                 }}
               >
@@ -4128,7 +4221,7 @@ export default function SettingsPage() {
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '1fr 1fr',
+                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
                       gap: '6px 12px',
                       paddingTop: '8px',
                       borderTop: '1px solid var(--color-border)',
@@ -4239,7 +4332,7 @@ export default function SettingsPage() {
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '1fr 1fr',
+                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
                       gap: '6px 12px',
                       paddingTop: '8px',
                       borderTop: '1px solid var(--color-border)',
@@ -4345,7 +4438,7 @@ export default function SettingsPage() {
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '1fr 1fr',
+                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
                       gap: '6px 12px',
                       paddingTop: '8px',
                       borderTop: '1px solid var(--color-border)',
@@ -4438,6 +4531,8 @@ export default function SettingsPage() {
                   <div
                     style={{
                       overflowX: 'auto',
+                      maxWidth: '100%',
+                      WebkitOverflowScrolling: 'touch',
                       border: '1px solid var(--color-border)',
                       borderRadius: 'var(--radius-md)',
                     }}
@@ -4660,6 +4755,9 @@ export default function SettingsPage() {
                       marginTop: '10px',
                       maxHeight: '260px',
                       overflowY: 'auto',
+                      overflowX: 'auto',
+                      maxWidth: '100%',
+                      WebkitOverflowScrolling: 'touch',
                       border: '1px solid var(--color-border)',
                       borderRadius: 'var(--radius-md)',
                     }}
@@ -4818,8 +4916,15 @@ export default function SettingsPage() {
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
-        <div className="bm-card bm-card-pad-sm">
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '280px minmax(0, 1fr)',
+          gap: isMobile ? '14px' : '18px',
+          alignItems: 'start',
+        }}
+      >
+        <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
           <div className="bm-card-header" style={{ marginBottom: '12px' }}>
             <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
               <span>角色列表</span>
@@ -4834,7 +4939,20 @@ export default function SettingsPage() {
               <span>新建角色</span>
             </button>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div
+            style={
+              isMobile
+                ? {
+                    display: 'flex',
+                    flexDirection: 'row',
+                    gap: '8px',
+                    overflowX: 'auto',
+                    paddingBottom: '4px',
+                    WebkitOverflowScrolling: 'touch',
+                  }
+                : { display: 'flex', flexDirection: 'column', gap: '6px' }
+            }
+          >
             {rbacRoles.map((role) => {
               const isSelected = selectedRoleId === role.id;
               return (
@@ -4842,7 +4960,7 @@ export default function SettingsPage() {
                   key={role.id}
                   onClick={() => setSelectedRoleId(role.id)}
                   style={{
-                    padding: '10px 12px',
+                    padding: isMobile ? '8px 10px' : '10px 12px',
                     borderRadius: 'var(--radius-md)',
                     cursor: 'pointer',
                     border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
@@ -4851,6 +4969,7 @@ export default function SettingsPage() {
                       : '1px solid var(--color-border)',
                     background: isSelected ? '#f8fbff' : 'var(--color-surface)',
                     transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
+                    ...(isMobile ? { minWidth: '180px', maxWidth: '220px', flexShrink: 0 } : {}),
                   }}
                 >
                   <div
@@ -4866,14 +4985,21 @@ export default function SettingsPage() {
                     <Shield size={13} color={isSelected ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
                     <span>{role.display_name}</span>
                   </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px', paddingLeft: '19px' }}>
+                  <div
+                    style={{
+                      fontSize: '12px',
+                      color: 'var(--color-text-secondary)',
+                      marginTop: '3px',
+                      paddingLeft: isMobile ? 0 : '19px',
+                    }}
+                  >
                     {role.description || '无描述'} · {(role.permissions || []).length} 项权限
                   </div>
                 </div>
               );
             })}
             {rbacRoles.length === 0 && (
-              <div className="bm-empty" style={{ padding: '24px 12px' }}>
+              <div className="bm-empty" style={{ padding: '24px 12px', width: '100%' }}>
                 <div style={{ fontSize: '13px', marginBottom: '10px' }}>暂无角色</div>
                 <button
                   type="button"
@@ -4901,7 +5027,16 @@ export default function SettingsPage() {
                   borderBottom: '1px solid var(--color-border)',
                 }}
               >
-                <div style={{ flex: 1, minWidth: '240px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div
+                  style={{
+                    flex: 1,
+                    minWidth: isMobile ? 0 : '240px',
+                    width: isMobile ? '100%' : undefined,
+                    display: 'grid',
+                    gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
+                    gap: '12px',
+                  }}
+                >
                   <div>
                     <label className="bm-label" style={{ fontSize: '12px' }}>
                       角色名称
@@ -4933,7 +5068,15 @@ export default function SettingsPage() {
                     />
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: '8px', flexShrink: 0, paddingTop: '24px' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    gap: '8px',
+                    flexShrink: 0,
+                    flexWrap: 'wrap',
+                    paddingTop: isMobile ? 0 : '24px',
+                  }}
+                >
                   <button
                     type="button"
                     onClick={() => handleUpdateRole(selectedRole)}
@@ -4966,75 +5109,142 @@ export default function SettingsPage() {
                     overflow: 'hidden',
                   }}
                 >
-                  {Object.entries(permissionsByCategory).map(([category, perms]) => (
-                    <div key={category}>
-                      <div
-                        onClick={() => toggleCategory(category)}
-                        style={{
-                          padding: '10px 12px',
-                          background: 'var(--color-surface-subtle)',
-                          borderBottom: '1px solid var(--color-border)',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '8px',
-                          fontSize: '13px',
-                          fontWeight: 600,
-                          color: 'var(--color-text)',
-                        }}
-                      >
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                          {expandedCategories.has(category) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                          {category}
-                        </span>
-                        <span className="bm-badge bm-badge-neutral">
-                          {perms.filter((p) => selectedRolePermissionIds.has(p.id)).length}/{perms.length}
-                        </span>
-                      </div>
-                      {expandedCategories.has(category) && (
-                        <div
-                          style={{
-                            padding: '8px 14px 10px 32px',
-                            borderBottom: '1px solid var(--color-border)',
-                            background: 'var(--color-surface)',
-                          }}
-                        >
-                          {perms.map((perm) => (
-                            <label
-                              key={perm.id}
+                  {Object.entries(permissionsByCategory)
+                    .sort(([catA], [catB]) => getPermissionCategoryMeta(catA).order - getPermissionCategoryMeta(catB).order)
+                    .map(([category, perms]) => {
+                      const catMeta = getPermissionCategoryMeta(category);
+                      const isAdminCategory = category.toLowerCase() === 'admin';
+                      const assignedCount = perms.filter((p) => selectedRolePermissionIds.has(p.id)).length;
+                      const allSelected = perms.length > 0 && assignedCount === perms.length;
+                      return (
+                        <div key={category}>
+                          <div
+                            onClick={() => toggleCategory(category)}
+                            style={{
+                              padding: '10px 12px',
+                              background: isAdminCategory ? '#f0f7ff' : 'var(--color-surface-subtle)',
+                              borderBottom: '1px solid var(--color-border)',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              flexWrap: isMobile ? 'wrap' : undefined,
+                              gap: '10px',
+                              fontSize: '13px',
+                              fontWeight: 600,
+                              color: 'var(--color-text)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                              {expandedCategories.has(category) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                  <span>{catMeta.label}</span>
+                                  {isAdminCategory && (
+                                    <span className="bm-badge bm-badge-primary" style={{ height: '18px', fontSize: '10.5px' }}>
+                                      管理中心
+                                    </span>
+                                  )}
+                                </div>
+                                {catMeta.description && (
+                                  <div style={{ fontSize: '11.5px', fontWeight: 400, color: 'var(--color-text-secondary)', marginTop: '1px' }}>
+                                    {catMeta.description}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleToggleCategoryPermissions(selectedRole.id, perms, allSelected);
+                                }}
+                                className="bm-btn bm-btn-ghost bm-btn-sm"
+                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-primary)' }}
+                              >
+                                {allSelected ? '取消全选' : '全选本组'}
+                              </button>
+                              <span className={`bm-badge ${assignedCount > 0 ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
+                                {assignedCount}/{perms.length}
+                              </span>
+                            </div>
+                          </div>
+                          {expandedCategories.has(category) && (
+                            <div
                               style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '8px',
-                                padding: '5px 0',
-                                cursor: 'pointer',
-                                fontSize: '13px',
-                                color: 'var(--color-text-body)',
+                                padding: isMobile ? '10px 12px' : '10px 14px 12px 26px',
+                                borderBottom: '1px solid var(--color-border)',
+                                background: 'var(--color-surface)',
+                                display: 'grid',
+                                gridTemplateColumns: isMobile
+                                  ? 'minmax(0, 1fr)'
+                                  : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
+                                gap: '8px 16px',
                               }}
                             >
-                              <input
-                                type="checkbox"
-                                checked={selectedRolePermissionIds.has(perm.id)}
-                                onChange={() =>
-                                  handleTogglePermission(
-                                    selectedRole.id,
-                                    perm.id,
-                                    selectedRolePermissionIds.has(perm.id),
-                                  )
-                                }
-                                style={{ width: '15px', height: '15px', cursor: 'pointer' }}
-                              />
-                              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{perm.name}</span>
-                              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                                · {perm.description}
-                              </span>
-                            </label>
-                          ))}
+                              {perms.map((perm) => {
+                                const checked = selectedRolePermissionIds.has(perm.id);
+                                const adminMeta = ADMIN_PERMISSION_META[perm.code as AdminPermissionCode];
+                                const descText = perm.description || adminMeta?.description || '';
+                                return (
+                                  <label
+                                    key={perm.id}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'flex-start',
+                                      gap: '8px',
+                                      padding: '7px 9px',
+                                      borderRadius: '7px',
+                                      border: `1px solid ${checked ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
+                                      background: checked ? '#f8fbff' : 'var(--color-surface)',
+                                      cursor: 'pointer',
+                                      fontSize: '13px',
+                                      color: 'var(--color-text-body)',
+                                    }}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        handleTogglePermission(
+                                          selectedRole.id,
+                                          perm.id,
+                                          checked,
+                                        )
+                                      }
+                                      style={{ width: '15px', height: '15px', cursor: 'pointer', marginTop: '2px', flexShrink: 0 }}
+                                    />
+                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                        <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{perm.name}</span>
+                                        <code
+                                          style={{
+                                            fontSize: '10.5px',
+                                            fontFamily: 'var(--font-mono)',
+                                            color: 'var(--color-text-muted)',
+                                            background: 'var(--color-surface-muted)',
+                                            padding: '0 4px',
+                                            borderRadius: '4px',
+                                          }}
+                                        >
+                                          {perm.code}
+                                        </code>
+                                      </div>
+                                      {descText && (
+                                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '2px', lineHeight: 1.45 }}>
+                                          {descText}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  ))}
+                      );
+                    })}
                   {Object.keys(permissionsByCategory).length === 0 && (
                     <div className="bm-empty" style={{ padding: '20px', fontSize: '13px' }}>
                       暂无权限数据
@@ -5140,12 +5350,19 @@ export default function SettingsPage() {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
+            padding: '12px',
             zIndex: 1000,
           }}
         >
           <div
             className="bm-card bm-card-pad"
-            style={{ width: '420px', maxWidth: '90vw', boxShadow: 'var(--shadow-popover)' }}
+            style={{
+              width: 'min(420px, calc(100vw - 24px))',
+              maxWidth: 'calc(100vw - 24px)',
+              maxHeight: '90dvh',
+              overflowY: 'auto',
+              boxShadow: 'var(--shadow-popover)',
+            }}
           >
             <div className="bm-card-header" style={{ marginBottom: '16px' }}>
               <h3 className="bm-section-title">新建角色</h3>
@@ -5398,9 +5615,17 @@ export default function SettingsPage() {
                 管理团队成员账号及所属权限角色，角色权限范围可在「权限管理」中维护
               </p>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                width: isMobile ? '100%' : undefined,
+              }}
+            >
               {rbacUsers.length > 0 && (
-                <div className="bm-search-box" style={{ width: '220px', maxWidth: '100%' }}>
+                <div className="bm-search-box" style={{ width: isMobile ? '100%' : '220px', maxWidth: '100%' }}>
                   <span className="bm-search-icon">
                     <Search size={13} />
                   </span>
@@ -5595,12 +5820,19 @@ export default function SettingsPage() {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
+              padding: '12px',
               zIndex: 1000,
             }}
           >
             <div
               className="bm-card bm-card-pad"
-              style={{ width: '460px', maxWidth: '92vw', maxHeight: '90vh', overflowY: 'auto', boxShadow: 'var(--shadow-popover)' }}
+              style={{
+                width: 'min(460px, calc(100vw - 24px))',
+                maxWidth: 'calc(100vw - 24px)',
+                maxHeight: '90dvh',
+                overflowY: 'auto',
+                boxShadow: 'var(--shadow-popover)',
+              }}
             >
               <div className="bm-card-header" style={{ marginBottom: '16px' }}>
                 <h3 className="bm-section-title">新建用户</h3>
@@ -5648,7 +5880,7 @@ export default function SettingsPage() {
                   toggleRoleSelection(setNewUserRoleIds, roleId),
                 )}
               </div>
-              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   onClick={resetCreateUserDialog}
@@ -5683,12 +5915,19 @@ export default function SettingsPage() {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
+              padding: '12px',
               zIndex: 1000,
             }}
           >
             <div
               className="bm-card bm-card-pad"
-              style={{ width: '460px', maxWidth: '92vw', maxHeight: '90vh', overflowY: 'auto', boxShadow: 'var(--shadow-popover)' }}
+              style={{
+                width: 'min(460px, calc(100vw - 24px))',
+                maxWidth: 'calc(100vw - 24px)',
+                maxHeight: '90dvh',
+                overflowY: 'auto',
+                boxShadow: 'var(--shadow-popover)',
+              }}
             >
               <div className="bm-card-header" style={{ marginBottom: '16px' }}>
                 <h3 className="bm-section-title">编辑用户</h3>
@@ -5740,6 +5979,7 @@ export default function SettingsPage() {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
+                        flexWrap: 'wrap',
                         gap: '10px',
                         padding: '10px 12px',
                         borderRadius: '8px',
@@ -5853,12 +6093,14 @@ export default function SettingsPage() {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+          gridTemplateColumns: isMobile
+            ? 'minmax(0, 1fr)'
+            : 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))',
           gap: '18px',
           alignItems: 'start',
         }}
       >
-        <section className="bm-card bm-card-pad">
+        <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
           <div style={{ marginBottom: '16px' }}>
             <h3 className="bm-section-title">
               <Server size={15} color="var(--color-primary)" />
@@ -5869,7 +6111,14 @@ export default function SettingsPage() {
             </p>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '16px' }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
+              gap: '10px',
+              marginBottom: '16px',
+            }}
+          >
             <button
               type="button"
               onClick={() => {
@@ -6162,7 +6411,7 @@ export default function SettingsPage() {
           </div>
         </section>
 
-        <section className="bm-card bm-card-pad">
+        <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
           <div className="bm-card-header">
             <h3 className="bm-section-title">当前连接状态</h3>
             <button
@@ -6184,6 +6433,8 @@ export default function SettingsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '8px',
                 padding: '10px 12px',
                 background: 'var(--color-surface-subtle)',
                 border: '1px solid var(--color-border)',
@@ -6202,6 +6453,8 @@ export default function SettingsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '8px',
                 padding: '10px 12px',
                 background: 'var(--color-surface-subtle)',
                 border: '1px solid var(--color-border)',
@@ -6217,6 +6470,8 @@ export default function SettingsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '8px',
                 padding: '10px 12px',
                 background: 'var(--color-surface-subtle)',
                 border: '1px solid var(--color-border)',
@@ -6234,6 +6489,8 @@ export default function SettingsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '8px',
                 padding: '10px 12px',
                 background: 'var(--color-surface-subtle)',
                 border: '1px solid var(--color-border)',
@@ -6528,7 +6785,7 @@ export default function SettingsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
               gap: '16px',
             }}
           >
@@ -6710,7 +6967,7 @@ export default function SettingsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
               gap: '16px',
             }}
           >
@@ -6792,7 +7049,7 @@ export default function SettingsPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
               gap: '16px',
             }}
           >
@@ -6956,7 +7213,23 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      <div className="bm-segmented" role="tablist" aria-label="平台设置分类" style={{ alignSelf: 'flex-start', flexWrap: 'wrap' }}>
+      <div
+        className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+        role="tablist"
+        aria-label="平台设置分类"
+        style={
+          isMobile
+            ? {
+                alignSelf: 'stretch',
+                width: '100%',
+                maxWidth: '100%',
+                overflowX: 'auto',
+                flexWrap: 'nowrap',
+                whiteSpace: 'nowrap',
+              }
+            : { alignSelf: 'flex-start', flexWrap: 'wrap' }
+        }
+      >
         {tabs.map((tab) => {
           const isActive = activeTab === tab.key;
           const tabTips: Record<SettingsTab, string> = {

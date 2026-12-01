@@ -347,6 +347,7 @@ export interface Project {
   name: string;
   status: string;
   created_at: string;
+  updated_at?: string | null;
   user_id?: string | null;
   workflow?: ProjectWorkflow;
 }
@@ -3409,5 +3410,551 @@ export function isExpiredCertGateBlocking(
   if (!readiness || readiness.is_dark_bid) return false;
   return Boolean(readiness.has_blocking_expired_certs) && !allowExpiredCerts;
 }
+
+/* ==========================================================================
+   管理中心 v2（Admin Console）API 契约
+   ========================================================================== */
+
+export type AdminOverviewRange = '7d' | '30d' | '90d';
+
+export interface AdminOverviewKpi {
+  members_total: number;
+  members_active: number;
+  users_total?: number;
+  users_active?: number;
+  projects_total: number;
+  projects_in_progress: number;
+  projects_new: number;
+  projects_completed: number;
+  words_total: number;
+  tokens_total: number;
+  cost_total: number | null;
+  unpriced_tokens?: number;
+}
+
+export interface AdminStageDistributionItem {
+  stage: string;
+  label: string;
+  count: number;
+}
+
+export interface AdminTrendPoint {
+  date: string;
+  projects_created: number;
+  tokens: number;
+  cost?: number | null;
+  active_users: number;
+  llm_calls?: number;
+}
+
+export interface AdminTopMember {
+  user_id: string;
+  name: string;
+  projects: number;
+  words: number;
+  tokens: number;
+  cost?: number | null;
+}
+
+export interface AdminUpcomingDeadlineItem {
+  project_id: string;
+  name: string;
+  owner_name?: string;
+  procurement_unit?: string;
+  budget_display?: string;
+  bid_deadline?: string;
+  bid_deadline_date?: string | null;
+  days_left: number;
+}
+
+export interface AdminOverviewResponse {
+  range?: AdminOverviewRange | string;
+  kpi: AdminOverviewKpi;
+  trend: {
+    granularity?: string;
+    points: AdminTrendPoint[];
+  };
+  stage_distribution?: AdminStageDistributionItem[];
+  funnel?: AdminStageDistributionItem[];
+  top_members: AdminTopMember[];
+  upcoming_deadlines: AdminUpcomingDeadlineItem[];
+  generated_at: string;
+}
+
+export interface AdminProjectOwner {
+  id: string;
+  name: string;
+  email: string;
+  is_active: boolean;
+}
+
+export interface AdminProjectTenderSummary {
+  procurement_unit?: string;
+  project_code?: string;
+  procurement_method?: string;
+  budget_display?: string;
+  max_price_yuan?: number | null;
+  bid_deadline?: string;
+  bid_deadline_date?: string | null;
+  days_left?: number | null;
+  project_overview?: string;
+}
+
+export interface AdminProjectCheckCoverage {
+  assessed?: number;
+  total?: number;
+  assessed_dimensions?: string[];
+  missing_dimensions?: string[];
+  missing_types?: string[];
+}
+
+export interface AdminProjectCheckSummary {
+  report_id?: string;
+  risk_level?: 'high' | 'medium' | 'low' | string;
+  composite_score?: number | null;
+  veto?: boolean;
+  veto_count?: number;
+  veto_reasons?: string[];
+  coverage?: AdminProjectCheckCoverage | number | null;
+  checked_at?: string | null;
+}
+
+export interface AdminProjectItem {
+  id: string;
+  name: string;
+  status: string;
+  owner?: AdminProjectOwner | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  chapters_total: number;
+  chapters_generated: number;
+  words_total: number;
+  tokens_total: number;
+  llm_calls: number;
+  cost?: number | null;
+  last_usage_at?: string | null;
+  workflow?: ProjectWorkflow;
+  tender?: AdminProjectTenderSummary | null;
+  check?: AdminProjectCheckSummary | null;
+}
+
+export interface AdminProjectListSummary {
+  by_status?: Record<string, number>;
+  projects_in_progress?: number;
+  words_total?: number;
+  tokens_total?: number;
+  cost_total?: number | null;
+}
+
+export interface AdminProjectListResponse {
+  items: AdminProjectItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  summary?: AdminProjectListSummary;
+}
+
+export interface AdminProjectDetailDocument {
+  id?: string;
+  filename?: string;
+  name?: string;
+  doc_type?: string;
+  file_size?: number;
+  size_bytes?: number;
+  created_at?: string | null;
+}
+
+export interface AdminProjectChapterItem {
+  id: string;
+  title: string;
+  status: string;
+  word_count: number;
+  sort_order?: number;
+  updated_at?: string | null;
+}
+
+export interface AdminUsageBySceneItem {
+  scene: string;
+  label?: string;
+  calls: number;
+  tokens?: number;
+  total_tokens?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  images?: number;
+  cost?: number | null;
+}
+
+export interface AdminProjectDetailResponse {
+  id: string;
+  name: string;
+  status: string;
+  owner?: AdminProjectOwner | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  workflow?: ProjectWorkflow;
+  chapters_total?: number;
+  chapters_generated?: number;
+  words_total?: number;
+  tokens_total?: number;
+  llm_calls?: number;
+  cost?: number | null;
+  unpriced_tokens?: number;
+  tender?: AdminProjectTenderSummary | null;
+  chapters?: AdminProjectChapterItem[];
+  latest_check?: AdminProjectCheckSummary | null;
+  check?: AdminProjectCheckSummary | null;
+  documents?: AdminProjectDetailDocument[];
+  usage_by_scene?: AdminUsageBySceneItem[];
+  recent_audits?: AdminAuditLogItem[];
+  recent_events?: AdminAuditLogItem[];
+}
+
+export type AdminUsageGroupBy = 'user' | 'project' | 'scene' | 'model' | 'day';
+
+export interface AdminUsageSummaryItem {
+  key: string;
+  label: string;
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  images: number;
+  input_texts: number;
+  avg_latency_ms?: number;
+  estimated_ratio?: number;
+  cost?: number | null;
+  unpriced_tokens?: number;
+}
+
+export interface AdminUsageSummaryResponse {
+  group_by: AdminUsageGroupBy | string;
+  items: AdminUsageSummaryItem[];
+  totals: {
+    calls: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    images: number;
+    input_texts: number;
+    avg_latency_ms?: number;
+    estimated_ratio?: number;
+    cost?: number | null;
+    cost_total?: number | null;
+    unpriced_tokens?: number;
+    projects_with_usage?: number;
+    avg_tokens_per_project?: number;
+    avg_cost_per_project?: number | null;
+  };
+  range?: {
+    from?: string;
+    to?: string;
+  };
+  legacy_global_overview?: {
+    total_tokens?: number;
+    total_calls?: number;
+    total_images?: number;
+    total_embedding_texts?: number;
+    started_at?: string | null;
+    note?: string;
+    [key: string]: unknown;
+  } | null;
+}
+
+export interface AdminUsageLogItem {
+  id: string;
+  created_at: string;
+  user_id?: string | null;
+  user_name?: string;
+  project_id?: string | null;
+  project_name?: string;
+  scene: string;
+  scene_label?: string;
+  action?: string;
+  source?: string;
+  task_id?: string;
+  capability: 'llm' | 'embedding' | 'image' | string;
+  provider_id?: string;
+  provider_name?: string;
+  model?: string;
+  protocol?: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  input_texts: number;
+  images_count: number;
+  image_size?: string;
+  latency_ms: number;
+  is_stream: boolean;
+  estimated: boolean;
+  cost?: number | null;
+}
+
+export interface AdminUsageLogsResponse {
+  items: AdminUsageLogItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface AdminModelPriceItem {
+  provider_id: string;
+  provider_name?: string;
+  model: string;
+  capability?: 'llm' | 'embedding' | 'image' | string;
+  input_price_per_mtok: number | null;
+  output_price_per_mtok: number | null;
+  image_price: number | null;
+  calls?: number;
+  last_used_at?: string | null;
+}
+
+export interface AdminModelPricingResponse {
+  currency: string;
+  items: AdminModelPriceItem[];
+}
+
+export interface AdminModelPriceUpsertItem {
+  provider_id: string;
+  model: string;
+  input_price_per_mtok?: number | null;
+  output_price_per_mtok?: number | null;
+  image_price?: number | null;
+}
+
+export interface AdminMemberRoleBadge {
+  id?: string;
+  name: string;
+  display_name?: string;
+}
+
+export interface AdminMemberItem {
+  user_id: string;
+  name: string;
+  email: string;
+  avatar?: string | null;
+  role?: string;
+  roles?: Array<AdminMemberRoleBadge | string>;
+  is_active: boolean;
+  has_password?: boolean;
+  auth_providers?: string[];
+  created_at?: string | null;
+  last_login_at?: string | null;
+  last_active_at?: string | null;
+  online_sessions: number;
+  projects_owned: number;
+  projects_active: number;
+  projects_completed?: number;
+  chapters_generated: number;
+  words_total: number;
+  llm_calls: number;
+  tokens_total: number;
+  images: number;
+  cost?: number | null;
+}
+
+export interface AdminMemberListResponse {
+  items: AdminMemberItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface AdminMemberDetailResponse {
+  member?: AdminMemberItem;
+  user?: AdminMemberItem;
+  daily_trend?: Array<{ date: string; calls: number; tokens: number; cost?: number | null; words?: number }>;
+  trend?: Array<{ date: string; calls: number; tokens: number; cost?: number | null; words?: number }>;
+  usage_by_scene?: AdminUsageBySceneItem[];
+  recent_projects?: Array<{
+    id: string;
+    name: string;
+    status: string;
+    words_total?: number;
+    tokens_total?: number;
+    cost?: number | null;
+    updated_at?: string | null;
+    created_at?: string | null;
+  }>;
+  recent_audits?: AdminAuditLogItem[];
+}
+
+export interface AdminSessionItem {
+  session_id: string;
+  user_id: string;
+  user_name: string;
+  email: string;
+  auth_method: string;
+  client_ip?: string;
+  user_agent?: string;
+  device?: string;
+  created_at?: string | null;
+  last_seen_at?: string | null;
+  expires_at?: string | null;
+  is_online: boolean;
+  is_current: boolean;
+}
+
+export interface AdminSessionListResponse {
+  items: AdminSessionItem[];
+  total?: number;
+  auth_required?: boolean;
+}
+
+export interface AdminAuditLogItem {
+  id: string;
+  created_at: string;
+  actor_id?: string | null;
+  actor_name?: string;
+  actor_email?: string;
+  category: string;
+  action: string;
+  target_type?: string;
+  target_id?: string;
+  target_name?: string;
+  result: 'success' | 'failure' | 'denied' | string;
+  client_ip?: string;
+  user_agent?: string;
+  detail?: Record<string, unknown> | null;
+}
+
+export interface AdminAuditLogsResponse {
+  items: AdminAuditLogItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface AdminAuditMetaResponse {
+  categories?: Array<string | { key: string; code?: string; label?: string }>;
+  actions?: Array<string | { key: string; code?: string; label?: string; category?: string }>;
+  results?: string[];
+}
+
+export const adminApi = {
+  getOverview: (range: AdminOverviewRange = '30d') =>
+    api.get<AdminOverviewResponse>('/admin/overview', { params: { range } }),
+
+  listProjects: (params?: {
+    q?: string;
+    owner_id?: string;
+    status?: string;
+    risk_level?: string;
+    created_from?: string;
+    created_to?: string;
+    updated_from?: string;
+    updated_to?: string;
+    sort?: 'updated_at' | 'created_at' | 'words' | 'tokens' | 'name';
+    order?: 'asc' | 'desc';
+    page?: number;
+    page_size?: number;
+  }) => api.get<AdminProjectListResponse>('/admin/projects', { params }),
+
+  getProjectDetail: (projectId: string) =>
+    api.get<AdminProjectDetailResponse>(`/admin/projects/${encodeURIComponent(projectId)}`),
+
+  transferProject: (projectId: string, payload: { new_owner_id: string; reason?: string }) =>
+    api.post<{ project_id: string; from_user?: AdminProjectOwner; to_user?: AdminProjectOwner }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/transfer`,
+      payload,
+    ),
+
+  archiveProject: (projectId: string) =>
+    api.post<{ project_id?: string; status?: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/archive`,
+    ),
+
+  restoreProject: (projectId: string) =>
+    api.post<{ project_id?: string; status?: string }>(
+      `/admin/projects/${encodeURIComponent(projectId)}/restore`,
+    ),
+
+  deleteProject: (projectId: string, confirmName: string) =>
+    api.delete<{ project_id: string; freed_bytes?: number }>(
+      `/admin/projects/${encodeURIComponent(projectId)}`,
+      { params: { confirm_name: confirmName } },
+    ),
+
+  getUsageSummary: (params?: {
+    from?: string;
+    to?: string;
+    group_by?: AdminUsageGroupBy;
+    capability?: string;
+    user_id?: string;
+    project_id?: string;
+    scene?: string;
+    provider_id?: string;
+    limit?: number;
+  }) => api.get<AdminUsageSummaryResponse>('/admin/usage/summary', { params }),
+
+  getUsageLogs: (params?: {
+    from?: string;
+    to?: string;
+    user_id?: string;
+    project_id?: string;
+    scene?: string;
+    capability?: string;
+    provider_id?: string;
+    model?: string;
+    page?: number;
+    page_size?: number;
+  }) => api.get<AdminUsageLogsResponse>('/admin/usage/logs', { params }),
+
+  exportUsageCsv: (params?: {
+    from?: string;
+    to?: string;
+    group_by?: AdminUsageGroupBy;
+    capability?: string;
+    user_id?: string;
+    project_id?: string;
+    scene?: string;
+    provider_id?: string;
+  }) => api.get<Blob>('/admin/usage/export.csv', { params, responseType: 'blob' }),
+
+  getUsagePricing: () => api.get<AdminModelPricingResponse>('/admin/usage/pricing'),
+
+  updateUsagePricing: (items: AdminModelPriceUpsertItem[]) =>
+    api.put<AdminModelPricingResponse & { updated?: number; success?: boolean }>('/admin/usage/pricing', { items }),
+
+  listMembers: (params?: {
+    from?: string;
+    to?: string;
+    q?: string;
+    role?: string;
+    is_active?: boolean;
+    sort?: 'tokens' | 'words' | 'projects' | 'last_active';
+    order?: 'asc' | 'desc';
+    page?: number;
+    page_size?: number;
+  }) => api.get<AdminMemberListResponse>('/admin/members', { params }),
+
+  getMemberDetail: (userId: string, params?: { from?: string; to?: string }) =>
+    api.get<AdminMemberDetailResponse>(`/admin/members/${encodeURIComponent(userId)}`, { params }),
+
+  listSessions: (params?: { user_id?: string; online_only?: boolean }) =>
+    api.get<AdminSessionListResponse>('/admin/sessions', { params }),
+
+  revokeSession: (sessionId: string) =>
+    api.delete<{ revoked?: boolean }>(`/admin/sessions/${encodeURIComponent(sessionId)}`),
+
+  revokeUserSessions: (userId: string) =>
+    api.post<{ revoked?: number }>(`/admin/users/${encodeURIComponent(userId)}/revoke-sessions`),
+
+  listAuditLogs: (params?: {
+    from?: string;
+    to?: string;
+    actor_id?: string;
+    category?: string;
+    action?: string;
+    target_type?: string;
+    target_id?: string;
+    result?: string;
+    q?: string;
+    page?: number;
+    page_size?: number;
+  }) => api.get<AdminAuditLogsResponse>('/admin/audit-logs', { params }),
+
+  getAuditMeta: () => api.get<AdminAuditMetaResponse>('/admin/audit-logs/meta'),
+};
 
 export default api;

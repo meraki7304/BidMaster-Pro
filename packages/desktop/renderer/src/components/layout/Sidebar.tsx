@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -9,15 +9,21 @@ import {
   Wand2,
   BookOpen,
   Newspaper,
+  Gauge,
   Settings,
   Check,
   Lock,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  X,
 } from 'lucide-react';
 import logoImg from '../../assets/logo.png';
 import { getDesktopPlatform, isElectronApp, type BackgroundTaskResponse } from '../../services/api';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
+import { useResponsive } from '../../hooks/useResponsive';
+import { canAccessAdminConsole } from '../../utils/permissions';
 import { getProjectWorkflowState } from '../../utils/workflow';
 
 const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
@@ -130,17 +136,53 @@ const standaloneTools = [
 export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const authRequired = useAppStore((s) => s.authRequired);
+  const user = useAppStore((s) => s.user);
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const mobileSidebarOpen = useAppStore((s) => s.mobileSidebarOpen);
+  const setMobileSidebarOpen = useAppStore((s) => s.setMobileSidebarOpen);
   const activeTasks = useTaskStore((s) => s.activeTasks);
   const currentPath = location.pathname;
+
+  const isCollapsed = isMobile ? false : sidebarCollapsed;
+
+  // Close mobile drawer when route changes
+  useEffect(() => {
+    setMobileSidebarOpen(false);
+  }, [currentPath, setMobileSidebarOpen]);
+
+  // Close mobile drawer if viewport expands to desktop
+  useEffect(() => {
+    if (!isMobile && mobileSidebarOpen) {
+      setMobileSidebarOpen(false);
+    }
+  }, [isMobile, mobileSidebarOpen, setMobileSidebarOpen]);
+
+  // Support Esc to close mobile drawer and lock body scroll while open
+  useEffect(() => {
+    if (!isMobile || !mobileSidebarOpen) return undefined;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileSidebarOpen(false);
+      }
+    };
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMobile, mobileSidebarOpen, setMobileSidebarOpen]);
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const workflowState = getProjectWorkflowState(currentProject);
   const isElectron = isElectronApp();
-  const isMacDesktop = isElectron && getDesktopPlatform() === 'darwin';
+  const isMacDesktop = !isMobile && isElectron && getDesktopPlatform() === 'darwin';
 
   const activeTaskByPath = useMemo(() => {
     const grouped = new Map<string, BackgroundTaskResponse[]>();
@@ -183,9 +225,14 @@ export default function Sidebar() {
     return result;
   }, [activeTasks, currentProjectId]);
 
+  const showAdminConsole = canAccessAdminConsole(user, authRequired);
+
   const otherNavItems = [
     { path: '/knowledge', icon: BookOpen, label: '企业资料与知识库', desc: '企业档案/证照库/知识库' },
     { path: '/news', icon: Newspaper, label: '资讯中心', desc: '今日热点/商机' },
+    ...(showAdminConsole
+      ? [{ path: '/admin', icon: Gauge, label: '管理中心', desc: '数据总览/全部项目/Token用量/成员与日志' }]
+      : []),
     {
       path: '/settings',
       icon: Settings,
@@ -259,21 +306,18 @@ export default function Sidebar() {
     />
   );
 
-  return (
-    <aside
-      style={{
-        width: sidebarCollapsed ? '68px' : 'var(--sidebar-width)',
-        minWidth: sidebarCollapsed ? '68px' : 'var(--sidebar-width)',
-        background: 'var(--color-surface)',
-        display: 'flex',
-        flexDirection: 'column',
-        overflow: 'hidden',
-        color: 'var(--color-text)',
-        borderRight: '1px solid var(--color-border)',
-        userSelect: 'none',
-        transition: 'width var(--transition-fast), min-width var(--transition-fast)',
-      }}
-    >
+  if (isMobile && !mobileSidebarOpen) {
+    return null;
+  }
+
+  const handleNavClick = () => {
+    if (isMobile) {
+      setMobileSidebarOpen(false);
+    }
+  };
+
+  const sidebarContent = (
+    <>
       {/* macOS 交通灯避让拖拽区 */}
       {isMacDesktop && (
         <div
@@ -284,23 +328,31 @@ export default function Sidebar() {
 
       {/* Brand Header */}
       <div
-        className={isElectron ? 'bm-titlebar-drag' : undefined}
+        className={!isMobile && isElectron ? 'bm-titlebar-drag' : undefined}
         style={{
           height: 'var(--header-height)',
-          padding: sidebarCollapsed ? '0 12px' : '0 16px',
+          padding: isCollapsed ? '0 10px' : '0 12px 0 16px',
           display: 'flex',
           alignItems: 'center',
-          justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
+          justifyContent: isCollapsed ? 'center' : 'space-between',
+          gap: '8px',
           borderBottom: '1px solid var(--color-surface-muted)',
           flexShrink: 0,
         }}
       >
         <div
-          onClick={() => navigate('/dashboard')}
+          onClick={() => {
+            navigate('/dashboard');
+            handleNavClick();
+          }}
           role="button"
           tabIndex={0}
+          title={isCollapsed ? 'BidMaster Pro（点击回到工作台）' : undefined}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') navigate('/dashboard');
+            if (e.key === 'Enter' || e.key === ' ') {
+              navigate('/dashboard');
+              handleNavClick();
+            }
           }}
           style={{
             display: 'flex',
@@ -308,6 +360,7 @@ export default function Sidebar() {
             gap: '10px',
             cursor: 'pointer',
             minWidth: 0,
+            flex: isCollapsed ? '0 0 auto' : 1,
           }}
         >
           <img
@@ -321,7 +374,7 @@ export default function Sidebar() {
               flexShrink: 0,
             }}
           />
-          {!sidebarCollapsed && (
+          {!isCollapsed && (
             <div style={{ minWidth: 0 }}>
               <h1
                 style={{
@@ -331,6 +384,9 @@ export default function Sidebar() {
                   lineHeight: 1.2,
                   letterSpacing: '-0.01em',
                   margin: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
                 }}
               >
                 BidMaster Pro
@@ -341,6 +397,9 @@ export default function Sidebar() {
                   color: 'var(--color-text-muted)',
                   lineHeight: 1.25,
                   marginTop: '1px',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
                 }}
               >
                 全流程智能招投标平台
@@ -348,7 +407,59 @@ export default function Sidebar() {
             </div>
           )}
         </div>
+
+        {isMobile ? (
+          <button
+            type="button"
+            onClick={() => setMobileSidebarOpen(false)}
+            aria-label="关闭导航菜单"
+            title="关闭导航菜单"
+            className="bm-sidebar-toggle-btn"
+            style={{ width: '32px', height: '32px' }}
+          >
+            <X size={17} />
+          </button>
+        ) : !isCollapsed ? (
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            aria-label="收起导航栏"
+            title="收起导航栏"
+            className="bm-sidebar-toggle-btn bm-titlebar-no-drag"
+          >
+            <PanelLeftClose size={16} />
+          </button>
+        ) : null}
       </div>
+
+      {/* Collapsed top quick expand control */}
+      {!isMobile && isCollapsed && (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'center',
+            padding: '8px 10px 4px',
+            borderBottom: '1px solid var(--color-surface-muted)',
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            aria-label="展开导航栏"
+            title="展开导航栏"
+            className="bm-sidebar-toggle-btn"
+            style={{
+              width: '40px',
+              height: '32px',
+              borderColor: 'var(--color-border)',
+              background: 'var(--color-surface-subtle)',
+            }}
+          >
+            <PanelLeftOpen size={16} />
+          </button>
+        </div>
+      )}
 
       {/* Scrollable Navigation Region */}
       <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
@@ -357,16 +468,17 @@ export default function Sidebar() {
         <NavLink
           to="/dashboard"
           title="工作台"
+          onClick={handleNavClick}
           className={({ isActive }) => `bm-nav-item${isActive ? ' is-active' : ''}`}
-          style={sidebarCollapsed ? { justifyContent: 'center', padding: '8px' } : undefined}
+          style={isCollapsed ? { justifyContent: 'center', padding: '10px 8px', minHeight: '40px' } : undefined}
         >
           <LayoutDashboard size={16} style={{ flexShrink: 0 }} />
-          {!sidebarCollapsed && <span>工作台</span>}
+          {!isCollapsed && <span>工作台</span>}
         </NavLink>
       </div>
 
       {/* Bidding Pipeline Section */}
-      {!sidebarCollapsed && (
+      {!isCollapsed && (
         <div style={{ padding: '8px 18px 4px' }}>
           <div
             style={{
@@ -394,8 +506,10 @@ export default function Sidebar() {
           const itemTitle = navTask
             ? getTaskTooltip(navTask, step.label, navTaskInfo?.count ?? 1)
             : isLocked
-              ? stepAccess.disabledReason
-              : step.desc;
+              ? `${step.label} · ${stepAccess.disabledReason}`
+              : isCollapsed
+                ? `第 ${step.step} 步 ${step.label} · ${step.desc}`
+                : step.desc;
 
           const itemInner = (
             <>
@@ -425,10 +539,10 @@ export default function Sidebar() {
                 }}
               >
                 {!isActive && isCompleted && !navTask ? <Check size={13} strokeWidth={2.6} /> : <span>{step.step}</span>}
-                {sidebarCollapsed && navTask && renderCollapsedDot(step.color)}
+                {isCollapsed && navTask && renderCollapsedDot(step.color)}
               </div>
 
-              {!sidebarCollapsed && (
+              {!isCollapsed && (
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div
                     style={{
@@ -505,7 +619,7 @@ export default function Sidebar() {
 
           return (
             <div key={step.path} style={{ position: 'relative' }}>
-              {!isLast && !sidebarCollapsed && (
+              {!isLast && !isCollapsed && (
                 <div
                   aria-hidden="true"
                   style={{
@@ -529,7 +643,7 @@ export default function Sidebar() {
                   aria-disabled="true"
                   title={itemTitle}
                   className="bm-step-nav-item is-locked"
-                  style={sidebarCollapsed ? { justifyContent: 'center', padding: '8px' } : undefined}
+                  style={isCollapsed ? { justifyContent: 'center', padding: '7px 8px', minHeight: '40px' } : undefined}
                 >
                   {itemInner}
                 </button>
@@ -537,11 +651,12 @@ export default function Sidebar() {
                 <NavLink
                   to={step.path}
                   title={itemTitle}
+                  onClick={handleNavClick}
                   className="bm-step-nav-item"
                   style={{
                     background: isActive ? step.tint : undefined,
                     color: isActive ? step.color : isCompleted ? 'var(--color-text)' : 'var(--color-text-body)',
-                    ...(sidebarCollapsed ? { justifyContent: 'center', padding: '8px' } : {}),
+                    ...(isCollapsed ? { justifyContent: 'center', padding: '7px 8px', minHeight: '40px' } : {}),
                   }}
                 >
                   {itemInner}
@@ -555,12 +670,12 @@ export default function Sidebar() {
       {/* Standalone Tools */}
       <div
         style={{
-          padding: sidebarCollapsed ? '6px 10px 3px' : '8px 18px 4px',
+          padding: isCollapsed ? '6px 10px 3px' : '8px 18px 4px',
           marginTop: '4px',
           borderTop: '1px solid var(--color-surface-muted)',
         }}
       >
-        {!sidebarCollapsed && (
+        {!isCollapsed && (
           <div
             style={{
               fontSize: '11px',
@@ -580,20 +695,23 @@ export default function Sidebar() {
           const navTask = navTaskInfo?.task ?? null;
           const itemTitle = navTask
             ? getTaskTooltip(navTask, item.label, navTaskInfo?.count ?? 1)
-            : item.desc;
+            : isCollapsed
+              ? `${item.label} · ${item.desc}`
+              : item.desc;
           return (
             <NavLink
               key={item.path}
               to={item.path}
               title={itemTitle}
+              onClick={handleNavClick}
               className={({ isActive }) => `bm-nav-item${isActive ? ' is-active' : ''}`}
-              style={sidebarCollapsed ? { justifyContent: 'center', padding: '8px' } : undefined}
+              style={isCollapsed ? { justifyContent: 'center', padding: '10px 8px', minHeight: '40px' } : undefined}
             >
               <span style={{ position: 'relative', display: 'inline-flex', flexShrink: 0 }}>
                 <item.icon size={16} />
-                {sidebarCollapsed && navTask && renderCollapsedDot()}
+                {isCollapsed && navTask && renderCollapsedDot()}
               </span>
-              {!sidebarCollapsed && (
+              {!isCollapsed && (
                 <>
                   <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {item.label}
@@ -609,12 +727,12 @@ export default function Sidebar() {
       {/* Information & Administration */}
       <div
         style={{
-          padding: sidebarCollapsed ? '6px 10px 3px' : '8px 18px 4px',
+          padding: isCollapsed ? '6px 10px 3px' : '8px 18px 4px',
           marginTop: '6px',
           borderTop: '1px solid var(--color-surface-muted)',
         }}
       >
-        {!sidebarCollapsed && (
+        {!isCollapsed && (
           <div
             style={{
               fontSize: '11px',
@@ -634,20 +752,23 @@ export default function Sidebar() {
           const navTask = navTaskInfo?.task ?? null;
           const itemTitle = navTask
             ? getTaskTooltip(navTask, item.label, navTaskInfo?.count ?? 1)
-            : item.desc;
+            : isCollapsed
+              ? `${item.label} · ${item.desc}`
+              : item.desc;
           return (
             <NavLink
               key={item.path}
               to={item.path}
               title={itemTitle}
+              onClick={handleNavClick}
               className={({ isActive }) => `bm-nav-item${isActive ? ' is-active' : ''}`}
-              style={sidebarCollapsed ? { justifyContent: 'center', padding: '8px' } : undefined}
+              style={isCollapsed ? { justifyContent: 'center', padding: '10px 8px', minHeight: '40px' } : undefined}
             >
               <span style={{ position: 'relative', display: 'inline-flex', flexShrink: 0 }}>
                 <item.icon size={16} />
-                {sidebarCollapsed && navTask && renderCollapsedDot()}
+                {isCollapsed && navTask && renderCollapsedDot()}
               </span>
-              {!sidebarCollapsed && (
+              {!isCollapsed && (
                 <>
                   <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {item.label}
@@ -661,7 +782,69 @@ export default function Sidebar() {
       </div>
       </div>
 
-      {!sidebarCollapsed && (
+      {/* Footer: Collapse/Expand control (Desktop) + Version */}
+      {!isMobile ? (
+        isCollapsed ? (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderTop: '1px solid var(--color-surface-muted)',
+              display: 'flex',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              aria-label="展开导航栏"
+              title="展开导航栏"
+              className="bm-sidebar-toggle-btn"
+              style={{
+                width: '40px',
+                height: '34px',
+                borderColor: 'var(--color-border)',
+                background: 'var(--color-surface-subtle)',
+              }}
+            >
+              <PanelLeftOpen size={16} />
+            </button>
+          </div>
+        ) : (
+          <div
+            style={{
+              borderTop: '1px solid var(--color-surface-muted)',
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ padding: '6px 10px 4px' }}>
+              <button
+                type="button"
+                onClick={toggleSidebar}
+                className="bm-menu-item"
+                style={{
+                  padding: '6px 10px',
+                  fontSize: '12px',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <PanelLeftClose size={14} style={{ flexShrink: 0 }} />
+                <span>收起导航栏</span>
+              </button>
+            </div>
+            <div
+              style={{
+                padding: '4px 16px 8px',
+                fontSize: '11px',
+                color: 'var(--color-text-muted)',
+                textAlign: 'center',
+              }}
+            >
+              BidMaster Pro v0.1.0
+            </div>
+          </div>
+        )
+      ) : (
         <div
           style={{
             padding: '8px 16px',
@@ -675,6 +858,51 @@ export default function Sidebar() {
           BidMaster Pro v0.1.0
         </div>
       )}
+    </>
+  );
+
+  if (isMobile) {
+    return (
+      <>
+        <div
+          className="bm-sidebar-mobile-backdrop"
+          onClick={() => setMobileSidebarOpen(false)}
+          aria-hidden="true"
+        />
+        <aside
+          className="bm-sidebar-mobile-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="主导航菜单"
+          style={{
+            overflow: 'hidden',
+            color: 'var(--color-text)',
+            userSelect: 'none',
+          }}
+        >
+          {sidebarContent}
+        </aside>
+      </>
+    );
+  }
+
+  return (
+    <aside
+      data-collapsed={isCollapsed ? 'true' : 'false'}
+      style={{
+        width: isCollapsed ? '68px' : 'var(--sidebar-width)',
+        minWidth: isCollapsed ? '68px' : 'var(--sidebar-width)',
+        background: 'var(--color-surface)',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        color: 'var(--color-text)',
+        borderRight: '1px solid var(--color-border)',
+        userSelect: 'none',
+        transition: 'width var(--transition-fast), min-width var(--transition-fast)',
+      }}
+    >
+      {sidebarContent}
     </aside>
   );
 }

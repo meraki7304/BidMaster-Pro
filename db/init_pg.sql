@@ -620,6 +620,70 @@ COMMENT ON COLUMN crawl_results.is_hot IS '是否为热门资讯';
 COMMENT ON COLUMN crawl_results.hot_score IS '热度分数（keyword*0.4 + relevance*0.6）';
 COMMENT ON COLUMN crawl_results.created_at IS '爬取时间';
 
+-- 7.4 全链路模型/向量/生图调用流水表（不设 users/projects 外键，保留历史账单与名称快照）
+CREATE TABLE IF NOT EXISTS usage_logs (
+    id VARCHAR(36) PRIMARY KEY,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    user_id VARCHAR(36),
+    user_name VARCHAR(100) NOT NULL DEFAULT '',
+    project_id VARCHAR(36),
+    project_name VARCHAR(200) NOT NULL DEFAULT '',
+    scene VARCHAR(40) NOT NULL DEFAULT 'other',
+    action VARCHAR(80) NOT NULL DEFAULT '',
+    source VARCHAR(16) NOT NULL DEFAULT 'api',
+    task_id VARCHAR(36) NOT NULL DEFAULT '',
+    capability VARCHAR(16) NOT NULL,
+    provider_id VARCHAR(64) NOT NULL DEFAULT '',
+    provider_name VARCHAR(120) NOT NULL DEFAULT '',
+    model VARCHAR(200) NOT NULL DEFAULT '',
+    protocol VARCHAR(40) NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    input_texts INTEGER NOT NULL DEFAULT 0,
+    images_count INTEGER NOT NULL DEFAULT 0,
+    image_size VARCHAR(32) NOT NULL DEFAULT '',
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    is_stream BOOLEAN NOT NULL DEFAULT FALSE,
+    estimated BOOLEAN NOT NULL DEFAULT FALSE
+);
+COMMENT ON TABLE usage_logs IS '全链路模型/向量/生图调用流水表 - 保留离职/删除后的历史账单';
+
+-- 7.5 模型参考单价表（按供应商 + 模型维度维护，供管理中心实时折算参考费用）
+CREATE TABLE IF NOT EXISTS model_prices (
+    id VARCHAR(36) PRIMARY KEY,
+    provider_id VARCHAR(64) NOT NULL DEFAULT '',
+    model VARCHAR(200) NOT NULL,
+    input_price_per_mtok FLOAT,
+    output_price_per_mtok FLOAT,
+    image_price FLOAT,
+    currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+    updated_by VARCHAR(36),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_model_prices_provider_model UNIQUE (provider_id, model)
+);
+COMMENT ON TABLE model_prices IS '模型参考单价表 - 维护每百万输入/输出 Token 及单张生图参考单价';
+
+-- 7.6 安全与管理操作审计日志表（不设外键，保留操作者与目标快照）
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id VARCHAR(36) PRIMARY KEY,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actor_id VARCHAR(36),
+    actor_name VARCHAR(100) NOT NULL DEFAULT '',
+    actor_email VARCHAR(255) NOT NULL DEFAULT '',
+    category VARCHAR(32) NOT NULL,
+    action VARCHAR(64) NOT NULL,
+    target_type VARCHAR(32) NOT NULL DEFAULT '',
+    target_id VARCHAR(64) NOT NULL DEFAULT '',
+    target_name VARCHAR(200) NOT NULL DEFAULT '',
+    result VARCHAR(16) NOT NULL DEFAULT 'success',
+    client_ip VARCHAR(64) NOT NULL DEFAULT '',
+    user_agent VARCHAR(255) NOT NULL DEFAULT '',
+    detail JSON DEFAULT '{}'
+);
+COMMENT ON TABLE audit_logs IS '安全与管理操作审计日志表 - 记录认证、权限、项目、配额、配置等关键操作';
+
 -- ============================================================
 -- 八、索引
 -- ============================================================
@@ -677,6 +741,20 @@ CREATE INDEX IF NOT EXISTS idx_company_assets_profile ON company_assets(profile_
 CREATE INDEX IF NOT EXISTS idx_company_assets_slot ON company_assets(slot_key);
 CREATE INDEX IF NOT EXISTS idx_company_assets_expires ON company_assets(expires_at);
 
+-- 用量流水与审计日志索引（与 services/models.py 保持一致）
+CREATE INDEX IF NOT EXISTS ix_usage_logs_created_at ON usage_logs(created_at);
+CREATE INDEX IF NOT EXISTS ix_usage_logs_user_created ON usage_logs(user_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_usage_logs_project_created ON usage_logs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_usage_logs_scene_created ON usage_logs(scene, created_at);
+CREATE INDEX IF NOT EXISTS ix_usage_logs_cap_created ON usage_logs(capability, created_at);
+CREATE INDEX IF NOT EXISTS ix_usage_logs_provider_model ON usage_logs(provider_id, model);
+
+CREATE INDEX IF NOT EXISTS ix_audit_logs_created_at ON audit_logs(created_at);
+CREATE INDEX IF NOT EXISTS ix_audit_logs_category_created ON audit_logs(category, created_at);
+CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_created ON audit_logs(actor_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_audit_logs_target ON audit_logs(target_type, target_id);
+CREATE INDEX IF NOT EXISTS ix_audit_logs_action_created ON audit_logs(action, created_at);
+
 -- ============================================================
 -- 九、初始数据 - 角色
 -- ============================================================
@@ -731,7 +809,15 @@ INSERT INTO rbac_permissions (id, code, name, category, description) VALUES
     ('00000000-0000-0000-0000-perm00024', 'settings.view', '查看设置', 'settings', '查看系统设置'),
     ('00000000-0000-0000-0000-perm00025', 'settings.llm', '配置LLM', 'settings', '配置大语言模型参数'),
     ('00000000-0000-0000-0000-perm00026', 'settings.agent', '配置Agent', 'settings', '配置Agent工作流'),
-    ('00000000-0000-0000-0000-perm00027', 'settings.rbac', '管理权限', 'settings', '管理角色和权限')
+    ('00000000-0000-0000-0000-perm00027', 'settings.rbac', '管理权限', 'settings', '管理角色和权限'),
+    -- 管理中心权限（v2 精简为 7 项核心治理权限）
+    ('00000000-0000-0000-0000-perm00031', 'admin.console.view', '进入管理中心与数据总览', 'admin', '访问管理中心与全平台数据总览'),
+    ('00000000-0000-0000-0000-perm00032', 'admin.projects.read', '跨用户项目只读审阅', 'admin', '查看与审阅所有成员的投标项目'),
+    ('00000000-0000-0000-0000-perm00033', 'admin.projects.manage', '跨用户项目治理', 'admin', '编辑、变更负责人、归档、恢复与安全删除他人项目'),
+    ('00000000-0000-0000-0000-perm00034', 'admin.usage.read', '全平台 Token 用量与账单', 'admin', '查看全平台 Token、模型与生图用量账单与明细'),
+    ('00000000-0000-0000-0000-perm00036', 'admin.members.read', '团队成员效能画像', 'admin', '查看团队成员产出统计与用量画像'),
+    ('00000000-0000-0000-0000-perm00037', 'admin.sessions.manage', '在线会话查看与强制下线', 'admin', '查看成员在线会话并执行强制下线'),
+    ('00000000-0000-0000-0000-perm00040', 'admin.audit.read', '安全操作审计日志', 'admin', '检索与查看系统安全与管理操作审计日志')
 ON CONFLICT (code) DO NOTHING;
 
 -- ============================================================
@@ -749,12 +835,16 @@ WHERE r.name = 'admin'
   )
 ON CONFLICT (id) DO NOTHING;
 
--- 项目经理: 除 settings.rbac 和 settings.agent 外所有权限
+-- 项目经理: 除高阶系统/管理中心写与账单审计权限外所有权限（默认含 3 个管理中心只读码）
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
 SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
 WHERE r.name = 'project_manager'
-  AND p.code NOT IN ('settings.rbac', 'settings.agent')
+  AND p.code NOT IN (
+      'settings.rbac', 'settings.agent',
+      'admin.projects.manage', 'admin.usage.read',
+      'admin.sessions.manage', 'admin.audit.read'
+  )
   AND NOT EXISTS (
       SELECT 1 FROM rbac_role_permissions rp
       WHERE rp.role_id = r.id AND rp.permission_id = p.id

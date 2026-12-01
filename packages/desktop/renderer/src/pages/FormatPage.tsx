@@ -22,6 +22,7 @@ import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
+import { useResponsive } from '../hooks/useResponsive';
 import {
   DEFAULT_TEMPLATE_NAME,
   FALLBACK_TEMPLATES,
@@ -120,6 +121,7 @@ function parseInitialTab(rawTab: string | null | undefined): PageTab {
 }
 
 export default function FormatPage() {
+  const { isMobile, isCompact } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
@@ -827,7 +829,16 @@ export default function FormatPage() {
                 共 {issues.length} 处{issues.length > 50 ? '（展示前 50 处）' : ''}
               </span>
             </div>
-            <div className="bm-table-wrap" style={{ maxHeight: '360px', overflowY: 'auto' }}>
+            <div
+              className="bm-table-wrap"
+              style={{
+                maxHeight: '360px',
+                overflowY: 'auto',
+                overflowX: 'auto',
+                maxWidth: '100%',
+                WebkitOverflowScrolling: 'touch',
+              }}
+            >
               <table className="bm-table">
                 <thead>
                   <tr>
@@ -875,8 +886,14 @@ export default function FormatPage() {
     const autoFixable = (data.auto_fixable as number) || 0;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0, maxWidth: '100%' }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+            gap: '12px',
+          }}
+        >
           <div className={`bm-kpi-card ${diffCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-success'}`}>
             <span className="bm-kpi-label">检出格式差异</span>
             <div className="bm-kpi-value" style={{ color: diffCount > 0 ? 'var(--color-danger)' : 'var(--color-success)' }}>
@@ -903,7 +920,16 @@ export default function FormatPage() {
                 共 {diffs.length} 处{diffs.length > 100 ? '（展示前 100 处）' : ''}
               </span>
             </div>
-            <div className="bm-table-wrap" style={{ maxHeight: '400px', overflowY: 'auto' }}>
+            <div
+              className="bm-table-wrap"
+              style={{
+                maxHeight: '400px',
+                overflowY: 'auto',
+                overflowX: 'auto',
+                maxWidth: '100%',
+                WebkitOverflowScrolling: 'touch',
+              }}
+            >
               <table className="bm-table">
                 <thead>
                   <tr>
@@ -1173,14 +1199,14 @@ export default function FormatPage() {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: isLeftCollapsed ? 'minmax(0, 1fr)' : 'minmax(300px, 380px) minmax(0, 1fr)',
-          gap: '18px',
+          gridTemplateColumns: isLeftCollapsed || isCompact ? 'minmax(0, 1fr)' : 'minmax(300px, 380px) minmax(0, 1fr)',
+          gap: isMobile ? '14px' : '18px',
           alignItems: 'start',
         }}
       >
         {/* Left Control Card（生成结果后可一键收起，右侧表格全宽展示） */}
         {!isLeftCollapsed && (
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
           <div className="bm-card-header" style={{ marginBottom: 0 }}>
             <h3 className="bm-section-title">
               <Upload size={16} color="var(--color-primary)" />
@@ -1221,7 +1247,7 @@ export default function FormatPage() {
               color={file ? 'var(--color-success)' : 'var(--color-text-muted)'}
               style={{ margin: '0 auto 8px' }}
             />
-            <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+            <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
               {file ? file.name : '点击选择 .docx Word 文件'}
             </div>
             <div
@@ -1237,7 +1263,7 @@ export default function FormatPage() {
           <input ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} style={{ display: 'none' }} />
 
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '6px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
               <label className="bm-label" style={{ marginBottom: 0 }}>目标样式模板</label>
               <Tooltip
                 title="前往平台设置管理样式模板"
@@ -1282,7 +1308,10 @@ export default function FormatPage() {
             return (
               <div>
                 <span className="bm-label" style={{ marginBottom: '6px' }}>输出与处理方式</span>
-                <div className="bm-segmented" style={{ width: '100%' }}>
+                <div
+                  className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'}
+                  style={{ width: '100%', maxWidth: '100%' }}
+                >
                   {formatSubOptions.map((opt) => {
                     const selected = formatSubMode === opt.key;
                     return (
@@ -1291,7 +1320,7 @@ export default function FormatPage() {
                         type="button"
                         onClick={() => handleSelectSubMode(opt.key)}
                         className={`bm-segmented-item${selected ? ' is-active' : ''}`}
-                        style={{ flex: 1, fontSize: '12px', padding: '0 6px' }}
+                        style={{ flex: isMobile ? '1 0 auto' : 1, fontSize: '12px', padding: '0 6px' }}
                       >
                         {opt.icon}
                         <span>{opt.label}</span>
@@ -1322,7 +1351,7 @@ export default function FormatPage() {
         )}
 
         {/* Right Results Card */}
-        <section className="bm-card bm-card-pad" style={{ minHeight: '360px' }}>
+        <section className="bm-card bm-card-pad" style={{ minHeight: isMobile ? '220px' : '360px', minWidth: 0, maxWidth: '100%' }}>
           <div className="bm-card-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               {isLeftCollapsed && (
@@ -1341,7 +1370,10 @@ export default function FormatPage() {
               </h3>
             </div>
             {file && (
-              <span className="bm-section-meta" style={{ maxWidth: '260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span
+                className="bm-section-meta"
+                style={{ maxWidth: isMobile ? '100%' : '260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              >
                 当前文件：{file.name}
               </span>
             )}
@@ -1531,8 +1563,15 @@ export default function FormatPage() {
   };
 
   const renderRevisionTab = () => (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(320px, 430px) minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
-      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateColumns: isCompact ? 'minmax(0, 1fr)' : 'minmax(320px, 430px) minmax(0, 1fr)',
+        gap: isMobile ? '14px' : '18px',
+        alignItems: 'start',
+      }}
+    >
+      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
         <div className="bm-card-header" style={{ marginBottom: 0 }}>
           <h3 className="bm-section-title">
             <GitCompareArrows size={16} color="var(--color-primary)" />
@@ -1556,7 +1595,7 @@ export default function FormatPage() {
               background: revOrigFile ? '#f7fdf9' : 'var(--color-surface-subtle)',
             }}
           >
-            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
               {revOrigFile ? revOrigFile.name : '点击选择原版 .docx'}
             </div>
             <div style={{ fontSize: '12px', color: revOrigFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
@@ -1614,7 +1653,7 @@ export default function FormatPage() {
               background: revNewFile ? '#f7fdf9' : 'var(--color-surface-subtle)',
             }}
           >
-            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
               {revNewFile ? revNewFile.name : '点击选择修改版 .docx'}
             </div>
             <div style={{ fontSize: '12px', color: revNewFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
@@ -1701,7 +1740,7 @@ export default function FormatPage() {
         </button>
       </section>
 
-      <section className="bm-card bm-card-pad" style={{ minHeight: '360px' }}>
+      <section className="bm-card bm-card-pad" style={{ minHeight: isMobile ? '220px' : '360px', minWidth: 0, maxWidth: '100%' }}>
         <div className="bm-card-header">
           <h3 className="bm-section-title">
             <FileText size={16} color="var(--color-primary)" />
@@ -1913,7 +1952,7 @@ export default function FormatPage() {
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
           <span
             className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-            style={{ maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            style={{ maxWidth: isMobile ? '100%' : '200px', overflow: 'hidden', textOverflow: 'ellipsis' }}
             title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
           >
             {currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
@@ -1946,7 +1985,7 @@ export default function FormatPage() {
       <PageHelpGuide id="format-help-guide" moduleKey="format" />
 
       <div className="bm-toolbar">
-        <div className="bm-segmented" role="tablist" aria-label="Word 排版功能切换">
+        <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="Word 排版功能切换">
           {topTabs.map(tab => (
             <Tooltip key={tab.key} title={tab.label} content={tab.tip}>
               <button

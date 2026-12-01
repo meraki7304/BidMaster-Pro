@@ -16,9 +16,11 @@ import {
   Check,
   RefreshCw,
   Loader2,
+  Menu,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
+import { useResponsive } from '../../hooks/useResponsive';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../../utils/workflow';
 import {
   authApi,
@@ -136,6 +138,7 @@ const otherPageMeta: Record<string, { label: string; color: string }> = {
   '/format': { label: 'Word 排版', color: '#475569' },
   '/knowledge': { label: '企业资料与知识库', color: '#059669' },
   '/news': { label: '资讯中心', color: '#2563eb' },
+  '/admin': { label: '管理中心', color: '#2563eb' },
   '/settings': { label: '平台设置', color: '#475569' },
 };
 
@@ -156,7 +159,9 @@ export default function Header() {
     logout,
     authRequired,
     dbType,
+    toggleMobileSidebar,
   } = useAppStore();
+  const { isMobile } = useResponsive();
 
   const currentPath = location.pathname;
   const searchParams = new URLSearchParams(location.search);
@@ -186,6 +191,10 @@ export default function Header() {
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const currentStatus = currentProject ? getProjectDisplayStatus(currentProject) : null;
   const activeTasks = useTaskStore((s) => s.activeTasks);
+  const hasAnyActiveTask = useMemo(
+    () => activeTasks.some((t) => t.status === 'pending' || t.status === 'running'),
+    [activeTasks],
+  );
 
   const { activeTasksByProject, otherProjectActiveTasks, otherRunningProjectIds } = useMemo(() => {
     const byProject = new Map<string, BackgroundTaskResponse[]>();
@@ -394,44 +403,95 @@ export default function Header() {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        padding: showWindowControls ? '0 0 0 24px' : '0 24px',
+        padding: isMobile ? '0 12px' : showWindowControls ? '0 0 0 24px' : '0 24px',
         position: 'relative',
-        gap: '16px',
+        gap: isMobile ? '8px' : '16px',
         flexShrink: 0,
       }}
     >
-      {/* Left: Clean Breadcrumb + Project Context Capsule */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px', minWidth: 0, flex: 1 }}>
-        <nav
-          aria-label="页面位置"
-          style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', flexShrink: 0 }}
-        >
+      {/* Left: Mobile Hamburger + Clean Breadcrumb + Project Context Capsule */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '8px' : '16px', minWidth: 0, flex: 1 }}>
+        {isMobile && (
           <button
             type="button"
-            onClick={() => navigate('/dashboard')}
-            className="bm-btn bm-btn-ghost bm-btn-sm"
+            onClick={() => {
+              setShowProjectMenu(false);
+              setShowNotif(false);
+              setShowUserMenu(false);
+              toggleMobileSidebar();
+            }}
+            aria-label="打开导航菜单"
+            title="打开导航菜单"
+            className="bm-btn bm-btn-ghost bm-btn-icon"
             style={{
-              height: '28px',
-              padding: '0 8px',
-              fontSize: '13px',
-              fontWeight: !meta && !subMeta ? 600 : 500,
-              color: !meta && !subMeta ? 'var(--color-text)' : 'var(--color-text-secondary)',
+              width: '36px',
+              height: '36px',
+              position: 'relative',
+              flexShrink: 0,
+              marginLeft: '-4px',
+              color: 'var(--color-text)',
             }}
           >
-            <LayoutDashboard size={14} />
-            <span>工作台</span>
+            <Menu size={19} />
+            {hasAnyActiveTask && (
+              <span
+                className="animate-pulse"
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  top: '7px',
+                  right: '7px',
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  background: 'var(--color-primary)',
+                  border: '1.5px solid var(--color-surface)',
+                }}
+              />
+            )}
           </button>
+        )}
+
+        <nav
+          aria-label="页面位置"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            fontSize: '13px',
+            flexShrink: 0,
+            minWidth: 0,
+          }}
+        >
+          {(!isMobile || (!meta && !subMeta)) && (
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard')}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              style={{
+                height: '28px',
+                padding: isMobile ? '0 6px' : '0 8px',
+                fontSize: '13px',
+                fontWeight: !meta && !subMeta ? 600 : 500,
+                color: !meta && !subMeta ? 'var(--color-text)' : 'var(--color-text-secondary)',
+              }}
+            >
+              <LayoutDashboard size={14} />
+              <span>工作台</span>
+            </button>
+          )}
 
           {meta && (
             <>
-              <ChevronRight size={13} color="var(--color-border-strong)" />
+              {!isMobile && <ChevronRight size={13} color="var(--color-border-strong)" />}
               <span
                 style={{
                   color: 'var(--color-text)',
                   fontWeight: 600,
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: '6px',
+                  gap: '5px',
+                  whiteSpace: 'nowrap',
                 }}
               >
                 <span
@@ -446,6 +506,7 @@ export default function Header() {
                     color: meta.color,
                     fontSize: '11px',
                     fontWeight: 700,
+                    flexShrink: 0,
                   }}
                 >
                   {meta.step}
@@ -457,23 +518,36 @@ export default function Header() {
 
           {subMeta && (
             <>
-              <ChevronRight size={13} color="var(--color-border-strong)" />
-              <span style={{ color: 'var(--color-text)', fontWeight: 600 }}>{subMeta.label}</span>
+              {!isMobile && <ChevronRight size={13} color="var(--color-border-strong)" />}
+              <span
+                style={{
+                  color: 'var(--color-text)',
+                  fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  maxWidth: isMobile ? '168px' : undefined,
+                }}
+              >
+                {subMeta.label}
+              </span>
             </>
           )}
         </nav>
 
         {showProjectSelector && (
           <>
-            <span
-              aria-hidden="true"
-              style={{
-                width: '1px',
-                height: '18px',
-                background: 'var(--color-border)',
-                flexShrink: 0,
-              }}
-            />
+            {!isMobile && (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '1px',
+                  height: '18px',
+                  background: 'var(--color-border)',
+                  flexShrink: 0,
+                }}
+              />
+            )}
 
             <div style={{ position: 'relative', minWidth: 0 }}>
               <button
@@ -483,13 +557,13 @@ export default function Header() {
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: '8px',
+                  gap: isMobile ? '6px' : '8px',
                   height: '32px',
-                  padding: '0 12px',
+                  padding: isMobile ? '0 9px' : '0 12px',
                   borderRadius: 'var(--radius-pill)',
                   fontSize: '12.5px',
                   cursor: 'pointer',
-                  maxWidth: '380px',
+                  maxWidth: isMobile ? 'min(180px, 44vw)' : '380px',
                   background: needsProjectAttention
                     ? 'var(--color-warning-light)'
                     : showProjectMenu
@@ -530,12 +604,12 @@ export default function Header() {
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
-                        maxWidth: '200px',
+                        maxWidth: isMobile ? 'min(120px, 30vw)' : '200px',
                       }}
                     >
                       {currentProject.name}
                     </span>
-                    {currentStatus && (
+                    {!isMobile && currentStatus && (
                       <span
                         style={{
                           display: 'inline-flex',
@@ -568,9 +642,11 @@ export default function Header() {
                       fontWeight: 500,
                       color: needsProjectAttention ? '#92400e' : 'var(--color-text-secondary)',
                       whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
                     }}
                   >
-                    {projects.length === 0 ? '新建投标项目' : '选择当前投标项目'}
+                    {projects.length === 0 ? '新建项目' : isMobile ? '选择项目' : '选择当前投标项目'}
                   </span>
                 )}
 
@@ -588,13 +664,25 @@ export default function Header() {
               {showProjectMenu && (
                 <div
                   className="bm-popover"
-                  style={{
-                    position: 'absolute',
-                    top: 'calc(100% + 8px)',
-                    left: 0,
-                    width: '396px',
-                    zIndex: 120,
-                  }}
+                  style={
+                    isMobile
+                      ? {
+                          position: 'fixed',
+                          top: 'calc(var(--header-height) + 6px)',
+                          left: '12px',
+                          right: '12px',
+                          width: 'auto',
+                          maxWidth: 'calc(100vw - 24px)',
+                          zIndex: 120,
+                        }
+                      : {
+                          position: 'absolute',
+                          top: 'calc(100% + 8px)',
+                          left: 0,
+                          width: 'min(396px, calc(100vw - 24px))',
+                          zIndex: 120,
+                        }
+                  }
                 >
                   <div
                     style={{
@@ -888,9 +976,9 @@ export default function Header() {
             style={{
               display: 'inline-flex',
               alignItems: 'center',
-              gap: '6px',
+              gap: isMobile ? '4px' : '6px',
               height: '28px',
-              padding: '0 10px',
+              padding: isMobile ? '0 8px' : '0 10px',
               borderRadius: 'var(--radius-pill)',
               fontSize: '12px',
               fontWeight: 600,
@@ -904,7 +992,7 @@ export default function Header() {
             }}
           >
             <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
-            <span>后台运行中 ({otherProjectActiveTasks.length})</span>
+            <span>{isMobile ? `${otherProjectActiveTasks.length}` : `后台运行中 (${otherProjectActiveTasks.length})`}</span>
           </button>
         )}
       </div>
@@ -914,7 +1002,7 @@ export default function Header() {
         style={{
           display: 'flex',
           alignItems: 'center',
-          gap: '10px',
+          gap: isMobile ? '4px' : '10px',
           flexShrink: 0,
           height: '100%',
         }}
@@ -997,13 +1085,23 @@ export default function Header() {
           {showNotif && (
             <div
               className="bm-popover"
-              style={{
-                position: 'absolute',
-                top: 'calc(100% + 8px)',
-                right: 0,
-                width: '288px',
-                zIndex: 110,
-              }}
+              style={
+                isMobile
+                  ? {
+                      position: 'fixed',
+                      top: 'calc(var(--header-height) + 6px)',
+                      right: '12px',
+                      width: 'min(288px, calc(100vw - 24px))',
+                      zIndex: 120,
+                    }
+                  : {
+                      position: 'absolute',
+                      top: 'calc(100% + 8px)',
+                      right: 0,
+                      width: 'min(288px, calc(100vw - 24px))',
+                      zIndex: 110,
+                    }
+              }
             >
               <div
                 style={{
@@ -1040,6 +1138,8 @@ export default function Header() {
         <div style={{ position: 'relative' }}>
           <button
             type="button"
+            aria-label={authRequired ? user?.name || '用户菜单' : user?.name || '本地单机'}
+            title={authRequired ? user?.name || '用户菜单' : user?.name || '本地单机'}
             onClick={() => {
               setShowUserMenu(!showUserMenu);
               setShowNotif(false);
@@ -1048,7 +1148,7 @@ export default function Header() {
             className="bm-btn bm-btn-ghost"
             style={{
               height: '32px',
-              padding: '0 8px 0 4px',
+              padding: isMobile ? '0 4px' : '0 8px 0 4px',
               gap: '8px',
               background: showUserMenu ? 'var(--color-surface-muted)' : undefined,
             }}
@@ -1081,22 +1181,36 @@ export default function Header() {
                 <Laptop size={13} color="var(--color-success)" />
               )}
             </span>
-            <span style={{ fontSize: '13px', color: 'var(--color-text)', fontWeight: 500 }}>
-              {authRequired ? user?.name || '未登录' : user?.name || '本地单机'}
-            </span>
-            <ChevronDown size={13} color="var(--color-text-muted)" />
+            {!isMobile && (
+              <>
+                <span style={{ fontSize: '13px', color: 'var(--color-text)', fontWeight: 500 }}>
+                  {authRequired ? user?.name || '未登录' : user?.name || '本地单机'}
+                </span>
+                <ChevronDown size={13} color="var(--color-text-muted)" />
+              </>
+            )}
           </button>
 
           {showUserMenu && (
             <div
               className="bm-popover"
-              style={{
-                position: 'absolute',
-                top: 'calc(100% + 8px)',
-                right: 0,
-                width: '224px',
-                zIndex: 110,
-              }}
+              style={
+                isMobile
+                  ? {
+                      position: 'fixed',
+                      top: 'calc(var(--header-height) + 6px)',
+                      right: '12px',
+                      width: 'min(224px, calc(100vw - 24px))',
+                      zIndex: 120,
+                    }
+                  : {
+                      position: 'absolute',
+                      top: 'calc(100% + 8px)',
+                      right: 0,
+                      width: 'min(224px, calc(100vw - 24px))',
+                      zIndex: 110,
+                    }
+              }
             >
               {!authRequired ? (
                 <>

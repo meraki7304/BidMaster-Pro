@@ -1,3 +1,5 @@
+import { hasPermission } from '../../utils/permissions';
+
 export type KnowledgeTab = 'kb' | 'profile' | 'assets';
 
 export type ExpiryStatus = 'valid' | 'expiring_soon' | 'expired' | 'permanent';
@@ -1350,16 +1352,7 @@ export function hasCompanyPermission(
   authRequired: boolean,
   perm: 'company.read' | 'company.write' | 'company.sensitive',
 ): boolean {
-  if (!authRequired) return true;
-  if (!user) return false;
-  if (String(user.role || '').toLowerCase() === 'admin') return true;
-  if (Array.isArray(user.roles) && user.roles.some((r) => String(r?.name || '').toLowerCase() === 'admin')) {
-    return true;
-  }
-  if (Array.isArray(user.permissions)) {
-    return user.permissions.includes(perm) || user.permissions.includes('*');
-  }
-  return false;
+  return hasPermission(user, perm, authRequired);
 }
 
 export function formatBytes(bytes?: number | null): string {

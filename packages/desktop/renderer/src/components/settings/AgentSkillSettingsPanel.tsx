@@ -28,6 +28,7 @@ import {
   type SkillDetail,
   type SkillSummary,
 } from '../../services/api';
+import { useResponsive } from '../../hooks/useResponsive';
 
 export type AgentSkillPanelView = 'agents' | 'skills';
 
@@ -263,6 +264,7 @@ export default function AgentSkillSettingsPanel({
   onRefreshAll,
   onNavigateToLlm,
 }: AgentSkillSettingsPanelProps) {
+  const { isMobile } = useResponsive();
   const [activeView, setActiveView] = useState<AgentSkillPanelView>(initialView);
   const [selectedAgentName, setSelectedAgentName] = useState<string>(() => agents[0]?.name || '');
   const [dirtyDrafts, setDirtyDrafts] = useState<Record<string, NormalizedAgentConfig>>({});
@@ -819,7 +821,15 @@ export default function AgentSkillSettingsPanel({
               )}
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '14px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: isMobile
+                  ? 'minmax(0, 1fr)'
+                  : 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))',
+                gap: '14px',
+              }}
+            >
               <div>
                 <label className="bm-label">供应商</label>
                 <select
@@ -882,7 +892,7 @@ export default function AgentSkillSettingsPanel({
                 </div>
 
                 {customModelAgent === agent.name ? (
-                  <div style={{ display: 'flex', gap: '8px' }}>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
                     <input
                       type="text"
                       value={customModelInput}
@@ -1002,7 +1012,15 @@ export default function AgentSkillSettingsPanel({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '14px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: isMobile
+                  ? 'minmax(0, 1fr)'
+                  : 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
+                gap: '14px',
+              }}
+            >
               <div>
                 <label className="bm-label">生成灵活度 (Temperature)</label>
                 <div
@@ -1065,7 +1083,7 @@ export default function AgentSkillSettingsPanel({
 
               <div>
                 <label className="bm-label">最大输出长度 (max_tokens)</label>
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
                   <select
                     value={isMaxTokensCustom ? 'custom' : String(agent.max_tokens)}
                     onChange={(e) => {
@@ -1115,7 +1133,7 @@ export default function AgentSkillSettingsPanel({
 
               <div>
                 <label className="bm-label">核采样 (Top-P，可选)</label>
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
                   <select
                     value={isTopPCustom ? 'custom' : agent.top_p === null ? '' : String(agent.top_p)}
                     onChange={(e) => {
@@ -1209,10 +1227,18 @@ export default function AgentSkillSettingsPanel({
               </span>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '14px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: isMobile
+                  ? 'minmax(0, 1fr)'
+                  : 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))',
+                gap: '14px',
+              }}
+            >
               <div>
                 <label className="bm-label">最大输入上下文窗口 (context_window)</label>
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
                   <select
                     value={isContextCustom ? 'custom' : String(agent.context_window)}
                     onChange={(e) => {
@@ -1362,8 +1388,8 @@ export default function AgentSkillSettingsPanel({
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: '10px',
-                    height: 'var(--control-height)',
-                    padding: '0 12px',
+                    minHeight: 'var(--control-height)',
+                    padding: '6px 12px',
                     borderRadius: 'var(--radius-md)',
                     border: `1px solid ${
                       agent.enable_project_context ? 'var(--color-primary-border)' : 'var(--color-border-strong)'
@@ -1384,7 +1410,7 @@ export default function AgentSkillSettingsPanel({
                         enable_project_context: e.target.checked,
                       }))
                     }
-                    style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--color-primary)' }}
+                    style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--color-primary)', flexShrink: 0 }}
                   />
                 </label>
                 <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
@@ -1401,6 +1427,7 @@ export default function AgentSkillSettingsPanel({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: '8px',
+                  flexWrap: 'wrap',
                   marginBottom: '6px',
                 }}
               >
@@ -1630,7 +1657,13 @@ export default function AgentSkillSettingsPanel({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                  <div className="bm-search-box" style={{ flex: '1 1 240px', maxWidth: '380px' }}>
+                  <div
+                    className="bm-search-box"
+                    style={{
+                      flex: isMobile ? '1 1 100%' : '1 1 240px',
+                      maxWidth: isMobile ? '100%' : '380px',
+                    }}
+                  >
                     <span className="bm-search-icon">
                       <Search size={13} />
                     </span>
@@ -1669,7 +1702,7 @@ export default function AgentSkillSettingsPanel({
                       maxHeight: '240px',
                       overflowY: 'auto',
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
                       gap: '8px',
                       paddingRight: '2px',
                     }}
@@ -1771,7 +1804,7 @@ export default function AgentSkillSettingsPanel({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 250px), 1fr))',
                   gap: '10px',
                 }}
               >
@@ -1908,7 +1941,15 @@ export default function AgentSkillSettingsPanel({
               <span>保存后立即对「{agent.display_name}」的后续调用与技能工具授权生效。</span>
               {selectedAgentDirty && <span className="bm-badge bm-badge-warning">有未保存修改</span>}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                width: isMobile ? '100%' : undefined,
+              }}
+            >
               {selectedAgentDirty && (
                 <button
                   type="button"
@@ -1924,6 +1965,7 @@ export default function AgentSkillSettingsPanel({
                 onClick={() => void handleSaveAgent(agent)}
                 disabled={savingAgentName === agent.name}
                 className="bm-btn bm-btn-primary"
+                style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
               >
                 {savingAgentName === agent.name ? (
                   <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
@@ -1939,16 +1981,36 @@ export default function AgentSkillSettingsPanel({
     };
 
     return (
-      <div style={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', gap: '18px', alignItems: 'start' }}>
-        {/* 左侧智能体列表 */}
-        <div className="bm-card bm-card-pad-sm">
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '280px minmax(0, 1fr)',
+          gap: isMobile ? '14px' : '18px',
+          alignItems: 'start',
+        }}
+      >
+        {/* 左侧智能体列表（移动端为顶部紧凑横向选择器） */}
+        <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
           <div className="bm-card-header" style={{ marginBottom: '10px' }}>
             <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
               <span>智能体列表</span>
               <span className="bm-tab-count">{agents.length}</span>
             </h4>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+          <div
+            style={
+              isMobile
+                ? {
+                    display: 'flex',
+                    flexDirection: 'row',
+                    gap: '8px',
+                    overflowX: 'auto',
+                    paddingBottom: '4px',
+                    WebkitOverflowScrolling: 'touch',
+                  }
+                : { display: 'flex', flexDirection: 'column', gap: '7px' }
+            }
+          >
             {agents.map((rawAgent) => {
               const effective = getEffectiveAgent(rawAgent.name);
               if (!effective) return null;
@@ -1972,7 +2034,7 @@ export default function AgentSkillSettingsPanel({
                     }
                   }}
                   style={{
-                    padding: '10px 12px',
+                    padding: isMobile ? '8px 10px' : '10px 12px',
                     borderRadius: 'var(--radius-md)',
                     cursor: 'pointer',
                     border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
@@ -1980,6 +2042,7 @@ export default function AgentSkillSettingsPanel({
                     background: isSelected ? '#f8fbff' : 'var(--color-surface)',
                     opacity: effective.enabled ? 1 : 0.62,
                     transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
+                    ...(isMobile ? { minWidth: '196px', maxWidth: '230px', flexShrink: 0 } : {}),
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
@@ -2022,7 +2085,7 @@ export default function AgentSkillSettingsPanel({
                       fontSize: '12px',
                       color: 'var(--color-text-secondary)',
                       marginTop: '4px',
-                      paddingLeft: '20px',
+                      paddingLeft: isMobile ? 0 : '20px',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
@@ -2039,7 +2102,7 @@ export default function AgentSkillSettingsPanel({
                       gap: '5px',
                       flexWrap: 'wrap',
                       marginTop: '6px',
-                      paddingLeft: '20px',
+                      paddingLeft: isMobile ? 0 : '20px',
                     }}
                   >
                     <span
@@ -2117,13 +2180,25 @@ export default function AgentSkillSettingsPanel({
             </h3>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              flexWrap: 'wrap',
+              width: isMobile ? '100%' : undefined,
+            }}
+          >
             <select
               aria-label="按所属智能体筛选 Skill"
               value={libraryAgentFilter}
               onChange={(e) => setLibraryAgentFilter(e.target.value)}
               className="bm-select bm-select-sm"
-              style={{ width: 'auto', minWidth: '175px' }}
+              style={{
+                width: isMobile ? '100%' : 'auto',
+                minWidth: isMobile ? 0 : '175px',
+                maxWidth: '100%',
+              }}
             >
               <option value="all">全部智能体与公共技能 ({skills.length})</option>
               {agents.map((a) => (
@@ -2134,7 +2209,7 @@ export default function AgentSkillSettingsPanel({
               <option value="__public__">公共平台技能 ({publicSkillsCount})</option>
             </select>
 
-            <div className="bm-search-box" style={{ width: '240px', maxWidth: '100%' }}>
+            <div className="bm-search-box" style={{ width: isMobile ? '100%' : '240px', maxWidth: '100%' }}>
               <span className="bm-search-icon">
                 <Search size={13} />
               </span>
@@ -2161,7 +2236,7 @@ export default function AgentSkillSettingsPanel({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))',
               gap: '12px',
               alignItems: 'stretch',
             }}
@@ -2330,15 +2405,15 @@ export default function AgentSkillSettingsPanel({
           alignItems: 'center',
           justifyContent: 'center',
           zIndex: 1000,
-          padding: '16px',
+          padding: isMobile ? '12px' : '16px',
         }}
       >
         <div
           className="bm-card bm-card-pad"
           style={{
-            width: '660px',
-            maxWidth: '94vw',
-            maxHeight: '86vh',
+            width: 'min(660px, calc(100vw - 24px))',
+            maxWidth: 'calc(100vw - 24px)',
+            maxHeight: '88dvh',
             display: 'flex',
             flexDirection: 'column',
             gap: '16px',
@@ -2350,7 +2425,7 @@ export default function AgentSkillSettingsPanel({
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
               <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
                 <Layers size={16} color="var(--color-primary)" />
-                <span style={{ fontFamily: 'var(--font-mono)' }}>{modalName}</span>
+                <span style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-word' }}>{modalName}</span>
               </h3>
               <span className="bm-badge bm-badge-primary">{modalCategory}</span>
               {modalVersion && (
@@ -2408,7 +2483,7 @@ export default function AgentSkillSettingsPanel({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
                 gap: '10px',
               }}
             >
@@ -2554,7 +2629,12 @@ export default function AgentSkillSettingsPanel({
             <span>智能体模型与 Skill 配置</span>
           </h3>
 
-          <div className="bm-segmented" role="tablist" aria-label="智能体与 Skill 视图切换">
+          <div
+            className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+            role="tablist"
+            aria-label="智能体与 Skill 视图切换"
+            style={isMobile ? { maxWidth: '100%' } : undefined}
+          >
             <button
               type="button"
               role="tab"

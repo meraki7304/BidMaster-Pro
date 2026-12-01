@@ -49,6 +49,7 @@ import {
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { useResponsive } from '../hooks/useResponsive';
 import { getProjectWorkflowState } from '../utils/workflow';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
@@ -161,6 +162,7 @@ interface TemplateCardOption {
 
 export default function ExportPage() {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const { currentProjectId, projects, setCurrentProject, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
 
@@ -1820,7 +1822,7 @@ export default function ExportPage() {
       <PageHelpGuide moduleKey="export" />
 
       {/* Section A: 章节完成度核对 */}
-      <section aria-label="章节完成度核对" className="bm-card bm-card-pad">
+      <section aria-label="章节完成度核对" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
         <div className="bm-card-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
@@ -2001,8 +2003,17 @@ export default function ExportPage() {
                 )}
 
                 {showChapterDetails && (
-                <div className="bm-table-wrap" style={{ maxHeight: '280px', overflowY: 'auto' }}>
-                  <table className="bm-table">
+                <div
+                  className="bm-table-wrap"
+                  style={{
+                    maxHeight: '280px',
+                    overflowY: 'auto',
+                    overflowX: 'auto',
+                    maxWidth: '100%',
+                    WebkitOverflowScrolling: 'touch',
+                  }}
+                >
+                  <table className="bm-table" style={isMobile ? { minWidth: '500px' } : undefined}>
                     <thead>
                       <tr>
                         <th style={{ width: '68px' }}>序号</th>
@@ -2135,7 +2146,16 @@ export default function ExportPage() {
                   flexWrap: 'wrap',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: '1 1 320px', flexWrap: 'wrap' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    flex: isMobile ? '1 1 100%' : '1 1 320px',
+                    flexWrap: 'wrap',
+                    minWidth: 0,
+                  }}
+                >
                   <label
                     htmlFor="export-company-profile-select"
                     style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)', whiteSpace: 'nowrap' }}
@@ -2149,7 +2169,11 @@ export default function ExportPage() {
                       disabled={profilesLoading || bindingSaving}
                       onChange={(e) => void handleSelectCompanyProfile(e.target.value)}
                       className="bm-select bm-input-sm"
-                      style={{ minWidth: '240px', maxWidth: '380px', flex: '1 1 240px' }}
+                      style={
+                        isMobile
+                          ? { width: '100%', minWidth: 0, maxWidth: '100%', flex: '1 1 100%' }
+                          : { minWidth: '240px', maxWidth: '380px', flex: '1 1 240px' }
+                      }
                     >
                       <option value="">
                         {defaultCompanyProfile
@@ -2230,6 +2254,7 @@ export default function ExportPage() {
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
+                      flexWrap: 'wrap',
                       gap: '8px',
                       fontSize: '13px',
                       fontWeight: 600,
@@ -2267,7 +2292,7 @@ export default function ExportPage() {
                       }}
                       placeholder={defaultWatermarkForCurrentProject}
                       className="bm-input bm-input-sm"
-                      style={{ flex: '1 1 300px' }}
+                      style={{ flex: isMobile ? '1 1 100%' : '1 1 300px', minWidth: 0 }}
                     />
                     {watermarkText.trim() !== defaultWatermarkForCurrentProject && (
                       <button
@@ -2331,7 +2356,7 @@ export default function ExportPage() {
               )}
             </div>
             {exportTemplate !== '技术标暗标' && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
                 {showCoverForm && selectedProfile && (
                   <button
                     type="button"
@@ -2377,7 +2402,9 @@ export default function ExportPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))',
+              gridTemplateColumns: isMobile
+                ? 'minmax(0, 1fr)'
+                : 'repeat(auto-fill, minmax(min(100%, 220px), 1fr))',
               gap: '12px 16px',
             }}
           >
@@ -2483,7 +2510,7 @@ export default function ExportPage() {
       )}
 
       {/* Section B: 版式模板选择与导出操作 */}
-      <section aria-label="版式模板选择与导出操作" className="bm-card bm-card-pad">
+      <section aria-label="版式模板选择与导出操作" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
         <div className="bm-card-header" style={{ marginBottom: '8px' }}>
           <h3 className="bm-section-title">
             <Download size={16} color="var(--color-primary)" />
@@ -2625,7 +2652,9 @@ export default function ExportPage() {
                   style={{
                     marginTop: '10px',
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))',
+                    gridTemplateColumns: isMobile
+                      ? 'minmax(0, 1fr)'
+                      : 'repeat(auto-fill, minmax(min(100%, 250px), 1fr))',
                     gap: '10px',
                   }}
                 >
@@ -2831,8 +2860,17 @@ export default function ExportPage() {
               <span>边距偏差：<strong>{formatCheckResult.margin_issues}</strong></span>
             </div>
             {formatCheckResult.issues.length > 0 && (
-              <div className="bm-table-wrap" style={{ maxHeight: '220px', overflowY: 'auto' }}>
-                <table className="bm-table">
+              <div
+                className="bm-table-wrap"
+                style={{
+                  maxHeight: '220px',
+                  overflowY: 'auto',
+                  overflowX: 'auto',
+                  maxWidth: '100%',
+                  WebkitOverflowScrolling: 'touch',
+                }}
+              >
+                <table className="bm-table" style={isMobile ? { minWidth: '520px' } : undefined}>
                   <thead>
                     <tr>
                       <th style={{ width: '90px' }}>类型</th>
@@ -3095,7 +3133,7 @@ export default function ExportPage() {
                         <label
                           style={{
                             display: 'inline-flex',
-                            alignItems: 'center',
+                            alignItems: isMobile ? 'flex-start' : 'center',
                             gap: '8px',
                             fontSize: '12.5px',
                             fontWeight: 600,
@@ -3109,7 +3147,13 @@ export default function ExportPage() {
                             type="checkbox"
                             checked={allowExpiredCerts}
                             onChange={(e) => setAllowExpiredCerts(e.target.checked)}
-                            style={{ accentColor: 'var(--color-danger)', width: '15px', height: '15px' }}
+                            style={{
+                              accentColor: 'var(--color-danger)',
+                              width: '15px',
+                              height: '15px',
+                              flexShrink: 0,
+                              marginTop: isMobile ? '2px' : 0,
+                            }}
                           />
                           <span>
                             我已知悉上述引用的证照已过期，仍允许本次导出内部审阅草稿（正式投递前必须更换有效证照）
@@ -3214,6 +3258,8 @@ export default function ExportPage() {
                               style={{
                                 display: 'inline-flex',
                                 alignItems: 'center',
+                                flexWrap: 'wrap',
+                                maxWidth: '100%',
                                 gap: '4px',
                                 padding: '3px 8px',
                                 borderRadius: '6px',
@@ -3222,11 +3268,12 @@ export default function ExportPage() {
                                 fontSize: '12px',
                                 color: sensitive ? '#6d28d9' : 'var(--color-text-body)',
                                 cursor: 'pointer',
+                                textAlign: 'left',
                               }}
                             >
                               {sensitive && <Lock size={11} />}
                               <span style={{ fontWeight: 500 }}>{field.label}</span>
-                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)', wordBreak: 'break-all' }}>
                                 {field.placeholder}
                               </code>
                               {field.chapters && field.chapters.length > 0 && (
@@ -3286,11 +3333,11 @@ export default function ExportPage() {
                               fontSize: '12.5px',
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 }}>
                               <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                                 {cert.label || CERT_SLOT_LABELS[cert.slot_key]?.label || cert.slot_key}
                               </span>
-                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)', wordBreak: 'break-all' }}>
                                 [[证照:{cert.slot_key}]]
                               </code>
                               {cert.chapters && cert.chapters.length > 0 && (
@@ -3385,12 +3432,25 @@ export default function ExportPage() {
                 {selfcheckGate.blockingReasons.length > 4 ? ` 等 ${selfcheckGate.blockingReasons.length} 项` : ''}
               </div>
             )}
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 500, cursor: 'pointer' }}>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: isMobile ? 'flex-start' : 'center',
+                gap: '8px',
+                fontSize: '12.5px',
+                fontWeight: 500,
+                cursor: 'pointer',
+              }}
+            >
               <input
                 type="checkbox"
                 checked={ackRiskBeforeExport}
                 onChange={(e) => setAckRiskBeforeExport(e.target.checked)}
-                style={{ accentColor: 'var(--color-warning)' }}
+                style={{
+                  accentColor: 'var(--color-warning)',
+                  flexShrink: 0,
+                  marginTop: isMobile ? '2px' : 0,
+                }}
               />
               <span>我已知悉上述自查风险，仍需先导出当前版本用于内部审阅或线下完善</span>
             </label>
@@ -3449,7 +3509,7 @@ export default function ExportPage() {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+            gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(3, minmax(0, 1fr))',
             gap: '12px',
           }}
         >
@@ -3467,7 +3527,7 @@ export default function ExportPage() {
             }}
           >
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '4px' }}>
                 <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>Word 正式标书</span>
                 <span className="bm-badge bm-badge-primary">主交付格式</span>
               </div>
@@ -3480,7 +3540,7 @@ export default function ExportPage() {
               onClick={() => handleExportProjectFile('docx')}
               disabled={exportDisabled}
               className="bm-btn bm-btn-primary bm-btn-lg"
-              style={{ width: '100%' }}
+              style={{ width: '100%', minHeight: isMobile ? '44px' : undefined }}
             >
               <Download size={16} />
               <span>{exportingType === 'docx' ? '导出 Word 中...' : '导出 Word (.docx)'}</span>
@@ -3501,7 +3561,7 @@ export default function ExportPage() {
             }}
           >
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '4px' }}>
                 <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>定稿 PDF 文档</span>
                 <span className="bm-badge bm-badge-neutral">带大纲书签</span>
               </div>
@@ -3514,7 +3574,7 @@ export default function ExportPage() {
               onClick={() => handleExportProjectFile('pdf')}
               disabled={exportDisabled}
               className="bm-btn bm-btn-soft bm-btn-lg"
-              style={{ width: '100%' }}
+              style={{ width: '100%', minHeight: isMobile ? '44px' : undefined }}
             >
               <FileText size={16} />
               <span>{exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF (.pdf)'}</span>
@@ -3535,7 +3595,7 @@ export default function ExportPage() {
             }}
           >
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '4px' }}>
                 <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>归档压缩包</span>
                 <span className="bm-badge bm-badge-neutral">Word + PDF</span>
               </div>
@@ -3548,7 +3608,7 @@ export default function ExportPage() {
               onClick={() => handleExportProjectFile('zip')}
               disabled={exportDisabled}
               className="bm-btn bm-btn-secondary bm-btn-lg"
-              style={{ width: '100%' }}
+              style={{ width: '100%', minHeight: isMobile ? '44px' : undefined }}
             >
               <Archive size={16} />
               <span>{exportingType === 'zip' ? '打包导出中...' : '打包下载 ZIP'}</span>
@@ -3624,9 +3684,9 @@ export default function ExportPage() {
               gap: '10px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: isMobile ? '1 1 100%' : '1 1 240px', minWidth: 0 }}>
               <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
-              <span>
+              <span style={{ overflowWrap: 'anywhere' }}>
                 {readyExportDownload.fromBackground
                   ? `上次导出的《${readyExportDownload.filename}》已在后台生成完成`
                   : `《${readyExportDownload.filename}》导出已就绪`}

@@ -31,6 +31,7 @@ import {
   type AssistantInlineToken,
   type OpenGlobalAssistantDetail,
 } from '../../services/companyApi';
+import { useResponsive } from '../../hooks/useResponsive';
 
 interface ChatMessage {
   id: string;
@@ -145,10 +146,12 @@ function AssistantMessageContent({ content }: { content: string }) {
 export default function FloatingAssistant() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
 
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [docked, setDocked] = useState<boolean>(() => readFloatingAdvisorDocked());
+  const effectiveDocked = isMobile ? true : docked;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputValue, setInputValue] = useState('');
   const [loading, setLoading] = useState(false);
@@ -404,7 +407,7 @@ export default function FloatingAssistant() {
           aria-modal="false"
           aria-label="BidMaster AI 助手"
           hidden={!open}
-          className={`bm-advisor-drawer bm-assistant-drawer${docked ? ' is-docked-mode' : ''}`}
+          className={`bm-advisor-drawer bm-assistant-drawer${effectiveDocked ? ' is-docked-mode' : ''}`}
         >
           <header className="bm-advisor-drawer-header bm-assistant-header">
             <div className="bm-assistant-header-title">
@@ -430,16 +433,18 @@ export default function FloatingAssistant() {
                   <span>清空</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={handleToggleDockFromHeader}
-                aria-label={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口'}
-                title={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口，避免遮挡底部操作栏'}
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                style={{ width: '28px', height: '28px' }}
-              >
-                {docked ? <PanelRightOpen size={14} /> : <PanelRightClose size={14} />}
-              </button>
+              {!isMobile && (
+                <button
+                  type="button"
+                  onClick={handleToggleDockFromHeader}
+                  aria-label={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口'}
+                  title={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口，避免遮挡底部操作栏'}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  style={{ width: '28px', height: '28px' }}
+                >
+                  {docked ? <PanelRightOpen size={14} /> : <PanelRightClose size={14} />}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setOpen(false)}
@@ -605,7 +610,7 @@ export default function FloatingAssistant() {
         </aside>
       )}
 
-      {docked ? (
+      {effectiveDocked ? (
         !open && (
           <button
             type="button"

@@ -31,9 +31,10 @@ from core.exceptions import (
 )
 from services.database import init_db, close_db, get_db, is_db_ready
 from services.llm_factory import AgentDisabledError
-from services.middleware.rbac_middleware import get_current_user
+from services.middleware.rbac_middleware import get_current_user, has_permission
 from services.models import User
 from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime, company, assistant
+from services.routers.admin import admin_router
 
 
 @asynccontextmanager
@@ -85,6 +86,12 @@ async def lifespan(app: FastAPI):
             await init_model_hub()
         except Exception:
             logging.getLogger(__name__).exception("模型供应商中心初始化失败")
+        try:
+            from services.usage_log_writer import get_usage_log_writer
+
+            await get_usage_log_writer().start()
+        except Exception:
+            logging.getLogger(__name__).exception("用量落库器启动失败")
     news_scheduler = None
     if is_db_ready() and os.getenv("BMP_DISABLE_NEWS_SCHEDULER") != "1":
         try:
@@ -99,6 +106,12 @@ async def lifespan(app: FastAPI):
             await news_scheduler.stop()
         except Exception:
             pass
+    try:
+        from services.usage_log_writer import get_usage_log_writer
+
+        await get_usage_log_writer().stop()
+    except Exception:
+        logging.getLogger(__name__).exception("停止用量落库器失败")
     try:
         from services.model_hub import reset_model_hub_cache
         reset_model_hub_cache()
@@ -218,6 +231,7 @@ app.include_router(assistant.router, prefix="/api/assistant", tags=["AI助手"])
 app.include_router(rbac.router, prefix="/api/rbac", tags=["权限管理"])
 app.include_router(ai_image.router, prefix="/api/ai-image", tags=["AI配图"])
 app.include_router(agent_runtime.router, prefix="/api/agent", tags=["多Agent编排"])
+app.include_router(admin_router, prefix="/api/admin", tags=["管理中心"])
 
 
 @app.get("/api/health")
@@ -271,7 +285,7 @@ async def list_tasks(
     if pid:
         from services.middleware.rbac_middleware import load_project_with_access
 
-        await load_project_with_access(db, pid, current_user)
+        await load_project_with_access(db, pid, current_user, access="read")
         active_list = tm.list_tasks(
             project_id=pid,
             task_types=type_set,
@@ -284,11 +298,9 @@ async def list_tasks(
             max_age_seconds=1800,
         )
     else:
-        role = getattr(current_user, "role", "")
-        role_val = role.value if hasattr(role, "value") else str(role or "")
-        is_admin = role_val.strip().lower() == "admin"
+        can_view_all = await has_permission(db, current_user, "admin.projects.read")
         current_uid = str(getattr(current_user, "id", "") or "")
-        owner_filter = None if is_admin else current_uid
+        owner_filter = None if can_view_all else current_uid
 
         active_list = tm.list_tasks(
             owner_id=owner_filter,
@@ -303,7 +315,7 @@ async def list_tasks(
             projectless_only=projectless_only,
             max_age_seconds=1800,
         )
-        if projectless_only and is_admin:
+        if projectless_only and can_view_all:
             active_list = [t for t in active_list if t.owner_id in (None, current_uid)]
             terminal_list = [t for t in terminal_list if t.owner_id in (None, current_uid)]
 
@@ -336,7 +348,7 @@ async def get_task_status(
     task = TaskManager.instance().get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    await ensure_task_access(task, db, current_user)
+    await ensure_task_access(task, db, current_user, access="read")
     return task.to_dict()
 
 
@@ -353,7 +365,7 @@ async def cancel_task(
     task = tm.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    await ensure_task_access(task, db, current_user)
+    await ensure_task_access(task, db, current_user, access="write")
     ok = tm.cancel_task(task_id)
     return {"task_id": task_id, "cancelled": ok, "status": task.status.value}
 

@@ -17,6 +17,7 @@ from core.task_manager import AsyncTask, TaskManager
 from services.database import async_session, get_db
 from services.middleware.rbac_middleware import (
     get_current_user,
+    has_permission,
     load_project_with_access,
     require_permission,
 )
@@ -103,12 +104,6 @@ def _get_custom_template_dir(*, ensure: bool = False) -> Path:
     return target
 
 
-def _is_admin_user(user: User) -> bool:
-    role = getattr(user, "role", "")
-    role_val = role.value if hasattr(role, "value") else str(role or "")
-    return role_val.strip().lower() == "admin"
-
-
 def _clean_user_dir_segment(user_id: str) -> str:
     uid = str(user_id or "").strip()
     if not uid or "/" in uid or "\\" in uid or ".." in uid or uid in (".", "..") or "\x00" in uid:
@@ -176,7 +171,7 @@ async def _authorize_download_path(
     """校验下载文件归属：独立工具按用户目录鉴权，项目导出按项目归属鉴权，历史平铺文件仅管理员放行。"""
     upload_root = _get_upload_dir()
     export_root = _get_export_dir()
-    is_admin = _is_admin_user(current_user)
+    can_view_all = await has_permission(db, current_user, "admin.projects.read")
     uid = str(current_user.id)
 
     try:
@@ -187,10 +182,10 @@ async def _authorize_download_path(
     if rel_up is not None:
         parts = rel_up.parts
         if len(parts) >= 2:
-            if not is_admin and parts[0] != uid:
+            if not can_view_all and parts[0] != uid:
                 raise HTTPException(status_code=403, detail="无权下载他人的排版文件")
             return
-        if not is_admin:
+        if not can_view_all:
             raise HTTPException(status_code=403, detail="无权下载该排版文件")
         return
 
@@ -202,19 +197,19 @@ async def _authorize_download_path(
     parts = rel_exp.parts
     if len(parts) >= 2 and parts[0] == "_standalone":
         if len(parts) >= 3:
-            if not is_admin and parts[1] != uid:
+            if not can_view_all and parts[1] != uid:
                 raise HTTPException(status_code=403, detail="无权下载他人的独立导出文件")
             return
-        if not is_admin:
+        if not can_view_all:
             raise HTTPException(status_code=403, detail="无权下载该导出文件")
         return
 
     if len(parts) >= 2:
         project_id = parts[0]
-        await load_project_with_access(db, project_id, current_user)
+        await load_project_with_access(db, project_id, current_user, access="read")
         return
 
-    if not is_admin:
+    if not can_view_all:
         raise HTTPException(status_code=403, detail="无权下载该导出文件")
 
 

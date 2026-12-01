@@ -22,7 +22,6 @@ import {
   RefreshCw,
   Trash2,
   RotateCcw,
-  Users,
 } from 'lucide-react';
 import {
   getApiErrorMessage,
@@ -33,6 +32,7 @@ import {
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { useResponsive } from '../hooks/useResponsive';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
@@ -195,14 +195,36 @@ function matchesStatusFilter(project: Project, filter: StatusFilter): boolean {
   return !isProjectCompletedOrArchived(project) && !isProjectPendingStart(project);
 }
 
-function formatCreatedDate(value?: string): string {
+function formatCreatedDate(value?: string | null): string {
   if (!value) return '';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function formatRecentActivity(value?: string | null): string {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const diffMs = Date.now() - date.getTime();
+  if (diffMs < 0) return formatCreatedDate(value);
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay === 1) return '昨天';
+  if (diffDay < 7) return `${diffDay} 天前`;
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 export default function DashboardPage() {
+  const { isMobile } = useResponsive();
   const {
     projects,
     projectsLoaded,
@@ -213,7 +235,6 @@ export default function DashboardPage() {
     removeProject,
     setCurrentProject,
     currentProjectId,
-    user,
   } = useAppStore();
   const [showCreate, setShowCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
@@ -221,7 +242,6 @@ export default function DashboardPage() {
   const [createError, setCreateError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [projectScope, setProjectScope] = useState<'mine' | 'all'>('mine');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
@@ -245,11 +265,9 @@ export default function DashboardPage() {
     return map;
   }, [activeTasks]);
 
-  const isAdmin = user?.role === 'admin';
-
-  const loadProjects = async (scope: 'mine' | 'all' = projectScope) => {
+  const loadProjects = async () => {
     try {
-      await refreshProjects(scope);
+      await refreshProjects('mine');
     } catch (e) {
       console.error('加载项目列表失败', e);
     }
@@ -262,17 +280,9 @@ export default function DashboardPage() {
       return;
     }
     if (!state.projectsLoading) {
-      void loadProjects('mine');
+      void loadProjects();
     }
   }, []);
-
-  const handleSwitchScope = (nextScope: 'mine' | 'all') => {
-    if (nextScope === projectScope) return;
-    setProjectScope(nextScope);
-    setConfirmDeleteId(null);
-    setActionError('');
-    void loadProjects(nextScope);
-  };
 
   const handleDeleteProject = async (projectId: string) => {
     if (deletingId) return;
@@ -282,7 +292,7 @@ export default function DashboardPage() {
       await projectApi.delete(projectId);
       removeProject(projectId);
       setConfirmDeleteId(null);
-      void refreshProjects(projectScope).catch(() => undefined);
+      void refreshProjects('mine').catch(() => undefined);
     } catch (e) {
       setActionError(getApiErrorMessage(e, '删除项目失败'));
     } finally {
@@ -296,7 +306,7 @@ export default function DashboardPage() {
     setActionError('');
     try {
       await projectApi.updateStatus(projectId, 'created');
-      await refreshProjects(projectScope);
+      await refreshProjects('mine');
     } catch (e) {
       setActionError(getApiErrorMessage(e, '恢复归档项目失败'));
     } finally {
@@ -324,7 +334,7 @@ export default function DashboardPage() {
       }
       setNewProjectName('');
       setShowCreate(false);
-      void refreshProjects(projectScope).catch(() => undefined);
+      void refreshProjects('mine').catch(() => undefined);
     } catch (e) {
       console.error('创建项目失败', e);
       setCreateError(getApiErrorMessage(e, '创建项目失败，请检查服务连接'));
@@ -444,9 +454,13 @@ export default function DashboardPage() {
 
       {currentProject && (
         <section
-          aria-label="当前进行中项目"
+          aria-label="继续上次项目"
           className="bm-card"
-          style={{ position: 'relative', overflow: 'hidden', padding: '18px 22px' }}
+          style={{
+            position: 'relative',
+            overflow: 'hidden',
+            padding: isMobile ? '14px 15px' : '18px 22px',
+          }}
         >
           <div
             aria-hidden="true"
@@ -463,46 +477,63 @@ export default function DashboardPage() {
           <div
             style={{
               display: 'flex',
-              alignItems: 'center',
+              alignItems: isMobile ? 'stretch' : 'center',
               justifyContent: 'space-between',
-              gap: '16px',
+              gap: isMobile ? '12px' : '16px',
               flexWrap: 'wrap',
-              marginBottom: '16px',
+              marginBottom: isMobile ? '12px' : '16px',
             }}
           >
-            <div style={{ minWidth: 0, flex: '1 1 280px' }}>
+            <div style={{ minWidth: 0, flex: '1 1 260px' }}>
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
-                  gap: '8px',
+                  gap: '7px',
+                  flexWrap: 'wrap',
                   fontSize: '12px',
                   color: 'var(--color-text-secondary)',
                   marginBottom: '4px',
                 }}
               >
-                <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>
+                <span
+                  style={{
+                    fontWeight: 600,
+                    color: 'var(--color-primary)',
+                    background: 'var(--color-primary-light)',
+                    border: '1px solid var(--color-primary-border)',
+                    borderRadius: '999px',
+                    padding: '1px 8px',
+                    fontSize: '11.5px',
+                  }}
+                >
                   {isCurrentArchived
                     ? '已归档项目'
                     : isCurrentCompleted
                       ? '已完结项目'
-                      : '当前工作项目'}
+                      : '继续上次项目'}
                 </span>
-                {formatCreatedDate(currentProject.created_at) && (
+                {formatRecentActivity(currentProject.updated_at || currentProject.created_at) && (
+                  <span>
+                    最近更新 {formatRecentActivity(currentProject.updated_at || currentProject.created_at)}
+                  </span>
+                )}
+                {!isMobile && formatCreatedDate(currentProject.created_at) && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span>创建于 {formatCreatedDate(currentProject.created_at)}</span>
                   </>
                 )}
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <h3
                   style={{
-                    fontSize: '16px',
+                    fontSize: isMobile ? '15.5px' : '16px',
                     fontWeight: 700,
                     color: 'var(--color-text)',
                     margin: 0,
                     lineHeight: 1.35,
+                    wordBreak: 'break-word',
                   }}
                 >
                   {currentProject.name}
@@ -526,13 +557,22 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                width: isMobile ? '100%' : undefined,
+              }}
+            >
               {isCurrentArchived && (
                 <button
                   type="button"
                   disabled={restoringId === currentProject.id}
                   onClick={() => void handleRestoreArchivedProject(currentProject.id)}
                   className="bm-btn bm-btn-secondary"
+                  style={isMobile ? { flex: '0 0 auto' } : undefined}
                 >
                   <RotateCcw size={14} />
                   <span>{restoringId === currentProject.id ? '恢复中...' : '恢复项目'}</span>
@@ -544,9 +584,16 @@ export default function DashboardPage() {
                   navigate(isCurrentDone ? '/export' : currentWorkflow.recommendedPath)
                 }
                 className="bm-btn bm-btn-primary"
+                style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
               >
                 <span>
-                  {isCurrentDone ? '查看导出结果' : `继续推进（${activeStepMeta.label}）`}
+                  {isCurrentDone
+                    ? '查看导出结果'
+                    : currentWorkflow.recommendedPath === '/generate' &&
+                        currentProject.workflow &&
+                        currentProject.workflow.total_chapters > 0
+                      ? `继续编写章节 (${currentProject.workflow.generated_chapters}/${currentProject.workflow.total_chapters} 章)`
+                      : `继续推进（${activeStepMeta.label}）`}
                 </span>
                 <ArrowRight size={14} />
               </button>
@@ -667,8 +714,8 @@ export default function DashboardPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-              gap: '10px',
+              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(3, minmax(0, 1fr))',
+              gap: isMobile ? '8px' : '10px',
             }}
           >
             {pipelineSteps.map((step, idx) => {
@@ -841,7 +888,12 @@ export default function DashboardPage() {
               <FolderOpen size={16} color="var(--color-primary)" />
               <span>项目列表</span>
             </h3>
-            <div className="bm-segmented" role="tablist" aria-label="项目状态筛选" style={{ flexWrap: 'wrap' }}>
+            <div
+              className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+              role="tablist"
+              aria-label="项目状态筛选"
+              style={isMobile ? { maxWidth: '100%' } : { flexWrap: 'wrap' }}
+            >
               {kpiCards.map((stat) => {
                 const active = statusFilter === stat.key;
                 const shortLabel = stat.key === 'all' ? '全部' : stat.label;
@@ -862,31 +914,6 @@ export default function DashboardPage() {
                 );
               })}
             </div>
-            {isAdmin && (
-              <div className="bm-segmented" role="tablist" aria-label="管理员项目视角">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={projectScope === 'mine'}
-                  onClick={() => handleSwitchScope('mine')}
-                  className={`bm-segmented-item${projectScope === 'mine' ? ' is-active' : ''}`}
-                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                >
-                  <span>我的项目</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={projectScope === 'all'}
-                  onClick={() => handleSwitchScope('all')}
-                  className={`bm-segmented-item${projectScope === 'all' ? ' is-active' : ''}`}
-                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                >
-                  <Users size={11} />
-                  <span>全部用户项目（管理）</span>
-                </button>
-              </div>
-            )}
           </div>
 
           <div className="bm-filter-bar">
@@ -1152,12 +1179,11 @@ export default function DashboardPage() {
               const StepIcon = pipelineSteps[stepIdx].icon;
               const stepColor = pipelineSteps[stepIdx].color;
               const createdDate = formatCreatedDate(project.created_at);
+              const recentActivity = formatRecentActivity(project.updated_at);
               const isArchived = project.status === 'archived';
               const isConfirmingDelete = confirmDeleteId === project.id;
               const isDeleting = deletingId === project.id;
               const isRestoring = restoringId === project.id;
-              const isOtherOwner =
-                projectScope === 'all' && Boolean(project.user_id) && project.user_id !== user?.id;
               const projTasks = activeTasksByProject.get(project.id) || [];
               const primaryTask = pickPrimaryTask(projTasks);
               const taskMeta = primaryTask
@@ -1174,9 +1200,27 @@ export default function DashboardPage() {
                   key={project.id}
                   onClick={() => setCurrentProject(project.id)}
                   className={`bm-project-row${isActive ? ' is-active' : ''}`}
+                  style={
+                    isMobile
+                      ? {
+                          flexDirection: 'column',
+                          alignItems: 'stretch',
+                          gap: '10px',
+                          padding: '12px 13px',
+                        }
+                      : { flexWrap: 'wrap' }
+                  }
                 >
                   {/* Left: Project Identity */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 260px', minWidth: 0 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '12px',
+                      flex: isMobile ? '0 0 auto' : '1 1 260px',
+                      minWidth: 0,
+                    }}
+                  >
                     <div
                       style={{
                         width: '36px',
@@ -1200,9 +1244,13 @@ export default function DashboardPage() {
                             fontSize: '14px',
                             fontWeight: 600,
                             color: 'var(--color-text)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
+                            ...(isMobile
+                              ? { wordBreak: 'break-word' }
+                              : {
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }),
                           }}
                         >
                           {project.name}
@@ -1210,15 +1258,6 @@ export default function DashboardPage() {
                         {isActive && (
                           <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>
                             当前项目
-                          </span>
-                        )}
-                        {isOtherOwner && (
-                          <span
-                            className="bm-badge bm-badge-neutral"
-                            style={{ height: '20px', fontSize: '11px' }}
-                            title={`归属用户 ID：${project.user_id}`}
-                          >
-                            归属 {String(project.user_id).slice(0, 8)}
                           </span>
                         )}
                       </div>
@@ -1229,7 +1268,8 @@ export default function DashboardPage() {
                           marginTop: '2px',
                           display: 'flex',
                           alignItems: 'center',
-                          gap: '8px',
+                          gap: '6px',
+                          flexWrap: 'wrap',
                         }}
                       >
                         <span>
@@ -1241,10 +1281,10 @@ export default function DashboardPage() {
                               ? '项目已归档'
                               : `第 ${stepIdx + 1}/3 步 · ${pipelineSteps[stepIdx].label}`}
                         </span>
-                        {createdDate && (
+                        {(recentActivity || createdDate) && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span>{createdDate}</span>
+                            <span>{recentActivity ? `更新于 ${recentActivity}` : createdDate}</span>
                           </>
                         )}
                       </div>
@@ -1358,6 +1398,24 @@ export default function DashboardPage() {
                     </div>
                   </div>
 
+                  {/* Middle & Right: Clean 3-Step Mini Progress + Status Badge + Clear Action */}
+                  <div
+                    style={
+                      isMobile
+                        ? {
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                            paddingTop: '8px',
+                            borderTop: '1px solid var(--color-surface-muted)',
+                          }
+                        : {
+                            display: 'contents',
+                          }
+                    }
+                  >
                   {/* Middle: Clean 3-Step Mini Progress Indicator */}
                   <div
                     style={{
@@ -1400,7 +1458,16 @@ export default function DashboardPage() {
                   </div>
 
                   {/* Right: Status Badge + Clear Action */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      flexShrink: 0,
+                      flexWrap: 'wrap',
+                      marginLeft: isMobile ? 'auto' : undefined,
+                    }}
+                  >
                     <span className={`bm-badge bm-badge-${st.tone}`}>
                       <span
                         style={{
@@ -1491,6 +1558,7 @@ export default function DashboardPage() {
                         </button>
                       </>
                     )}
+                  </div>
                   </div>
                 </div>
               );

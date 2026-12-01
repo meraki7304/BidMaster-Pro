@@ -15,6 +15,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { formatApi, getApiErrorMessage } from '../../services/api';
+import { useResponsive } from '../../hooks/useResponsive';
 
 export interface StyleTemplateItem {
   name: string;
@@ -277,6 +278,7 @@ export default function StyleTemplateSettingsPanel({
   initialTemplate,
   onTemplateCountChange,
 }: StyleTemplateSettingsPanelProps) {
+  const { isMobile } = useResponsive();
   const [templates, setTemplates] = useState<StyleTemplateItem[]>(FALLBACK_TEMPLATES);
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
   const [templatesLoading, setTemplatesLoading] = useState(false);
@@ -573,8 +575,8 @@ export default function StyleTemplateSettingsPanel({
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: '10px',
-              height: 'var(--control-height)',
-              padding: '0 12px',
+              minHeight: 'var(--control-height)',
+              padding: '6px 12px',
               borderRadius: 'var(--radius-md)',
               border: '1px solid var(--color-border)',
               background: value ? '#f8fbff' : 'var(--color-surface-subtle)',
@@ -734,7 +736,15 @@ export default function StyleTemplateSettingsPanel({
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              flexWrap: 'wrap',
+              width: isMobile ? '100%' : undefined,
+            }}
+          >
             <label
               htmlFor="style-template-select"
               style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}
@@ -747,7 +757,12 @@ export default function StyleTemplateSettingsPanel({
               value={configTemplate}
               onChange={(e) => handleSelectTemplate(e.target.value)}
               className="bm-select bm-select-sm"
-              style={{ width: 'auto', minWidth: '210px', background: 'var(--color-surface)' }}
+              style={{
+                width: isMobile ? '100%' : 'auto',
+                minWidth: isMobile ? 0 : '210px',
+                maxWidth: '100%',
+                background: 'var(--color-surface)',
+              }}
             >
               {templates.map((t) => (
                 <option key={t.name} value={t.name}>
@@ -859,7 +874,15 @@ export default function StyleTemplateSettingsPanel({
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              flexWrap: 'wrap',
+              width: isMobile ? '100%' : undefined,
+            }}
+          >
             <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>新模板名称：</span>
             <input
               type="text"
@@ -875,7 +898,7 @@ export default function StyleTemplateSettingsPanel({
               }}
               placeholder="如：集团商务标标准版"
               className="bm-input bm-input-sm"
-              style={{ background: 'var(--color-surface)', width: '240px' }}
+              style={{ background: 'var(--color-surface)', width: isMobile ? '100%' : '240px', maxWidth: '100%' }}
             />
             <button
               type="button"
@@ -950,7 +973,7 @@ export default function StyleTemplateSettingsPanel({
                 onClick={() => toggleGroup(group.key)}
                 style={{
                   width: '100%',
-                  padding: '11px 16px',
+                  padding: isMobile ? '10px 12px' : '11px 16px',
                   background: 'var(--color-surface-subtle)',
                   border: 'none',
                   borderBottom: isOpen ? '1px solid var(--color-border)' : 'none',
@@ -975,7 +998,9 @@ export default function StyleTemplateSettingsPanel({
                     {group.description}
                   </span>
                 </div>
-                <span className="bm-badge bm-badge-neutral">{countGroupFields(group)} 项</span>
+                <span className="bm-badge bm-badge-neutral" style={{ flexShrink: 0 }}>
+                  {countGroupFields(group)} 项
+                </span>
               </button>
 
               {isOpen && (
@@ -984,7 +1009,7 @@ export default function StyleTemplateSettingsPanel({
                   style={{
                     border: 'none',
                     margin: 0,
-                    padding: '16px 18px',
+                    padding: isMobile ? '12px' : '16px 18px',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '18px',
@@ -1010,7 +1035,9 @@ export default function StyleTemplateSettingsPanel({
                       <div
                         style={{
                           display: 'grid',
-                          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                          gridTemplateColumns: isMobile
+                            ? 'minmax(0, 1fr)'
+                            : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
                           gap: '12px 18px',
                         }}
                       >

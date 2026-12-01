@@ -88,6 +88,7 @@ import api, {
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { usePreferencesStore } from '../stores/preferencesStore';
+import { useResponsive } from '../hooks/useResponsive';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip, { InfoTip } from '../components/common/Tooltip';
@@ -680,7 +681,11 @@ function ChapterRichPreview({
     const header = rows[0];
     const bodyRows = rows.slice(1);
     blocks.push(
-      <div key={keyPrefix} className="bm-table-wrap" style={{ margin: '12px 0' }}>
+      <div
+        key={keyPrefix}
+        className="bm-table-wrap"
+        style={{ margin: '12px 0', overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}
+      >
         <table className="bm-table" style={{ fontSize: '12.5px' }}>
           <thead>
             <tr>
@@ -758,6 +763,7 @@ function ChapterRichPreview({
                     border: '1px solid var(--color-teal-border)',
                     color: 'var(--color-teal)',
                     fontFamily: 'var(--font-mono)',
+                    wordBreak: 'break-all',
                   }}
                 >
                   {standaloneCert.raw}
@@ -1288,7 +1294,12 @@ function ScoreCoveragePanel({
       {showTable && (
         <>
           <div className="bm-toolbar">
-            <div className="bm-segmented" role="tablist" aria-label="评分覆盖筛选">
+            <div
+              className="bm-segmented bm-scroll-tabs"
+              role="tablist"
+              aria-label="评分覆盖筛选"
+              style={{ maxWidth: '100%' }}
+            >
               {(
                 [
                   { key: 'all' as const, label: '全部', count: allRows.length },
@@ -1322,7 +1333,10 @@ function ScoreCoveragePanel({
 
       {/* 评分细则 ↔ 投标大纲逐项对照表 */}
       {filteredRows.length > 0 ? (
-        <div className="bm-table-wrap">
+        <div
+          className="bm-table-wrap"
+          style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}
+        >
           <table className="bm-table">
             <thead>
               <tr>
@@ -1451,6 +1465,7 @@ function ScoreCoveragePanel({
 
 export default function GeneratePage() {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get('tab');
   const requestedDrawer = searchParams.get('drawer');
@@ -1557,6 +1572,7 @@ export default function GeneratePage() {
   const placeholderMenuRef = useRef<HTMLDivElement | null>(null);
   const [showBatchSettings, setShowBatchSettings] = useState(false);
   const [chapterSidebarCollapsed, setChapterSidebarCollapsed] = useState(false);
+  const [mobileChapterDrawerOpen, setMobileChapterDrawerOpen] = useState(false);
   const [collapsedOutlineIds, setCollapsedOutlineIds] = useState<Record<string, boolean>>({});
   const outlineSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -4422,6 +4438,24 @@ export default function GeneratePage() {
     };
   }, [showPlaceholderMenu]);
 
+  // 视口切换回桌面端或按 Esc 时自动收起手机端章节目录抽屉
+  useEffect(() => {
+    if (!isMobile && mobileChapterDrawerOpen) {
+      setMobileChapterDrawerOpen(false);
+    }
+  }, [isMobile, mobileChapterDrawerOpen]);
+
+  useEffect(() => {
+    if (!mobileChapterDrawerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileChapterDrawerOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [mobileChapterDrawerOpen]);
+
   // 选中章节即自动加载正文、补充说明、多轮修改记忆、历史版本及关联招标要点；若该章正在后台生成则自动挂回实时流
   useEffect(() => {
     // 切换到了另一章节时，仅断开旧章的本地 SSE 读流（绝不取消后端任务！）
@@ -5871,6 +5905,9 @@ export default function GeneratePage() {
   };
 
   const requestChapterChange = (chapterId: string) => {
+    if (isMobile && mobileChapterDrawerOpen) {
+      setMobileChapterDrawerOpen(false);
+    }
     if (!chapterId || chapterId === selectedChapterId) return;
     if (!isCurrentChapterStreaming && (contentDirty || supplementDirty)) {
       const dirtyParts: string[] = [];
@@ -6247,9 +6284,10 @@ export default function GeneratePage() {
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: '8px',
+                flexWrap: isMobile ? 'wrap' : undefined,
+                gap: isMobile ? '6px' : '8px',
                 minHeight: '36px',
-                padding: '5px 10px',
+                padding: isMobile ? '6px 8px' : '5px 10px',
                 borderRadius: '7px',
                 fontSize: depth === 0 ? '13.5px' : '13px',
                 background: isDragging ? 'var(--color-primary-light)' : undefined,
@@ -6374,7 +6412,7 @@ export default function GeneratePage() {
                       className="bm-badge bm-badge-success"
                       title={`关联评分项：${mergedScores.join('、')}`}
                       style={{
-                        maxWidth: '240px',
+                        maxWidth: isMobile ? '100%' : '240px',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         height: '22px',
@@ -6485,8 +6523,8 @@ export default function GeneratePage() {
             {hasChildren && !isCollapsed && (
               <div
                 style={{
-                  marginLeft: '19px',
-                  paddingLeft: '12px',
+                  marginLeft: isMobile ? '10px' : '19px',
+                  paddingLeft: isMobile ? '8px' : '12px',
                   borderLeft: '1px solid var(--color-border)',
                   marginTop: '2px',
                   marginBottom: '4px',
@@ -6906,7 +6944,12 @@ export default function GeneratePage() {
 
       {/* 统一工作台阶段切换器 + 右侧全流程自动生成入口 */}
       <div className="bm-toolbar">
-        <div className="bm-segmented" role="tablist" aria-label="投标生成工作阶段">
+        <div
+          className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+          role="tablist"
+          aria-label="投标生成工作阶段"
+          style={isMobile ? { maxWidth: '100%' } : undefined}
+        >
           <Tooltip
             title="编排标书目录"
             content="生成或拖动调整标书目录，并核对评分项是否漏项。"
@@ -7131,7 +7174,7 @@ export default function GeneratePage() {
           )}
 
           {(!pipelineSkipGates || Boolean(pipelineResumeStage)) && (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '10px' }}>
               {(
                 pipelineGates.length > 0
                   ? pipelineGates
@@ -7261,7 +7304,7 @@ export default function GeneratePage() {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 230px), 1fr))',
                 gap: '10px',
                 marginTop: '12px',
               }}
@@ -7387,7 +7430,11 @@ export default function GeneratePage() {
                         value={outlineMode}
                         onChange={(e) => setOutlineMode(e.target.value)}
                         className="bm-select bm-select-sm"
-                        style={{ width: 'auto', minWidth: '188px' }}
+                        style={{
+                          width: isMobile ? '100%' : 'auto',
+                          minWidth: isMobile ? 0 : '188px',
+                          maxWidth: '100%',
+                        }}
                       >
                         <option value="aligned">按招标评分项生成目录（推荐）</option>
                         <option value="free">按通用标书结构生成</option>
@@ -7517,7 +7564,11 @@ export default function GeneratePage() {
                       disabled={loading}
                       onChange={(e) => setOutlineMode(e.target.value)}
                       className="bm-select bm-select-sm"
-                      style={{ width: 'auto', minWidth: '188px' }}
+                      style={{
+                        width: isMobile ? '100%' : 'auto',
+                        minWidth: isMobile ? 0 : '188px',
+                        maxWidth: '100%',
+                      }}
                     >
                       <option value="aligned">按招标评分项生成目录（推荐）</option>
                       <option value="free">按通用标书结构生成</option>
@@ -8117,6 +8168,7 @@ export default function GeneratePage() {
                               style={{
                                 display: 'flex',
                                 alignItems: 'center',
+                                flexWrap: 'wrap',
                                 gap: '8px',
                                 fontSize: '12px',
                                 padding: '5px 10px',
@@ -8129,7 +8181,7 @@ export default function GeneratePage() {
                                 style={{
                                   color: 'var(--color-success)',
                                   fontWeight: 600,
-                                  minWidth: '120px',
+                                  minWidth: isMobile ? 0 : '120px',
                                 }}
                               >
                                 {item.item}
@@ -8257,23 +8309,64 @@ export default function GeneratePage() {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: chapterSidebarCollapsed ? 'minmax(0, 1fr)' : '276px minmax(0, 1fr)',
-                gap: '16px',
+                gridTemplateColumns:
+                  isMobile || chapterSidebarCollapsed ? 'minmax(0, 1fr)' : '276px minmax(0, 1fr)',
+                gap: isMobile ? '12px' : '16px',
                 alignItems: 'start',
               }}
             >
-              {/* 左侧栏 (276px，可一键收起进入全宽专注阅读/编辑)：章节目录、生成模式与批量生成 */}
-              {!chapterSidebarCollapsed && (
+              {/* 手机端目录遮罩层 */}
+              {isMobile && mobileChapterDrawerOpen && (
+                <div
+                  aria-hidden="true"
+                  onClick={() => setMobileChapterDrawerOpen(false)}
+                  style={{
+                    position: 'fixed',
+                    inset: 0,
+                    zIndex: 130,
+                    background: 'rgba(15, 23, 42, 0.45)',
+                    backdropFilter: 'blur(2px)',
+                    WebkitBackdropFilter: 'blur(2px)',
+                    animation: 'bmDrawerBackdropIn 160ms ease-out',
+                  }}
+                />
+              )}
+
+              {/* 左侧栏 (桌面 276px 可收起；手机端为固定全高抽屉浮层)：章节目录、生成模式与批量生成 */}
+              {(isMobile ? mobileChapterDrawerOpen : !chapterSidebarCollapsed) && (
               <div
-                className="bm-card"
-                style={{
-                  position: 'sticky',
-                  top: '12px',
-                  overflow: 'hidden',
-                }}
+                className={isMobile ? undefined : 'bm-card'}
+                role={isMobile ? 'dialog' : undefined}
+                aria-modal={isMobile ? true : undefined}
+                aria-label={isMobile ? '章节目录' : undefined}
+                style={
+                  isMobile
+                    ? {
+                        position: 'fixed',
+                        top: 0,
+                        left: 0,
+                        bottom: 0,
+                        zIndex: 131,
+                        width: 'min(320px, 88vw)',
+                        height: '100dvh',
+                        background: 'var(--color-surface)',
+                        borderRight: '1px solid var(--color-border)',
+                        boxShadow: '0 20px 50px rgba(15, 23, 42, 0.24)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+                        overflow: 'hidden',
+                        animation: 'bmDrawerSlideInLeft 190ms cubic-bezier(0.2, 0, 0, 1)',
+                      }
+                    : {
+                        position: 'sticky',
+                        top: '12px',
+                        overflow: 'hidden',
+                      }
+                }
               >
                 {/* 进度概览 + 主批量按钮 */}
-                <div style={{ padding: '13px 14px 11px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ padding: '13px 14px 11px', display: 'flex', flexDirection: 'column', gap: '8px', flexShrink: 0 }}>
                   <div
                     style={{
                       display: 'flex',
@@ -8282,7 +8375,7 @@ export default function GeneratePage() {
                       gap: '6px',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
                       <span
                         style={{
                           fontSize: '14px',
@@ -8308,12 +8401,27 @@ export default function GeneratePage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => setChapterSidebarCollapsed(true)}
-                      title="收起左侧目录栏，正文区域全宽展开"
+                      onClick={() =>
+                        isMobile ? setMobileChapterDrawerOpen(false) : setChapterSidebarCollapsed(true)
+                      }
+                      title={isMobile ? '关闭章节目录抽屉' : '收起左侧目录栏，正文区域全宽展开'}
+                      aria-label={isMobile ? '关闭章节目录' : '收起章节目录'}
                       className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ height: '24px', padding: '0 6px', fontSize: '11.5px', flexShrink: 0 }}
+                      style={{
+                        height: isMobile ? '30px' : '24px',
+                        padding: isMobile ? '0 8px' : '0 6px',
+                        fontSize: '11.5px',
+                        flexShrink: 0,
+                      }}
                     >
-                      收起
+                      {isMobile ? (
+                        <>
+                          <X size={14} />
+                          <span>关闭</span>
+                        </>
+                      ) : (
+                        '收起'
+                      )}
                     </button>
                   </div>
                   <div
@@ -8386,6 +8494,7 @@ export default function GeneratePage() {
                     background: 'var(--color-surface-subtle)',
                     borderTop: '1px solid var(--color-border)',
                     borderBottom: '1px solid var(--color-border)',
+                    flexShrink: 0,
                   }}
                 >
                   <button
@@ -8579,7 +8688,10 @@ export default function GeneratePage() {
                           ) : (
                             <button
                               type="button"
-                              onClick={() => setActiveToolDrawer('illustration')}
+                              onClick={() => {
+                                setActiveToolDrawer('illustration');
+                                if (isMobile) setMobileChapterDrawerOpen(false);
+                              }}
                               style={{
                                 border: 'none',
                                 background: 'transparent',
@@ -8599,6 +8711,7 @@ export default function GeneratePage() {
                         <button
                           type="button"
                           onClick={() => {
+                            if (isMobile) setMobileChapterDrawerOpen(false);
                             setPendingConfirmAction({ type: 'batch_force_regenerate' });
                             setOverwriteMsg(
                               `确定要重新生成全部 ${chapters.length} 个章节吗？\n\n系统会在重写每一章前自动将原有正文备份至「历史版本」（可随时一键回退）${
@@ -8629,9 +8742,18 @@ export default function GeneratePage() {
                     flexDirection: 'column',
                     gap: '4px',
                     padding: '8px',
-                    maxHeight: 'calc(100vh - 240px)',
-                    minHeight: '280px',
-                    overflowY: 'auto',
+                    ...(isMobile
+                      ? {
+                          flex: 1,
+                          minHeight: 0,
+                          overflowY: 'auto',
+                          WebkitOverflowScrolling: 'touch',
+                        }
+                      : {
+                          maxHeight: 'calc(100vh - 240px)',
+                          minHeight: '280px',
+                          overflowY: 'auto',
+                        }),
                   }}
                 >
                   {chapters.map((ch, idx) => {
@@ -8972,24 +9094,41 @@ export default function GeneratePage() {
                   {/* 1. 顶部清爽章节标题栏：仅放核心主操作（AI 撰写本章 + 保存修改） */}
                   <div
                     style={{
-                      padding: '16px 20px',
+                      padding: isMobile ? '12px 14px' : '16px 20px',
                       borderBottom: '1px solid var(--color-border)',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      gap: '12px',
+                      gap: isMobile ? '10px' : '12px',
                       flexWrap: 'wrap',
                     }}
                   >
-                    <div style={{ minWidth: 0, flex: '1 1 280px' }}>
+                    <div style={{ minWidth: 0, flex: isMobile ? '1 1 100%' : '1 1 280px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        {chapterSidebarCollapsed && (
-                          <>
+                        {(isMobile || chapterSidebarCollapsed) && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '8px',
+                              flexWrap: 'wrap',
+                              width: isMobile ? '100%' : 'auto',
+                            }}
+                          >
                             <button
                               type="button"
-                              onClick={() => setChapterSidebarCollapsed(false)}
+                              onClick={() =>
+                                isMobile
+                                  ? setMobileChapterDrawerOpen(true)
+                                  : setChapterSidebarCollapsed(false)
+                              }
                               className="bm-btn bm-btn-secondary bm-btn-sm"
-                              style={{ height: '28px', padding: '0 9px', fontSize: '12px' }}
+                              style={{
+                                height: isMobile ? '34px' : '28px',
+                                padding: isMobile ? '0 10px' : '0 9px',
+                                fontSize: '12px',
+                                flexShrink: 0,
+                              }}
                             >
                               <ListTree size={13} />
                               <span>展开目录 ({completedChaptersCount}/{chapters.length})</span>
@@ -8999,7 +9138,17 @@ export default function GeneratePage() {
                               value={selectedChapterId}
                               onChange={(e) => requestChapterChange(e.target.value)}
                               className="bm-select bm-select-sm"
-                              style={{ width: 'auto', maxWidth: '240px', height: '28px' }}
+                              style={
+                                isMobile
+                                  ? {
+                                      flex: '1 1 150px',
+                                      minWidth: 0,
+                                      width: '100%',
+                                      maxWidth: '100%',
+                                      height: '34px',
+                                    }
+                                  : { width: 'auto', maxWidth: '240px', height: '28px' }
+                              }
                             >
                               {chapters.map((ch, idx) => (
                                 <option key={ch.id} value={ch.id}>
@@ -9007,7 +9156,7 @@ export default function GeneratePage() {
                                 </option>
                               ))}
                             </select>
-                          </>
+                          </div>
                         )}
                         <h3
                           style={{
@@ -9164,17 +9313,20 @@ export default function GeneratePage() {
                   {/* 2. 二级任务工具条：渐进式披露辅助能力 + 右侧预览/编辑视图切换 */}
                   <div
                     style={{
-                      padding: '0 20px',
+                      padding: isMobile ? '0 12px' : '0 20px',
                       background: 'var(--color-surface-subtle)',
                       borderBottom: '1px solid var(--color-border)',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      gap: '12px',
+                      gap: isMobile ? '4px' : '12px',
                       flexWrap: 'wrap',
                     }}
                   >
-                    <div className="bm-tabs-underline" style={{ borderBottom: 'none' }}>
+                    <div
+                      className="bm-tabs-underline bm-scroll-tabs"
+                      style={{ borderBottom: 'none', maxWidth: '100%' }}
+                    >
                       <Tooltip
                         title="本章得分点"
                         content="查看本章关联的招标评分细则与 ★/▲ 实质性要求。"
@@ -9381,6 +9533,9 @@ export default function GeneratePage() {
                         style={{
                           display: 'flex',
                           alignItems: 'center',
+                          justifyContent: isMobile ? 'space-between' : 'flex-start',
+                          width: isMobile ? '100%' : 'auto',
+                          borderTop: isMobile ? '1px solid var(--color-border)' : undefined,
                           gap: '8px',
                           padding: '6px 0',
                           flexWrap: 'wrap',
@@ -9430,7 +9585,7 @@ export default function GeneratePage() {
                   {activeToolDrawer === 'hints' && (
                     <div
                       style={{
-                        padding: '16px 20px',
+                        padding: isMobile ? '12px 14px' : '16px 20px',
                         background: 'var(--color-surface-subtle)',
                         borderBottom: '1px solid var(--color-border)',
                       }}
@@ -9634,7 +9789,7 @@ export default function GeneratePage() {
                   {activeToolDrawer === 'supplement' && (
                     <div
                       style={{
-                        padding: '16px 20px',
+                        padding: isMobile ? '12px 14px' : '16px 20px',
                         background: 'var(--color-surface-subtle)',
                         borderBottom: '1px solid var(--color-border)',
                         display: 'flex',
@@ -9701,7 +9856,7 @@ export default function GeneratePage() {
                   {activeToolDrawer === 'revision' && (
                     <div
                       style={{
-                        padding: '16px 20px',
+                        padding: isMobile ? '12px 14px' : '16px 20px',
                         background: 'var(--color-surface-subtle)',
                         borderBottom: '1px solid var(--color-border)',
                         display: 'flex',
@@ -10009,7 +10164,7 @@ export default function GeneratePage() {
                   {activeToolDrawer === 'expand' && (
                     <div
                       style={{
-                        padding: '16px 20px',
+                        padding: isMobile ? '12px 14px' : '16px 20px',
                         background: 'var(--color-surface-subtle)',
                         borderBottom: '1px solid var(--color-border)',
                         display: 'flex',
@@ -10063,7 +10218,7 @@ export default function GeneratePage() {
                           onChange={(e) => setExpandTargetWords(e.target.value)}
                           placeholder="目标字数（可选）"
                           className="bm-input bm-input-sm"
-                          style={{ width: '138px' }}
+                          style={{ width: isMobile ? '100%' : '138px' }}
                         />
                         <input
                           type="text"
@@ -10071,7 +10226,7 @@ export default function GeneratePage() {
                           onChange={(e) => setExpandInstruction(e.target.value)}
                           placeholder="附加精修要求（如：补充等保三级具体指标）"
                           className="bm-input bm-input-sm"
-                          style={{ flex: '1 1 220px' }}
+                          style={{ flex: isMobile ? '1 1 100%' : '1 1 220px', minWidth: 0 }}
                         />
                       </div>
 
@@ -10172,7 +10327,7 @@ export default function GeneratePage() {
                                 <strong>{(expandPreview.word_count || (expandPreview.revised || '').length).toLocaleString()} 字</strong>
                               </span>
                             </div>
-                            <div style={{ display: 'flex', gap: '8px' }}>
+                            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -10205,7 +10360,13 @@ export default function GeneratePage() {
                             </div>
                           </div>
 
-                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' }}>
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
+                              gap: '10px',
+                            }}
+                          >
                             <div>
                               <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '4px' }}>
                                 原文片段
@@ -10257,7 +10418,7 @@ export default function GeneratePage() {
                   {activeToolDrawer === 'illustration' && (
                     <div
                       style={{
-                        padding: '16px 20px',
+                        padding: isMobile ? '12px 14px' : '16px 20px',
                         background: 'var(--color-surface-subtle)',
                         borderBottom: '1px solid var(--color-border)',
                       }}
@@ -10341,7 +10502,7 @@ export default function GeneratePage() {
                             <div
                               style={{
                                 display: 'grid',
-                                gridTemplateColumns: '1.3fr 1fr 1fr',
+                                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1.3fr 1fr 1fr',
                                 gap: '12px',
                               }}
                             >
@@ -10426,7 +10587,7 @@ export default function GeneratePage() {
                               </div>
                             </div>
 
-                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                               <input
                                 type="text"
                                 value={aiImagePrompt}
@@ -10434,7 +10595,7 @@ export default function GeneratePage() {
                                 disabled={aiImageLoading}
                                 placeholder="自定义本章配图描述词（留空则按章节标题生成）"
                                 className="bm-input bm-input-sm"
-                                style={{ flex: 1 }}
+                                style={{ flex: isMobile ? '1 1 100%' : 1, minWidth: 0 }}
                               />
                               <button
                                 type="button"
@@ -10526,8 +10687,9 @@ export default function GeneratePage() {
                               <div
                                 style={{
                                   display: 'flex',
+                                  flexDirection: isMobile ? 'column' : 'row',
                                   gap: '12px',
-                                  alignItems: 'center',
+                                  alignItems: isMobile ? 'stretch' : 'center',
                                   padding: '10px',
                                   background: 'var(--color-surface)',
                                   borderRadius: '8px',
@@ -10538,8 +10700,9 @@ export default function GeneratePage() {
                                   src={drawerPreviewUrl}
                                   alt="当前章节已绑定 AI 配图预览"
                                   style={{
-                                    width: '200px',
-                                    height: '120px',
+                                    width: isMobile ? '100%' : '200px',
+                                    height: isMobile ? 'auto' : '120px',
+                                    maxHeight: isMobile ? '200px' : undefined,
                                     objectFit: 'cover',
                                     borderRadius: '6px',
                                     border: '1px solid var(--color-border)',
@@ -10620,7 +10783,7 @@ export default function GeneratePage() {
                       : [];
                     if (banned.length === 0 && placeholders === 0 && lintWarnings.length === 0) return null;
                     return (
-                      <div style={{ padding: '12px 20px 0' }}>
+                      <div style={{ padding: isMobile ? '10px 14px 0' : '12px 20px 0' }}>
                         <div
                           className="bm-callout bm-callout-info"
                           style={{
@@ -10631,7 +10794,7 @@ export default function GeneratePage() {
                             gap: '10px',
                           }}
                         >
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', flex: '1 1 320px', fontSize: '12.5px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', flex: isMobile ? '1 1 100%' : '1 1 320px', minWidth: 0, fontSize: '12.5px' }}>
                             <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
                               <Info size={14} />
                               <span>标书正文质量提示（温和建议）</span>
@@ -10696,7 +10859,7 @@ export default function GeneratePage() {
                   {activeToolDrawer === 'versions' && chapterVersions.length > 0 && !isCurrentChapterStreaming && (
                     <div
                       style={{
-                        padding: '14px 20px',
+                        padding: isMobile ? '12px 14px' : '14px 20px',
                         background: 'var(--color-surface-subtle)',
                         borderBottom: '1px solid var(--color-border)',
                         display: 'flex',
@@ -10982,7 +11145,14 @@ export default function GeneratePage() {
                       </div>
                     </div>
                   ) : manualEditMode && !isSelectedChapterStreaming ? (
-                    <div style={{ padding: '16px 24px 20px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div
+                      style={{
+                        padding: isMobile ? '12px 14px 16px' : '16px 24px 20px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
                       <div
                         style={{
                           display: 'flex',
@@ -11002,7 +11172,7 @@ export default function GeneratePage() {
                               onClick={() => setShowPlaceholderMenu((prev) => !prev)}
                               aria-expanded={showPlaceholderMenu}
                               className={`bm-btn bm-btn-sm ${showPlaceholderMenu ? 'bm-btn-primary' : 'bm-btn-soft'}`}
-                              style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                              style={{ height: isMobile ? '30px' : '26px', padding: '0 10px', fontSize: '12px' }}
                             >
                               <Building2 size={12} />
                               <span>插入企业字段 / 证照</span>
@@ -11010,26 +11180,61 @@ export default function GeneratePage() {
                             </button>
 
                             {showPlaceholderMenu && (
-                              <div
-                                role="dialog"
-                                aria-label="快捷插入企业字段与证照标签"
-                                style={{
-                                  position: 'absolute',
-                                  top: 'calc(100% + 6px)',
-                                  right: 0,
-                                  width: '430px',
-                                  maxWidth: '90vw',
-                                  zIndex: 40,
-                                  background: 'var(--color-surface)',
-                                  border: '1px solid var(--color-border)',
-                                  borderRadius: '10px',
-                                  boxShadow: 'var(--shadow-popover)',
-                                  padding: '10px',
-                                  display: 'flex',
-                                  flexDirection: 'column',
-                                  gap: '8px',
-                                }}
-                              >
+                              <>
+                                {isMobile && (
+                                  <div
+                                    aria-hidden="true"
+                                    onClick={() => setShowPlaceholderMenu(false)}
+                                    style={{
+                                      position: 'fixed',
+                                      inset: 0,
+                                      zIndex: 139,
+                                      background: 'rgba(15, 23, 42, 0.35)',
+                                    }}
+                                  />
+                                )}
+                                <div
+                                  role="dialog"
+                                  aria-label="快捷插入企业字段与证照标签"
+                                  style={
+                                    isMobile
+                                      ? {
+                                          position: 'fixed',
+                                          left: '12px',
+                                          right: '12px',
+                                          bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
+                                          width: 'min(430px, calc(100vw - 24px))',
+                                          maxWidth: 'calc(100vw - 24px)',
+                                          maxHeight: '72dvh',
+                                          margin: '0 auto',
+                                          zIndex: 140,
+                                          background: 'var(--color-surface)',
+                                          border: '1px solid var(--color-border)',
+                                          borderRadius: '12px',
+                                          boxShadow: 'var(--shadow-popover)',
+                                          padding: '12px',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          gap: '8px',
+                                        }
+                                      : {
+                                          position: 'absolute',
+                                          top: 'calc(100% + 6px)',
+                                          right: 0,
+                                          width: 'min(430px, calc(100vw - 24px))',
+                                          maxWidth: 'calc(100vw - 24px)',
+                                          zIndex: 40,
+                                          background: 'var(--color-surface)',
+                                          border: '1px solid var(--color-border)',
+                                          borderRadius: '10px',
+                                          boxShadow: 'var(--shadow-popover)',
+                                          padding: '10px',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          gap: '8px',
+                                        }
+                                  }
+                                >
                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
                                   <div className="bm-segmented" style={{ flex: 1 }}>
                                     <button
@@ -11059,14 +11264,20 @@ export default function GeneratePage() {
                                   </button>
                                 </div>
 
-                                <div style={{ maxHeight: '280px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '2px' }}>
+                                <div style={{ maxHeight: isMobile ? 'calc(72dvh - 110px)' : '280px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '2px' }}>
                                   {placeholderMenuTab === 'company' ? (
                                     <>
                                       <div>
                                         <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '5px' }}>
                                           企业基础信息（导出时自动从企业档案本地填充）
                                         </div>
-                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '5px' }}>
+                                        <div
+                                          style={{
+                                            display: 'grid',
+                                            gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
+                                            gap: '5px',
+                                          }}
+                                        >
                                           {COMPANY_QUICK_INSERT_ITEMS.filter((it) => it.group === 'basic').map((item) => (
                                             <button
                                               key={item.snippet}
@@ -11088,7 +11299,7 @@ export default function GeneratePage() {
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
                                                 {item.label}
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: 'var(--color-primary)', fontFamily: 'var(--font-mono)' }}>
+                                              <code style={{ fontSize: '10.5px', color: 'var(--color-primary)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
                                                 {item.snippet}
                                               </code>
                                             </button>
@@ -11101,7 +11312,13 @@ export default function GeneratePage() {
                                           <Lock size={11} />
                                           <span>本地敏感身份信息（永不传 AI / 向量库，仅导出本地写入）</span>
                                         </div>
-                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '5px' }}>
+                                        <div
+                                          style={{
+                                            display: 'grid',
+                                            gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
+                                            gap: '5px',
+                                          }}
+                                        >
                                           {COMPANY_QUICK_INSERT_ITEMS.filter((it) => it.group === 'sensitive').map((item) => (
                                             <button
                                               key={item.snippet}
@@ -11118,13 +11335,13 @@ export default function GeneratePage() {
                                                 background: '#f5f3ff',
                                                 cursor: 'pointer',
                                                 textAlign: 'left',
-                                                gridColumn: item.blockLine ? 'span 2' : undefined,
+                                                gridColumn: !isMobile && item.blockLine ? 'span 2' : undefined,
                                               }}
                                             >
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: '#5b21b6' }}>
                                                 {item.label}
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: '#6d28d9', fontFamily: 'var(--font-mono)' }}>
+                                              <code style={{ fontSize: '10.5px', color: '#6d28d9', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
                                                 {item.snippet}
                                               </code>
                                             </button>
@@ -11148,7 +11365,8 @@ export default function GeneratePage() {
                                                 display: 'flex',
                                                 alignItems: 'center',
                                                 justifyContent: 'space-between',
-                                                gap: '8px',
+                                                flexWrap: 'wrap',
+                                                gap: '6px 8px',
                                                 padding: '6px 9px',
                                                 borderRadius: '6px',
                                                 border: item.sensitive ? '1px solid #ddd6fe' : '1px solid var(--color-teal-border)',
@@ -11161,7 +11379,7 @@ export default function GeneratePage() {
                                                 {item.sensitive ? <Lock size={11} color="#6d28d9" /> : <Stamp size={11} color="var(--color-teal)" />}
                                                 <span>{item.label}</span>
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: item.sensitive ? '#6d28d9' : 'var(--color-teal)', fontFamily: 'var(--font-mono)' }}>
+                                              <code style={{ fontSize: '10.5px', color: item.sensitive ? '#6d28d9' : 'var(--color-teal)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
                                                 {item.snippet}
                                               </code>
                                             </button>
@@ -11183,7 +11401,8 @@ export default function GeneratePage() {
                                                 display: 'flex',
                                                 alignItems: 'center',
                                                 justifyContent: 'space-between',
-                                                gap: '8px',
+                                                flexWrap: 'wrap',
+                                                gap: '6px 8px',
                                                 padding: '6px 9px',
                                                 borderRadius: '6px',
                                                 border: '1px solid var(--color-border)',
@@ -11195,7 +11414,7 @@ export default function GeneratePage() {
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
                                                 {item.label}
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: 'var(--color-teal)', fontFamily: 'var(--font-mono)' }}>
+                                              <code style={{ fontSize: '10.5px', color: 'var(--color-teal)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
                                                 {item.snippet}
                                               </code>
                                             </button>
@@ -11213,6 +11432,7 @@ export default function GeneratePage() {
                                     display: 'flex',
                                     alignItems: 'center',
                                     justifyContent: 'space-between',
+                                    flexWrap: 'wrap',
                                     gap: '8px',
                                     fontSize: '11.5px',
                                     color: 'var(--color-text-secondary)',
@@ -11235,6 +11455,7 @@ export default function GeneratePage() {
                                   </button>
                                 </div>
                               </div>
+                              </>
                             )}
                           </div>
 
@@ -11242,7 +11463,7 @@ export default function GeneratePage() {
                             type="button"
                             onClick={handleInsertIllustrationPlaceholder}
                             className="bm-btn bm-btn-secondary bm-btn-sm"
-                            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                            style={{ height: isMobile ? '30px' : '26px', padding: '0 10px', fontSize: '12px' }}
                           >
                             <ImageIcon size={12} /> 在光标处插入 [插图位置]
                           </button>
@@ -11258,9 +11479,9 @@ export default function GeneratePage() {
                         placeholder="在此直接输入、补充修改或粘贴本章正文内容，完成后点击右上角「保存正文修改」..."
                         className="bm-textarea"
                         style={{
-                          minHeight: '500px',
-                          padding: '16px 18px',
-                          fontSize: '14px',
+                          minHeight: isMobile ? '52dvh' : '500px',
+                          padding: isMobile ? '12px 14px' : '16px 18px',
+                          fontSize: isMobile ? '16px' : '14px',
                           lineHeight: 1.75,
                           color: 'var(--color-text)',
                           borderColor: 'var(--color-border)',
@@ -11270,13 +11491,15 @@ export default function GeneratePage() {
                   ) : isSelectedChapterStreaming ? (
                     <div
                       style={{
-                        padding: '24px 28px',
-                        minHeight: '440px',
-                        maxHeight: '680px',
+                        padding: isMobile ? '16px 14px' : '24px 28px',
+                        minHeight: isMobile ? '280px' : '440px',
+                        maxHeight: isMobile ? '65dvh' : '680px',
                         overflowY: 'auto',
+                        WebkitOverflowScrolling: 'touch',
                         fontSize: '14px',
                         lineHeight: 1.75,
                         whiteSpace: 'pre-wrap',
+                        overflowWrap: 'anywhere',
                         color: 'var(--color-text-body)',
                         letterSpacing: '0.01em',
                       }}
@@ -11289,10 +11512,11 @@ export default function GeneratePage() {
                   ) : (
                     <div
                       style={{
-                        padding: '22px 28px',
-                        minHeight: '440px',
-                        maxHeight: '720px',
-                        overflowY: 'auto',
+                        padding: isMobile ? '14px 16px' : '22px 28px',
+                        minHeight: isMobile ? '260px' : '440px',
+                        maxHeight: isMobile ? 'none' : '720px',
+                        overflowY: isMobile ? 'visible' : 'auto',
+                        overflowWrap: 'anywhere',
                         color: 'var(--color-text-body)',
                         letterSpacing: '0.01em',
                       }}
@@ -11384,7 +11608,7 @@ export default function GeneratePage() {
                       flexWrap: 'wrap',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: '1 1 360px' }}>
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: isMobile ? '1 1 100%' : '1 1 360px', minWidth: 0 }}>
                       <div
                         style={{
                           width: '30px',
@@ -11560,6 +11784,7 @@ export default function GeneratePage() {
           style={{
             position: 'fixed',
             inset: 0,
+            padding: '12px',
             background: 'rgba(15, 23, 42, 0.42)',
             backdropFilter: 'blur(2px)',
             display: 'flex',
@@ -11571,8 +11796,10 @@ export default function GeneratePage() {
           <div
             className="bm-card bm-card-pad"
             style={{
-              width: '440px',
-              maxWidth: '90vw',
+              width: 'min(440px, calc(100vw - 24px))',
+              maxWidth: 'calc(100vw - 24px)',
+              maxHeight: '90dvh',
+              overflowY: 'auto',
               boxShadow: 'var(--shadow-popover)',
             }}
           >
@@ -11605,7 +11832,7 @@ export default function GeneratePage() {
             >
               {overwriteMsg}
             </p>
-            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               <button
                 type="button"
                 onClick={() => {
@@ -11694,6 +11921,11 @@ export default function GeneratePage() {
         .bm-outline-row:hover .bm-outline-actions,
         .bm-outline-row:focus-within .bm-outline-actions {
           opacity: 1;
+        }
+        @media (max-width: 767px) {
+          .bm-outline-actions {
+            opacity: 0.9;
+          }
         }
         .bm-outline-delete-btn:hover:not(:disabled) {
           background: var(--color-danger-light);

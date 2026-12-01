@@ -371,6 +371,21 @@ class TaskManager:
         effective_timeout = timeout or self._default_timeout
 
         async def _run():
+            from core.usage_context import bind_usage_context, current_usage_context
+
+            cur_ctx = current_usage_context()
+            bind_fields: dict[str, Any] = {
+                "task_id": task.task_id,
+                "action": task.task_type,
+                "source": "task",
+                "http_method": "",
+            }
+            if (cur_ctx is None or not cur_ctx.user_id) and task.owner_id:
+                bind_fields["user_id"] = task.owner_id
+            if (cur_ctx is None or not cur_ctx.project_id) and task.project_id:
+                bind_fields["project_id"] = task.project_id
+            bind_usage_context(**bind_fields)
+
             if task.cancel_event.is_set() or task.status == TaskStatus.CANCELLED:
                 return
             task.status = TaskStatus.RUNNING
@@ -449,20 +464,46 @@ class TaskManager:
             logger.info(f"[TaskManager] 清理了 {len(expired)} 个过期任务")
 
 
-async def ensure_task_access(task: AsyncTask, db: Any, current_user: Any) -> None:
-    """统一校验当前用户是否有权查询或取消指定异步任务。
+async def ensure_task_access(
+    task: AsyncTask,
+    db: Any,
+    current_user: Any,
+    *,
+    access: str | None = None,
+) -> None:
+    """统一校验当前用户是否有权查询或取消指定异步任务（纯 RBAC 权限码判定）。
 
     规则：
-    - 管理员直接放行（单机免登录默认本地用户 role == "admin" 自动兼容）；
-    - 若 task.project_id 存在，校验项目归属（load_project_with_access）；
+    - 单机免登录模式（is_auth_required()==False）直接放行；
+    - 取消/写操作（access='write' 或非 GET/HEAD 请求、无请求上下文）需本人或 `admin.projects.manage`；
+    - 查询/读操作（access='read' 或 GET/HEAD 请求）需本人或 `admin.projects.read`；
+    - 若 task.project_id 存在，按读写级别复用 `load_project_with_access`；
     - 若 task.owner_id 存在且与 current_user.id 不一致，抛 HTTP 403。
     """
     from fastapi import HTTPException
 
-    role = getattr(current_user, "role", "")
-    role_val = role.value if hasattr(role, "value") else str(role or "")
-    if role_val.strip().lower() == "admin":
+    from core.settings import get_settings
+    from core.usage_context import current_usage_context
+
+    if not get_settings().is_auth_required():
         return
+
+    if access in ("read", "write"):
+        effective_access = access
+    else:
+        ctx = current_usage_context()
+        method = (ctx.http_method if ctx else "").upper()
+        effective_access = "read" if method in ("GET", "HEAD") else "write"
+
+    if db is not None:
+        from services.middleware.rbac_middleware import has_permission
+
+        if effective_access == "write":
+            if await has_permission(db, current_user, "admin.projects.manage"):
+                return
+        else:
+            if await has_permission(db, current_user, "admin.projects.read"):
+                return
 
     current_uid = str(getattr(current_user, "id", "") or "")
 
@@ -470,7 +511,12 @@ async def ensure_task_access(task: AsyncTask, db: Any, current_user: Any) -> Non
         from services.middleware.rbac_middleware import load_project_with_access
 
         try:
-            await load_project_with_access(db, str(task.project_id), current_user)
+            await load_project_with_access(
+                db,
+                str(task.project_id),
+                current_user,
+                access=effective_access,
+            )
         except HTTPException as exc:
             if exc.status_code == 404:
                 if task.owner_id and str(task.owner_id) != current_uid:

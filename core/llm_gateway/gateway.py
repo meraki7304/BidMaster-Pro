@@ -19,6 +19,7 @@ from core.agent_framework.types import ToolCallItem, ToolCallResponse
 from core.exceptions import LLMGatewayError
 from core.llm_gateway.json_repair import JsonRepairEngine
 from core.settings import merge_http_headers, normalize_custom_headers, normalize_llm_protocol
+from core.usage_context import UsageContext, current_usage_context
 from core.usage_tracker import (
     estimate_messages_tokens,
     estimate_tokens_from_text,
@@ -231,6 +232,7 @@ class LLMGateway:
         max_tokens: int | None = None,
     ) -> str | AsyncGenerator[str, None]:
         """调用 LLM 获取文本响应（自动按当前协议分派并支持降级重试）。"""
+        usage_ctx = current_usage_context()
         effective_max_tokens = max_tokens or 8192
 
         last_error: Exception | None = None
@@ -258,6 +260,7 @@ class LLMGateway:
                         stream=stream,
                         response_format=response_format,
                         t0=t0,
+                        usage_ctx=usage_ctx,
                     )
                 elif attempt_protocol == "openai_responses":
                     result = await self._chat_openai_responses(
@@ -270,6 +273,7 @@ class LLMGateway:
                         stream=stream,
                         response_format=response_format,
                         t0=t0,
+                        usage_ctx=usage_ctx,
                     )
                 elif attempt_protocol == "anthropic":
                     result = await self._chat_anthropic(
@@ -282,6 +286,7 @@ class LLMGateway:
                         stream=stream,
                         response_format=response_format,
                         t0=t0,
+                        usage_ctx=usage_ctx,
                     )
                 else:
                     raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
@@ -416,6 +421,7 @@ class LLMGateway:
         max_tokens: int | None = None,
     ) -> ToolCallResponse:
         """支持多协议 function calling 的聊天接口。"""
+        usage_ctx = current_usage_context()
         last_error: Exception | None = None
         for attempt in range(self.max_retries):
             attempt_protocol, current_model, client, api_base, api_key = self._get_attempt_route(
@@ -431,6 +437,7 @@ class LLMGateway:
                         tool_choice=tool_choice,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        usage_ctx=usage_ctx,
                     )
                 if attempt_protocol == "openai_responses":
                     return await self._chat_with_tools_openai_responses(
@@ -442,6 +449,7 @@ class LLMGateway:
                         tool_choice=tool_choice,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        usage_ctx=usage_ctx,
                     )
                 if attempt_protocol == "anthropic":
                     return await self._chat_with_tools_anthropic(
@@ -453,6 +461,7 @@ class LLMGateway:
                         tool_choice=tool_choice,
                         temperature=temperature,
                         max_tokens=max_tokens,
+                        usage_ctx=usage_ctx,
                     )
                 raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
             except Exception as e:
@@ -482,6 +491,7 @@ class LLMGateway:
         stream: bool,
         response_format: dict | None,
         t0: float,
+        usage_ctx: UsageContext | None = None,
     ) -> str | AsyncGenerator[str, None]:
         kwargs: dict[str, Any] = {
             "model": model,
@@ -517,6 +527,7 @@ class LLMGateway:
                         model=model,
                         messages=messages,
                         t0=t0,
+                        usage_ctx=usage_ctx,
                     )
 
                 response = await client.chat.completions.create(**kwargs)
@@ -539,6 +550,7 @@ class LLMGateway:
                         latency_ms=latency_ms,
                         is_stream=False,
                         estimated=False,
+                        usage_ctx=usage_ctx,
                     )
                     usage_info = (
                         f"prompt_tokens={response.usage.prompt_tokens}, "
@@ -558,6 +570,7 @@ class LLMGateway:
                         latency_ms=latency_ms,
                         is_stream=False,
                         estimated=True,
+                        usage_ctx=usage_ctx,
                     )
                     usage_info = f"usage=estimated({est_p}+{est_c})"
 
@@ -589,6 +602,7 @@ class LLMGateway:
         tool_choice: str,
         temperature: float,
         max_tokens: int | None = None,
+        usage_ctx: UsageContext | None = None,
     ) -> ToolCallResponse:
         kwargs: dict[str, Any] = {
             "model": model,
@@ -623,6 +637,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=False,
+                usage_ctx=usage_ctx,
             )
         else:
             est_p = estimate_messages_tokens(messages)
@@ -643,6 +658,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=True,
+                usage_ctx=usage_ctx,
             )
 
         if msg.tool_calls:
@@ -783,6 +799,7 @@ class LLMGateway:
         stream: bool,
         response_format: dict | None,
         t0: float,
+        usage_ctx: UsageContext | None = None,
     ) -> str | AsyncGenerator[str, None]:
         url = self._build_responses_url(api_base)
         headers = merge_http_headers(
@@ -842,6 +859,7 @@ class LLMGateway:
                         model,
                         messages=messages,
                         t0=t0,
+                        usage_ctx=usage_ctx,
                     )
 
                 async with httpx.AsyncClient(timeout=300.0) as client:
@@ -869,6 +887,7 @@ class LLMGateway:
                         latency_ms=latency_ms,
                         is_stream=False,
                         estimated=False,
+                        usage_ctx=usage_ctx,
                     )
                 else:
                     est_p = estimate_messages_tokens(messages)
@@ -884,6 +903,7 @@ class LLMGateway:
                         latency_ms=latency_ms,
                         is_stream=False,
                         estimated=True,
+                        usage_ctx=usage_ctx,
                     )
 
                 logger.info(
@@ -913,6 +933,7 @@ class LLMGateway:
         *,
         messages: list[dict] | None = None,
         t0: float | None = None,
+        usage_ctx: UsageContext | None = None,
     ) -> AsyncGenerator[str, None]:
         current_event = ""
         recorded_usage = False
@@ -956,6 +977,7 @@ class LLMGateway:
                                 latency_ms=latency_ms,
                                 is_stream=True,
                                 estimated=False,
+                                usage_ctx=usage_ctx,
                             )
                             recorded_usage = True
                 elif ev_type in ("error", "response.failed"):
@@ -976,6 +998,7 @@ class LLMGateway:
                     latency_ms=latency_ms,
                     is_stream=True,
                     estimated=True,
+                    usage_ctx=usage_ctx,
                 )
             await resp.aclose()
             await client.aclose()
@@ -990,6 +1013,7 @@ class LLMGateway:
         tool_choice: str,
         temperature: float,
         max_tokens: int | None = None,
+        usage_ctx: UsageContext | None = None,
     ) -> ToolCallResponse:
         url = self._build_responses_url(api_base)
         headers = merge_http_headers(
@@ -1041,6 +1065,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=False,
+                usage_ctx=usage_ctx,
             )
         else:
             est_p = estimate_messages_tokens(messages)
@@ -1056,6 +1081,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=True,
+                usage_ctx=usage_ctx,
             )
         calls: list[ToolCallItem] = []
         for idx, item in enumerate(data.get("output") or []):
@@ -1197,6 +1223,7 @@ class LLMGateway:
         stream: bool,
         response_format: dict | None,
         t0: float,
+        usage_ctx: UsageContext | None = None,
     ) -> str | AsyncGenerator[str, None]:
         url = self._build_anthropic_url(api_base)
         headers = merge_http_headers(
@@ -1244,6 +1271,7 @@ class LLMGateway:
                 model,
                 messages=messages,
                 t0=t0,
+                usage_ctx=usage_ctx,
             )
 
         async with httpx.AsyncClient(timeout=300.0) as client:
@@ -1281,6 +1309,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=False,
+                usage_ctx=usage_ctx,
             )
         else:
             est_p = estimate_messages_tokens(messages)
@@ -1296,6 +1325,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=True,
+                usage_ctx=usage_ctx,
             )
 
         logger.info(
@@ -1312,6 +1342,7 @@ class LLMGateway:
         *,
         messages: list[dict] | None = None,
         t0: float | None = None,
+        usage_ctx: UsageContext | None = None,
     ) -> AsyncGenerator[str, None]:
         input_tokens = 0
         output_tokens = 0
@@ -1361,6 +1392,7 @@ class LLMGateway:
                     latency_ms=latency_ms,
                     is_stream=True,
                     estimated=False,
+                    usage_ctx=usage_ctx,
                 )
             elif output_parts:
                 est_p = estimate_messages_tokens(messages)
@@ -1376,6 +1408,7 @@ class LLMGateway:
                     latency_ms=latency_ms,
                     is_stream=True,
                     estimated=True,
+                    usage_ctx=usage_ctx,
                 )
             await resp.aclose()
             await client.aclose()
@@ -1390,6 +1423,7 @@ class LLMGateway:
         tool_choice: str,
         temperature: float,
         max_tokens: int | None = None,
+        usage_ctx: UsageContext | None = None,
     ) -> ToolCallResponse:
         url = self._build_anthropic_url(api_base)
         headers = merge_http_headers(
@@ -1438,6 +1472,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=False,
+                usage_ctx=usage_ctx,
             )
         else:
             est_p = estimate_messages_tokens(messages)
@@ -1453,6 +1488,7 @@ class LLMGateway:
                 latency_ms=latency_ms,
                 is_stream=False,
                 estimated=True,
+                usage_ctx=usage_ctx,
             )
 
         text_parts: list[str] = []
@@ -1576,6 +1612,7 @@ class LLMGateway:
         model: str = "",
         messages: list[dict] | None = None,
         t0: float | None = None,
+        usage_ctx: UsageContext | None = None,
     ) -> AsyncGenerator[str, None]:
         captured_usage = None
         output_parts: list[str] = []
@@ -1600,6 +1637,7 @@ class LLMGateway:
                     latency_ms=latency_ms,
                     is_stream=True,
                     estimated=False,
+                    usage_ctx=usage_ctx,
                 )
             elif output_parts:
                 est_p = estimate_messages_tokens(messages)
@@ -1615,6 +1653,7 @@ class LLMGateway:
                     latency_ms=latency_ms,
                     is_stream=True,
                     estimated=True,
+                    usage_ctx=usage_ctx,
                 )
 
     _MAX_USAGE_RECORDS = 1000
@@ -1628,6 +1667,7 @@ class LLMGateway:
         latency_ms: int = 0,
         is_stream: bool = False,
         estimated: bool = False,
+        usage_ctx: UsageContext | None = None,
     ):
         if not usage:
             return
@@ -1664,6 +1704,7 @@ class LLMGateway:
             latency_ms=latency_ms,
             is_stream=is_stream,
             estimated=estimated,
+            usage_ctx=usage_ctx,
         )
 
     def reset_local_usage(self) -> None:

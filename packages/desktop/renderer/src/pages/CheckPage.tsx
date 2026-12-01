@@ -7,6 +7,7 @@ import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
+import { useResponsive } from '../hooks/useResponsive';
 
 type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
@@ -786,6 +787,7 @@ function StructuredCheckView({
   onRerunSelfcheckMissing?: () => Promise<void>;
   selfcheckBusy?: boolean;
 }) {
+  const { isMobile } = useResponsive();
   const [statusFilter, setStatusFilter] = useState<'all' | StatusBucket>('all');
   const [selfcheckFilter, setSelfcheckFilter] = useState<'all' | 'pass' | 'fail' | 'pending' | 'manual'>('all');
   const [manualChecked, setManualChecked] = useState<Record<string, boolean>>({});
@@ -856,7 +858,7 @@ function StructuredCheckView({
   }
 
   return (
-    <div>
+    <div style={{ minWidth: 0, maxWidth: '100%' }}>
       {failed && errorMessage && (
         <div className="bm-callout bm-callout-danger" style={{ marginBottom: '12px' }}>
           <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
@@ -1022,7 +1024,7 @@ function StructuredCheckView({
 
             {/* 四态筛选条 */}
             <div className="bm-toolbar">
-              <div className="bm-segmented" role="tablist" aria-label="自查清单状态筛选">
+              <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="自查清单状态筛选">
                 {([
                   { key: 'all' as const, label: '全部', count: items.length },
                   { key: 'fail' as const, label: '不通过', count: failCnt },
@@ -1044,7 +1046,14 @@ function StructuredCheckView({
                   </button>
                 ))}
               </div>
-              <div className="bm-search-box" style={{ minWidth: '210px', flex: '0 1 280px' }}>
+              <div
+                className="bm-search-box"
+                style={{
+                  minWidth: isMobile ? 0 : '210px',
+                  flex: isMobile ? '1 1 100%' : '0 1 280px',
+                  width: isMobile ? '100%' : undefined,
+                }}
+              >
                 <span className="bm-search-icon"><Search size={13} /></span>
                 <input
                   value={searchQuery}
@@ -1056,7 +1065,7 @@ function StructuredCheckView({
             </div>
 
             {/* 自查四态明细表 */}
-            <div className="bm-table-wrap">
+            <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
               <table className="bm-table">
                 <thead>
                   <tr>
@@ -1140,7 +1149,7 @@ function StructuredCheckView({
         });
 
         return (
-          <div>
+          <div style={{ minWidth: 0, maxWidth: '100%' }}>
             <div className="bm-kpi-grid" style={{ marginBottom: '14px' }}>
               <div className="bm-kpi-card bm-kpi-accent-neutral">
                 <span className="bm-kpi-label">跨章节核查数</span>
@@ -1167,7 +1176,7 @@ function StructuredCheckView({
             </div>
 
             <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-              <div className="bm-segmented" role="tablist" aria-label="一致性状态筛选">
+              <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="一致性状态筛选">
                 {([
                   { key: 'all' as const, label: '全部', count: rows.length },
                   { key: 'fail' as const, label: '不一致', count: failCnt },
@@ -1188,7 +1197,14 @@ function StructuredCheckView({
                   </button>
                 ))}
               </div>
-              <div className="bm-search-box" style={{ minWidth: '220px', flex: '0 1 280px' }}>
+              <div
+                className="bm-search-box"
+                style={{
+                  minWidth: isMobile ? 0 : '220px',
+                  flex: isMobile ? '1 1 100%' : '0 1 280px',
+                  width: isMobile ? '100%' : undefined,
+                }}
+              >
                 <span className="bm-search-icon">
                   <Search size={13} />
                 </span>
@@ -1212,7 +1228,7 @@ function StructuredCheckView({
               </div>
             </div>
 
-            <div className="bm-table-wrap">
+            <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
               <table className="bm-table">
                 <thead>
                   <tr>
@@ -1361,7 +1377,7 @@ function StructuredCheckView({
         }
 
         return (
-          <div>
+          <div style={{ minWidth: 0, maxWidth: '100%' }}>
             {/* 顶部 4 格纯白人因汇总指标卡 */}
             <div className="bm-kpi-grid" style={{ marginBottom: '14px' }}>
               <div className="bm-kpi-card bm-kpi-accent-neutral">
@@ -1462,7 +1478,7 @@ function StructuredCheckView({
 
             {/* 筛选分段 + 关键词搜索栏 */}
             <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-              <div className="bm-segmented" role="tablist" aria-label="对比状态筛选">
+              <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="对比状态筛选">
                 {([
                   { key: 'all' as const, label: '全部', count: allRows.length },
                   { key: 'fail' as const, label: '不满足 / 负偏离', count: failCnt },
@@ -1484,7 +1500,14 @@ function StructuredCheckView({
                 ))}
               </div>
 
-              <div className="bm-search-box" style={{ minWidth: '220px', flex: '0 1 300px' }}>
+              <div
+                className="bm-search-box"
+                style={{
+                  minWidth: isMobile ? 0 : '220px',
+                  flex: isMobile ? '1 1 100%' : '0 1 300px',
+                  width: isMobile ? '100%' : undefined,
+                }}
+              >
                 <span className="bm-search-icon">
                   <Search size={13} />
                 </span>
@@ -1509,7 +1532,7 @@ function StructuredCheckView({
             </div>
 
             {/* 5 列招投标逐点对比明细表 */}
-            <div className="bm-table-wrap">
+            <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
               <table className="bm-table" style={{ tableLayout: 'fixed', minWidth: '820px' }}>
                 <thead>
                   <tr>
@@ -1761,7 +1784,7 @@ function StructuredCheckView({
           : [];
 
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0, maxWidth: '100%' }}>
             {/* 一票否决红色警示横幅 */}
             {isRiskScoreType && isVetoTriggered && (
               <div
@@ -1797,10 +1820,10 @@ function StructuredCheckView({
                   style={{
                     position: 'relative',
                     overflow: 'hidden',
-                    padding: '18px 20px',
+                    padding: isMobile ? '14px' : '18px 20px',
                     display: 'flex',
                     alignItems: 'center',
-                    gap: '20px',
+                    gap: isMobile ? '12px' : '20px',
                     flexWrap: 'wrap',
                   }}
                 >
@@ -1826,7 +1849,7 @@ function StructuredCheckView({
                       {higherIsBetter ? '满分 100' : '越低越安全'}
                     </div>
                   </div>
-                  <div style={{ flex: 1, minWidth: '200px' }}>
+                  <div style={{ flex: 1, minWidth: isMobile ? 0 : '200px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)' }}>{scoreTitle}</span>
                       <span className={`bm-badge ${badgeCls}`}>{riskLabel}</span>
@@ -1872,7 +1895,13 @@ function StructuredCheckView({
             {dimensions && Object.keys(dimensions).length > 0 && (
               <div>
                 <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '10px' }}>分维度评分明细</div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px' }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(min(100%, 260px), 1fr))',
+                    gap: '10px',
+                  }}
+                >
                   {Object.entries(dimensions).map(([dimKey, dimVal]) => {
                     const obj = (dimVal && typeof dimVal === 'object' && !Array.isArray(dimVal))
                       ? (dimVal as Record<string, unknown>)
@@ -1957,7 +1986,7 @@ function StructuredCheckView({
                 <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-danger)', marginBottom: '8px' }}>
                   内部重复片段（{internalSections.length} 处）
                 </div>
-                <div className="bm-table-wrap">
+                <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
                   <table className="bm-table">
                     <thead>
                       <tr>
@@ -1996,7 +2025,7 @@ function StructuredCheckView({
                 <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-warning-hover)', marginBottom: '8px' }}>
                   外部参考相似片段（{externalSections.length} 处）
                 </div>
-                <div className="bm-table-wrap">
+                <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
                   <table className="bm-table">
                     <thead>
                       <tr>
@@ -2129,7 +2158,7 @@ function StructuredCheckView({
 
             {/* 其余未知键值美化表 */}
             {remainingEntries.length > 0 && (
-              <div className="bm-table-wrap">
+              <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
                 <table className="bm-table">
                   <thead>
                     <tr>
@@ -2160,6 +2189,7 @@ function StructuredCheckView({
 }
 
 export default function CheckPage() {
+  const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
@@ -3478,7 +3508,7 @@ export default function CheckPage() {
         }}
       >
         <Upload size={22} color={file ? 'var(--color-success)' : 'var(--color-text-muted)'} style={{ margin: '0 auto 8px' }} />
-        <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text)' }}>
+        <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text)', wordBreak: 'break-all' }}>
           {file ? file.name : '点击上传文件'}
         </div>
         <div style={{ fontSize: '12px', color: file ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '4px' }}>
@@ -3589,10 +3619,17 @@ export default function CheckPage() {
       : null;
 
     return (
-      <div>
+      <div style={{ minWidth: 0, maxWidth: '100%' }}>
         {/* 全面检查末尾附带的综合风险评分与自查门禁摘要 */}
         {(attachedRisk || attachedSelfcheck) && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '12px', marginBottom: '16px' }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
+              gap: '12px',
+              marginBottom: '16px',
+            }}
+          >
             {attachedRisk && (
               <div className={`bm-callout ${attachedRisk.veto ? 'bm-callout-danger' : 'bm-callout-info'}`} style={{ margin: 0, flexDirection: 'column', gap: '4px' }}>
                 <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
@@ -3685,7 +3722,7 @@ export default function CheckPage() {
 
         {/* 顶部筛选与展开控制栏 */}
         <div className="bm-toolbar" style={{ marginBottom: '10px' }}>
-          <div className="bm-segmented" role="tablist" aria-label="审查项风险筛选">
+          <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="审查项风险筛选">
             <button
               type="button"
               role="tab"
@@ -3771,18 +3808,19 @@ export default function CheckPage() {
                   <div
                     onClick={() => toggleExpand(item.key)}
                     style={{
-                      padding: '13px 16px',
+                      padding: isMobile ? '12px' : '13px 16px',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
-                      gap: '12px',
+                      flexWrap: isMobile ? 'wrap' : undefined,
+                      gap: isMobile ? '8px' : '12px',
                       cursor: 'pointer',
                       background: isExpanded ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
                       transition: 'background-color var(--transition-fast)',
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-                      {isExpanded ? <ChevronDown size={16} color="var(--color-text-secondary)" /> : <ChevronRight size={16} color="var(--color-text-secondary)" />}
+                      {isExpanded ? <ChevronDown size={16} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} /> : <ChevronRight size={16} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />}
                       {!item.success ? (
                         <AlertTriangle size={16} color="var(--color-warning)" style={{ flexShrink: 0 }} />
                       ) : item.isHigh ? (
@@ -3792,7 +3830,7 @@ export default function CheckPage() {
                       ) : (
                         <CheckCircle2 size={16} color="var(--color-success)" style={{ flexShrink: 0 }} />
                       )}
-                      <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', flexShrink: 0 }}>
+                      <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', flexShrink: isMobile ? 1 : 0 }}>
                         {item.label}
                       </span>
                       {item.brief && (
@@ -3812,7 +3850,7 @@ export default function CheckPage() {
                   </div>
 
                   {isExpanded && (
-                    <div style={{ padding: '16px 18px', borderTop: '1px solid var(--color-border)', background: '#fcfcfd' }}>
+                    <div style={{ padding: isMobile ? '12px' : '16px 18px', borderTop: '1px solid var(--color-border)', background: '#fcfcfd', minWidth: 0, maxWidth: '100%' }}>
                       <StructuredCheckView raw={item.rawEntry} checkType={item.key} compact />
                     </div>
                   )}
@@ -3915,7 +3953,7 @@ export default function CheckPage() {
       <PageHelpGuide id="check-help-guide" moduleKey="check" />
 
       <div className="bm-toolbar">
-        <div className="bm-segmented" role="tablist" aria-label="标书审查模式">
+        <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="标书审查模式">
           <Tooltip
             title="外部标书对比"
             content="上传线下投标与招标文件直接审查"
@@ -4014,7 +4052,13 @@ export default function CheckPage() {
                     : '请上传投标文件'}
             </span>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '16px' }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+              gap: isMobile ? '12px' : '16px',
+            }}
+          >
             {renderUploadZone('投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', true)}
             {renderUploadZone('招标文件（可选）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', false)}
           </div>
@@ -4024,13 +4068,16 @@ export default function CheckPage() {
       {checkMode === 'project' && (
         <section aria-label="当前检查的投标项目" className="bm-card bm-card-pad">
           <div className="bm-card-header" style={{ marginBottom: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
               <h3 className="bm-section-title">
                 <FolderOpen size={16} color="var(--color-primary)" />
                 <span>当前检查的投标项目</span>
               </h3>
               {selectedProject ? (
-                <span className="bm-badge bm-badge-success">
+                <span
+                  className="bm-badge bm-badge-success"
+                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
                   当前项目：{selectedProject.name}
                 </span>
               ) : (
@@ -4271,7 +4318,7 @@ export default function CheckPage() {
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fill, minmax(212px, 1fr))',
+                        gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(min(100%, 212px), 1fr))',
                         gap: '10px',
                       }}
                     >
@@ -4375,6 +4422,7 @@ export default function CheckPage() {
             }}
             disabled={runDisabled}
             className="bm-btn bm-btn-primary bm-btn-lg"
+            style={isMobile ? { width: '100%', justifyContent: 'center' } : undefined}
           >
             <ShieldCheck size={16} />
             <span>
@@ -4448,16 +4496,19 @@ export default function CheckPage() {
       )}
 
       {results && (
-        <section ref={resultsSectionRef} aria-label="审查结果详情" className="bm-card bm-card-pad">
+        <section ref={resultsSectionRef} aria-label="审查结果详情" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
           <div className="bm-card-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
               <h3 className="bm-section-title">
                 <span>
                   检查结果 · {reportMeta?.typeLabel || checkOptions.find(o => o.key === resultCheckType)?.label || getReportTypeLabel(resultCheckType)}
                 </span>
               </h3>
               {reportMeta && reportMeta.source !== 'live' && (
-                <span className="bm-badge bm-badge-primary">
+                <span
+                  className="bm-badge bm-badge-primary"
+                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
                   {reportMeta.source === 'latest_report'
                     ? '最新历史报告'
                     : reportMeta.source === 'history_click'
@@ -4467,7 +4518,10 @@ export default function CheckPage() {
                 </span>
               )}
               {(results as Record<string, unknown>).source === 'upload' && (
-                <span className="bm-badge bm-badge-neutral">
+                <span
+                  className="bm-badge bm-badge-neutral"
+                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
                   上传文件
                   {typeof (results as Record<string, unknown>).bid_filename === 'string' && ` · ${String((results as Record<string, unknown>).bid_filename)}`}
                 </span>
@@ -4532,7 +4586,7 @@ export default function CheckPage() {
       {checkMode === 'project' && reports.length > 0 && (() => {
         const isHistoryOpen = showHistoryTable || !results;
         return (
-        <section aria-label="历史检查报告" className="bm-card bm-card-pad">
+        <section aria-label="历史检查报告" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
           <div className="bm-card-header" style={{ marginBottom: isHistoryOpen ? '12px' : 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <h3 className="bm-section-title">历史检查报告</h3>
@@ -4560,7 +4614,14 @@ export default function CheckPage() {
               <span>{reportExportMsg.text}</span>
             </div>
           )}
-          <div className="bm-table-wrap" style={{ overflow: 'visible' }}>
+          <div
+            className="bm-table-wrap"
+            style={
+              isMobile
+                ? { overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }
+                : { overflow: 'visible' }
+            }
+          >
             <table className="bm-table">
               <thead>
                 <tr>
@@ -4606,6 +4667,32 @@ export default function CheckPage() {
                             {isRowLoading ? <Loader2 size={12} className="animate-spin" /> : <Eye size={12} />}
                             <span>{isRowLoading ? '加载中...' : '查看'}</span>
                           </button>
+                          {isMobile ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleExportReport(report.id, 'pdf')}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                <Download size={12} />
+                                <span>PDF</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleExportReport(report.id, 'html')}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                <span>HTML</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleExportReport(report.id, 'markdown')}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                <span>MD</span>
+                              </button>
+                            </>
+                          ) : (
                           <details style={{ position: 'relative' }}>
                             <summary
                               className="bm-btn bm-btn-secondary bm-btn-sm"
@@ -4653,6 +4740,7 @@ export default function CheckPage() {
                               </button>
                             </div>
                           </details>
+                          )}
                         </div>
                       </td>
                     </tr>

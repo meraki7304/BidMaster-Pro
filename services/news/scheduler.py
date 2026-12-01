@@ -11,8 +11,9 @@ import httpx
 from sqlalchemy import select
 
 from core.skill_engine.base import SkillContext
+from core.usage_context import usage_scope
 from services.database import async_session, is_db_ready
-from services.models import MonitoringTask
+from services.models import MonitoringTask, User
 from services.news.skills.notification_skill import send_in_app_notification
 
 logger = logging.getLogger(__name__)
@@ -206,91 +207,110 @@ class NewsMonitorScheduler:
                 if not due_tasks:
                     return []
 
+                due_user_ids = {str(t.user_id) for t in due_tasks if t.user_id}
+                user_name_map: dict[str, str] = {}
+                if due_user_ids:
+                    u_rows = (
+                        await db.execute(
+                            select(User.id, User.name).where(User.id.in_(due_user_ids))
+                        )
+                    ).all()
+                    user_name_map = {str(uid): str(uname or "") for uid, uname in u_rows}
+
                 gateway = get_llm_gateway()
                 skill = NewsCrawlerSkill()
 
                 for task in due_tasks:
-                    try:
-                        existing_fps = await _get_user_fingerprints(db, str(task.user_id))
-                        ctx = SkillContext(
-                            project_id="",
-                            db=db,
-                            llm=gateway,
-                            parameters={
-                                "task_id": str(task.id),
-                                "keywords": task.keywords or "",
-                                "exclude_keywords": task.exclude_keywords or "",
-                                "must_contain_keywords": task.must_contain_keywords or "",
-                                "sites": task.sites or [],
-                                "biz_nets": task.biz_nets or [],
-                                "lookback_hours": task.lookback_hours or 72,
-                                "max_pages": task.max_pages or 2,
-                                "strict_filter": True,
-                                "existing_fingerprints": existing_fps,
-                            },
-                        )
-                        skill_result = await skill.safe_execute(ctx)
-                        if not skill_result.success:
+                    task_uid = str(task.user_id or "")
+                    with usage_scope(
+                        user_id=task_uid,
+                        user_name=user_name_map.get(task_uid, ""),
+                        scene="news_monitor",
+                        source="scheduler",
+                        action=str(task.name or "")[:80],
+                        task_id=str(task.id),
+                    ):
+                        try:
+                            existing_fps = await _get_user_fingerprints(db, task_uid)
+                            ctx = SkillContext(
+                                project_id="",
+                                db=db,
+                                llm=gateway,
+                                parameters={
+                                    "task_id": str(task.id),
+                                    "keywords": task.keywords or "",
+                                    "exclude_keywords": task.exclude_keywords or "",
+                                    "must_contain_keywords": task.must_contain_keywords or "",
+                                    "sites": task.sites or [],
+                                    "biz_nets": task.biz_nets or [],
+                                    "lookback_hours": task.lookback_hours or 72,
+                                    "max_pages": task.max_pages or 2,
+                                    "strict_filter": True,
+                                    "existing_fingerprints": existing_fps,
+                                },
+                            )
+                            skill_result = await skill.safe_execute(ctx)
+                            if not skill_result.success:
+                                executed.append({
+                                    "task_id": str(task.id),
+                                    "name": task.name,
+                                    "status": "failed",
+                                    "saved_count": 0,
+                                    "error": skill_result.error,
+                                })
+                                continue
+
+                            data = skill_result.data or {}
+                            items = data.get("results", [])
+                            saved_count = await _save_crawl_results(db, str(task.id), items)
+                            task.last_run_at = datetime.now()
+
+                            notified = False
+                            webhook_sent = False
+                            if saved_count > 0:
+                                notif_title = f"监控任务「{task.name}」发现 {saved_count} 条新标讯"
+                                summary_text = format_notice_summary(task.name, items, saved_count)
+                                await send_in_app_notification(
+                                    db,
+                                    task_uid,
+                                    title=notif_title,
+                                    content=summary_text,
+                                )
+                                notified = True
+
+                                webhook_target = (
+                                    (getattr(task, "webhook_url", None) or "").strip()
+                                    or (os.getenv("BIDMASTER_WEBHOOK_URL") or "").strip()
+                                )
+                                if webhook_target:
+                                    webhook_sent = await push_webhook_notification(
+                                        webhook_target,
+                                        notif_title,
+                                        summary_text,
+                                        saved_count=saved_count,
+                                        items=items,
+                                    )
+
+                            await db.commit()
                             executed.append({
                                 "task_id": str(task.id),
                                 "name": task.name,
-                                "status": "failed",
-                                "saved_count": 0,
-                                "error": skill_result.error,
+                                "status": "completed",
+                                "crawled_count": int(data.get("total_crawled", len(items))),
+                                "saved_count": saved_count,
+                                "notified": notified,
+                                "webhook_sent": webhook_sent,
                             })
-                            continue
-
-                        data = skill_result.data or {}
-                        items = data.get("results", [])
-                        saved_count = await _save_crawl_results(db, str(task.id), items)
-                        task.last_run_at = datetime.now()
-
-                        notified = False
-                        webhook_sent = False
-                        if saved_count > 0:
-                            notif_title = f"监控任务「{task.name}」发现 {saved_count} 条新标讯"
-                            summary_text = format_notice_summary(task.name, items, saved_count)
-                            await send_in_app_notification(
-                                db,
-                                str(task.user_id),
-                                title=notif_title,
-                                content=summary_text,
-                            )
-                            notified = True
-
-                            webhook_target = (
-                                (getattr(task, "webhook_url", None) or "").strip()
-                                or (os.getenv("BIDMASTER_WEBHOOK_URL") or "").strip()
-                            )
-                            if webhook_target:
-                                webhook_sent = await push_webhook_notification(
-                                    webhook_target,
-                                    notif_title,
-                                    summary_text,
-                                    saved_count=saved_count,
-                                    items=items,
-                                )
-
-                        await db.commit()
-                        executed.append({
-                            "task_id": str(task.id),
-                            "name": task.name,
-                            "status": "completed",
-                            "crawled_count": int(data.get("total_crawled", len(items))),
-                            "saved_count": saved_count,
-                            "notified": notified,
-                            "webhook_sent": webhook_sent,
-                        })
-                    except Exception as exc:
-                        await db.rollback()
-                        logger.warning("定时监控任务 %s (%s) 执行异常: %s", task.id, task.name, exc)
-                        executed.append({
-                            "task_id": str(task.id),
-                            "name": task.name,
-                            "status": "error",
-                            "saved_count": 0,
-                            "error": str(exc)[:200],
-                        })
+                        except Exception as exc:
+                            await db.rollback()
+                            logger.warning("定时监控任务 %s (%s) 执行异常: %s", task.id, task.name, exc)
+                            executed.append({
+                                "task_id": str(task.id),
+                                "name": task.name,
+                                "status": "error",
+                                "saved_count": 0,
+                                "error": str(exc)[:200],
+                            })
 
             return executed
 

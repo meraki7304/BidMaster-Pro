@@ -1,6 +1,7 @@
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, Check, ChevronRight, Lock } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
+import { useResponsive } from '../../hooks/useResponsive';
 import { getProjectWorkflowState } from '../../utils/workflow';
 import Tooltip from './Tooltip';
 
@@ -21,6 +22,7 @@ const pipelineSteps = [
 
 export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel }: StepHeaderProps) {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
@@ -34,12 +36,12 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
       style={{
         position: 'relative',
         overflow: 'hidden',
-        padding: '14px 20px',
-        marginBottom: '16px',
+        padding: isMobile ? '12px 14px' : '14px 20px',
+        marginBottom: isMobile ? '12px' : '16px',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        gap: '16px',
+        gap: isMobile ? '10px' : '16px',
         flexWrap: 'wrap',
       }}
     >
@@ -57,11 +59,11 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
       />
 
       {/* Left Title & Concise Subtitle */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 320px', minWidth: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '10px' : '12px', flex: '1 1 240px', minWidth: 0 }}>
         <div
           style={{
-            width: '34px',
-            height: '34px',
+            width: isMobile ? '30px' : '34px',
+            height: isMobile ? '30px' : '34px',
             borderRadius: '9px',
             background: `${color}14`,
             border: `1px solid ${color}33`,
@@ -69,7 +71,7 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            fontSize: '15px',
+            fontSize: isMobile ? '14px' : '15px',
             fontWeight: 700,
             flexShrink: 0,
             fontVariantNumeric: 'tabular-nums',
@@ -82,7 +84,7 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <h2
               style={{
-                fontSize: '17px',
+                fontSize: isMobile ? '15.5px' : '17px',
                 fontWeight: 700,
                 lineHeight: 1.3,
                 color: 'var(--color-text)',
@@ -110,13 +112,17 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
             <p
               title={subtitle}
               style={{
-                fontSize: '13px',
+                fontSize: isMobile ? '12px' : '13px',
                 lineHeight: 1.45,
                 color: 'var(--color-text-secondary)',
                 margin: '2px 0 0',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
+                ...(isMobile
+                  ? {}
+                  : {
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }),
               }}
             >
               {subtitle}
@@ -126,9 +132,21 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
       </div>
 
       {/* Right Clickable Stepper Capsule + Primary Next CTA */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0, flexWrap: 'wrap' }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: isMobile ? 'space-between' : 'flex-end',
+          gap: isMobile ? '8px' : '10px',
+          flexShrink: 0,
+          flexWrap: 'wrap',
+          width: isMobile ? '100%' : undefined,
+          maxWidth: '100%',
+        }}
+      >
         <nav
           aria-label="投标流程步骤"
+          className="bm-scroll-tabs"
           style={{
             display: 'inline-flex',
             alignItems: 'center',

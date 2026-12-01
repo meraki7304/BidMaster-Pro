@@ -53,6 +53,7 @@ import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 import CompanyProfilePanel from '../components/company/CompanyProfilePanel';
 import CompanyAssetsPanel from '../components/company/CompanyAssetsPanel';
+import { useResponsive } from '../hooks/useResponsive';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.md', '.html'];
 
@@ -223,6 +224,7 @@ function getFileExt(name: string): string {
 }
 
 export default function KnowledgePage() {
+  const { isMobile } = useResponsive();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const parsedQuery = useMemo(() => parseKnowledgeSearchParams(searchParams), [searchParams]);
@@ -320,7 +322,14 @@ export default function KnowledgePage() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<KnowledgeSearchResult[] | null>(null);
   const [kbFilter, setKbFilter] = useState('');
-  const [kbSidebarCollapsed, setKbSidebarCollapsed] = useState(false);
+  const [kbSidebarCollapsed, setKbSidebarCollapsed] = useState<boolean>(() => isMobile);
+  const prevIsMobileRef = useRef(isMobile);
+  useEffect(() => {
+    if (prevIsMobileRef.current !== isMobile) {
+      setKbSidebarCollapsed(isMobile);
+      prevIsMobileRef.current = isMobile;
+    }
+  }, [isMobile]);
   const [showSearchTest, setShowSearchTest] = useState(false);
 
   const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId) || null;
@@ -578,6 +587,7 @@ export default function KnowledgePage() {
 
   // 切换知识库时清空旧的检索与非进行中的上传队列，避免跨库混淆
   const handleSelectKb = (kbId: string) => {
+    if (isMobile) setKbSidebarCollapsed(true);
     if (kbId === selectedKbId) return;
     setSelectedKbId(kbId);
     setDeleteConfirmId('');
@@ -610,6 +620,7 @@ export default function KnowledgePage() {
         updateUploadSnapshot({ kbId: res.data.id, uploadQueue: [] });
       }
       await loadKnowledgeBases(res.data.id);
+      if (isMobile) setKbSidebarCollapsed(true);
     } catch (err: unknown) {
       setCreateError(getApiErrorMessage(err, '创建知识库失败'));
     } finally {
@@ -878,7 +889,7 @@ export default function KnowledgePage() {
                       : 'bm-badge-neutral'
                 }`}
                 title={embeddingConfig?.model ? `当前检索模型：${embeddingConfig.model}` : '未检测到检索模型配置'}
-                style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                style={{ maxWidth: isMobile ? '100%' : '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
               >
                 <Database size={12} style={{ flexShrink: 0 }} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -925,7 +936,12 @@ export default function KnowledgePage() {
       </div>
 
       {/* 顶部三功能分区页签（与 URL ?tab=kb|profile|assets 双向同步） */}
-      <div className="bm-tabs-underline" role="tablist" aria-label="企业资料与知识库功能切换">
+      <div
+        className="bm-tabs-underline bm-scroll-tabs"
+        role="tablist"
+        aria-label="企业资料与知识库功能切换"
+        style={{ maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap', WebkitOverflowScrolling: 'touch' }}
+      >
         <button
           type="button"
           role="tab"
@@ -1036,7 +1052,7 @@ export default function KnowledgePage() {
             gap: '12px',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1, minWidth: '240px' }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1, minWidth: isMobile ? 0 : '240px' }}>
             <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
             <div>
               <strong>未配置资料检索模型密钥：</strong>
@@ -1063,14 +1079,14 @@ export default function KnowledgePage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: showLeftSidebar ? '308px minmax(0, 1fr)' : 'minmax(0, 1fr)',
-              gap: '18px',
+              gridTemplateColumns: !isMobile && showLeftSidebar ? '308px minmax(0, 1fr)' : 'minmax(0, 1fr)',
+              gap: isMobile ? '14px' : '18px',
               alignItems: 'start',
             }}
           >
             {/* 左侧栏：知识库列表 */}
             {showLeftSidebar && (
-              <section className="bm-card bm-card-pad-sm">
+              <section className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
                 <div className="bm-card-header" style={{ marginBottom: '12px' }}>
                   <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
                     <span>知识库列表</span>
@@ -1105,9 +1121,10 @@ export default function KnowledgePage() {
                         type="button"
                         onClick={() => setKbSidebarCollapsed(true)}
                         title="收起左侧列表，扩大右侧操作区"
-                        className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                        className={isMobile ? 'bm-btn bm-btn-ghost bm-btn-sm' : 'bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon'}
                       >
                         <PanelLeftClose size={14} />
+                        {isMobile && <span>收起</span>}
                       </button>
                     )}
                   </div>
@@ -1326,6 +1343,7 @@ export default function KnowledgePage() {
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
+                          flexWrap: 'wrap',
                           gap: '8px',
                         }}
                       >
@@ -1376,7 +1394,7 @@ export default function KnowledgePage() {
                 gap: '12px',
               }}
             >
-              <div style={{ minWidth: 0, flex: '1 1 260px' }}>
+              <div style={{ minWidth: 0, flex: isMobile ? '1 1 100%' : '1 1 260px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   {!showLeftSidebar && (
                     <>
@@ -1387,7 +1405,7 @@ export default function KnowledgePage() {
                         title="展开左侧知识库列表"
                       >
                         <PanelLeftOpen size={13} />
-                        <span>展开列表 ({knowledgeBases.length})</span>
+                        <span>{isMobile ? `切换知识库 (${knowledgeBases.length})` : `展开列表 (${knowledgeBases.length})`}</span>
                       </button>
                       <select
                         aria-label="切换知识库"
@@ -1398,7 +1416,12 @@ export default function KnowledgePage() {
                           setSearchError(null);
                         }}
                         className="bm-select bm-select-sm"
-                        style={{ width: 'auto', maxWidth: '240px', fontWeight: 600 }}
+                        style={{
+                          width: isMobile ? '100%' : 'auto',
+                          maxWidth: isMobile ? '100%' : '240px',
+                          minWidth: 0,
+                          fontWeight: 600,
+                        }}
                       >
                         {knowledgeBases.map((kb) => (
                           <option key={kb.id} value={kb.id}>
@@ -1409,7 +1432,7 @@ export default function KnowledgePage() {
                     </>
                   )}
                   {showLeftSidebar && (
-                    <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+                    <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0, wordBreak: 'break-word' }}>
                       {selectedKb.name}
                     </h3>
                   )}
@@ -1419,10 +1442,10 @@ export default function KnowledgePage() {
                   创建时间：{formatDateTime(selectedKb.created_at)}
                 </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', maxWidth: '100%' }}>
                 <span
                   className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                  style={{ maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  style={{ maxWidth: isMobile ? '100%' : '200px', overflow: 'hidden', textOverflow: 'ellipsis' }}
                   title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
                 >
                   {currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
@@ -1450,7 +1473,7 @@ export default function KnowledgePage() {
                   <Upload size={15} color="var(--color-primary)" />
                   <span>上传公司资料文档</span>
                 </h3>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   {uploadQueue.length > 0 && !uploading && (
                     <button
                       type="button"
@@ -1597,7 +1620,10 @@ export default function KnowledgePage() {
 
               {/* 本次上传任务与切片结果表格 */}
               {uploadQueue.length > 0 && (
-                <div className="bm-table-wrap" style={{ marginTop: '14px' }}>
+                <div
+                  className="bm-table-wrap"
+                  style={{ marginTop: '14px', overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}
+                >
                   <table className="bm-table">
                     <thead>
                       <tr>
@@ -1785,7 +1811,14 @@ export default function KnowledgePage() {
               {showSearchTest && (
                 <>
               <div className="bm-filter-bar">
-                <div className="bm-search-box" style={{ flex: 1, minWidth: '220px' }}>
+                <div
+                  className="bm-search-box"
+                  style={{
+                    flex: isMobile ? '1 1 100%' : 1,
+                    minWidth: isMobile ? 0 : '220px',
+                    width: isMobile ? '100%' : undefined,
+                  }}
+                >
                   <span className="bm-search-icon">
                     <Search size={14} />
                   </span>
@@ -2003,10 +2036,10 @@ export default function KnowledgePage() {
             </section>
           </div>
         ) : (
-          <section className="bm-card bm-empty" style={{ padding: '64px 24px' }}>
+          <section className="bm-card bm-empty" style={{ padding: isMobile ? '36px 16px' : '64px 24px' }}>
             <BookOpen size={40} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
             <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              请先在左侧选择或新建一个企业知识库
+              {isMobile ? '请先在上方选择或新建一个企业知识库' : '请先在左侧选择或新建一个企业知识库'}
             </div>
             <div style={{ fontSize: '13px', marginBottom: '18px' }}>
               按资质、业绩或历史标书分类创建，便于写作时引用

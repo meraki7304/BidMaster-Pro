@@ -11,6 +11,7 @@ import FormatPage from './pages/FormatPage';
 import KnowledgePage from './pages/KnowledgePage';
 import NewsPage from './pages/NewsPage';
 import SettingsPage from './pages/SettingsPage';
+import AdminConsolePage from './pages/AdminConsolePage';
 import LoginPage from './pages/LoginPage';
 import { DEFAULT_LOCAL_USER, useAppStore } from './stores/appStore';
 import { getProjectWorkflowState, type WorkflowStepNumber } from './utils/workflow';
@@ -373,6 +374,7 @@ export default function App() {
           <Route path="/format" element={<FormatPage />} />
           <Route path="/knowledge" element={<KnowledgePage />} />
           <Route path="/news" element={<NewsPage />} />
+          <Route path="/admin" element={<AdminConsolePage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/dashboard" replace />} />

@@ -480,3 +480,88 @@ class CompanyAsset(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
     profile = relationship("CompanyProfile", back_populates="assets")
+
+
+class UsageLog(Base):
+    """全链路模型/向量/生图调用流水（不设 users/projects 外键以保留离职/删除后的历史账单）。"""
+
+    __tablename__ = "usage_logs"
+    __table_args__ = (
+        Index("ix_usage_logs_user_created", "user_id", "created_at"),
+        Index("ix_usage_logs_project_created", "project_id", "created_at"),
+        Index("ix_usage_logs_scene_created", "scene", "created_at"),
+        Index("ix_usage_logs_cap_created", "capability", "created_at"),
+        Index("ix_usage_logs_provider_model", "provider_id", "model"),
+    )
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+    user_id = Column(String(36), nullable=True)
+    user_name = Column(String(100), default="", nullable=False)
+    project_id = Column(String(36), nullable=True)
+    project_name = Column(String(200), default="", nullable=False)
+    scene = Column(String(40), default="other", nullable=False)
+    action = Column(String(80), default="", nullable=False)
+    source = Column(String(16), default="api", nullable=False)
+    task_id = Column(String(36), default="", nullable=False)
+    capability = Column(String(16), nullable=False)  # llm / embedding / image
+    provider_id = Column(String(64), default="", nullable=False)
+    provider_name = Column(String(120), default="", nullable=False)
+    model = Column(String(200), default="", nullable=False)
+    protocol = Column(String(40), default="", nullable=False)
+    prompt_tokens = Column(Integer, default=0, nullable=False)
+    completion_tokens = Column(Integer, default=0, nullable=False)
+    total_tokens = Column(Integer, default=0, nullable=False)
+    input_texts = Column(Integer, default=0, nullable=False)
+    images_count = Column(Integer, default=0, nullable=False)
+    image_size = Column(String(32), default="", nullable=False)
+    latency_ms = Column(Integer, default=0, nullable=False)
+    is_stream = Column(Boolean, default=False, nullable=False)
+    estimated = Column(Boolean, default=False, nullable=False)
+
+
+class ModelPrice(Base):
+    """模型参考单价表（按供应商 + 模型维度维护，供管理中心实时折算参考费用）。"""
+
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        UniqueConstraint("provider_id", "model", name="uq_model_prices_provider_model"),
+    )
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    provider_id = Column(String(64), default="", nullable=False)
+    model = Column(String(200), nullable=False)
+    input_price_per_mtok = Column(Float, nullable=True)   # 元 / 百万输入 Token
+    output_price_per_mtok = Column(Float, nullable=True)  # 元 / 百万输出 Token
+    image_price = Column(Float, nullable=True)            # 元 / 张（AI 生图）
+    currency = Column(String(8), default="CNY", nullable=False)
+    updated_by = Column(String(36), nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+
+class AuditLog(Base):
+    """安全与管理操作审计日志（不设外键，保留操作者与目标快照）。"""
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        Index("ix_audit_logs_category_created", "category", "created_at"),
+        Index("ix_audit_logs_actor_created", "actor_id", "created_at"),
+        Index("ix_audit_logs_target", "target_type", "target_id"),
+        Index("ix_audit_logs_action_created", "action", "created_at"),
+    )
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+    actor_id = Column(String(36), nullable=True)
+    actor_name = Column(String(100), default="", nullable=False)
+    actor_email = Column(String(255), default="", nullable=False)
+    category = Column(String(32), nullable=False)
+    action = Column(String(64), nullable=False)
+    target_type = Column(String(32), default="", nullable=False)
+    target_id = Column(String(64), default="", nullable=False)
+    target_name = Column(String(200), default="", nullable=False)
+    result = Column(String(16), default="success", nullable=False)  # success / failure / denied
+    client_ip = Column(String(64), default="", nullable=False)
+    user_agent = Column(String(255), default="", nullable=False)
+    detail = Column(JSON, default=dict)

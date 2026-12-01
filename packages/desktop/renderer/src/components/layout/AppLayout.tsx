@@ -6,10 +6,12 @@ import Header from './Header';
 import FloatingAssistant from '../company/FloatingAssistant';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
+import { useResponsive } from '../../hooks/useResponsive';
 import { getValidStoredToken, subscribeAgentDisabled, type AgentDisabledNotice } from '../../services/api';
 
 export default function AppLayout() {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const token = useAppStore((s) => s.token);
   const hydrated = useAppStore((s) => s._hydrated);
   const authRequired = useAppStore((s) => s.authRequired);
@@ -104,7 +106,10 @@ export default function AppLayout() {
   }
 
   return (
-    <div style={{ display: 'flex', height: '100vh', overflow: 'hidden', background: 'var(--color-bg)' }}>
+    <div
+      className="bm-app-shell"
+      style={{ display: 'flex', overflow: 'hidden', background: 'var(--color-bg)' }}
+    >
       <Sidebar />
       <div
         style={{
@@ -121,7 +126,10 @@ export default function AppLayout() {
           style={{
             flex: 1,
             overflow: 'auto',
-            padding: '20px 28px 64px',
+            WebkitOverflowScrolling: 'touch',
+            padding: isMobile
+              ? '14px 12px calc(56px + env(safe-area-inset-bottom, 0px))'
+              : '20px 28px 64px',
             background: 'var(--color-bg)',
           }}
         >

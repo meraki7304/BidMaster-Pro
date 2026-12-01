@@ -1,216 +1,60 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import case, func, select
 
 from core.settings import get_settings
+from services.audit import record_audit
 from services.database import get_db
-from services.models import Analysis, Chapter, Document, DocumentType, Outline, Project, ProjectStatus, User
-from services.middleware.rbac_middleware import get_current_user, require_permission, load_project_with_access
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    has_permission,
+    load_project_with_access,
+    require_permission,
+)
+from services.models import Document, DocumentType, Project, ProjectStatus, User
+from services.project_ops import (
+    PROJECT_STAGE_ORDER as _PROJECT_STAGE_ORDER,
+    advance_project_status,
+    archive_project_state,
+    build_projects_last_activity as _build_projects_last_activity,
+    build_projects_workflow as _build_projects_workflow,
+    delete_project_cascade,
+    empty_workflow as _empty_workflow,
+    restore_project_state,
+    status_str,
+)
 
 router = APIRouter()
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".wps", ".md"}
 
-_PROJECT_STAGE_ORDER: dict[str, int] = {
-    ProjectStatus.CREATED.value: 0,
-    ProjectStatus.ANALYZING.value: 1,
-    ProjectStatus.INTERPRETING.value: 2,
-    ProjectStatus.OUTLINING.value: 3,
-    ProjectStatus.GENERATING.value: 4,
-    ProjectStatus.CHECKING.value: 5,
-    ProjectStatus.FORMATTING.value: 6,
-    ProjectStatus.COMPLETED.value: 7,
-}
-
-
-def advance_project_status(project: Project | None, target_status: str | ProjectStatus) -> bool:
-    """单调推进项目状态（按流水线阶段序），永不降级且永不覆盖 completed / archived。"""
-    if project is None:
-        return False
-    cur = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
-    target = target_status.value if isinstance(target_status, ProjectStatus) else str(target_status or "")
-    if cur in (ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value):
-        return False
-    cur_rank = _PROJECT_STAGE_ORDER.get(cur)
-    target_rank = _PROJECT_STAGE_ORDER.get(target)
-    if target_rank is None:
-        return False
-    if cur_rank is not None and target_rank <= cur_rank:
-        return False
-    project.status = target
-    return True
-
-
-def _is_admin_user(user: User) -> bool:
-    role = getattr(user, "role", "")
-    role_val = role.value if hasattr(role, "value") else str(role or "")
-    return role_val.strip().lower() == "admin"
-
 
 def _clean_filename(filename: str | None) -> str:
     """清洗上传文件名：去目录部分与非法字符，防路径穿越与同名覆盖。"""
     import re
-    import uuid
 
     name = Path(filename or "").name
     name = re.sub(r'[\\/:*?"<>|\s]+', "_", name)
     return name or f"upload_{uuid.uuid4().hex[:8]}"
 
 
-def _has_interpret_analysis(raw_dims) -> bool:
-    """判断 Analysis.dimensions 是否包含有效招标解读结果（与 /interpret/analysis 同源口径）。"""
-    from services.interpret.persistence import has_valid_interpret_analysis
-
-    return has_valid_interpret_analysis(raw_dims)
-
-
-def _trimmed_len(col):
-    """兼容 SQLite / PostgreSQL 的多空白剔除长度表达式（剥离 \\r、\\n、\\t、空格与全角空格）。"""
-    cleaned = func.coalesce(col, "")
-    for ws in ("\r", "\n", "\t", " ", "\u3000"):
-        cleaned = func.replace(cleaned, ws, "")
-    return func.length(func.trim(cleaned))
-
-
-def _empty_workflow(has_tender_doc: bool = False) -> dict:
-    return {
-        "has_tender_doc": has_tender_doc,
-        "has_parsed_doc": False,
-        "interpret_completed": False,
-        "has_outline": False,
-        "total_chapters": 0,
-        "generated_chapters": 0,
-        "partial_chapters": 0,
-        "can_enter_generate": False,
-        "can_enter_export": False,
-    }
-
-
-async def _build_projects_workflow(db: AsyncSession, project_ids: list[str]) -> dict[str, dict]:
-    """批量聚合项目三步流程真实进度（单次批量 SQL，不拉取大文本字段，避免 N+1）。"""
-    if not project_ids:
-        return {}
-
-    doc_rows = (
-        await db.execute(
-            select(
-                Document.project_id,
-                func.count(Document.id),
-                func.sum(
-                    case(
-                        (_trimmed_len(Document.parsed_content) > 0, 1),
-                        else_=0,
-                    )
-                ),
-            )
-            .where(
-                Document.project_id.in_(project_ids),
-                Document.type == DocumentType.TENDER.value,
-            )
-            .group_by(Document.project_id)
-        )
-    ).all()
-    doc_stats = {
-        str(pid): (int(total or 0) > 0, int(parsed or 0) > 0)
-        for pid, total, parsed in doc_rows
-    }
-
-    analysis_rows = (
-        await db.execute(
-            select(Analysis.project_id, Analysis.dimensions).where(
-                Analysis.project_id.in_(project_ids)
-            )
-        )
-    ).all()
-    interpret_done_map = {
-        str(pid): _has_interpret_analysis(dims)
-        for pid, dims in analysis_rows
-    }
-
-    outline_rows = (
-        await db.execute(
-            select(Outline.project_id, Outline.tree).where(
-                Outline.project_id.in_(project_ids)
-            )
-        )
-    ).all()
-    outline_tree_map = {
-        str(pid): (
-            (isinstance(tree, dict) and bool(tree.get("chapters")))
-            or (isinstance(tree, list) and len(tree) > 0)
-        )
-        for pid, tree in outline_rows
-    }
-
-    has_body = _trimmed_len(Chapter.content) > 0
-    is_partial = func.coalesce(Chapter.status, "") == "partial"
-    chapter_rows = (
-        await db.execute(
-            select(
-                Chapter.project_id,
-                func.count(Chapter.id),
-                func.sum(
-                    case(
-                        (has_body & (~is_partial), 1),
-                        else_=0,
-                    )
-                ),
-                func.sum(
-                    case(
-                        (has_body & is_partial, 1),
-                        else_=0,
-                    )
-                ),
-            )
-            .where(Chapter.project_id.in_(project_ids))
-            .group_by(Chapter.project_id)
-        )
-    ).all()
-    chapter_stats = {
-        str(pid): (int(total or 0), int(generated or 0), int(partial or 0))
-        for pid, total, generated, partial in chapter_rows
-    }
-
-    result: dict[str, dict] = {}
-    for pid in project_ids:
-        has_tender_doc, has_parsed_doc = doc_stats.get(pid, (False, False))
-        interpret_completed = interpret_done_map.get(pid, False)
-        total_chapters, generated_chapters, partial_chapters = chapter_stats.get(pid, (0, 0, 0))
-        has_outline = outline_tree_map.get(pid, False) or total_chapters > 0
-        # 完成招标解读后解锁第 2 步；同时兼容历史已直接建大纲/章节的存量项目
-        can_enter_generate = interpret_completed or has_outline or generated_chapters > 0 or partial_chapters > 0
-        # 至少生成 1 个已完成（非 partial 草稿）章节正文后解锁第 3 步标书导出
-        can_enter_export = can_enter_generate and generated_chapters > 0
-        result[pid] = {
-            "has_tender_doc": has_tender_doc,
-            "has_parsed_doc": has_parsed_doc,
-            "interpret_completed": interpret_completed,
-            "has_outline": has_outline,
-            "total_chapters": total_chapters,
-            "generated_chapters": generated_chapters,
-            "partial_chapters": partial_chapters,
-            "can_enter_generate": can_enter_generate,
-            "can_enter_export": can_enter_export,
-        }
-    return result
-
-
 @router.get("/")
 async def list_projects(
-    scope: str = Query("mine", description="可见范围：mine(默认本人) / all(仅管理员全量)"),
+    scope: str = Query("mine", description="可见范围：mine(默认本人) / all(需 admin.projects.read 权限)"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     scope_val = (scope or "mine").strip().lower()
     if scope_val == "all":
-        if not _is_admin_user(current_user):
-            raise HTTPException(status_code=403, detail="仅管理员可查看全部用户项目")
+        if not await has_permission(db, current_user, "admin.projects.read"):
+            raise HTTPException(status_code=403, detail="权限不足: 需要 admin.projects.read 才能查看全部用户项目")
         stmt = select(Project).order_by(Project.created_at.desc())
     elif scope_val in ("mine", ""):
         stmt = (
@@ -222,19 +66,36 @@ async def list_projects(
         raise HTTPException(status_code=400, detail=f"无效的 scope 参数: {scope}")
 
     result = await db.execute(stmt)
-    projects = result.scalars().all()
-    workflow_map = await _build_projects_workflow(db, [str(p.id) for p in projects])
-    return {"projects": [
-        {
-            "id": str(p.id),
-            "name": p.name,
-            "user_id": str(p.user_id) if p.user_id is not None else None,
-            "status": p.status.value if isinstance(p.status, ProjectStatus) else p.status,
-            "created_at": p.created_at.isoformat() if p.created_at else None,
-            "workflow": workflow_map.get(str(p.id), _empty_workflow()),
-        }
-        for p in projects
-    ]}
+    projects = list(result.scalars().all())
+    project_ids = [str(p.id) for p in projects]
+    workflow_map = await _build_projects_workflow(db, project_ids)
+    activity_map = await _build_projects_last_activity(db, projects)
+
+    projects.sort(
+        key=lambda p: (
+            activity_map.get(str(p.id)) or p.updated_at or p.created_at or datetime.min,
+            p.created_at or datetime.min,
+        ),
+        reverse=True,
+    )
+
+    items = []
+    for p in projects:
+        pid = str(p.id)
+        last_dt = activity_map.get(pid) or p.updated_at or p.created_at
+        items.append(
+            {
+                "id": pid,
+                "name": p.name,
+                "user_id": str(p.user_id) if p.user_id is not None else None,
+                "status": status_str(p.status),
+                "created_at": p.created_at.isoformat() if p.created_at else None,
+                "updated_at": last_dt.isoformat() if last_dt else None,
+                "workflow": workflow_map.get(pid, _empty_workflow()),
+            }
+        )
+
+    return {"projects": items}
 
 
 @router.post("/")
@@ -286,7 +147,7 @@ async def create_project(
     return {
         "project_id": str(project.id),
         "name": project.name,
-        "status": project.status if isinstance(project.status, str) else project.status.value,
+        "status": status_str(project.status),
         "workflow": _empty_workflow(has_tender_doc=bool(tender_file)),
     }
 
@@ -297,21 +158,20 @@ async def get_project(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
-    if project.user_id != current_user.id and not _is_admin_user(current_user):
-        raise HTTPException(status_code=403, detail="无权访问该项目")
-    workflow_map = await _build_projects_workflow(db, [str(project.id)])
+    project = await load_project_with_access(db, project_id, current_user, access="read")
+    pid = str(project.id)
+    workflow_map = await _build_projects_workflow(db, [pid])
+    activity_map = await _build_projects_last_activity(db, [project])
+    last_dt = activity_map.get(pid) or project.updated_at or project.created_at
     return {
-        "id": str(project.id),
+        "id": pid,
         "name": project.name,
         "user_id": str(project.user_id) if project.user_id is not None else None,
-        "status": project.status.value if isinstance(project.status, ProjectStatus) else project.status,
+        "status": status_str(project.status),
         "config": project.config,
         "created_at": project.created_at.isoformat() if project.created_at else None,
-        "workflow": workflow_map.get(str(project.id), _empty_workflow()),
+        "updated_at": last_dt.isoformat() if last_dt else None,
+        "workflow": workflow_map.get(pid, _empty_workflow()),
     }
 
 
@@ -319,35 +179,55 @@ async def get_project(
 async def update_project_status(
     project_id: str,
     status: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("project.update")),
 ):
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
-    if project.user_id != current_user.id and not _is_admin_user(current_user):
-        raise HTTPException(status_code=403, detail="无权修改该项目")
+    project = await load_project_with_access(db, project_id, current_user, access="write")
     try:
         new_status = ProjectStatus(status).value
     except ValueError:
         raise HTTPException(status_code=400, detail=f"无效状态: {status}")
 
     # 只允许沿流水线前进或归档，禁止任意跳转（如 created → completed）
-    current = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status)
+    current = status_str(project.status)
     forward_map = {
-        ProjectStatus.CREATED.value: [ProjectStatus.ANALYZING.value, ProjectStatus.INTERPRETING.value,
-                                      ProjectStatus.OUTLINING.value, ProjectStatus.ARCHIVED.value],
-        ProjectStatus.ANALYZING.value: [ProjectStatus.INTERPRETING.value, ProjectStatus.OUTLINING.value,
-                                        ProjectStatus.ARCHIVED.value],
-        ProjectStatus.INTERPRETING.value: [ProjectStatus.OUTLINING.value, ProjectStatus.ARCHIVED.value],
-        ProjectStatus.OUTLINING.value: [ProjectStatus.GENERATING.value, ProjectStatus.CHECKING.value,
-                                        ProjectStatus.ARCHIVED.value],
-        ProjectStatus.GENERATING.value: [ProjectStatus.CHECKING.value, ProjectStatus.FORMATTING.value,
-                                         ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value],
-        ProjectStatus.CHECKING.value: [ProjectStatus.FORMATTING.value, ProjectStatus.GENERATING.value,
-                                       ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value],
-        ProjectStatus.FORMATTING.value: [ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value],
+        ProjectStatus.CREATED.value: [
+            ProjectStatus.ANALYZING.value,
+            ProjectStatus.INTERPRETING.value,
+            ProjectStatus.OUTLINING.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
+        ProjectStatus.ANALYZING.value: [
+            ProjectStatus.INTERPRETING.value,
+            ProjectStatus.OUTLINING.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
+        ProjectStatus.INTERPRETING.value: [
+            ProjectStatus.OUTLINING.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
+        ProjectStatus.OUTLINING.value: [
+            ProjectStatus.GENERATING.value,
+            ProjectStatus.CHECKING.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
+        ProjectStatus.GENERATING.value: [
+            ProjectStatus.CHECKING.value,
+            ProjectStatus.FORMATTING.value,
+            ProjectStatus.COMPLETED.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
+        ProjectStatus.CHECKING.value: [
+            ProjectStatus.FORMATTING.value,
+            ProjectStatus.GENERATING.value,
+            ProjectStatus.COMPLETED.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
+        ProjectStatus.FORMATTING.value: [
+            ProjectStatus.COMPLETED.value,
+            ProjectStatus.ARCHIVED.value,
+        ],
         ProjectStatus.COMPLETED.value: [ProjectStatus.ARCHIVED.value],
         ProjectStatus.ARCHIVED.value: [ProjectStatus.CREATED.value],
     }
@@ -359,25 +239,10 @@ async def update_project_status(
 
     wf = (await _build_projects_workflow(db, [str(project.id)])).get(str(project.id), _empty_workflow())
 
-    target_status = new_status
+    audit_action: str | None = None
     if current == ProjectStatus.ARCHIVED.value and new_status == ProjectStatus.CREATED.value:
-        # 从归档态恢复时，结合真实产物与归档前状态恢复真实阶段，不一律打回 created
-        cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
-        prev_status = str(cfg.pop("status_before_archive", "") or "").strip()
-        if wf.get("can_enter_export"):
-            target_status = (
-                ProjectStatus.COMPLETED.value
-                if prev_status == ProjectStatus.COMPLETED.value
-                else ProjectStatus.GENERATING.value
-            )
-        elif wf.get("has_outline"):
-            target_status = ProjectStatus.OUTLINING.value
-        elif wf.get("interpret_completed") or wf.get("has_parsed_doc"):
-            target_status = ProjectStatus.INTERPRETING.value
-        else:
-            target_status = ProjectStatus.CREATED.value
-        if isinstance(project.config, dict) and "status_before_archive" in project.config:
-            project.config = cfg
+        _, target_status = restore_project_state(project, wf)
+        audit_action = "project.restore"
     elif current != new_status:
         if new_status in (
             ProjectStatus.OUTLINING.value,
@@ -397,11 +262,32 @@ async def update_project_status(
                 detail="请先生成至少一个已完成章节正文后再进入该阶段",
             )
         if new_status == ProjectStatus.ARCHIVED.value:
-            cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
-            cfg["status_before_archive"] = current
-            project.config = cfg
+            _, target_status = archive_project_state(project)
+            audit_action = "project.archive"
+        else:
+            target_status = new_status
+            project.status = target_status
+    else:
+        target_status = current
 
-    project.status = target_status
+    if audit_action:
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="project",
+            action=audit_action,
+            target_type="project",
+            target_id=str(project.id),
+            target_name=project.name or "",
+            result="success",
+            detail={
+                "previous_status": current,
+                "new_status": target_status,
+                "via": "projects_router",
+            },
+        )
+
     await db.flush()
     return {"project_id": str(project.id), "status": project.status, "workflow": wf}
 
@@ -409,79 +295,40 @@ async def update_project_status(
 @router.delete("/{project_id}")
 async def delete_project(
     project_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("project.delete")),
 ):
     """删除项目：先取消活跃任务并清缓存，再清理 DB 关联记录与磁盘上传/导出/检查点文件。"""
-    import shutil
+    project = await load_project_with_access(db, project_id, current_user, access="write")
+    proj_name = project.name or ""
+    owner_id = str(project.user_id)
+    proj_status = status_str(project.status)
 
-    result = await db.execute(select(Project).where(Project.id == project_id))
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="项目不存在")
-    if project.user_id != current_user.id and not _is_admin_user(current_user):
-        raise HTTPException(status_code=403, detail="无权删除该项目")
+    delete_res = await delete_project_cascade(db, project)
 
-    # 删库前先真正取消该项目下所有活跃后台任务，并清理路由级任务映射缓存，防孤儿协程继续写库
-    from core.task_manager import TaskManager
-
-    TaskManager.instance().cancel_project_tasks(project_id)
-    try:
-        from services.routers import interpret as interpret_router
-
-        interpret_router.clear_project_task_cache(project_id)
-    except Exception:
-        pass
-    try:
-        from services.routers import generate as generate_router
-
-        generate_router.clear_project_task_cache(project_id)
-    except Exception:
-        pass
-
-    from sqlalchemy import delete as sa_delete
-
-    from services.models import Analysis, Chapter, CheckReport, Outline
-
-    # 显式按依赖顺序删除子记录（FK 无 ondelete、relationship 无 cascade，
-    # 依赖 DB 级联会 IntegrityError）；tender_doc_id 先置空避免引用悬挂
-    project.tender_doc_id = None
-    await db.execute(sa_delete(CheckReport).where(CheckReport.project_id == project.id))
-    await db.execute(sa_delete(Chapter).where(Chapter.project_id == project.id))
-    await db.execute(sa_delete(Outline).where(Outline.project_id == project.id))
-    await db.execute(sa_delete(Analysis).where(Analysis.project_id == project.id))
-    await db.execute(sa_delete(Document).where(Document.project_id == project.id))
-    await db.delete(project)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="project",
+        action="project.delete",
+        target_type="project",
+        target_id=str(project_id),
+        target_name=proj_name,
+        result="success",
+        detail={
+            "name": proj_name,
+            "owner_id": owner_id,
+            "status": proj_status,
+            "chapters_count": delete_res["chapters_count"],
+            "documents_count": delete_res["documents_count"],
+            "freed_bytes": delete_res["freed_bytes"],
+            "via": "projects_router",
+        },
+    )
     await db.flush()
-
-    settings = get_settings()
-
-    projects_root = settings.get_projects_dir().resolve()
-    project_dir = (projects_root / project_id).resolve()
-    # 只删除 projects 根下的项目目录，避免误删
-    if projects_root in project_dir.parents and project_dir.exists():
-        shutil.rmtree(project_dir, ignore_errors=True)
-
-    exports_root = settings.get_exports_dir().resolve()
-    export_dir = (exports_root / project_id).resolve()
-    if exports_root in export_dir.parents and export_dir.exists():
-        shutil.rmtree(export_dir, ignore_errors=True)
-
-    checkpoints_root = settings.get_checkpoints_dir().resolve()
-    for cp_candidate in (
-        checkpoints_root / project_id,
-        checkpoints_root / f"{project_id}.json",
-        checkpoints_root / f"{project_id}.tmp",
-    ):
-        cp_resolved = cp_candidate.resolve()
-        if checkpoints_root not in cp_resolved.parents or not cp_resolved.exists():
-            continue
-        if cp_resolved.is_dir():
-            shutil.rmtree(cp_resolved, ignore_errors=True)
-        elif cp_resolved.is_file():
-            cp_resolved.unlink(missing_ok=True)
-
-    return {"success": True, "project_id": project_id}
+    return {"success": True, "project_id": project_id, "freed_bytes": delete_res["freed_bytes"]}
 
 
 @router.post("/{project_id}/gate/{stage}")
@@ -495,7 +342,7 @@ async def confirm_gate(
     from services.models import Outline
 
     # 闸门状态按项目归属校验，防止对他人项目放行阶段
-    await load_project_with_access(db, project_id, current_user)
+    await load_project_with_access(db, project_id, current_user, access="write")
 
     valid_stages = {g["stage"] for g in GATE_DEFINITIONS}
     if stage not in valid_stages:
@@ -535,7 +382,8 @@ async def list_gates(
     current_user: User = Depends(get_current_user),
 ):
     from core.agent_engine.gate_keeper import GateKeeper
-    await load_project_with_access(db, project_id, current_user)
+
+    await load_project_with_access(db, project_id, current_user, access="read")
     gk = GateKeeper()
     passed = gk.list_passed_stages(project_id)
     gates = gk.list_gates(project_id)

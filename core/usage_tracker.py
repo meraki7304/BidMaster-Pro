@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from core.settings import get_settings
+from core.usage_context import UsageContext, current_usage_context, emit_usage_event
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +344,31 @@ def _normalize_loaded_state(raw: Any) -> dict[str, Any]:
     return state
 
 
+def _extract_usage_context_fields(usage_ctx: UsageContext | None = None) -> dict[str, str]:
+    ctx = usage_ctx if usage_ctx is not None else current_usage_context()
+    if ctx is None:
+        return {
+            "user_id": "",
+            "user_name": "",
+            "project_id": "",
+            "project_name": "",
+            "scene": "other",
+            "action": "",
+            "source": "system",
+            "task_id": "",
+        }
+    return {
+        "user_id": ctx.user_id or "",
+        "user_name": ctx.user_name or "",
+        "project_id": ctx.project_id or "",
+        "project_name": ctx.project_name or "",
+        "scene": ctx.scene or "other",
+        "action": ctx.action or "",
+        "source": ctx.source or "api",
+        "task_id": ctx.task_id or "",
+    }
+
+
 class _ModelUsageTracker:
     """线程安全的模型调用统计器，自动按当前配置路径同步本地 JSON 文件。"""
 
@@ -445,6 +471,7 @@ class _ModelUsageTracker:
         latency_ms: int = 0,
         is_stream: bool = False,
         estimated: bool = False,
+        usage_ctx: UsageContext | None = None,
     ) -> None:
         p_tok = _safe_int(prompt_tokens)
         c_tok = _safe_int(completion_tokens)
@@ -454,7 +481,10 @@ class _ModelUsageTracker:
         lat = _safe_int(latency_ms)
         pid, pname = infer_provider_info(provider_id, provider_name, api_base)
         clean_model = (model or "").strip() or "unknown"
+        clean_protocol = (protocol or "openai").strip()
         now_iso = _utc_now_iso()
+        now_local = datetime.now()
+        ctx_fields = _extract_usage_context_fields(usage_ctx)
 
         with self._lock:
             target_path = self._ensure_loaded_locked()
@@ -474,7 +504,7 @@ class _ModelUsageTracker:
                 provider_id=pid,
                 provider_name=pname,
                 model=clean_model,
-                protocol=(protocol or "openai").strip(),
+                protocol=clean_protocol,
             )
             bucket["requests"] += 1
             if is_stream:
@@ -493,7 +523,7 @@ class _ModelUsageTracker:
                 "provider_id": pid,
                 "provider_name": pname,
                 "model": clean_model,
-                "protocol": (protocol or "openai").strip(),
+                "protocol": clean_protocol,
                 "prompt_tokens": p_tok,
                 "completion_tokens": c_tok,
                 "total_tokens": t_tok,
@@ -504,9 +534,31 @@ class _ModelUsageTracker:
                 "latency_ms": lat,
                 "is_stream": bool(is_stream),
                 "estimated": bool(estimated),
+                "user_name": ctx_fields["user_name"],
+                "project_name": ctx_fields["project_name"],
+                "scene": ctx_fields["scene"],
             })
             self._state["updated_at"] = now_iso
             self._save_locked(target_path)
+
+        emit_usage_event({
+            "created_at": now_local,
+            **ctx_fields,
+            "capability": "llm",
+            "provider_id": pid,
+            "provider_name": pname,
+            "model": clean_model,
+            "protocol": clean_protocol,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": t_tok,
+            "input_texts": 0,
+            "images_count": 0,
+            "image_size": "",
+            "latency_ms": lat,
+            "is_stream": bool(is_stream),
+            "estimated": bool(estimated),
+        })
 
     def record_embedding(
         self,
@@ -521,6 +573,7 @@ class _ModelUsageTracker:
         api_base: str = "",
         latency_ms: int = 0,
         estimated: bool = False,
+        usage_ctx: UsageContext | None = None,
     ) -> None:
         texts_cnt = _safe_int(input_texts)
         p_tok = _safe_int(prompt_tokens)
@@ -532,6 +585,8 @@ class _ModelUsageTracker:
         pid, pname = infer_provider_info(provider_id, provider_name, api_base)
         clean_model = (model or "").strip() or "unknown"
         now_iso = _utc_now_iso()
+        now_local = datetime.now()
+        ctx_fields = _extract_usage_context_fields(usage_ctx)
 
         with self._lock:
             target_path = self._ensure_loaded_locked()
@@ -579,9 +634,31 @@ class _ModelUsageTracker:
                 "latency_ms": lat,
                 "is_stream": False,
                 "estimated": bool(estimated),
+                "user_name": ctx_fields["user_name"],
+                "project_name": ctx_fields["project_name"],
+                "scene": ctx_fields["scene"],
             })
             self._state["updated_at"] = now_iso
             self._save_locked(target_path)
+
+        emit_usage_event({
+            "created_at": now_local,
+            **ctx_fields,
+            "capability": "embedding",
+            "provider_id": pid,
+            "provider_name": pname,
+            "model": clean_model,
+            "protocol": "openai",
+            "prompt_tokens": p_tok,
+            "completion_tokens": 0,
+            "total_tokens": t_tok,
+            "input_texts": texts_cnt,
+            "images_count": 0,
+            "image_size": "",
+            "latency_ms": lat,
+            "is_stream": False,
+            "estimated": bool(estimated),
+        })
 
     def record_image(
         self,
@@ -595,6 +672,7 @@ class _ModelUsageTracker:
         image_protocol: str = "",
         total_tokens: int = 0,
         latency_ms: int = 0,
+        usage_ctx: UsageContext | None = None,
     ) -> None:
         img_cnt = max(1, _safe_int(images_count, default=1))
         t_tok = _safe_int(total_tokens)
@@ -602,7 +680,10 @@ class _ModelUsageTracker:
         size_label = (image_size or "").strip()
         pid, pname = infer_provider_info(provider_id, provider_name, api_base)
         clean_model = (model or "").strip() or "unknown"
+        clean_protocol = (image_protocol or "openai_image").strip()
         now_iso = _utc_now_iso()
+        now_local = datetime.now()
+        ctx_fields = _extract_usage_context_fields(usage_ctx)
 
         with self._lock:
             target_path = self._ensure_loaded_locked()
@@ -619,7 +700,7 @@ class _ModelUsageTracker:
                 provider_id=pid,
                 provider_name=pname,
                 model=clean_model,
-                protocol=(image_protocol or "openai_image").strip(),
+                protocol=clean_protocol,
             )
             bucket["requests"] += 1
             bucket["images_generated"] += img_cnt
@@ -635,7 +716,7 @@ class _ModelUsageTracker:
                 "provider_id": pid,
                 "provider_name": pname,
                 "model": clean_model,
-                "protocol": (image_protocol or "openai_image").strip(),
+                "protocol": clean_protocol,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "total_tokens": t_tok,
@@ -646,9 +727,31 @@ class _ModelUsageTracker:
                 "latency_ms": lat,
                 "is_stream": False,
                 "estimated": False,
+                "user_name": ctx_fields["user_name"],
+                "project_name": ctx_fields["project_name"],
+                "scene": ctx_fields["scene"],
             })
             self._state["updated_at"] = now_iso
             self._save_locked(target_path)
+
+        emit_usage_event({
+            "created_at": now_local,
+            **ctx_fields,
+            "capability": "image",
+            "provider_id": pid,
+            "provider_name": pname,
+            "model": clean_model,
+            "protocol": clean_protocol,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": t_tok,
+            "input_texts": 0,
+            "images_count": img_cnt,
+            "image_size": size_label,
+            "latency_ms": lat,
+            "is_stream": False,
+            "estimated": False,
+        })
 
     def get_report(self, recent_limit: int = _DEFAULT_RECENT_LIMIT) -> dict[str, Any]:
         with self._lock:
@@ -762,6 +865,7 @@ def record_llm_usage(
     latency_ms: int = 0,
     is_stream: bool = False,
     estimated: bool = False,
+    usage_ctx: UsageContext | None = None,
 ) -> None:
     _tracker.record_llm(
         model=model,
@@ -775,6 +879,7 @@ def record_llm_usage(
         latency_ms=latency_ms,
         is_stream=is_stream,
         estimated=estimated,
+        usage_ctx=usage_ctx,
     )
 
 
@@ -790,6 +895,7 @@ def record_embedding_usage(
     api_base: str = "",
     latency_ms: int = 0,
     estimated: bool = False,
+    usage_ctx: UsageContext | None = None,
 ) -> None:
     _tracker.record_embedding(
         model=model,
@@ -802,6 +908,7 @@ def record_embedding_usage(
         api_base=api_base,
         latency_ms=latency_ms,
         estimated=estimated,
+        usage_ctx=usage_ctx,
     )
 
 
@@ -816,6 +923,7 @@ def record_image_usage(
     image_protocol: str = "",
     total_tokens: int = 0,
     latency_ms: int = 0,
+    usage_ctx: UsageContext | None = None,
 ) -> None:
     _tracker.record_image(
         model=model,
@@ -827,6 +935,7 @@ def record_image_usage(
         image_protocol=image_protocol,
         total_tokens=total_tokens,
         latency_ms=latency_ms,
+        usage_ctx=usage_ctx,
     )
 
 

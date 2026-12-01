@@ -38,6 +38,7 @@ import {
   type CompanyProfile,
 } from '../../services/companyApi';
 import { useAppStore } from '../../stores/appStore';
+import { useResponsive } from '../../hooks/useResponsive';
 
 interface CompanyAssetsPanelProps {
   profiles: CompanyProfile[];
@@ -90,6 +91,7 @@ export default function CompanyAssetsPanel({
   onSwitchToProfile,
   onOpenAdvisor,
 }: CompanyAssetsPanelProps) {
+  const { isMobile } = useResponsive();
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
 
@@ -363,6 +365,11 @@ export default function CompanyAssetsPanel({
     if (openUpload) {
       setShowUploadBox(true);
     }
+    if (isMobile) {
+      window.requestAnimationFrame(() => {
+        detailPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
   };
 
   const handlePickFile = (file: File | null) => {
@@ -532,7 +539,12 @@ export default function CompanyAssetsPanel({
               value={selectedProfileId}
               onChange={(e) => onSelectProfile(e.target.value)}
               className="bm-select bm-select-sm"
-              style={{ width: 'auto', minWidth: '220px', maxWidth: '340px', fontWeight: 600 }}
+              style={{
+                width: isMobile ? '100%' : 'auto',
+                minWidth: isMobile ? 0 : '220px',
+                maxWidth: isMobile ? '100%' : '340px',
+                fontWeight: 600,
+              }}
             >
               {profiles.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -571,9 +583,15 @@ export default function CompanyAssetsPanel({
               <button
                 type="button"
                 onClick={() => {
-                  setShowUploadBox((v) => !v);
+                  const nextOpen = !showUploadBox;
+                  setShowUploadBox(nextOpen);
                   setUploadError(null);
                   setUploadSuccess(null);
+                  if (nextOpen && isMobile) {
+                    window.requestAnimationFrame(() => {
+                      detailPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    });
+                  }
                 }}
                 className="bm-btn bm-btn-primary bm-btn-sm"
               >
@@ -659,7 +677,7 @@ export default function CompanyAssetsPanel({
 
       {/* 筛选与搜索条 */}
       <div className="bm-toolbar">
-        <div className="bm-segmented" role="tablist" aria-label="证照状态筛选">
+        <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="证照状态筛选">
           {[
             { id: 'all' as const, label: '全部槽位' },
             { id: 'uploaded' as const, label: '已上传' },
@@ -679,7 +697,7 @@ export default function CompanyAssetsPanel({
           ))}
         </div>
 
-        <div className="bm-search-box" style={{ width: '240px' }}>
+        <div className="bm-search-box" style={{ width: isMobile ? '100%' : '240px', minWidth: isMobile ? 0 : undefined }}>
           <span className="bm-search-icon">
             <Search size={13} />
           </span>
@@ -697,8 +715,8 @@ export default function CompanyAssetsPanel({
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1.35fr) minmax(340px, 1fr)',
-          gap: '18px',
+          gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'minmax(0, 1.35fr) minmax(340px, 1fr)',
+          gap: isMobile ? '14px' : '18px',
           alignItems: 'start',
         }}
       >
@@ -734,7 +752,7 @@ export default function CompanyAssetsPanel({
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(225px, 1fr))',
+                    gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(min(100%, 225px), 1fr))',
                     gap: '10px',
                   }}
                 >
@@ -986,11 +1004,18 @@ export default function CompanyAssetsPanel({
         {/* 右栏：当前槽位详情、上传表单与多页预览 */}
         <div
           ref={detailPanelRef}
-          style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0, position: 'sticky', top: '12px' }}
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '14px',
+            minWidth: 0,
+            position: isMobile ? 'static' : 'sticky',
+            top: isMobile ? undefined : '12px',
+          }}
         >
           {/* 所选槽位标题卡 + 一键复制证照标签 */}
           <section className="bm-card bm-card-pad-sm">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '8px' }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                   <h3 style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
@@ -1041,9 +1066,9 @@ export default function CompanyAssetsPanel({
                 type="button"
                 onClick={() => void handleCopy(buildCertTag(selectedSlotMeta.slot_key))}
                 className="bm-quick-chip"
-                style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px' }}
+                style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
               >
-                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)' }}>
+                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
                   {buildCertTag(selectedSlotMeta.slot_key)}
                 </code>
                 {copiedText === buildCertTag(selectedSlotMeta.slot_key) ? (
@@ -1058,11 +1083,11 @@ export default function CompanyAssetsPanel({
                   type="button"
                   onClick={() => void handleCopy(getCompositeIdTag(selectedSlotMeta.slot_key)!)}
                   className="bm-quick-chip"
-                  style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px' }}
+                  style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
                   title="正反面自动同页成对贴图快捷标签"
                 >
                   <span>正反面成对：</span>
-                  <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)' }}>
+                  <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
                     {getCompositeIdTag(selectedSlotMeta.slot_key)}
                   </code>
                   {copiedText === getCompositeIdTag(selectedSlotMeta.slot_key) ? (
@@ -1207,7 +1232,7 @@ export default function CompanyAssetsPanel({
                   />
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
                   <div>
                     <label className="bm-label">证书编号（选填）</label>
                     <input
@@ -1230,7 +1255,7 @@ export default function CompanyAssetsPanel({
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
                   <div>
                     <label className="bm-label">发证日期</label>
                     <input
@@ -1241,7 +1266,7 @@ export default function CompanyAssetsPanel({
                     />
                   </div>
                   <div>
-                    <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
                       <span>有效期至</span>
                       <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', fontWeight: 400, cursor: 'pointer' }}>
                         <input
@@ -1558,7 +1583,7 @@ export default function CompanyAssetsPanel({
                             placeholder="证照标题"
                             className="bm-input bm-input-sm"
                           />
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '6px' }}>
                             <input
                               type="text"
                               value={editDraft.cert_no || ''}
@@ -1574,7 +1599,7 @@ export default function CompanyAssetsPanel({
                               className="bm-input bm-input-sm"
                             />
                           </div>
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '6px' }}>
                             <input
                               type="text"
                               value={editDraft.issue_date || ''}
@@ -1629,10 +1654,10 @@ export default function CompanyAssetsPanel({
                                   void handleCopy(`[[证照:${asset.slot_key}:${asset.title}]]`)
                                 }
                                 className="bm-quick-chip"
-                                style={{ padding: '2px 7px', fontSize: '11px', gap: '4px' }}
+                                style={{ padding: '2px 7px', fontSize: '11px', gap: '4px', maxWidth: '100%', flexWrap: 'wrap' }}
                               >
                                 <span>精准引用：</span>
-                                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)' }}>
+                                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
                                   {`[[证照:${asset.slot_key}:${asset.title}]]`}
                                 </code>
                                 {copiedText === `[[证照:${asset.slot_key}:${asset.title}]]` ? (
@@ -1655,6 +1680,7 @@ export default function CompanyAssetsPanel({
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'space-between',
+                            flexWrap: 'wrap',
                             gap: '8px',
                           }}
                         >
@@ -1703,16 +1729,16 @@ export default function CompanyAssetsPanel({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            padding: '24px',
+            padding: isMobile ? '12px' : '24px',
           }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
             className="bm-card"
             style={{
-              maxWidth: '960px',
+              maxWidth: 'min(960px, calc(100vw - 24px))',
               width: '100%',
-              maxHeight: '90vh',
+              maxHeight: '90dvh',
               display: 'flex',
               flexDirection: 'column',
               overflow: 'hidden',
@@ -1723,13 +1749,14 @@ export default function CompanyAssetsPanel({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                padding: '12px 16px',
+                gap: '8px',
+                padding: isMobile ? '10px 12px' : '12px 16px',
                 borderBottom: '1px solid var(--color-border)',
                 background: 'var(--color-surface-subtle)',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-word' }}>
                   {lightbox.asset.title}
                 </span>
                 <span className="bm-badge bm-badge-neutral">
@@ -1749,7 +1776,7 @@ export default function CompanyAssetsPanel({
               style={{
                 flex: 1,
                 overflow: 'auto',
-                padding: '16px',
+                padding: isMobile ? '10px' : '16px',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',

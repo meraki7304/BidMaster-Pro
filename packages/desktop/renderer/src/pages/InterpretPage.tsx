@@ -57,6 +57,7 @@ import {
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { useResponsive } from '../hooks/useResponsive';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
@@ -1155,6 +1156,7 @@ const DIMENSION_ORDER = [
 export default function InterpretPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const { isMobile } = useResponsive();
   const [files, setFiles] = useState<File[]>([]);
   const { currentProjectId, projects, refreshProjects } = useAppStore();
   const selectedProjectId = currentProjectId || '';
@@ -2977,31 +2979,40 @@ export default function InterpretPage() {
   };
 
   const renderDimensionFields = (fields: Record<string, unknown>) => (
-    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px', lineHeight: 1.6 }}>
-      <tbody>
-        {Object.entries(fields)
-          .filter(([k]) => !k.startsWith('_'))
-          .map(([key, value]) => (
-            <tr key={key} style={{ borderBottom: '1px solid var(--color-surface-muted)' }}>
-              <td
-                style={{
-                  padding: '9px 14px',
-                  color: 'var(--color-text-secondary)',
-                  fontWeight: 500,
-                  whiteSpace: 'nowrap',
-                  verticalAlign: 'top',
-                  width: '136px',
-                }}
-              >
-                {formatDimensionFieldLabel(key)}
-              </td>
-              <td style={{ padding: '9px 14px', color: 'var(--color-text)', verticalAlign: 'top' }}>
-                {renderValue(value)}
-              </td>
-            </tr>
-          ))}
-      </tbody>
-    </table>
+    <div style={{ width: '100%', maxWidth: '100%', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px', lineHeight: 1.6 }}>
+        <tbody>
+          {Object.entries(fields)
+            .filter(([k]) => !k.startsWith('_'))
+            .map(([key, value]) => (
+              <tr key={key} style={{ borderBottom: '1px solid var(--color-surface-muted)' }}>
+                <td
+                  style={{
+                    padding: isMobile ? '8px 10px' : '9px 14px',
+                    color: 'var(--color-text-secondary)',
+                    fontWeight: 500,
+                    whiteSpace: isMobile ? 'normal' : 'nowrap',
+                    verticalAlign: 'top',
+                    width: isMobile ? '104px' : '136px',
+                  }}
+                >
+                  {formatDimensionFieldLabel(key)}
+                </td>
+                <td
+                  style={{
+                    padding: isMobile ? '8px 10px' : '9px 14px',
+                    color: 'var(--color-text)',
+                    verticalAlign: 'top',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {renderValue(value)}
+                </td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+    </div>
   );
 
   const renderDimensionsTab = () => {
@@ -3131,7 +3142,7 @@ export default function InterpretPage() {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))',
             gap: '14px',
           }}
         >
@@ -3158,7 +3169,7 @@ export default function InterpretPage() {
               style={{
                 marginTop: '12px',
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))',
                 gap: '14px',
               }}
             >
@@ -3215,7 +3226,7 @@ export default function InterpretPage() {
             }
           }}
           style={{
-            padding: '12px 16px',
+            padding: isMobile ? '10px 12px' : '12px 16px',
             background: 'var(--color-surface)',
             borderBottom: isCollapsed ? 'none' : '1px solid var(--color-border)',
             borderLeft: `3px solid ${accentColor}`,
@@ -3345,7 +3356,14 @@ export default function InterpretPage() {
           }}
         >
           <div className="bm-filter-bar" style={{ justifyContent: 'space-between', marginBottom: '10px' }}>
-            <div className="bm-search-box" style={{ flex: '1 1 320px', minWidth: '220px' }}>
+            <div
+              className="bm-search-box"
+              style={{
+                flex: isMobile ? '1 1 100%' : '1 1 320px',
+                minWidth: isMobile ? 0 : '220px',
+                width: isMobile ? '100%' : undefined,
+              }}
+            >
               <span className="bm-search-icon">
                 <Search size={14} />
               </span>
@@ -3450,7 +3468,17 @@ export default function InterpretPage() {
               borderTop: '1px solid var(--color-border)',
             }}
           >
-            <div className="bm-filter-bar" style={{ gap: '6px' }} role="tablist" aria-label="按 6 大类筛选">
+            <div
+              className={isMobile ? 'bm-scroll-tabs' : 'bm-filter-bar'}
+              style={{
+                gap: '6px',
+                ...(isMobile
+                  ? { overflowX: 'auto', flexWrap: 'nowrap', width: '100%', paddingBottom: '2px' }
+                  : {}),
+              }}
+              role="tablist"
+              aria-label="按 6 大类筛选"
+            >
               <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
                 按类别筛选：
               </span>
@@ -3575,8 +3603,17 @@ export default function InterpretPage() {
           'var(--color-danger)',
           'bm-badge bm-badge-danger',
           <Star size={15} color="var(--color-danger)" />,
-          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-            <table className="bm-table">
+          <div
+            className="bm-table-wrap"
+            style={{
+              border: 'none',
+              borderRadius: 0,
+              overflowX: 'auto',
+              maxWidth: '100%',
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
+            <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
               <thead>
                 <tr>
                   <th style={{ width: '150px' }}>条款号 / 级别</th>
@@ -3732,8 +3769,17 @@ export default function InterpretPage() {
           'var(--color-danger)',
           'bm-badge bm-badge-danger',
           <ShieldAlert size={15} color="var(--color-danger)" />,
-          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-            <table className="bm-table">
+          <div
+            className="bm-table-wrap"
+            style={{
+              border: 'none',
+              borderRadius: 0,
+              overflowX: 'auto',
+              maxWidth: '100%',
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
+            <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
               <thead>
                 <tr>
                   <th style={{ width: '170px' }}>类别 / 红线标识</th>
@@ -3849,8 +3895,17 @@ export default function InterpretPage() {
           'var(--color-success)',
           'bm-badge bm-badge-success',
           <Award size={15} color="var(--color-success)" />,
-          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-            <table className="bm-table">
+          <div
+            className="bm-table-wrap"
+            style={{
+              border: 'none',
+              borderRadius: 0,
+              overflowX: 'auto',
+              maxWidth: '100%',
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
+            <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
               <thead>
                 <tr>
                   <th style={{ width: '130px' }}>类别 / 条款</th>
@@ -4003,8 +4058,17 @@ export default function InterpretPage() {
           'var(--color-warning)',
           'bm-badge bm-badge-warning',
           <Briefcase size={15} color="var(--color-warning)" />,
-          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-            <table className="bm-table">
+          <div
+            className="bm-table-wrap"
+            style={{
+              border: 'none',
+              borderRadius: 0,
+              overflowX: 'auto',
+              maxWidth: '100%',
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
+            <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
               <thead>
                 <tr>
                   <th style={{ width: '116px' }}>条款号</th>
@@ -4075,8 +4139,17 @@ export default function InterpretPage() {
           'var(--color-primary)',
           'bm-badge bm-badge-primary',
           <Send size={15} color="var(--color-primary)" />,
-          <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-            <table className="bm-table">
+          <div
+            className="bm-table-wrap"
+            style={{
+              border: 'none',
+              borderRadius: 0,
+              overflowX: 'auto',
+              maxWidth: '100%',
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
+            <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
               <thead>
                 <tr>
                   <th style={{ width: '116px' }}>条款号</th>
@@ -4391,7 +4464,14 @@ export default function InterpretPage() {
               }}
             >
               <div className="bm-filter-bar" style={{ justifyContent: 'space-between' }}>
-                <div className="bm-search-box" style={{ flex: '1 1 260px', minWidth: '200px' }}>
+                <div
+                  className="bm-search-box"
+                  style={{
+                    flex: isMobile ? '1 1 100%' : '1 1 260px',
+                    minWidth: isMobile ? 0 : '200px',
+                    width: isMobile ? '100%' : undefined,
+                  }}
+                >
                   <span className="bm-search-icon">
                     <Search size={14} />
                   </span>
@@ -4429,8 +4509,26 @@ export default function InterpretPage() {
                   )}
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <div className="bm-segmented" role="tablist" aria-label="按板块筛选">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                    maxWidth: '100%',
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+                    role="tablist"
+                    aria-label="按板块筛选"
+                    style={
+                      isMobile
+                        ? { maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap' }
+                        : undefined
+                    }
+                  >
                     {(
                       [
                         { key: 'all', label: '全部', count: view.totalCount },
@@ -4556,7 +4654,16 @@ export default function InterpretPage() {
                     </span>
                   </button>
                   {!isCollapsed && view.mandatory_params.length > 0 && (
-                    <div className="bm-segmented" role="tablist" aria-label="按参数级别筛选">
+                    <div
+                      className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+                      role="tablist"
+                      aria-label="按参数级别筛选"
+                      style={
+                        isMobile
+                          ? { maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap' }
+                          : undefined
+                      }
+                    >
                       {(
                         [
                           { key: 'all', label: `全部 (${view.mandatory_params.length})` },
@@ -4587,8 +4694,17 @@ export default function InterpretPage() {
                 </div>
 
                 {!isCollapsed && (
-                <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-                  <table className="bm-table">
+                <div
+                  className="bm-table-wrap"
+                  style={{
+                    border: 'none',
+                    borderRadius: 0,
+                    overflowX: 'auto',
+                    maxWidth: '100%',
+                    WebkitOverflowScrolling: 'touch',
+                  }}
+                >
+                  <table className="bm-table" style={isMobile ? { minWidth: '660px' } : undefined}>
                     <thead>
                       <tr>
                         <th style={{ width: '96px' }}>编号</th>
@@ -4883,9 +4999,9 @@ export default function InterpretPage() {
                 {!isCollapsed && (
                 <div
                   style={{
-                    padding: '14px 16px',
+                    padding: isMobile ? '12px' : '14px 16px',
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))',
                     gap: '12px',
                   }}
                 >
@@ -5010,8 +5126,17 @@ export default function InterpretPage() {
                 </button>
 
                 {!isCollapsed && (
-                <div className="bm-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
-                  <table className="bm-table">
+                <div
+                  className="bm-table-wrap"
+                  style={{
+                    border: 'none',
+                    borderRadius: 0,
+                    overflowX: 'auto',
+                    maxWidth: '100%',
+                    WebkitOverflowScrolling: 'touch',
+                  }}
+                >
+                  <table className="bm-table" style={isMobile ? { minWidth: '660px' } : undefined}>
                     <thead>
                       <tr>
                         <th style={{ width: '116px' }}>编号 / 条款</th>
@@ -5254,8 +5379,11 @@ export default function InterpretPage() {
             )}
 
             {/* 评分矩阵完整表格 */}
-            <div className="bm-table-wrap">
-              <table className="bm-table">
+            <div
+              className="bm-table-wrap"
+              style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}
+            >
+              <table className="bm-table" style={isMobile ? { minWidth: '720px' } : undefined}>
                 <thead>
                   <tr>
                     <th style={{ width: '60px', textAlign: 'center' }}>序号</th>
@@ -5507,8 +5635,17 @@ export default function InterpretPage() {
         ) : (
           <>
             {/* 紧凑单行风险等级筛选条（避免与顶部摘要栏双排 KPI 对撞） */}
-            <div className="bm-filter-bar" style={{ marginBottom: '14px' }}>
-              <div className="bm-segmented" role="tablist" aria-label="按风险等级筛选">
+            <div className="bm-filter-bar" style={{ marginBottom: '14px', maxWidth: '100%' }}>
+              <div
+                className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+                role="tablist"
+                aria-label="按风险等级筛选"
+                style={
+                  isMobile
+                    ? { maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap' }
+                    : undefined
+                }
+              >
                 <button
                   type="button"
                   role="tab"
@@ -5747,7 +5884,7 @@ export default function InterpretPage() {
                                 paddingTop: '8px',
                                 borderTop: '1px dashed var(--color-border)',
                                 display: 'grid',
-                                gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
                                 gap: '10px',
                                 fontSize: '12.5px',
                                 lineHeight: 1.6,
@@ -5885,7 +6022,7 @@ export default function InterpretPage() {
     ];
 
     return (
-      <div>
+      <div style={{ minWidth: 0, maxWidth: '100%' }}>
         {/* 顶部简洁概览与辅助操作栏（不与主操作「下一步：投标生成」争抢视觉焦点） */}
         <div
           className="bm-toolbar"
@@ -5980,40 +6117,67 @@ export default function InterpretPage() {
                 <ChevronDown size={13} />
               </button>
               {showExportMenu && (
-                <div
-                  className="bm-popover"
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    top: 'calc(100% + 6px)',
-                    minWidth: '210px',
-                    padding: '6px',
-                    zIndex: 50,
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowExportMenu(false);
-                      void handleExport('html');
-                    }}
-                    className="bm-menu-item"
+                <>
+                  {isMobile && (
+                    <div
+                      aria-hidden="true"
+                      onClick={() => setShowExportMenu(false)}
+                      style={{
+                        position: 'fixed',
+                        inset: 0,
+                        zIndex: 139,
+                        background: 'rgba(15, 23, 42, 0.35)',
+                      }}
+                    />
+                  )}
+                  <div
+                    className="bm-popover"
+                    style={
+                      isMobile
+                        ? {
+                            position: 'fixed',
+                            left: '12px',
+                            right: '12px',
+                            bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
+                            width: 'auto',
+                            padding: '8px',
+                            zIndex: 140,
+                          }
+                        : {
+                            position: 'absolute',
+                            right: 0,
+                            top: 'calc(100% + 6px)',
+                            minWidth: '210px',
+                            maxWidth: 'calc(100vw - 24px)',
+                            padding: '6px',
+                            zIndex: 50,
+                          }
+                    }
                   >
-                    <Download size={13} />
-                    <span>网页报告 (.html，可打印PDF)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowExportMenu(false);
-                      void handleExport('markdown');
-                    }}
-                    className="bm-menu-item"
-                  >
-                    <FileText size={13} />
-                    <span>纯文本报告 (.md)</span>
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        void handleExport('html');
+                      }}
+                      className="bm-menu-item"
+                    >
+                      <Download size={13} />
+                      <span>网页报告 (.html，可打印PDF)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        void handleExport('markdown');
+                      }}
+                      className="bm-menu-item"
+                    >
+                      <FileText size={13} />
+                      <span>纯文本报告 (.md)</span>
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -6093,9 +6257,15 @@ export default function InterpretPage() {
         )}
 
         {/* 全工作台主视图标签页 */}
-        <div style={{ marginBottom: '14px' }}>
+        <div style={{ marginBottom: '14px', maxWidth: '100%' }}>
           <div
-            className="bm-tabs-underline"
+            className="bm-tabs-underline bm-scroll-tabs"
+            style={{
+              overflowX: 'auto',
+              flexWrap: 'nowrap',
+              maxWidth: '100%',
+              WebkitOverflowScrolling: 'touch',
+            }}
             role="tablist"
             aria-label="招标解读结果视图"
           >
@@ -6192,7 +6362,16 @@ export default function InterpretPage() {
       {/* 未进入完成结果页时才显示上传/解析/AI解读子步骤条，避免完成页导航堆叠 */}
       {currentStep !== 'done' && (
         <div className="bm-toolbar">
-          <div className="bm-segmented" role="tablist" aria-label="招标解读子步骤">
+          <div
+            className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+            style={
+              isMobile
+                ? { maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap' }
+                : undefined
+            }
+            role="tablist"
+            aria-label="招标解读子步骤"
+          >
             {STEP_CONFIG.map((step, i) => {
               const isCurrent = i === stepIndex;
               const reachableMax = Math.max(stepIndex, maxReachableStepIndex);
@@ -6239,7 +6418,7 @@ export default function InterpretPage() {
         </div>
       )}
 
-      <div className="bm-card bm-card-pad">
+      <div className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
         {!restoring && !restoreError && hasUnparsedDocs && (
           <div
             className="bm-callout bm-callout-warning"
@@ -6433,11 +6612,22 @@ export default function InterpretPage() {
                           border: '1px solid var(--color-border)',
                           display: 'flex',
                           alignItems: 'center',
-                          gap: '10px',
+                          flexWrap: 'wrap',
+                          gap: '8px 10px',
                         }}
                       >
                         <File size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
-                        <span style={{ flex: 1, fontSize: '13px', color: 'var(--color-text)' }}>{f.name}</span>
+                        <span
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            overflowWrap: 'anywhere',
+                            fontSize: '13px',
+                            color: 'var(--color-text)',
+                          }}
+                        >
+                          {f.name}
+                        </span>
                         <span
                           style={{
                             fontSize: '12px',
@@ -6573,26 +6763,27 @@ export default function InterpretPage() {
                 {visibleDocuments.map((d) => (
                   <div
                     key={d.id}
-                    style={{
-                      padding: '10px 14px',
-                      background: 'var(--color-surface)',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--color-border)',
-                      borderLeft: `3px solid ${d.parsed ? 'var(--color-success)' : 'var(--color-border-strong)'}`,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                    }}
-                  >
-                    <FileText
-                      size={17}
-                      color={d.parsed ? 'var(--color-success)' : 'var(--color-primary)'}
-                      style={{ flexShrink: 0 }}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)' }}>
-                        {d.file_name}
-                      </div>
+                      style={{
+                        padding: '10px 14px',
+                        background: 'var(--color-surface)',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--color-border)',
+                        borderLeft: `3px solid ${d.parsed ? 'var(--color-success)' : 'var(--color-border-strong)'}`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '8px 10px',
+                      }}
+                    >
+                      <FileText
+                        size={17}
+                        color={d.parsed ? 'var(--color-success)' : 'var(--color-primary)'}
+                        style={{ flexShrink: 0 }}
+                      />
+                      <div style={{ flex: '1 1 180px', minWidth: 0 }}>
+                        <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)', overflowWrap: 'anywhere' }}>
+                          {d.file_name}
+                        </div>
                       <div
                         style={{
                           fontSize: '12px',
@@ -6875,11 +7066,22 @@ export default function InterpretPage() {
                           border: '1px solid var(--color-border)',
                           display: 'flex',
                           alignItems: 'center',
-                          gap: '10px',
+                          flexWrap: 'wrap',
+                          gap: '8px 10px',
                         }}
                       >
                         <FileText size={15} color="var(--color-success)" style={{ flexShrink: 0 }} />
-                        <span style={{ flex: 1, fontSize: '13px', color: 'var(--color-text)' }}>{d.file_name}</span>
+                        <span
+                          style={{
+                            flex: '1 1 180px',
+                            minWidth: 0,
+                            overflowWrap: 'anywhere',
+                            fontSize: '13px',
+                            color: 'var(--color-text)',
+                          }}
+                        >
+                          {d.file_name}
+                        </span>
                         <button
                           type="button"
                           onClick={() => handlePreviewDoc(d.id, d.file_name)}
@@ -7067,7 +7269,7 @@ export default function InterpretPage() {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            padding: '20px',
+            padding: isMobile ? '10px' : '20px',
           }}
           onClick={() => setPreviewDoc(null)}
         >
@@ -7076,7 +7278,7 @@ export default function InterpretPage() {
             style={{
               width: '100%',
               maxWidth: '900px',
-              maxHeight: '85vh',
+              maxHeight: isMobile ? '88dvh' : '85vh',
               display: 'flex',
               flexDirection: 'column',
             }}
@@ -7084,7 +7286,7 @@ export default function InterpretPage() {
           >
             <div
               style={{
-                padding: '14px 18px',
+                padding: isMobile ? '12px 14px' : '14px 18px',
                 borderBottom: '1px solid var(--color-border)',
                 display: 'flex',
                 justifyContent: 'space-between',

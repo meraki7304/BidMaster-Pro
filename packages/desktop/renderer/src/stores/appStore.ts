@@ -20,13 +20,26 @@ export const DEFAULT_LOCAL_USER: LoginUser = {
   roles: [{ id: 'local-admin-role', name: 'admin', display_name: '本地管理员' }],
 };
 
-interface AppState {
+export function resolveCurrentProjectId(
+  projects: Pick<Project, 'id' | 'status'>[],
+  currentProjectId: string | null,
+): string | null {
+  if (currentProjectId && projects.some((p) => p.id === currentProjectId)) {
+    return currentProjectId;
+  }
+  if (projects.length === 0) return null;
+  const firstActive = projects.find((p) => p.status !== 'archived');
+  return (firstActive ?? projects[0]).id;
+}
+
+export interface AppState {
   currentProjectId: string | null;
   projects: Project[];
   projectsLoaded: boolean;
   projectsLoading: boolean;
   projectsError: string | null;
   sidebarCollapsed: boolean;
+  mobileSidebarOpen: boolean;
   user: LoginUser | null;
   token: string | null;
   authRequired: boolean;
@@ -39,12 +52,24 @@ interface AppState {
   resetProjects: () => void;
   refreshProjects: (scope?: 'mine' | 'all') => Promise<Project[]>;
   toggleSidebar: () => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  setMobileSidebarOpen: (open: boolean) => void;
+  toggleMobileSidebar: () => void;
   setUser: (user: LoginUser | null) => void;
   setToken: (token: string | null) => void;
   setAuthRequired: (required: boolean) => void;
   setDbType: (dbType: string) => void;
   setHydrated: () => void;
   logout: () => void;
+}
+
+export function partializeAppState(state: AppState) {
+  return {
+    currentProjectId: state.currentProjectId,
+    sidebarCollapsed: state.sidebarCollapsed,
+    token: state.token,
+    user: state.user,
+  };
 }
 
 const initialLocalDesktop = isElectronApp() && isLocalApiBase(getApiBase());
@@ -59,6 +84,7 @@ export const useAppStore = create<AppState>()(
       projectsLoading: false,
       projectsError: null,
       sidebarCollapsed: false,
+      mobileSidebarOpen: false,
       user: null,
       token: null,
       authRequired: !initialLocalDesktop,
@@ -111,15 +137,13 @@ export const useAppStore = create<AppState>()(
             return list;
           }
           set((state) => {
-            const exists = state.currentProjectId
-              ? list.some((p) => p.id === state.currentProjectId)
-              : false;
+            const nextCurrentId = resolveCurrentProjectId(list, state.currentProjectId);
             return {
               projects: list,
               projectsLoaded: true,
               projectsLoading: false,
               projectsError: null,
-              currentProjectId: state.currentProjectId && !exists ? null : state.currentProjectId,
+              currentProjectId: nextCurrentId,
             };
           });
           return list;
@@ -134,9 +158,12 @@ export const useAppStore = create<AppState>()(
         }
       },
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
+      setSidebarCollapsed: (collapsed) => set({ sidebarCollapsed: collapsed }),
+      setMobileSidebarOpen: (open) => set({ mobileSidebarOpen: open }),
+      toggleMobileSidebar: () => set((state) => ({ mobileSidebarOpen: !state.mobileSidebarOpen })),
       setUser: (user) => set({ user }),
       setToken: (token) => set({ token }),
-      setAuthRequired: (authRequired) => set({ authRequired }),
+      setAuthRequired: (required) => set({ authRequired: required }),
       setDbType: (dbType) => set({ dbType }),
       setHydrated: () => set({ _hydrated: true }),
       logout: () => {
@@ -147,6 +174,7 @@ export const useAppStore = create<AppState>()(
           user: null,
           token: null,
           currentProjectId: null,
+          mobileSidebarOpen: false,
           projects: [],
           projectsLoaded: false,
           projectsLoading: false,
@@ -156,12 +184,7 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'bidmaster-app-store',
-      partialize: (state) => ({
-        currentProjectId: state.currentProjectId,
-        sidebarCollapsed: state.sidebarCollapsed,
-        token: state.token,
-        user: state.user,
-      }),
+      partialize: partializeAppState,
       onRehydrateStorage: () => {
         return (state, error) => {
           if (!error) {
@@ -182,6 +205,7 @@ registerUnauthorizedHandler(() => {
     token: null,
     authRequired: true,
     currentProjectId: null,
+    mobileSidebarOpen: false,
     projects: [],
     projectsLoaded: false,
     projectsLoading: false,

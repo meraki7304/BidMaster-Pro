@@ -11,6 +11,7 @@ import {
   type LoginUser,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
+import { useResponsive } from '../hooks/useResponsive';
 
 // 防止 React StrictMode 双重触发把一次性 feishu_ticket 重复提交消费
 const consumedFeishuTickets = new Set<string>();
@@ -36,6 +37,7 @@ function FeishuLogoIcon({ size = 16 }: { size?: number }) {
 
 export default function LoginPage() {
   const navigate = useNavigate();
+  const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const { setUser, setToken, setAuthRequired, setDbType, resetProjects, logout } = useAppStore();
 
@@ -288,14 +290,18 @@ export default function LoginPage() {
   return (
     <div
       style={{
-        minHeight: '100vh',
+        minHeight: '100dvh',
         position: 'relative',
         overflowY: 'auto',
         overflowX: 'hidden',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        padding: isElectron ? '48px 16px 28px' : '28px 16px',
+        padding: isElectron
+          ? '48px 16px 28px'
+          : isMobile
+            ? '20px 14px calc(24px + env(safe-area-inset-bottom, 0px))'
+            : '28px 16px',
         background: 'var(--color-bg)',
       }}
     >
@@ -362,7 +368,7 @@ export default function LoginPage() {
           maxWidth: '100%',
           background: 'rgba(255, 255, 255, 0.98)',
           borderRadius: '16px',
-          padding: '32px 34px',
+          padding: isMobile ? '24px 20px' : '32px 34px',
           border: '1px solid rgba(226, 232, 240, 0.9)',
           boxShadow: '0 20px 50px rgba(15, 23, 42, 0.22), 0 4px 12px rgba(15, 23, 42, 0.08)',
           position: 'relative',

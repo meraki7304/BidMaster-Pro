@@ -6,13 +6,14 @@ import logging
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
+from services.audit import record_audit
 from services.company_vault import (
     MAX_ASSET_FILE_BYTES,
     PLACEHOLDER_SPECS,
@@ -389,8 +390,9 @@ async def update_company_profile(
 @router.delete("/profiles/{profile_id}")
 async def delete_company_profile(
     profile_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _current_user: User = Depends(require_permission("company.write")),
+    current_user: User = Depends(require_permission("company.write")),
 ):
     profile = (
         await db.execute(select(CompanyProfile).where(CompanyProfile.id == profile_id))
@@ -400,6 +402,7 @@ async def delete_company_profile(
 
     was_default = bool(profile.is_default)
     pid = str(profile.id)
+    profile_name = profile.name or ""
     await db.delete(profile)
     await db.flush()
 
@@ -416,6 +419,18 @@ async def delete_company_profile(
             oldest.is_default = True
             new_default_id = str(oldest.id)
 
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="company",
+        action="company.profile.delete",
+        target_type="company_profile",
+        target_id=pid,
+        target_name=profile_name,
+        result="success",
+        detail={"was_default": was_default, "new_default_profile_id": new_default_id},
+    )
     await db.commit()
     delete_profile_files(pid)
     return {
@@ -475,6 +490,7 @@ async def list_company_assets(
 @router.post("/profiles/{profile_id}/assets")
 async def upload_company_asset(
     profile_id: str,
+    request: Request,
     file: UploadFile = File(...),
     slot_key: str = Form(...),
     title: str = Form(""),
@@ -581,6 +597,25 @@ async def upload_company_asset(
         sort_order=existing_count,
     )
     db.add(asset)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="company",
+        action="company.asset.upload",
+        target_type="company_asset",
+        target_id=str(asset.id),
+        target_name=clean_title,
+        result="success",
+        detail={
+            "profile_id": str(profile.id),
+            "profile_name": profile.name or "",
+            "slot_key": clean_slot,
+            "is_sensitive": resolved_sensitive,
+            "expires_at": asset.expires_at or "",
+            "replaced_count": len(replaced_asset_ids),
+        },
+    )
     await db.commit()
     await db.refresh(asset)
 
@@ -649,6 +684,7 @@ async def update_company_asset(
 @router.delete("/assets/{asset_id}")
 async def delete_company_asset(
     asset_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("company.write")),
 ):
@@ -664,7 +700,21 @@ async def delete_company_asset(
 
     pid = str(asset.profile_id)
     aid = str(asset.id)
+    asset_title = asset.title or ""
+    slot_key = asset.slot_key or ""
     await db.delete(asset)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="company",
+        action="company.asset.delete",
+        target_type="company_asset",
+        target_id=aid,
+        target_name=asset_title,
+        result="success",
+        detail={"profile_id": pid, "slot_key": slot_key},
+    )
     await db.commit()
     delete_asset_files(pid, aid)
     return {"success": True, "deleted_id": aid}

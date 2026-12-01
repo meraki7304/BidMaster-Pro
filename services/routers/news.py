@@ -9,11 +9,11 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, unquote, urlparse
 
 import httpx
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Text, and_, cast, delete as sa_delete, func, or_, select
@@ -22,9 +22,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
 from core.task_manager import AsyncTask, TaskManager
+from services.audit import record_audit
 from services.database import async_session, get_db
 from services.llm_factory import get_llm_gateway, get_llm_gateway_for_provider
-from services.middleware.rbac_middleware import get_current_user, require_permission
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    has_permission,
+    require_permission,
+)
 from services.models import (
     CrawlResult,
     Document,
@@ -542,19 +547,22 @@ async def _load_notice_with_access(
     db: AsyncSession,
     notice_id: str,
     current_user: User,
+    *,
+    access: Literal["read", "write"] = "read",
 ) -> CrawlResult:
     result = await db.execute(select(CrawlResult).where(CrawlResult.id == notice_id))
     row = result.scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="标讯不存在")
 
-    if current_user.role != "admin":
+    if not await has_permission(db, current_user, "news.manage"):
         task_res = await db.execute(
             select(MonitoringTask.user_id).where(MonitoringTask.id == row.task_id)
         )
         owner_id = task_res.scalar_one_or_none()
-        if owner_id != current_user.id:
-            raise HTTPException(status_code=403, detail="无权访问该标讯")
+        if str(owner_id or "") != str(current_user.id):
+            detail = "无权修改或删除他人标讯" if access == "write" else "无权访问该标讯"
+            raise HTTPException(status_code=403, detail=detail)
     return row
 
 
@@ -775,20 +783,23 @@ async def create_monitor_task(
 async def update_monitor_task(
     task_id: str,
     update: MonitorTaskUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """更新监控任务（启停/改名/改关键词/地区与站点配置）。前端以 JSON body 提交。"""
     result = await db.execute(
-        select(MonitoringTask).where(
-            MonitoringTask.id == task_id,
-            MonitoringTask.user_id == current_user.id,
-        )
+        select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
+    is_cross_user = str(task.user_id) != str(current_user.id)
+    if is_cross_user and not await has_permission(db, current_user, "news.manage"):
+        raise HTTPException(status_code=403, detail="无权修改他人的监控任务")
+
+    previous_enabled = bool(task.enabled)
     if update.enabled is not None:
         task.enabled = update.enabled
     if update.name is not None:
@@ -814,6 +825,25 @@ async def update_monitor_task(
         task.interval_minutes = max(5, int(update.interval_minutes))
     if update.webhook_url is not None:
         task.webhook_url = update.webhook_url.strip()[:500]
+
+    if is_cross_user:
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="news",
+            action="monitor.task.toggle",
+            target_type="monitor_task",
+            target_id=str(task.id),
+            target_name=task.name or "",
+            result="success",
+            detail={
+                "owner_id": str(task.user_id),
+                "previous_enabled": previous_enabled,
+                "enabled": bool(task.enabled),
+                "via": "news_router",
+            },
+        )
     await db.flush()
 
     return _serialize_monitor_task(task)
@@ -822,21 +852,38 @@ async def update_monitor_task(
 @router.delete("/tasks/{task_id}")
 async def delete_monitor_task(
     task_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
-        select(MonitoringTask).where(
-            MonitoringTask.id == task_id,
-            MonitoringTask.user_id == current_user.id,
-        )
+        select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
+    is_cross_user = str(task.user_id) != str(current_user.id)
+    if is_cross_user and not await has_permission(db, current_user, "news.manage"):
+        raise HTTPException(status_code=403, detail="无权删除他人的监控任务")
+
+    task_name = task.name or ""
+    owner_id = str(task.user_id)
     await db.execute(sa_delete(CrawlResult).where(CrawlResult.task_id == task.id))
     await db.delete(task)
+    if is_cross_user:
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="news",
+            action="monitor.task.delete",
+            target_type="monitor_task",
+            target_id=str(task_id),
+            target_name=task_name,
+            result="success",
+            detail={"owner_id": owner_id, "via": "news_router"},
+        )
     await db.flush()
     return {"success": True}
 
@@ -1666,7 +1713,7 @@ async def get_today_hot(
     current_user: User = Depends(get_current_user),
 ):
     today_start = datetime.combine(date.today(), datetime.min.time())
-    is_admin = current_user.role == "admin"
+    is_admin = await has_permission(db, current_user, "news.manage")
 
     base_conditions: list[Any] = [CrawlResult.created_at >= today_start]
     if not is_admin:
@@ -1730,7 +1777,7 @@ async def _do_refresh_hot_task(
     task: AsyncTask,
     *,
     current_user_id: str,
-    current_user_role: str,
+    can_manage_all: bool = False,
 ) -> dict[str, Any]:
     """刷新今日热点/商机后台执行体：独立会话、按源平滑进度回写与快速取消。"""
     if task.cancel_event.is_set():
@@ -1749,7 +1796,7 @@ async def _do_refresh_hot_task(
 
     async with async_session()() as read_db:
         stmt = select(MonitoringTask).where(MonitoringTask.enabled == True)
-        if current_user_role != "admin":
+        if not can_manage_all:
             stmt = stmt.where(MonitoringTask.user_id == current_user_id)
         rows = (await read_db.execute(stmt)).scalars().all()
         task_snapshots = [
@@ -1892,9 +1939,9 @@ async def refresh_today_hot(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    can_manage_all = await has_permission(db, current_user, "news.manage")
     if async_mode:
         uid = str(current_user.id)
-        role = str(current_user.role)
         tm = TaskManager.instance()
         existing = tm.get_active_task(
             owner_id=uid,
@@ -1913,7 +1960,7 @@ async def refresh_today_hot(
             "news_refresh_hot",
             _do_refresh_hot_task,
             current_user_id=uid,
-            current_user_role=role,
+            can_manage_all=can_manage_all,
             pass_task=True,
             owner_id=uid,
             project_id=None,
@@ -1927,7 +1974,7 @@ async def refresh_today_hot(
         }
 
     stmt = select(MonitoringTask).where(MonitoringTask.enabled == True)
-    if current_user.role != "admin":
+    if not can_manage_all:
         stmt = stmt.where(MonitoringTask.user_id == current_user.id)
 
     result = await db.execute(stmt)
@@ -2105,7 +2152,7 @@ async def get_scheduler_status(
 
     st = get_news_scheduler().status()
     count_stmt = select(func.count(MonitoringTask.id)).where(MonitoringTask.enabled == True)
-    if current_user.role != "admin":
+    if not await has_permission(db, current_user, "news.manage"):
         count_stmt = count_stmt.where(MonitoringTask.user_id == current_user.id)
     active_count = (await db.execute(count_stmt)).scalar() or 0
     return {
@@ -2546,7 +2593,7 @@ async def start_async_direct_crawl(
     task_row: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
-        if current_user.role != "admin":
+        if not await has_permission(db, current_user, "news.manage"):
             task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
         task_row = (await db.execute(task_stmt)).scalar_one_or_none()
 
@@ -2605,7 +2652,7 @@ async def stream_direct_crawl_notices(
     task: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
-        if current_user.role != "admin":
+        if not await has_permission(db, current_user, "news.manage"):
             task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
         task = (await db.execute(task_stmt)).scalar_one_or_none()
 
@@ -2689,7 +2736,7 @@ async def direct_crawl_notices(
     task: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
-        if current_user.role != "admin":
+        if not await has_permission(db, current_user, "news.manage"):
             task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
         task = (await db.execute(task_stmt)).scalar_one_or_none()
 
@@ -2781,7 +2828,7 @@ async def _query_notices_filtered(
     max_rows: int | None = None,
 ) -> tuple[int, list[CrawlResult]]:
     """统一标讯多维筛选、排序与分页查询（供搜索库、AI 智能挑标与 Excel 导出复用）。"""
-    is_admin = current_user.role == "admin"
+    is_admin = await has_permission(db, current_user, "news.manage")
     conditions: list[Any] = []
     if not is_admin:
         conditions.append(MonitoringTask.user_id == current_user.id)
@@ -3518,7 +3565,7 @@ async def update_notice_fields(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    row = await _load_notice_with_access(db, notice_id, current_user)
+    row = await _load_notice_with_access(db, notice_id, current_user, access="write")
 
     non_empty_fields = {"notice_type", "area", "category"}
     max_lengths = {
@@ -3562,7 +3609,7 @@ async def delete_notice(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    row = await _load_notice_with_access(db, notice_id, current_user)
+    row = await _load_notice_with_access(db, notice_id, current_user, access="write")
     await db.delete(row)
     await db.flush()
     return {"success": True}

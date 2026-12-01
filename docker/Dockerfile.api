@@ -10,7 +10,7 @@ ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
 COPY packages/desktop/package.json packages/desktop/package-lock.json ./
 COPY packages/desktop/scripts/ scripts/
 RUN REGISTRY_CLEAN="${NPM_REGISTRY%/}" \
-    && sed -i -E "s|https://registry\.(npmjs\.org|npmmirror\.com)/|${REGISTRY_CLEAN}/|g" package-lock.json \
+    && sed -i -E "s#https://registry\.(npmjs\.org|npmmirror\.com)/#${REGISTRY_CLEAN}/#g" package-lock.json \
     && npm ci --registry="${REGISTRY_CLEAN}"
 
 COPY packages/desktop/tsconfig.json packages/desktop/vite.config.ts ./

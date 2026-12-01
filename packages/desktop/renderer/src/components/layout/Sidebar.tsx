@@ -231,7 +231,7 @@ export default function Sidebar() {
     : true;
 
   const otherNavItems = [
-    { path: '/knowledge', icon: BookOpen, label: '企业资料与知识库', desc: '企业档案/证照库/知识库' },
+    { path: '/knowledge', icon: BookOpen, label: '知识库', desc: '参考文档/企业档案/资质证照' },
     { path: '/news', icon: Newspaper, label: '资讯中心', desc: '今日热点/商机' },
     ...(showAdminConsole
       ? [{ path: '/admin', icon: Gauge, label: '管理中心', desc: '数据总览/全部项目/用量与费用/成员与日志' }]

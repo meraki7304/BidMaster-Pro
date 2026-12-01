@@ -252,17 +252,22 @@ describe('通用 AI 助手上下文感知、路由白名单、轻量富文本解
     assert.deepStrictEqual(getAssistantPageContext('/knowledge', '?tab=assets'), {
       route: '/knowledge',
       tab: 'assets',
-      label: '企业资料与知识库 · 证照原件库',
+      label: '知识库 · 资质证照库',
     });
     assert.deepStrictEqual(getAssistantPageContext('/knowledge', '?tab=profile'), {
       route: '/knowledge',
       tab: 'profile',
-      label: '企业资料与知识库 · 企业档案',
+      label: '知识库 · 企业基础档案',
+    });
+    assert.deepStrictEqual(getAssistantPageContext('/knowledge', '?tab=profile&section=sensitive'), {
+      route: '/knowledge',
+      tab: 'profile',
+      label: '知识库 · 企业敏感档案',
     });
     assert.deepStrictEqual(getAssistantPageContext('/knowledge', ''), {
       route: '/knowledge',
       tab: 'kb',
-      label: '企业资料与知识库 · 文档知识库',
+      label: '知识库 · 参考文档库',
     });
     assert.deepStrictEqual(getAssistantPageContext('/settings', '?tab=llm'), {
       route: '/settings',
@@ -315,7 +320,7 @@ describe('通用 AI 助手上下文感知、路由白名单、轻量富文本解
     const assetsStarters = getRouteStarterQuestions('/knowledge', '?tab=assets');
     for (const list of [kbStarters, profileStarters, assetsStarters]) {
       assert.ok(list.includes('营业执照和股东身份证放哪儿？'));
-      assert.ok(list.includes('文档知识库、企业档案、证照原件库有啥区别？'));
+      assert.ok(list.includes('参考文档库、企业档案、资质证照库有啥区别？'));
       assert.ok(list.includes('纯图片扫描件 PDF 传知识库能检索吗？'));
     }
     assert.notStrictEqual(kbStarters[3], profileStarters[3]);

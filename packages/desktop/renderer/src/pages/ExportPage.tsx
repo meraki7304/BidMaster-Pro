@@ -2295,7 +2295,7 @@ export default function ExportPage() {
                       <span>
                         {canWriteCompany
                           ? '尚未创建企业档案，创建后可自动填充企业信息与证照原件。'
-                          : '当前尚未配置企业档案，请联系管理员在「企业资料与知识库」中完成配置。'}
+                          : '当前尚未配置企业档案，请联系管理员在「知识库」中完成配置。'}
                       </span>
                       {canWriteCompany && (
                         <button
@@ -3430,7 +3430,7 @@ export default function ExportPage() {
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                           style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
                         >
-                          <span>{canWriteCompany ? '打开证照原件库' : '查看证照库'}</span>
+                          <span>{canWriteCompany ? '打开资质证照库' : '查看资质证照库'}</span>
                           <ArrowRight size={11} />
                         </button>
                       </div>

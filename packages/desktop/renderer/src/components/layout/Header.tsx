@@ -136,7 +136,7 @@ const pipelineMeta: Record<string, { label: string; step: number; color: string 
 const otherPageMeta: Record<string, { label: string; color: string }> = {
   '/check': { label: '标书合规审查', color: '#d97706' },
   '/format': { label: 'Word 排版', color: '#475569' },
-  '/knowledge': { label: '企业资料与知识库', color: '#059669' },
+  '/knowledge': { label: '知识库', color: '#059669' },
   '/news': { label: '资讯中心', color: '#2563eb' },
   '/admin': { label: '管理中心', color: '#2563eb' },
   '/settings': { label: '平台设置', color: '#475569' },

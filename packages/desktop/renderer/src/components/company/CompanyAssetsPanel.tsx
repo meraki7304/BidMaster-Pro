@@ -437,7 +437,7 @@ export default function CompanyAssetsPanel({
     const ext = getExtLower(file.name);
     if (!ALLOWED_ASSET_EXTS.includes(ext)) {
       setUploadError(
-        `不支持 ${ext || '该格式'}。证照库仅支持 PNG / JPG / JPEG / WEBP / PDF 扫描原件；若是 Word/TXT 历史标书或产品手册，请放入「企业文档知识库」。`,
+        `不支持 ${ext || '该格式'}。资质证照库仅支持 PNG / JPG / JPEG / WEBP / PDF 扫描原件；若是 Word/TXT 历史标书或产品手册，请放入「知识库 → 参考文档库」。`,
       );
       return;
     }

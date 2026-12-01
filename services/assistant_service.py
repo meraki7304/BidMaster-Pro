@@ -230,7 +230,7 @@ def _default_action_label(route: str) -> str:
         "/export": "前往标书导出",
         "/check": "前往标书合规审查",
         "/format": "前往 Word 排版",
-        "/knowledge": "前往企业资料与知识库",
+        "/knowledge": "前往知识库",
         "/settings": "前往平台设置",
     }
     return labels.get(path, "前往对应页面")
@@ -354,14 +354,18 @@ _HOWTO_NON_PLACEMENT_PHRASES: tuple[str, ...] = (
     "废标自查", "骑缝章", "漏盖", "双文件对比", "站内项目体检", "外部标书",
 )
 
-_THREE_ZONE_NAMES: tuple[str, ...] = ("知识库", "企业档案", "基础档案", "证照原件库", "证照库")
+_THREE_ZONE_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("参考文档", "文档知识库", "知识库"),
+    ("企业档案", "基础档案", "基础资料"),
+    ("资质证照", "证照原件库", "证照库"),
+)
 _DIFF_KEYWORDS: tuple[str, ...] = ("区别", "不同", "对比", "啥区别", "有什么用", "干什么用", "分不清", "各自")
 
 
 def _is_three_zone_comparison(text_low: str) -> bool:
     if not any(k in text_low for k in _DIFF_KEYWORDS):
         return False
-    hits = sum(1 for name in _THREE_ZONE_NAMES if name in text_low)
+    hits = sum(1 for group in _THREE_ZONE_GROUPS if any(name in text_low for name in group))
     return hits >= 2
 
 
@@ -487,7 +491,7 @@ def _format_placement_reply(
                 tag_hint = "`[[证照:legal_rep_id_card]]`（自动正反面同页配对）或分别使用 `[[证照:legal_rep_id_front]]` / `[[证照:legal_rep_id_back]]`"
             elif slot_key in ("authorized_rep_id_front", "authorized_rep_id_back"):
                 tag_hint = "`[[证照:authorized_rep_id_card]]`（自动正反面同页配对）"
-            lines.append(f"建议将「{subj}」上传到 **企业证照原件库 → {slot_label}**（槽位 `{slot_key}`）：")
+            lines.append(f"建议将「{subj}」上传到 **资质证照库 → {slot_label}**（槽位 `{slot_key}`）：")
             lines.append(f"- **存储与引用**：纯本地保存、不走向量化；正文写 {tag_hint} 即可在导出 Word 时原样高清贴图，并自动叠加防盗水印。")
             if priv_r:
                 lines.append(f"- **隐私与暗标**：{priv_r}；选「技术标暗标」导出时会自动屏蔽全部证照图片。")
@@ -506,7 +510,7 @@ def _format_placement_reply(
             raw_actions.append({"label": str(it.get("action_label") or "前往企业基础档案"), "route": str(it.get("action_route") or "")})
         elif zone == "knowledge_base":
             kb_name = str(it.get("recommended_kb_name") or "企业综合文档知识库")
-            lines.append(f"建议将「{subj}」上传到 **文档知识库（RAG）**（推荐分库：**{kb_name}**）：")
+            lines.append(f"建议将「{subj}」上传到 **参考文档库（RAG）**（推荐分库：**{kb_name}**）：")
             if ocr_r:
                 lines.append(f"- **原因与效果**：{ocr_r}")
             if priv_r:
@@ -539,7 +543,7 @@ def _format_placement_reply(
                 slot_label = str(it.get("slot_label") or slot_key)
                 sens_note = "（严格本地保存，不入向量库/LLM）" if it.get("risk_level") == "sensitive_local" else "（本地保存不入向量库）"
                 lines.append(
-                    f"{idx}. **「{subj}」→ 企业证照原件库 · {slot_label}**{sens_note}：正文用 `[[证照:{slot_key}]]` 贴图，导出自动加水印，暗标自动屏蔽。"
+                    f"{idx}. **「{subj}」→ 资质证照库 · {slot_label}**{sens_note}：正文用 `[[证照:{slot_key}]]` 贴图，导出自动加水印，暗标自动屏蔽。"
                 )
                 raw_actions.append({"label": str(it.get("action_label") or f"上传「{slot_label}」"), "route": str(it.get("action_route") or "")})
             elif zone == "company_profile":
@@ -551,7 +555,7 @@ def _format_placement_reply(
             elif zone == "knowledge_base":
                 kb_name = str(it.get("recommended_kb_name") or "企业综合文档知识库")
                 lines.append(
-                    f"{idx}. **「{subj}」→ 文档知识库（推荐「{kb_name}」）**：供 AI 写标书按章节语义召回；请使用可提取文字的 Word/文字 PDF 且先剔除敏感 PII。"
+                    f"{idx}. **「{subj}」→ 参考文档库（推荐「{kb_name}」）**：供 AI 写标书按章节语义召回；请使用可提取文字的 Word/文字 PDF 且先剔除敏感 PII。"
                 )
                 raw_actions.append({"label": str(it.get("action_label") or f"前往「{kb_name}」"), "route": str(it.get("action_route") or "")})
             else:
@@ -564,7 +568,7 @@ def _format_placement_reply(
 
     if all_forbidden:
         suggestions = [
-            "文档知识库、企业档案、证照原件库有啥区别？",
+            "参考文档库、企业档案、资质证照库有啥区别？",
             "技术标暗标怎么防泄密？",
             "资质业绩章怎么防止 AI 编造假数据？",
         ]
@@ -582,7 +586,7 @@ def _format_placement_reply(
         ]
     else:
         suggestions = [
-            "文档知识库、企业档案、证照原件库有啥区别？",
+            "参考文档库、企业档案、资质证照库有啥区别？",
             "纯图片扫描件 PDF 传知识库能检索吗？",
             "资质业绩章怎么防止 AI 编造假数据？",
         ]
@@ -710,7 +714,7 @@ def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], d
             actions=[
                 {"label": "打开章节补充素材", "route": "/generate?tab=generate&drawer=supplement"},
                 {"label": "管理企业档案", "route": "/knowledge?tab=profile"},
-                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
             ],
             suggestions=[
                 "怎么引用知识库和企业占位符？",
@@ -732,7 +736,7 @@ def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], d
             actions=[
                 {"label": "前往标书导出", "route": "/export"},
                 {"label": "维护企业档案", "route": "/knowledge?tab=profile"},
-                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
             ],
             suggestions=[
                 "怎么给证照自动加投标水印？",
@@ -816,10 +820,10 @@ def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], d
                 actions=[
                     {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
                     {"label": "前往敏感身份信息区", "route": "/knowledge?tab=profile&section=sensitive"},
-                    {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                    {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
                 ],
                 suggestions=[
-                    "文档知识库、企业档案、证照原件库有啥区别？",
+                    "参考文档库、企业档案、资质证照库有啥区别？",
                     "怎么引用知识库和企业占位符？",
                     "团队模式下为什么看不到身份证号或不能编辑企业资料？",
                 ],
@@ -828,14 +832,14 @@ def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], d
         if tab == "assets":
             return _build_rule_response(
                 reply=(
-                    "**企业证照原件库**用于本地保存营业执照、身份证扫描件、ISO/CMMI/行业资质、审计关键页（≤20 页）与信用/完税截图：\n"
+                    "**资质证照库**用于本地保存营业执照、身份证扫描件、ISO/CMMI/行业资质、审计关键页（≤20 页）与信用/完税截图等证照原件：\n"
                     "1. **不走 OCR 与向量化**：纯本地落盘保存高清页图，支持自动 EXIF 纠偏，敏感证件绝不入 ChromaDB 或外发 LLM。\n"
                     "2. **正文一键贴图**：在标书正文写 `[[证照:slot_key]]`（如 `[[证照:business_license]]`、`[[证照:legal_rep_id_card]]`），导出 Word 时自动原样贴图并叠加项目专用防盗水印。\n"
                     "3. **有效期门禁与暗标隔离**：填写有效期后到期前 30 天预警、已过期导出拦截；暗标导出自动屏蔽全部证照（0 张贴图）。\n"
-                    "4. **团队共享与隐私保护**：团队模式下普通成员可直接引用公共证照库，敏感身份证件受隐私保护仅脱敏展示，导出标书时服务端会自动完成本地贴图；如需新增或替换证照请联系管理员。"
+                    "4. **团队共享与隐私保护**：团队模式下普通成员可直接引用知识库中的公共证照，敏感身份证件受隐私保护仅脱敏展示，导出标书时服务端会自动完成本地贴图；如需新增或替换证照请联系管理员。"
                 ),
                 actions=[
-                    {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                    {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
                     {"label": "前往标书导出", "route": "/export"},
                 ],
                 suggestions=[
@@ -847,21 +851,21 @@ def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], d
             )
         return _build_rule_response(
             reply=(
-                "**企业资料与知识库**包含三大专区，各司其职：\n"
-                "1. **文档知识库（RAG）**：上传可提取文字的历史标书、产品白皮书、技术方案与脱敏业绩/人员台账，供 AI 写标书按语义召回。\n"
+                "**知识库**（含参考文档、企业档案与资质证照）包含三大专区，各司其职：\n"
+                "1. **参考文档库（RAG）**：上传可提取文字的历史标书、产品白皮书、技术方案与脱敏业绩/人员台账，供 AI 写标书按语义召回。\n"
                 "2. **企业基础档案**：维护公司全称、信用代码、开户行及本地敏感身份区（法人身份证号、股东表），用 `{{company.*}}` / `{{shareholders.table}}` 精准填充。\n"
-                "3. **证照原件库**：本地存放营业执照、身份证与资质扫描件，用 `[[证照:slot_key]]` 原样贴图并自动加水印。\n"
-                "- **团队协作说明**：三大专区属于企业公共资料库，普通成员可随时只读检索与引用（敏感身份证受隐私保护显示 `****`，导出标书时服务端自动完成本地贴图）；资料的新增、编辑与删除由管理员统一维护。\n"
-                "- 提示：纯图片扫描 PDF 传文档知识库检索不到文字；严禁把内部底价表、透明公章或全员工资花名册传入知识库。"
+                "3. **资质证照库**：本地存放营业执照、身份证与资质扫描原件，用 `[[证照:slot_key]]` 原样贴图并自动加水印。\n"
+                "- **团队协作说明**：三大专区属于企业共享知识库，普通成员可随时只读检索与引用（敏感身份证受隐私保护显示 `****`，导出标书时服务端自动完成本地贴图）；资料的新增、编辑与删除由管理员统一维护。\n"
+                "- 提示：纯图片扫描 PDF 传参考文档库检索不到文字；严禁把内部底价表、透明公章或全员工资花名册传入知识库。"
             ),
             actions=[
-                {"label": "文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "参考文档库", "route": "/knowledge?tab=kb"},
                 {"label": "企业基础档案", "route": "/knowledge?tab=profile"},
-                {"label": "证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "资质证照库", "route": "/knowledge?tab=assets"},
             ],
             suggestions=[
                 "营业执照和股东身份证放哪儿？",
-                "文档知识库、企业档案、证照原件库有啥区别？",
+                "参考文档库、企业档案、资质证照库有啥区别？",
                 "纯图片扫描件 PDF 传知识库能检索吗？",
             ],
             topic="knowledge",
@@ -962,19 +966,19 @@ def _match_specific_topic(
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """高精准匹配 9 大模块的具体高频问答。"""
 
-    # ── 1. 三库区别（文档知识库 vs 企业基础档案 vs 证照原件库） ─────────
+    # ── 1. 三库区别（参考文档库 vs 企业基础档案 vs 资质证照库） ─────────
     if _is_three_zone_comparison(text_low):
         return _build_rule_response(
             reply=(
-                "这三个专区定位完全不同，按资料形态分工最省心、最安全：\n"
-                "1. **文档知识库（RAG）**：放**可提取文字的长文档**（历史优秀标书、产品白皮书、技术方案、脱敏业绩/人员台账），经切块向量化后供 AI 写标书按章节语义检索；片段会发给模型，**切勿上传底价或敏感 PII**。\n"
+                "知识库内的这三个专区定位完全不同，按资料形态分工最省心、最安全：\n"
+                "1. **参考文档库（RAG）**：放**可提取文字的长文档**（历史优秀标书、产品白皮书、技术方案、脱敏业绩/人员台账），经切块向量化后供 AI 写标书按章节语义检索；片段会发给模型，**切勿上传底价或敏感 PII**。\n"
                 "2. **企业基础档案**：存**高频精准结构化字段**（公司全称、信用代码、开户行、法人/授权代表等）及**本地敏感身份信息区**（法人/授权代表身份证号、股东名单与持股比例）；敏感区永不入向量库、永不发外部模型，正文用 `{{company.*}}` / `{{legal_rep.id_no}}` / `{{shareholders.table}}` 导出时 100% 精准回填。\n"
-                "3. **证照原件库**：存**盖章原件图片或扫描 PDF（≤20 页）**（营业执照、身份证扫描件、ISO/CMMI/行业资质、审计关键页、信用/完税证明），不走向量化、纯本地保存，支持有效期预警与过期拦截，正文写 `[[证照:slot_key]]` 自动高清贴图并加投标防盗水印。"
+                "3. **资质证照库**：存**盖章原件图片或扫描 PDF（≤20 页）**（营业执照、身份证扫描件、ISO/CMMI/行业资质、审计关键页、信用/完税证明），不走向量化、纯本地保存，支持有效期预警与过期拦截，正文写 `[[证照:slot_key]]` 自动高清贴图并加投标防盗水印。"
             ),
             actions=[
-                {"label": "文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "参考文档库", "route": "/knowledge?tab=kb"},
                 {"label": "企业基础档案", "route": "/knowledge?tab=profile"},
-                {"label": "证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "资质证照库", "route": "/knowledge?tab=assets"},
             ],
             suggestions=[
                 "营业执照和股东身份证放哪儿？",
@@ -989,13 +993,13 @@ def _match_specific_topic(
         return _build_rule_response(
             reply=(
                 "给证照原件自动加投标防盗水印只需两步：\n"
-                "1. **上传原件到证照原件库**：在「企业资料与知识库 → 证照原件库」上传营业执照、身份证、资质证书等原件，正文用 `[[证照:slot_key]]`（如 `[[证照:business_license]]`）引用。\n"
+                "1. **上传原件到资质证照库**：在「知识库 → 资质证照库」上传营业执照、身份证、资质证书等原件，正文用 `[[证照:slot_key]]`（如 `[[证照:business_license]]`）引用。\n"
                 "2. **导出时自动合成水印**：在「标书导出」的企业档案绑定区保持「证照动态水印」为开启状态（默认开启），默认文案为 `仅供《项目名》投标使用，他用无效`，也可按项目自定义。\n"
                 "- **安全保障**：水印在本地使用 Pillow 实时斜向平铺合成，**绝不修改原始证照文件**；若选择「技术标暗标」模板，全部证照图片会被直接拦截屏蔽。"
             ),
             actions=[
                 {"label": "前往标书导出", "route": "/export"},
-                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
             ],
             suggestions=[
                 "上传证照后怎么在正文里自动贴图？",
@@ -1034,11 +1038,11 @@ def _match_specific_topic(
             reply=(
                 "导出前检触发 **过期证照拦截** 是为了防止提交失效证书导致废标，处理步骤如下：\n"
                 "1. **查看拦截明细**：在「标书导出」前检报告中定位标记为「已过期」的具体证照槽位（临期 ≤30 天会给出黄色预警，已过期会强制拦截）。\n"
-                "2. **更新有效原件**：前往「企业资料与知识库 → 证照原件库」，点击对应槽位上传最新有效扫描件并更新「有效期截止日」（单实例槽位如营业执照、ISO 证书上传后会自动替换旧版）。\n"
+                "2. **更新有效原件**：前往「知识库 → 资质证照库」，点击对应槽位上传最新有效扫描件并更新「有效期截止日」（单实例槽位如营业执照、ISO 证书上传后会自动替换旧版）。\n"
                 "3. **重新预检导出**：返回「标书导出」刷新体检，确认无过期项与残留 `【待补】` 后即可顺利导出。"
             ),
             actions=[
-                {"label": "前往证照原件库更新", "route": "/knowledge?tab=assets"},
+                {"label": "前往资质证照库更新", "route": "/knowledge?tab=assets"},
                 {"label": "返回标书导出", "route": "/export"},
             ],
             suggestions=[
@@ -1081,17 +1085,17 @@ def _match_specific_topic(
         mentions_kb = "知识库" in text_low
         if mentions_kb:
             reply_text = (
-                "撰写正文时同时联动 **文档知识库（RAG）**、**企业结构化占位符** 与 **证照原件贴图** 的标准做法：\n"
-                "1. **文档知识库（RAG）引用**：在「投标生成 → ② 撰写章节正文」左侧展开 **「写作设置」**，选择 **「结合企业知识库 + 大纲编写（推荐）」** 或 **「严格仅用企业知识库」**（防编造，缺项标 `【待补：...】`），生成时自动按章节语义召回历史标书、产品方案与脱敏台账。\n"
+                "撰写正文时同时联动 **参考文档库（RAG）**、**企业结构化占位符** 与 **证照原件贴图** 的标准做法：\n"
+                "1. **参考文档库（RAG）引用**：在「投标生成 → ② 撰写章节正文」左侧展开 **「写作设置」**，选择 **「结合企业知识库 + 大纲编写（推荐）」** 或 **「严格仅用企业知识库」**（防编造，缺项标 `【待补：...】`），生成时自动按章节语义召回历史标书、产品方案与脱敏台账。\n"
                 "2. **企业公开字段占位符**：写入 `{{company.name}}`（企业全称）、`{{company.credit_code}}`（统一社会信用代码）、`{{company.registered_capital}}`、`{{company.address}}`、`{{company.bank_name}}`、`{{company.bank_account}}`、`{{legal_rep.name}}`、`{{authorized_rep.name}}` 等。\n"
                 "3. **本地敏感专属占位符（永不发外部模型）**：`{{legal_rep.id_no}}`（法人身份证号）、`{{authorized_rep.id_no}}`（授权代表身份证号）、`{{shareholders.table}}`（自动生成标准 Word 股东及出资结构表）。\n"
                 "4. **证照原件贴图标签**：独立成行写 `[[证照:business_license]]`、`[[证照:iso_9001]]`、`[[证照:legal_rep_id_card]]`（法人身份证正反面自动同页配对）、`[[证照:shareholder_id]]` 等，导出 Word 时本地高清贴图并自动加水印。"
             )
             placeholder_actions = [
                 {"label": "前往投标生成", "route": "/generate"},
-                {"label": "管理文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "管理参考文档库", "route": "/knowledge?tab=kb"},
                 {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
-                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
             ]
         else:
             reply_text = (
@@ -1104,7 +1108,7 @@ def _match_specific_topic(
             placeholder_actions = [
                 {"label": "前往投标生成", "route": "/generate"},
                 {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
-                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
             ]
         return _build_rule_response(
             reply=reply_text,
@@ -1128,7 +1132,7 @@ def _match_specific_topic(
             ),
             actions=[
                 {"label": "打开章节补充素材", "route": "/generate?tab=generate&drawer=supplement"},
-                {"label": "管理文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "管理参考文档库", "route": "/knowledge?tab=kb"},
             ],
             suggestions=[
                 "正文怎么插入营业执照和法人身份证贴图？",
@@ -1214,17 +1218,17 @@ def _match_specific_topic(
     ):
         return _build_rule_response(
             reply=(
-                "**纯图片扫描件 PDF 传到「文档知识库」无法有效检索**（打开后鼠标选不中文字的扫描件提取不到证号、金额与日期，即使显示入库完成，AI 写标书时也召回不到内容）。\n"
+                "**纯图片扫描件 PDF 传到「参考文档库」无法有效检索**（打开后鼠标选不中文字的扫描件提取不到证号、金额与日期，即使显示入库完成，AI 写标书时也召回不到内容）。\n"
                 "推荐采用 **「双轨存放」**：\n"
-                "1. **需要原样贴图**：营业执照、身份证、ISO/资质证书、审计关键页（≤20 页）等扫描件，上传到 **「企业证照原件库」**，正文用 `[[证照:slot_key]]` 原样高清贴图并自动加水印。\n"
-                "2. **需要 AI 检索引用**：将资质清单、同类业绩合同要点、核心团队简历与产品参数整理成可编辑的 **Word / 文字版 PDF 台账** 后上传到 **「文档知识库」**，并用页面下方「资料检索效果测试」确认能精准命中。"
+                "1. **需要原样贴图**：营业执照、身份证、ISO/资质证书、审计关键页（≤20 页）等扫描件，上传到 **「资质证照库」**，正文用 `[[证照:slot_key]]` 原样高清贴图并自动加水印。\n"
+                "2. **需要 AI 检索引用**：将资质清单、同类业绩合同要点、核心团队简历与产品参数整理成可编辑的 **Word / 文字版 PDF 台账** 后上传到 **「参考文档库」**，并用页面下方「资料检索效果测试」确认能精准命中。"
             ),
             actions=[
-                {"label": "前往证照原件库", "route": "/knowledge?tab=assets"},
-                {"label": "前往文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "前往资质证照库", "route": "/knowledge?tab=assets"},
+                {"label": "前往参考文档库", "route": "/knowledge?tab=kb"},
             ],
             suggestions=[
-                "文档知识库、企业档案、证照原件库有啥区别？",
+                "参考文档库、企业档案、资质证照库有啥区别？",
                 "营业执照和股东身份证放哪儿？",
                 "更换向量模型后知识库报错怎么办？",
             ],
@@ -1243,18 +1247,18 @@ def _match_specific_topic(
                 "更换 **向量（Embedding）模型** 后旧知识库报错的原因与解决方法：\n"
                 "1. **原因**：不同向量模型生成的向量维度与语义空间互不兼容，旧 ChromaDB 索引无法用新模型直接检索或追加切块。\n"
                 "2. **解决方式（二选一）**：\n"
-                "   - **使用新模型（推荐）**：在「文档知识库」新建知识库，重新上传文字版企业资料以按新模型重建索引。\n"
+                "   - **使用新模型（推荐）**：在「参考文档库」新建知识库，重新上传文字版企业资料以按新模型重建索引。\n"
                 "   - **继续沿用旧库**：回到「平台设置 → 模型配置」将向量（Embedding）绑定切回原模型。\n"
-                "- 提示：知识库入库与检索必须先配置可用的 Embedding API Key；企业基础档案与证照原件库不走向量化，不受更换向量模型影响。"
+                "- 提示：知识库入库与检索必须先配置可用的 Embedding API Key；企业基础档案与资质证照库不走向量化，不受更换向量模型影响。"
             ),
             actions=[
                 {"label": "前往模型配置", "route": "/settings?tab=llm"},
-                {"label": "前往文档知识库", "route": "/knowledge?tab=kb"},
+                {"label": "前往参考文档库", "route": "/knowledge?tab=kb"},
             ],
             suggestions=[
                 "怎么配置对话 LLM、向量和 AI 配图模型？",
                 "纯图片扫描件 PDF 传知识库能检索吗？",
-                "文档知识库、企业档案、证照原件库有啥区别？",
+                "参考文档库、企业档案、资质证照库有啥区别？",
             ],
             topic="settings_embedding",
         )
@@ -1303,7 +1307,7 @@ def _match_specific_topic(
             reply=(
                 "团队模式采用清晰的 **「管理员 + 普通成员」双角色体系**：\n"
                 "1. **为什么看不到身份证号或不能编辑企业资料？**\n"
-                "   - 当前若为 **普通成员** 账号，企业知识库、基础档案、证照原件库与样式模板默认支持只读检索与引用；法人/授权代表身份证号、股东名单及敏感证件受隐私保护显示为 `****`（打码保护），**导出标书时服务端仍会自动完成本地回填与贴图**，不影响正常编标。\n"
+                "   - 当前若为 **普通成员** 账号，知识库（含参考文档库、企业基础档案与资质证照库）及样式模板默认支持只读检索与引用；法人/授权代表身份证号、股东名单及敏感证件受隐私保护显示为 `****`（打码保护），**导出标书时服务端仍会自动完成本地回填与贴图**，不影响正常编标。\n"
                 "   - 如需新增或更新企业资料、证照或样式模板，请联系管理员统一维护。\n"
                 "2. **普通成员与管理员的职责边界**：\n"
                 "   - **普通成员**：各自独立创建、编写、审查、导出和归档自己的标书项目（不可删除项目）；全员共享资讯中心（可浏览、采集、建监控任务、一键立项到个人名下，不可删除标讯/任务）；只读检索与引用企业公开资料库。\n"
@@ -1317,7 +1321,7 @@ def _match_specific_topic(
             suggestions=[
                 "管理员怎么查看和修改团队全部项目？",
                 "企业基础档案里的敏感信息会发给外部 AI 吗？",
-                "文档知识库、企业档案、证照原件库有啥区别？",
+                "参考文档库、企业档案、资质证照库有啥区别？",
             ],
             topic="settings_rbac",
         )
@@ -1332,7 +1336,7 @@ def _match_specific_topic(
                 "1. **添加供应商**：选择内置供应商（硅基流动、DeepSeek、阿里百炼、火山方舟、OpenAI）或自定义端点，填好 API Key 并保存。\n"
                 "2. **按需绑定三项能力**：\n"
                 "   - **对话（LLM，必配）**：驱动招标解读、大纲与正文生成、合规审查及 AI 助手增强。\n"
-                "   - **向量（Embedding，按需）**：驱动「文档知识库」切片入库与语义召回。\n"
+                "   - **向量（Embedding，按需）**：驱动「参考文档库」切片入库与语义召回。\n"
                 "   - **AI 配图（文生图，按需）**：驱动正文 `[插图位置]` 一键生成架构图/流程图。\n"
                 "- 提示：未配置外部 LLM 时，AI 助手的本地规则问答、企业档案占位符填充、证照贴图水印与 Word 排版仍可离线使用。"
             ),
@@ -1513,13 +1517,13 @@ def _match_specific_topic(
         return _build_rule_response(
             reply=(
                 "BidMaster-Pro 对企业敏感信息执行严格的 **本地隔离边界**：\n"
-                "1. **永不入向量库、永不发外部 LLM**：企业基础档案中的法人/授权代表身份证号、股东名单、银行账号，以及证照原件库中的全部图片/敏感证件备注，绝不写入 ChromaDB，也不会出现在发送给外部大模型的上下文中。\n"
+                "1. **永不入向量库、永不发外部 LLM**：企业基础档案中的法人/授权代表身份证号、股东名单、银行账号，以及资质证照库中的全部图片/敏感证件备注，绝不写入 ChromaDB，也不会出现在发送给外部大模型的上下文中。\n"
                 "2. **本地导出回填**：正文里仅写占位符（如 `{{legal_rep.id_no}}`、`{{shareholders.table}}`、`[[证照:shareholder_id]]`），直到本机导出 Word 时才由本地引擎填入真实内容并叠加防盗水印。\n"
                 "3. **对话脱敏保护**：在 AI 助手中提问时，若误输入身份证号、手机号、统一社会信用代码、银行账号或邮箱，发往外部模型前系统会自动脱敏替换。"
             ),
             actions=[
                 {"label": "查看本地敏感档案区", "route": "/knowledge?tab=profile&section=sensitive"},
-                {"label": "管理证照原件库", "route": "/knowledge?tab=assets"},
+                {"label": "管理资质证照库", "route": "/knowledge?tab=assets"},
             ],
             suggestions=[
                 "团队模式下为什么看不到身份证号或不能编辑企业资料？",
@@ -1551,7 +1555,7 @@ _MODULE_NAME_MATCHERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/export", ("标书导出", "导出标书", "导出word")),
     ("/check", ("合规审查", "标书检查", "标书审查", "查废标")),
     ("/format", ("word排版", "word 排版", "文档排版", "排版工具")),
-    ("/knowledge", ("企业知识库", "文档知识库", "企业档案", "证照原件库", "证照库", "知识库")),
+    ("/knowledge", ("企业知识库", "参考文档库", "参考文档", "文档知识库", "企业档案", "资质证照库", "证照原件库", "证照库", "知识库")),
     ("/settings", ("平台设置", "系统设置", "设置页")),
     ("/dashboard", ("工作台", "首页", "全流程")),
 )
@@ -1597,7 +1601,7 @@ def _answer_rule_engine(
                     use_tab = "profile"
                 elif "证照" in text_low:
                     use_tab = "assets"
-                elif "文档知识库" in text_low:
+                elif "参考文档" in text_low or "文档知识库" in text_low:
                     use_tab = "kb"
             return _answer_module_overview(mod_path, use_tab)
 
@@ -1619,13 +1623,13 @@ def _answer_rule_engine(
     ctx_path = current_path or "/dashboard"
     ctx_actions = [
         {"label": _default_action_label(ctx_path), "route": ctx_path},
-        {"label": "前往企业资料与知识库", "route": "/knowledge?tab=kb"},
+        {"label": "前往知识库", "route": "/knowledge?tab=kb"},
         {"label": "前往标书导出", "route": "/export"},
     ]
     return _build_rule_response(
         reply=(
             "我是 **BidMaster-Pro AI 助手**，可以随时帮你解答全流程操作与招投标资料整理问题：\n"
-            "- **资料归类与隐私**：营业执照、身份证扫描件、历史标书、白皮书、底价表分别放哪儿，以及文档知识库 / 企业档案 / 证照原件库的区别。\n"
+            "- **资料归类与隐私**：营业执照、身份证扫描件、历史标书、白皮书、底价表分别放哪儿，以及参考文档库 / 企业档案 / 资质证照库的区别。\n"
             "- **写标与占位符**：如何防 AI 编造假资质、`{{company.*}}` / `{{shareholders.table}}` 与 `[[证照:slot_key]]` 贴图语法、补充素材与并发限速调优。\n"
             "- **导出与暗标防废标**：证照动态防盗水印、技术标暗标防泄密、过期证照拦截与 Word 按 `F9` 更新目录。\n"
             "- **解读 / 审查 / 排版 / 标讯 / 设置**：补遗清空重跑、外部双文件对比、Word 深度美化去双重编号、标讯短词直采及模型/权限配置。\n"
@@ -1658,7 +1662,7 @@ _CONCISE_PRODUCT_MANUAL = """你是 BidMaster-Pro（全流程智能招投标平�
 5. 标书导出(/export): 封面正/副本(一正多副先后切换导)；导出自动本地填充占位符与贴图，并本地Pillow合成斜向防盗水印(不改原图)；「技术标暗标」自动去封面页眉元数据、替换/剥离企业占位符且0张证照贴图，但仍需Word全文手查自由段落/图片中的公司名与人名；过期证照强制拦截；导出.docx后在Word按Ctrl+A再F9(或右键更新域)更新目录页码；直出PDF失败可先导.docx再另存PDF。
 6. 标书合规审查(/check): 站内项目体检(/check?mode=project) vs 外部标书对比(/check?mode=upload，查废标红线与漏分须同时上传招标+投标双文件)；盖章/骑缝章/签字/密封/保证金用「废标自查」线下核销。
 7. Word排版(/format): 仅支持未加密标准.docx(老.doc/.wps需先另存.docx)；双重编号勾选「深度美化」；双版本修订对比(/format?tab=revision)固定左旧右新。
-8. 企业资料与知识库(/knowledge): 三者分工——文档知识库(/knowledge?tab=kb，RAG检索可提取文字的方案/历史标书/脱敏台账，纯图片扫描PDF无法检索)、企业基础档案(/knowledge?tab=profile，结构化字段+本地敏感区section=sensitive永不入向量库/LLM)、证照原件库(/knowledge?tab=assets，高清图片/<=20页PDF本地保存供[[证照:*]]贴图与有效期预警)。团队模式下均属企业公共资料库，普通成员只读检索与引用（敏感身份证受隐私保护显示****，导出标书时服务端自动完成本地贴图），维护更新由管理员负责。
+8. 知识库（含参考文档、企业档案与资质证照）(/knowledge): 三者分工——参考文档库(/knowledge?tab=kb，RAG检索可提取文字的方案/历史标书/脱敏台账，纯图片扫描PDF无法检索)、企业基础档案(/knowledge?tab=profile，结构化字段+本地敏感区section=sensitive永不入向量库/LLM)、资质证照库(/knowledge?tab=assets，高清图片/<=20页PDF证照原件本地保存供[[证照:*]]贴图与有效期预警)。团队模式下均属企业共享知识库，普通成员只读检索与引用（敏感身份证受隐私保护显示****，导出标书时服务端自动完成本地贴图），维护更新由管理员负责。
 9. 平台设置(/settings): 模型配置(/settings?tab=llm，首次使用只需先填1个对话LLM的API Key即可开写，向量Embedding与AI配图可按需后续补充，换向量模型需新建知识库重传或切回原模型)、样式模板(/settings?tab=templates，内置5套模板，管理员维护，成员可查看选用)、运行参数(/settings?tab=preferences)、成员与权限管理(/settings?tab=rbac与/settings?tab=users，仅内置「管理员+普通成员」双角色极简体系；管理员可在「平台设置 → 权限管理」按需为普通成员调整细分权限；回答业务用户时使用自然清晰的中文表述，避免向普通用户暴露生硬的英文权限码)。
 
 【隐私与红牌禁传铁律】

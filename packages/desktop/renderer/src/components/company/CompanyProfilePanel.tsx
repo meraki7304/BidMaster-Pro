@@ -1166,7 +1166,7 @@ export default function CompanyProfilePanel({
               <ShieldCheck size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
               <div>
                 <strong>隐私保护说明：</strong>
-                本区身份证号与股东出资明细<strong>独立保存在系统安全库中</strong>，绝不进入文档知识库、绝不发送给任何外部 AI；导出 Word/PDF 标书时由系统自动安全回填（选择「技术标暗标」时会自动完全屏蔽）。
+                本区身份证号与股东出资明细<strong>独立保存在系统安全库中</strong>，绝不进入参考文档库、绝不发送给任何外部 AI；导出 Word/PDF 标书时由系统自动安全回填（选择「技术标暗标」时会自动完全屏蔽）。
               </div>
             </div>
 

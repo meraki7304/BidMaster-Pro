@@ -1037,9 +1037,9 @@ export default function KnowledgePage() {
       {/* 顶部标题区 */}
       <div className="bm-page-header">
         <div className="bm-page-header-main">
-          <h2 className="bm-page-title">企业资料与知识库</h2>
+          <h2 className="bm-page-title">知识库</h2>
           <p className="bm-page-subtitle">
-            统一管理文档知识库、企业基础档案与证照原件库，拿不准存放位置可随时点击右下角悬浮助手一键判定
+            统一管理参考文档库、企业基础档案与资质证照库，拿不准存放位置可随时点击右下角悬浮助手一键判定
           </p>
         </div>
 
@@ -1110,7 +1110,7 @@ export default function KnowledgePage() {
       <div
         className="bm-tabs-underline bm-scroll-tabs"
         role="tablist"
-        aria-label="企业资料与知识库功能切换"
+        aria-label="知识库功能切换"
         style={{ maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap', WebkitOverflowScrolling: 'touch' }}
       >
         <button
@@ -1121,7 +1121,7 @@ export default function KnowledgePage() {
           className={`bm-tab-underline${activeTab === 'kb' ? ' is-active' : ''}`}
         >
           <BookOpen size={14} />
-          <span>文档知识库</span>
+          <span>参考文档库</span>
           <span className="bm-tab-count">{knowledgeBases.length}</span>
         </button>
 
@@ -1145,7 +1145,7 @@ export default function KnowledgePage() {
           className={`bm-tab-underline${activeTab === 'assets' ? ' is-active' : ''}`}
         >
           <FileImage size={14} />
-          <span>企业证照原件库</span>
+          <span>资质证照库</span>
           <span className="bm-tab-count">{totalCompanyAssets}</span>
           {totalExpiredAssets > 0 && (
             <span

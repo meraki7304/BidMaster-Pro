@@ -886,21 +886,21 @@ export function getAssistantPageContext(
         tab,
         label:
           rawSection === 'sensitive'
-            ? '企业资料与知识库 · 企业敏感档案'
-            : '企业资料与知识库 · 企业档案',
+            ? '知识库 · 企业敏感档案'
+            : '知识库 · 企业基础档案',
       };
     }
     if (tab === 'assets') {
       return {
         route,
         tab,
-        label: '企业资料与知识库 · 证照原件库',
+        label: '知识库 · 资质证照库',
       };
     }
     return {
       route,
       tab: 'kb',
-      label: '企业资料与知识库 · 文档知识库',
+      label: '知识库 · 参考文档库',
     };
   }
 
@@ -976,7 +976,7 @@ export function getRouteStarterQuestions(
   if (ctx.route === '/knowledge') {
     const base = [
       '营业执照和股东身份证放哪儿？',
-      '文档知识库、企业档案、证照原件库有啥区别？',
+      '参考文档库、企业档案、资质证照库有啥区别？',
       '纯图片扫描件 PDF 传知识库能检索吗？',
     ];
     if (ctx.tab === 'profile') {

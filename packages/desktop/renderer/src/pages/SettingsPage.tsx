@@ -5945,14 +5945,14 @@ export default function SettingsPage() {
                   <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                     <Shield size={15} style={{ flexShrink: 0 }} />
                     <span>
-                      管理员默认拥有全站所有权限（含全部项目、公共资料库维护、资讯管理与成员配置），权限保持全开以防误锁；如需按需调整普通成员的功能边界，请切换左侧「普通成员」。
+                      管理员默认拥有全站所有权限（含全部项目、知识库维护、资讯管理与成员配置），权限保持全开以防误锁；如需按需调整普通成员的功能边界，请切换左侧「普通成员」。
                     </span>
                   </div>
                 ) : (
                   <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                     <Shield size={15} style={{ flexShrink: 0 }} />
                     <span>
-                      勾选或取消下方权限将立即生效。默认仅开放个人项目编标、检索引用企业公共资料库及浏览采集共享资讯，确保公共资料与团队数据安全。
+                      勾选或取消下方权限将立即生效。默认仅开放个人项目编标、检索引用知识库及浏览采集共享资讯，确保公共资料与团队数据安全。
                     </span>
                   </div>
                 )}
@@ -6235,8 +6235,8 @@ export default function SettingsPage() {
               const isDisabledOption = lockSelfAdmin && !isRoleAdmin;
               const roleLabel = role.display_name || getRoleDisplayLabel(role.name);
               const shortDesc = isRoleAdmin
-                ? '可查看与修改全团队项目，维护企业资料库、资讯中心与平台配置'
-                : '独立编标个人项目，共享查看采集资讯，只读引用企业资料库';
+                ? '可查看与修改全团队项目，维护知识库、资讯中心与平台配置'
+                : '独立编标个人项目，共享查看采集资讯，只读引用知识库';
               return (
                 <label
                   key={role.id}

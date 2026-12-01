@@ -1382,7 +1382,10 @@ export default function MembersAndLogsTab({
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
-                          <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <span
+                            style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            title={rp.name}
+                          >
                             {rp.name}
                           </span>
                           <span className={`bm-badge bm-badge-${st.tone}`} style={{ height: '19px', fontSize: '11px' }}>

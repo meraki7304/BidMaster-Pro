@@ -16,6 +16,7 @@ import {
   formatExpiryMeta,
   getAssistantPageContext,
   getRouteStarterQuestions,
+  getSlotMaxPdfPages,
   hasCompanyPermission,
   isMaskedSensitiveValue,
   normalizeAdvisorActionRoute,
@@ -32,6 +33,7 @@ import {
   parseKnowledgeSearchParams,
   readFloatingAdvisorDocked,
   validateCustomSlotKey,
+  validatePdfPageRangeInput,
   writeFloatingAdvisorDocked,
 } from '../renderer/src/components/company/companyHelpers';
 
@@ -572,6 +574,25 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
       normalizeAssetSlotMeta({ slot_key: 'audit_report', category: 'finance' })?.category,
       '信用财务与完税',
     );
+    assert.strictEqual(
+      normalizeAssetSlotMeta({ slot_key: 'audit_report', category: 'finance' })?.sensitive,
+      true,
+    );
+    assert.strictEqual(
+      normalizeAssetSlotMeta({ slot_key: 'audit_report', category: 'finance' })?.max_pdf_pages,
+      80,
+    );
+    assert.strictEqual(getSlotMaxPdfPages({ slot_key: 'audit_report' }), 80);
+    assert.strictEqual(getSlotMaxPdfPages({ slot_key: 'qualification_cert' }), 40);
+    assert.strictEqual(getSlotMaxPdfPages({ slot_key: 'business_license' }), 20);
+    assert.strictEqual(validatePdfPageRangeInput('').valid, true);
+    assert.deepStrictEqual(validatePdfPageRangeInput('1～6，38-40'), {
+      valid: true,
+      normalized: '1-6,38-40',
+    });
+    assert.strictEqual(validatePdfPageRangeInput('5-2').valid, false);
+    assert.strictEqual(validatePdfPageRangeInput('0-3').valid, false);
+    assert.strictEqual(validatePdfPageRangeInput('1-abc').valid, false);
     assert.strictEqual(
       normalizeAssetSlotMeta({ slot_key: 'other_cert', category: 'cert' })?.category,
       '其他证照',

@@ -135,6 +135,31 @@ function isEmbeddingConfigError(msg?: string | null): boolean {
   return /embedding|向量|检索模型|密钥|api\s*key|未配置/i.test(msg);
 }
 
+function isScannedOrCertError(msg?: string | null): boolean {
+  if (!msg) return false;
+  return /扫描|资质证照库|未能提取到可检索文字/i.test(msg);
+}
+
+function suggestAssetSlotForFileName(fileName: string): { slot: string; label: string } | null {
+  const name = (fileName || '').toLowerCase();
+  if (/审计|财务|资产负债|利润表|现金流量/.test(name)) {
+    return { slot: 'audit_report', label: '财务审计报告' };
+  }
+  if (/营业执照|工商执照/.test(name)) {
+    return { slot: 'business_license', label: '营业执照' };
+  }
+  if (/完税|纳税|社保/.test(name)) {
+    return { slot: 'tax_social_proof', label: '完税与社保证明' };
+  }
+  if (/信用/.test(name)) {
+    return { slot: 'credit_report', label: '信用记录截图' };
+  }
+  if (/身份证/.test(name)) {
+    return { slot: 'legal_rep_id_front', label: '身份证原件' };
+  }
+  return null;
+}
+
 async function pollKbUploadTaskInBackground(
   taskId: string,
   itemId: string,
@@ -845,15 +870,19 @@ export default function KnowledgePage() {
     const batchId = Date.now();
     const initialItems: UploadQueueItem[] = fileArray.map((file, idx) => {
       const ext = getFileExt(file.name);
-      const valid = ALLOWED_EXTENSIONS.includes(ext);
+      const validExt = ALLOWED_EXTENSIONS.includes(ext);
+      const nonEmpty = file.size > 0;
+      const valid = validExt && nonEmpty;
       return {
         id: `${batchId}-${idx}-${file.name}`,
         fileName: file.name,
         fileSize: file.size,
         status: valid ? 'pending' : 'error',
-        error: valid
-          ? undefined
-          : `不支持的文件格式 (${ext || '无扩展名'})，仅支持 ${ALLOWED_EXTENSIONS.join(' / ')}`,
+        error: !validExt
+          ? `不支持的文件格式 (${ext || '无扩展名'})，仅支持 ${ALLOWED_EXTENSIONS.join(' / ')}`
+          : !nonEmpty
+            ? '文件为空（0 字节），请确认原文件存在且内容完整后重新选择'
+            : undefined,
       };
     });
 
@@ -972,7 +1001,15 @@ export default function KnowledgePage() {
             }
           }
         } catch (err: unknown) {
-          const errMsg = getApiErrorMessage(err, '文档解析或向量入库失败');
+          const status = (err as { response?: { status?: number } })?.response?.status;
+          const rawMsg = getApiErrorMessage(err, '文档解析或向量入库失败');
+          const errMsg =
+            status === 404 && rawMsg.includes('知识库不存在')
+              ? '当前所选知识库已不存在或已被删除，已自动刷新列表，请重新选择知识库后上传'
+              : rawMsg;
+          if (status === 404 && rawMsg.includes('知识库不存在') && mountedRef.current) {
+            void loadKnowledgeBases();
+          }
           updateUploadSnapshot((prev) => ({
             ...prev,
             uploadQueue: (prev.uploadQueue || []).map((q) =>
@@ -995,9 +1032,10 @@ export default function KnowledgePage() {
       e.target.value = '';
       return;
     }
-    if (e.target.files && e.target.files.length > 0) {
-      void processUploadFiles(e.target.files);
-      e.target.value = '';
+    const picked = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (picked.length > 0) {
+      void processUploadFiles(picked);
     }
   };
 
@@ -1167,7 +1205,7 @@ export default function KnowledgePage() {
           className="bm-callout bm-callout-danger"
           style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
             <AlertTriangle size={15} style={{ flexShrink: 0 }} />
             <span>{companyProfilesError}</span>
           </div>
@@ -1652,10 +1690,10 @@ export default function KnowledgePage() {
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', maxWidth: '100%' }}>
                 <span
                   className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                  style={{ maxWidth: isMobile ? '100%' : '200px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  style={{ maxWidth: isMobile ? '100%' : '200px' }}
                   title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
                 >
-                  {currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
+                  <span className="bm-badge-text">{currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}</span>
                 </span>
                 <button
                   type="button"
@@ -1707,6 +1745,45 @@ export default function KnowledgePage() {
                     <span>{uploading ? '入库处理中...' : '选择文件上传'}</span>
                   </button>
                 </div>
+              </div>
+
+              <div
+                style={{
+                  marginBottom: '12px',
+                  padding: '9px 12px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                  fontSize: '12px',
+                  lineHeight: 1.55,
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+                  <div>
+                    <strong style={{ color: 'var(--color-text)' }}>仅传可提取文字的非涉密/脱敏文档</strong>
+                    （历史标书、技术方案、产品白皮书、业绩台账），入库后供 AI 写作语义检索。
+                  </div>
+                  <div style={{ marginTop: '2px' }}>
+                    <strong style={{ color: 'var(--color-warning-hover)' }}>请勿传此处：</strong>
+                    财务审计报告、营业执照、身份证等盖章扫描件及隐私原件（纯图片扫描 PDF 无法提取文字，且本区内容会参与 AI 检索）。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSearchParams({ tab: 'assets' })}
+                  className="bm-btn bm-btn-soft bm-btn-sm"
+                  style={{ flexShrink: 0 }}
+                >
+                  <FileImage size={12} />
+                  <span>证照/审计扫描件去「资质证照库」上传</span>
+                  <ArrowRight size={12} />
+                </button>
               </div>
 
               <input
@@ -1817,10 +1894,10 @@ export default function KnowledgePage() {
                       style={{ margin: '0 auto 8px' }}
                     />
                     <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                      点击此处或将文档拖拽至框内上传
+                      点击此处或将文字版文档拖拽至框内上传
                     </div>
                     <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                      支持 PDF / Word (.docx, .doc) / TXT / Markdown / HTML 批量导入
+                      支持可复制文字的 PDF / Word (.docx, .doc) / TXT / Markdown / HTML 批量导入（同名文件重传自动覆盖更新）
                     </div>
                   </>
                 )}
@@ -1980,6 +2057,30 @@ export default function KnowledgePage() {
                                     立即配置
                                   </button>
                                 )}
+                                {isScannedOrCertError(item.error) && (() => {
+                                  const suggested = suggestAssetSlotForFileName(item.fileName);
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSearchParams(
+                                          suggested
+                                            ? { tab: 'assets', slot: suggested.slot }
+                                            : { tab: 'assets' },
+                                        )
+                                      }
+                                      className="bm-btn bm-btn-soft bm-btn-sm"
+                                      style={{ height: '24px', padding: '0 8px' }}
+                                    >
+                                      <FileImage size={12} />
+                                      <span>
+                                        {suggested
+                                          ? `去「资质证照库 · ${suggested.label}」本地上传`
+                                          : '去「资质证照库」本地上传'}
+                                      </span>
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             )}
                           </td>
@@ -2267,7 +2368,7 @@ export default function KnowledgePage() {
                     flexWrap: 'wrap',
                   }}
                 >
-                  <span>{searchError}</span>
+                  <span style={{ flex: '1 1 240px', minWidth: 0 }}>{searchError}</span>
                   {canManageLlm && isEmbeddingConfigError(searchError) && (
                     <button
                       type="button"
@@ -2404,20 +2505,33 @@ export default function KnowledgePage() {
                     : '请在左侧选择一个企业知识库'
                   : '企业知识库暂未建立'}
             </div>
-            <div style={{ fontSize: '13px', marginBottom: canCreateKb ? '18px' : 0 }}>
+            <div style={{ fontSize: '13px', marginBottom: canCreateKb ? '18px' : 0, maxWidth: '520px', lineHeight: 1.6 }}>
               {canCreateKb
-                ? '按资质、业绩或历史标书分类创建，便于写作时引用'
+                ? '① 新建或选中一个参考文档库 → ② 拖入可提取文字的 Word / PDF / TXT 自动入库；若要上传财务审计报告、营业执照或身份证等盖章扫描件，请切至「资质证照库」本地保密上传。'
                 : '管理员上传企业资质、业绩与技术方案后，您可在此检索并在编标时自动引用'}
             </div>
             {canCreateKb && (
-              <button
-                type="button"
-                onClick={() => setShowCreateForm(true)}
-                className="bm-btn bm-btn-primary"
-              >
-                <Plus size={15} />
-                <span>立即新建知识库</span>
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKbSidebarCollapsed(false);
+                    setShowCreateForm(true);
+                  }}
+                  className="bm-btn bm-btn-primary"
+                >
+                  <Plus size={15} />
+                  <span>立即新建知识库</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchParams({ tab: 'assets' })}
+                  className="bm-btn bm-btn-secondary"
+                >
+                  <FileImage size={14} />
+                  <span>去资质证照库上传扫描件</span>
+                </button>
+              </div>
             )}
           </section>
         )}

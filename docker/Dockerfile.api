@@ -68,29 +68,41 @@ RUN pip install --no-cache-dir -i "${PYPI_INDEX_URL}" uv
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_PYTHON_DOWNLOADS=never \
     UV_DEFAULT_INDEX=${PYPI_INDEX_URL} \
-    UV_HTTP_TIMEOUT=180 \
-    UV_NO_CACHE=1 \
+    UV_CACHE_DIR=/root/.cache/uv \
+    UV_LINK_MODE=copy \
+    UV_CONCURRENT_DOWNLOADS=8 \
+    UV_HTTP_TIMEOUT=60 \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH=/app
 
 # 3) 仅凭 pyproject.toml + uv.lock 安装第三方依赖，修改业务代码不会击穿此缓存层；
-#    优先按 uv.lock 精确版本安装（华为云主源 + 清华备用源），若国内镜像尚未同步到个别极新锁版本，
-#    自动回退为按 pyproject.toml 在国内源实时解析兼容版本。
+#    采用 BuildKit 缓存挂载复用已下载 wheel（不打入最终镜像层），并按三级策略安装：
+#    ① 先纯主源（默认华为云）安装锁版本，零额外请求备用源；
+#    ② 主源缺个别包/锁版本时，启用“主源优先（--index）+ 备用源补缺（--default-index）+ unsafe-first-match”
+#       （uv 中 --index 优先级高于 --default-index，仅缺失包才从备用源下载）；
+#    ③ 若两家国内源均尚未同步个别极新锁版本，再按 pyproject.toml 放宽约束并用同一主备优先级安装。
 COPY pyproject.toml uv.lock ./
-RUN uv venv /opt/venv --python /usr/local/bin/python3 \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /opt/venv --python /usr/local/bin/python3 \
     && uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements.txt \
     && ( \
       uv pip install --python /opt/venv/bin/python \
         --default-index "${PYPI_INDEX_URL}" \
-        --index "${PYPI_FALLBACK_INDEX_URL}" \
-        --index-strategy unsafe-best-match \
         -r /tmp/requirements.txt \
+      || ( \
+        echo "WARNING: 主源缺少部分锁定版本，启用主源优先 + 备用源补缺模式安装..." \
+        && uv pip install --python /opt/venv/bin/python \
+          --index "${PYPI_INDEX_URL}" \
+          --default-index "${PYPI_FALLBACK_INDEX_URL}" \
+          --index-strategy unsafe-first-match \
+          -r /tmp/requirements.txt \
+      ) \
       || ( \
         echo "WARNING: uv.lock 含国内镜像尚未同步的版本，回退至 pyproject.toml 解析安装..." \
         && uv pip install --python /opt/venv/bin/python \
-          --default-index "${PYPI_INDEX_URL}" \
-          --index "${PYPI_FALLBACK_INDEX_URL}" \
-          --index-strategy unsafe-best-match \
+          --index "${PYPI_INDEX_URL}" \
+          --default-index "${PYPI_FALLBACK_INDEX_URL}" \
+          --index-strategy unsafe-first-match \
           -r pyproject.toml \
       ) \
     ) \

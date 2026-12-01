@@ -2978,7 +2978,7 @@ export const knowledgeApi = {
         status?: string;
         already_running?: boolean;
       }
-    >(`/knowledge/${id}/upload`, formData, {
+    >(`/knowledge/${encodeURIComponent(id)}/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,
       params: options?.asyncMode ? { async_mode: true } : undefined,
@@ -3337,7 +3337,7 @@ export const CERT_SLOT_LABELS: Record<string, CertSlotMeta> = {
   cmmi: { label: 'CMMI 资质证书' },
   qualification_cert: { label: '行业资质证书' },
   credit_report: { label: '信用记录截图' },
-  audit_report: { label: '财务审计关键页' },
+  audit_report: { label: '财务审计报告 / 关键页', sensitive: true },
   tax_social_proof: { label: '完税与社保证明' },
   other_cert: { label: '其他证照' },
 };
@@ -3409,7 +3409,7 @@ export const CERT_QUICK_INSERT_ITEMS: QuickInsertPlaceholderItem[] = [
   { snippet: '[[证照:cmmi]]', label: 'CMMI 资质证书', group: 'cert_qual', blockLine: true },
   { snippet: '[[证照:qualification_cert]]', label: '行业资质证书', group: 'cert_qual', blockLine: true },
   { snippet: '[[证照:credit_report]]', label: '信用记录截图', group: 'cert_qual', blockLine: true },
-  { snippet: '[[证照:audit_report]]', label: '财务审计关键页', group: 'cert_qual', blockLine: true },
+  { snippet: '[[证照:audit_report]]', label: '财务审计报告 / 关键页', group: 'cert_qual', sensitive: true, blockLine: true },
   { snippet: '[[证照:tax_social_proof]]', label: '完税与社保证明', group: 'cert_qual', blockLine: true },
 ];
 

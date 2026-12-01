@@ -28,12 +28,99 @@ from services.models import CompanyAsset, CompanyProfile
 logger = logging.getLogger(__name__)
 
 # ── 文件上传与渲染硬限制 ──────────────────────────────────────────────
-MAX_ASSET_FILE_BYTES = 30 * 1024 * 1024  # 30MB
+MAX_ASSET_FILE_BYTES = 50 * 1024 * 1024  # 50MB
 MAX_ASSET_IMAGE_SIDE = 2400
 MAX_ASSET_PDF_PAGES = 20
+MAX_MULTI_PAGE_ASSET_PDF_PAGES = 40
+MAX_AUDIT_ASSET_PDF_PAGES = 80
 PDF_RENDER_DPI = 200
+LONG_PDF_RENDER_DPI = 150
+LONG_PDF_MAX_IMAGE_SIDE = 1800
 ALLOWED_ASSET_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".pdf"})
 CUSTOM_SLOT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+SLOT_PDF_PAGE_LIMITS: dict[str, int] = {
+    "audit_report": MAX_AUDIT_ASSET_PDF_PAGES,
+    "qualification_cert": MAX_MULTI_PAGE_ASSET_PDF_PAGES,
+    "tax_social_proof": MAX_MULTI_PAGE_ASSET_PDF_PAGES,
+    "other_cert": MAX_MULTI_PAGE_ASSET_PDF_PAGES,
+}
+
+
+def get_max_pdf_pages_for_slot(slot_key: str | None) -> int:
+    """按证照槽位返回单份 PDF 最大允许渲染页数（审计报告最高 80 页，常规证照 20 页）。"""
+    key = (slot_key or "").strip().lower()
+    return SLOT_PDF_PAGE_LIMITS.get(key, MAX_ASSET_PDF_PAGES)
+
+
+def parse_pdf_page_range(page_range: str | None, total_pages: int) -> list[int]:
+    """解析用户输入的 1-based PDF 页码范围（如 '1-8,38-40'），返回去重保序的页码列表。
+
+    - 留空时默认返回全部页面 `[1..total_pages]`；
+    - 兼容中文逗号/顿号/分号与波浪号/长短横线；
+    - 非法语法、倒序区间或超出总页数时抛出友好中文 ValueError。
+    """
+    if total_pages <= 0:
+        raise ValueError("PDF 文件不包含有效页面，请检查后重新上传")
+
+    raw = (page_range or "").strip()
+    if not raw:
+        return list(range(1, total_pages + 1))
+
+    normalized = (
+        raw.replace("，", ",")
+        .replace("、", ",")
+        .replace("；", ",")
+        .replace(";", ",")
+        .replace("～", "-")
+        .replace("~", "-")
+        .replace("—", "-")
+        .replace("–", "-")
+        .replace("至", "-")
+    )
+    tokens = [tok.strip() for tok in normalized.split(",") if tok.strip()]
+    if not tokens:
+        return list(range(1, total_pages + 1))
+
+    selected: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        if "-" in tok:
+            parts = [p.strip() for p in tok.split("-")]
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                raise ValueError(
+                    f"页码范围格式无效（「{tok}」），请按如 1-8 或 1-6,38-40 的格式填写"
+                )
+            start, end = int(parts[0]), int(parts[1])
+            if start < 1 or end < 1:
+                raise ValueError(f"页码必须从 1 开始（「{tok}」无效）")
+            if start > end:
+                raise ValueError(f"页码区间起始页不能大于结束页（「{tok}」无效）")
+            if end > total_pages:
+                raise ValueError(
+                    f"页码范围「{tok}」超出该 PDF 总页数（共 {total_pages} 页），请核对后重试"
+                )
+            for pno in range(start, end + 1):
+                if pno not in seen:
+                    seen.add(pno)
+                    selected.append(pno)
+        else:
+            if not tok.isdigit():
+                raise ValueError(
+                    f"页码格式无效（「{tok}」），请按如 1-8 或 1-6,38-40 的格式填写"
+                )
+            pno = int(tok)
+            if pno < 1 or pno > total_pages:
+                raise ValueError(
+                    f"页码 {pno} 超出该 PDF 总页数（共 {total_pages} 页），请核对后重试"
+                )
+            if pno not in seen:
+                seen.add(pno)
+                selected.append(pno)
+
+    if not selected:
+        raise ValueError("未解析到有效页码，请留空上传全本或填写如 1-8,38-40")
+    return selected
 
 # ── 标准证照槽位定义（前后端共用元数据） ───────────────────────────────
 STANDARD_ASSET_SLOTS: list[dict[str, Any]] = [
@@ -174,11 +261,11 @@ STANDARD_ASSET_SLOTS: list[dict[str, Any]] = [
     },
     {
         "slot_key": "audit_report",
-        "label": "财务审计关键页",
+        "label": "财务审计报告 / 关键页",
         "category": "finance",
-        "is_sensitive": False,
+        "is_sensitive": True,
         "multi_allowed": True,
-        "description": "近三年财务审计报告关键页（审计意见页、资产负债表、利润表等）",
+        "description": "近三年财务审计报告完整版或关键盖章页（审计意见、三表、注会证；单份最高 80 页，支持按页码范围截取，严格本地保密保存）",
         "placeholder": "[[证照:audit_report]]",
     },
     {
@@ -200,6 +287,9 @@ STANDARD_ASSET_SLOTS: list[dict[str, Any]] = [
         "placeholder": "[[证照:other_cert]]",
     },
 ]
+
+for _slot_item in STANDARD_ASSET_SLOTS:
+    _slot_item["max_pdf_pages"] = get_max_pdf_pages_for_slot(_slot_item["slot_key"])
 
 STANDARD_SLOT_MAP: dict[str, dict[str, Any]] = {
     s["slot_key"]: s for s in STANDARD_ASSET_SLOTS
@@ -490,13 +580,17 @@ def ingest_asset_file_sync(
     profile_id: str,
     asset_id: str,
     assets_root: Path | None = None,
+    *,
+    slot_key: str = "",
+    page_range: str | None = None,
 ) -> dict[str, Any]:
     """本地同步处理证照图片或扫描件 PDF，落盘原件与高清 PNG 页面图（永不向量化）。
 
-    - 允许扩展名：.png / .jpg / .jpeg / .webp / .pdf，最大 30MB
+    - 允许扩展名：.png / .jpg / .jpeg / .webp / .pdf，最大 50MB
     - 图片：EXIF 自动纠偏，仅在 max(w, h) > 2400 时等比缩放为 LANCZOS，保存 page_1.png
-    - PDF：使用 `import pymupdf` 逐页按 200 DPI（长边上限 2400px）渲染为 page_1.png..page_N.png；
-      0 页或超过 20 页直接报错并引导使用企业知识库。
+    - PDF：使用 `import pymupdf` 渲染所选页面（支持 `page_range` 如 `1-8,38-40` 直接截取关键页）；
+      常规证照上限 20 页，多页资质/完税 40 页，财务审计报告支持最高 80 页；超过 20 页时自动采用
+      150 DPI / 1800px 平衡清晰度与体积。
     """
     if not raw_bytes:
         raise ValueError("上传文件内容为空")
@@ -526,6 +620,8 @@ def ingest_asset_file_sync(
     page_images: list[str] = []
     first_w = 0
     first_h = 0
+    source_page_count = 1
+    clean_page_range = (page_range or "").strip()
 
     try:
         original_abs.write_bytes(raw_bytes)
@@ -541,37 +637,52 @@ def ingest_asset_file_sync(
                 if getattr(doc, "needs_pass", False):
                     raise ValueError("该 PDF 文件已加密，无法自动解析，请先解除密码保护后重新上传")
                 page_count = len(doc)
+                source_page_count = page_count
                 if page_count <= 0:
                     raise ValueError("PDF 文件不包含有效页面，请检查后重新上传")
-                if page_count > MAX_ASSET_PDF_PAGES:
+
+                max_pages = get_max_pdf_pages_for_slot(slot_key)
+                selected_pages = parse_pdf_page_range(clean_page_range, page_count)
+                if len(selected_pages) > max_pages:
+                    if clean_page_range:
+                        raise ValueError(
+                            f"所选页码共 {len(selected_pages)} 页，超过当前分类单份 {max_pages} 页上限；"
+                            "请缩减「页码范围」（如 1-10,38-40）后重试。"
+                        )
                     raise ValueError(
-                        f"该 PDF 共 {page_count} 页，超过证照原件库单份 {MAX_ASSET_PDF_PAGES} 页上限；"
-                        "若为长篇文档/白皮书/标书，请上传至「企业知识库」，或仅截取关键证照页后上传。"
+                        f"该 PDF 共 {page_count} 页，超过当前分类单份 {max_pages} 页上限；"
+                        "请在上传区填写「页码范围」（如 1-10,38-40）直接截取关键盖章页上传，无需额外拆分 PDF。"
+                        "若为可复制文字的非涉密技术方案/白皮书，请改传至「知识库 → 参考文档库」。"
                     )
-                for idx in range(page_count):
-                    page = doc[idx]
+
+                is_long_pdf = len(selected_pages) > MAX_ASSET_PDF_PAGES
+                target_dpi = LONG_PDF_RENDER_DPI if is_long_pdf else PDF_RENDER_DPI
+                max_side = LONG_PDF_MAX_IMAGE_SIDE if is_long_pdf else MAX_ASSET_IMAGE_SIDE
+
+                for out_idx, pno in enumerate(selected_pages):
+                    page = doc[pno - 1]
                     rect = page.rect
-                    zoom = PDF_RENDER_DPI / 72.0
+                    zoom = target_dpi / 72.0
                     est_max = max(rect.width, rect.height) * zoom
-                    if est_max > MAX_ASSET_IMAGE_SIDE and est_max > 0:
-                        zoom = zoom * (MAX_ASSET_IMAGE_SIDE / est_max)
+                    if est_max > max_side and est_max > 0:
+                        zoom = zoom * (max_side / est_max)
                     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
                     # 二次保护像素上限
-                    if max(pix.width, pix.height) > MAX_ASSET_IMAGE_SIDE:
+                    if max(pix.width, pix.height) > max_side:
                         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                        scale = MAX_ASSET_IMAGE_SIDE / float(max(img.width, img.height))
+                        scale = max_side / float(max(img.width, img.height))
                         new_size = (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale))))
                         img = img.resize(new_size, Image.Resampling.LANCZOS)
-                        page_abs = asset_dir / f"page_{idx + 1}.png"
+                        page_abs = asset_dir / f"page_{out_idx + 1}.png"
                         img.save(str(page_abs), format="PNG", optimize=True)
                         pw, ph = img.size
                     else:
-                        page_abs = asset_dir / f"page_{idx + 1}.png"
+                        page_abs = asset_dir / f"page_{out_idx + 1}.png"
                         pix.save(str(page_abs))
                         pw, ph = pix.width, pix.height
-                    if idx == 0:
+                    if out_idx == 0:
                         first_w, first_h = pw, ph
-                    page_images.append(f"{pid}/{aid}/page_{idx + 1}.png")
+                    page_images.append(f"{pid}/{aid}/page_{out_idx + 1}.png")
             except ValueError:
                 raise
             except Exception as exc:
@@ -622,6 +733,8 @@ def ingest_asset_file_sync(
             "original_file": original_rel,
             "page_images": page_images,
             "page_count": len(page_images),
+            "source_page_count": source_page_count,
+            "selected_page_range": clean_page_range,
             "width": first_w,
             "height": first_h,
         }

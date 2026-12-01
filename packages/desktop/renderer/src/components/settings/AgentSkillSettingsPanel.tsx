@@ -934,7 +934,7 @@ export default function AgentSkillSettingsPanel({
               className="bm-callout bm-callout-warning"
               style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
             >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
                 <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                 <span>当前环节已停用，业务流程调用此环节时将被拦截。如需恢复请点击右侧按钮重新启用。</span>
               </span>
@@ -1917,48 +1917,45 @@ export default function AgentSkillSettingsPanel({
                     gap: '12px',
                   }}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                        <Layers size={14} color="var(--color-primary)" />
-                        <span>已绑定的业务技能模块 (Skill)</span>
-                      </h4>
+                  <div className="bm-head">
+                    <div className="bm-head-row">
+                      <div className="bm-head-title">
+                        <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
+                          <Layers size={14} color="var(--color-primary)" />
+                          <span>已绑定的业务技能模块 (Skill)</span>
+                        </h4>
+                      </div>
+
+                      <div className="bm-head-actions">
+                        {skillsDiffFromDefault && (
+                          <button
+                            type="button"
+                            onClick={handleRestoreDefaultSkills}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                          >
+                            <RotateCcw size={12} />
+                            <span>恢复默认技能</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSkillPicker((prev) => !prev);
+                            setSkillPickerQuery('');
+                          }}
+                          className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+                        >
+                          <Plus size={13} />
+                          <span>{showSkillPicker ? '收起技能库' : '挂载其他技能'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="bm-head-meta">
                       <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
                         已启用 {enabledCount} / {unionSkillNames.length}
                       </span>
                       {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">已自定义绑定</span>}
-                    </div>
-
-                    <div className="bm-filter-bar">
-                      {skillsDiffFromDefault && (
-                        <button
-                          type="button"
-                          onClick={handleRestoreDefaultSkills}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                        >
-                          <RotateCcw size={12} />
-                          <span>恢复默认技能</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowSkillPicker((prev) => !prev);
-                          setSkillPickerQuery('');
-                        }}
-                        className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-primary' : 'bm-btn-soft'}`}
-                      >
-                        <Plus size={13} />
-                        <span>{showSkillPicker ? '收起技能库' : '挂载其他技能'}</span>
-                      </button>
                     </div>
                   </div>
 
@@ -2281,7 +2278,7 @@ export default function AgentSkillSettingsPanel({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
-                    <div>
+                    <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                       <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
                         环节启用状态（高危开关）
                       </div>
@@ -2355,7 +2352,7 @@ export default function AgentSkillSettingsPanel({
               borderTop: '1px solid var(--color-border)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0, fontSize: '12px', color: 'var(--color-text-secondary)' }}>
               <span>保存后立即对「{agent.display_name}」的后续任务生效。</span>
               {selectedAgentDirty && <span className="bm-badge bm-badge-warning">有未保存修改</span>}
             </div>
@@ -2866,12 +2863,26 @@ export default function AgentSkillSettingsPanel({
             overflow: 'hidden',
           }}
         >
-          <div className="bm-card-header" style={{ marginBottom: 0, flexShrink: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-              <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
-                <Layers size={16} color="var(--color-primary)" />
-                <span style={{ wordBreak: 'break-word' }}>{getSkillCnName(modalName)}</span>
-              </h3>
+          <div className="bm-head" style={{ marginBottom: 0, flexShrink: 0 }}>
+            <div className="bm-head-row">
+              <div className="bm-head-title">
+                <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
+                  <Layers size={16} color="var(--color-primary)" />
+                  <span style={{ wordBreak: 'break-word' }}>{getSkillCnName(modalName)}</span>
+                </h3>
+              </div>
+              <div className="bm-head-actions">
+                <button
+                  type="button"
+                  onClick={closeSkillDetailModal}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  aria-label="关闭 Skill 详情"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            <div className="bm-head-meta">
               {getSkillCnName(modalName) !== modalName && (
                 <code
                   style={{
@@ -2900,14 +2911,6 @@ export default function AgentSkillSettingsPanel({
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={closeSkillDetailModal}
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              aria-label="关闭 Skill 详情"
-            >
-              <X size={15} />
-            </button>
           </div>
 
           <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '2px' }}>

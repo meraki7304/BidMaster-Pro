@@ -1118,7 +1118,7 @@ export default function StyleTemplateSettingsPanel({
     <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
       {/* 顶部标题与保存操作栏 */}
       <div className="bm-card-header" style={{ marginBottom: 0, alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: '1 1 240px', minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <BookOpen size={16} color="var(--color-primary)" />

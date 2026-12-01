@@ -762,7 +762,7 @@ export default function CompanyProfilePanel({
               gap: '8px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
               <ShieldAlert size={15} style={{ flexShrink: 0 }} />
               <span>当前企业档案有未保存的修改，切换将放弃这些改动。是否继续？</span>
             </div>
@@ -1616,7 +1616,7 @@ export default function CompanyProfilePanel({
               className="bm-card-header"
               style={{ marginBottom: showPlaceholders ? '12px' : 0, alignItems: 'center' }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                 <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
                   <Sparkles size={14} color="var(--color-primary)" />
                   <span>高级：手动复制引用标签</span>

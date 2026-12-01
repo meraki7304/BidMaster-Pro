@@ -721,9 +721,10 @@ export default function DashboardPage() {
                   <span
                     className={`bm-badge ${currentProjectOwnerBadge.isOther ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
                     style={{ height: '21px', fontSize: '11.5px', gap: '4px' }}
+                    title={currentProjectOwnerBadge.label}
                   >
                     <User size={11} />
-                    <span>{currentProjectOwnerBadge.label}</span>
+                    <span className="bm-badge-text">{currentProjectOwnerBadge.label}</span>
                   </span>
                 )}
               </div>
@@ -1195,7 +1196,7 @@ export default function DashboardPage() {
               gap: '10px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
               <AlertCircle size={15} style={{ flexShrink: 0 }} />
               <span>刷新项目列表失败：{projectsError}</span>
             </div>
@@ -1222,7 +1223,7 @@ export default function DashboardPage() {
               gap: '10px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
               <AlertCircle size={15} style={{ flexShrink: 0 }} />
               <span>{actionError}</span>
             </div>
@@ -1428,6 +1429,7 @@ export default function DashboardPage() {
                                   whiteSpace: 'nowrap',
                                 }),
                           }}
+                          title={project.name}
                         >
                           {project.name}
                         </span>
@@ -1447,9 +1449,10 @@ export default function DashboardPage() {
                               color: ownerBadge.isOther ? '#1d4ed8' : undefined,
                               borderColor: ownerBadge.isOther ? '#bfdbfe' : undefined,
                             }}
+                            title={ownerBadge.label}
                           >
                             <User size={10} />
-                            <span>{ownerBadge.label}</span>
+                            <span className="bm-badge-text">{ownerBadge.label}</span>
                           </span>
                         )}
                       </div>

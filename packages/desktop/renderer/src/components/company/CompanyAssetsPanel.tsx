@@ -32,8 +32,10 @@ import {
   formatBytes,
   formatExpiryMeta,
   getApiErrorMessage,
+  getSlotMaxPdfPages,
   hasCompanyPermission,
   validateCustomSlotKey,
+  validatePdfPageRangeInput,
   type AssetSlotMeta,
   type CompanyAsset,
   type CompanyAssetUpdate,
@@ -73,7 +75,7 @@ function generateAutoCustomSlotKey(chineseLabel: string): string {
 }
 
 const ALLOWED_ASSET_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.pdf'];
-const MAX_ASSET_BYTES = 30 * 1024 * 1024;
+const MAX_ASSET_BYTES = 50 * 1024 * 1024;
 const CUSTOM_SLOT_OPTION = '__custom__';
 
 const CATEGORY_ORDER = [
@@ -136,14 +138,16 @@ export default function CompanyAssetsPanel({
   const [showManualTags, setShowManualTags] = useState(false);
   const [brokenImgKeys, setBrokenImgKeys] = useState<Record<string, boolean>>({});
 
-  // 上传表单状态
-  const [showUploadBox, setShowUploadBox] = useState<boolean>(Boolean(initialSlotKey?.trim()));
+  // 上传表单状态（具备写权限时默认展开，避免新手找不到上传入口）
+  const [showUploadBox, setShowUploadBox] = useState<boolean>(true);
+  const [showMoreUploadFields, setShowMoreUploadFields] = useState<boolean>(false);
   const [uploadSlotSelect, setUploadSlotSelect] = useState<string>(
     initialSlotKey?.trim() || 'business_license',
   );
   const [customSlotName, setCustomSlotName] = useState('');
   const [customSlotKey, setCustomSlotKey] = useState('');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadPageRange, setUploadPageRange] = useState('');
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadCertNo, setUploadCertNo] = useState('');
   const [uploadIssuedBy, setUploadIssuedBy] = useState('');
@@ -369,6 +373,24 @@ export default function CompanyAssetsPanel({
     [assetsBySlot, selectedSlotKey],
   );
 
+  const activeUploadSlotMeta = useMemo(
+    () => (uploadSlotSelect === CUSTOM_SLOT_OPTION ? null : slotMap.get(uploadSlotSelect) || null),
+    [slotMap, uploadSlotSelect],
+  );
+
+  const currentUploadMaxPdfPages = useMemo(
+    () =>
+      uploadSlotSelect === CUSTOM_SLOT_OPTION
+        ? 20
+        : getSlotMaxPdfPages(activeUploadSlotMeta || { slot_key: uploadSlotSelect }),
+    [uploadSlotSelect, activeUploadSlotMeta],
+  );
+
+  const isSelectedPdfFile = useMemo(
+    () => Boolean(uploadFile && getExtLower(uploadFile.name) === '.pdf'),
+    [uploadFile],
+  );
+
   const handleCopy = async (text: string) => {
     setCopyError(null);
     let ok = false;
@@ -414,7 +436,11 @@ export default function CompanyAssetsPanel({
     setUploadSuccess(null);
     setUploadSlotSelect(slot.slot_key);
     setCustomSlotKey('');
-    setUploadTitle(slot.label);
+    setUploadTitle(
+      uploadFile && slot.multi_allowed
+        ? uploadFile.name.replace(/\.[^.]+$/, '')
+        : slot.label,
+    );
     setUploadSensitive(slot.sensitive);
     setUploadReplaceExisting(!slot.multi_allowed);
     if (openUpload) {
@@ -432,23 +458,29 @@ export default function CompanyAssetsPanel({
     setUploadSuccess(null);
     if (!file) {
       setUploadFile(null);
+      setUploadPageRange('');
       return;
     }
     const ext = getExtLower(file.name);
     if (!ALLOWED_ASSET_EXTS.includes(ext)) {
       setUploadError(
-        `不支持 ${ext || '该格式'}。资质证照库仅支持 PNG / JPG / JPEG / WEBP / PDF 扫描原件；若是 Word/TXT 历史标书或产品手册，请放入「知识库 → 参考文档库」。`,
+        `不支持 ${ext || '该格式'}。资质证照库仅支持 PNG / JPG / JPEG / WEBP / PDF 扫描原件；若是可编辑文字版 Word/TXT 历史标书或产品手册，请放入「知识库 → 参考文档库」。`,
       );
       return;
     }
+    if (file.size <= 0) {
+      setUploadError('所选文件为空（0 字节），请确认原文件存在且内容完整后重新选择。');
+      return;
+    }
     if (file.size > MAX_ASSET_BYTES) {
-      setUploadError(`文件大小 ${formatBytes(file.size)} 超过 30MB 上限，请适当压缩后上传。`);
+      setUploadError(`文件大小 ${formatBytes(file.size)} 超过 50MB 上限，请适当压缩或拆分后上传。`);
       return;
     }
     setUploadFile(file);
-    if (!uploadTitle.trim()) {
-      const slotMeta = slotMap.get(uploadSlotSelect);
-      const baseName = file.name.replace(/\.[^.]+$/, '');
+    setUploadPageRange('');
+    const slotMeta = slotMap.get(uploadSlotSelect);
+    const baseName = file.name.replace(/\.[^.]+$/, '');
+    if (!uploadTitle.trim() || (slotMeta && uploadTitle.trim() === slotMeta.label && slotMeta.multi_allowed)) {
       setUploadTitle(slotMeta?.multi_allowed ? baseName : slotMeta?.label || baseName);
     }
   };
@@ -458,6 +490,17 @@ export default function CompanyAssetsPanel({
     if (!uploadFile) {
       setUploadError('请先选择证照图片或 PDF 扫描件');
       return;
+    }
+
+    const isPdf = getExtLower(uploadFile.name) === '.pdf';
+    let normalizedPageRange = '';
+    if (isPdf && uploadPageRange.trim()) {
+      const rangeCheck = validatePdfPageRangeInput(uploadPageRange);
+      if (!rangeCheck.valid) {
+        setUploadError(rangeCheck.error || 'PDF 页码范围格式不正确');
+        return;
+      }
+      normalizedPageRange = rangeCheck.normalized;
     }
 
     let finalSlotKey = uploadSlotSelect;
@@ -503,10 +546,14 @@ export default function CompanyAssetsPanel({
         is_sensitive: uploadSensitive,
         notes: uploadNotes.trim(),
         replace_existing: uploadReplaceExisting,
+        page_range: normalizedPageRange || undefined,
       });
 
       const uploaded = res.data?.asset;
+      const srcPages = res.data?.source_page_count;
+      const usedRange = res.data?.selected_page_range;
       setUploadFile(null);
+      setUploadPageRange('');
       setCustomSlotName('');
       setCustomSlotKey('');
       setUploadCertNo('');
@@ -516,8 +563,12 @@ export default function CompanyAssetsPanel({
       setUploadPermanent(false);
       setUploadNotes('');
       setSelectedSlotKey(finalSlotKey);
+      const rangeSuffix =
+        usedRange && srcPages && srcPages > (uploaded?.page_count || 0)
+          ? `（已按页码 ${usedRange} 从原 ${srcPages} 页截取）`
+          : '';
       setUploadSuccess(
-        `已上传「${uploaded?.title || effectiveTitle}」（共 ${uploaded?.page_count || 1} 页高清原件，独立保密保存）`,
+        `已上传「${uploaded?.title || effectiveTitle}」（共 ${uploaded?.page_count || 1} 页高清原件${rangeSuffix}，仅本地保密保存、不入向量库）`,
       );
       await loadAssets(selectedProfileId);
       await onProfilesChanged(selectedProfileId);
@@ -611,7 +662,7 @@ export default function CompanyAssetsPanel({
       {/* 顶部主体选择器 + 隐私说明 */}
       <section className="bm-card bm-card-pad-sm">
         <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
             <FileImage size={16} color="var(--color-primary)" />
             <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
               当前企业证照库
@@ -1109,7 +1160,7 @@ export default function CompanyAssetsPanel({
           {/* 所选槽位标题卡 + 一键复制证照标签 */}
           <section className="bm-card bm-card-pad-sm">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ minWidth: 0 }}>
+              <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                   <h3 style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
                     {selectedSlotMeta.label}
@@ -1220,17 +1271,18 @@ export default function CompanyAssetsPanel({
             </div>
           </section>
 
-          {/* 上传证照原件表单 */}
+          {/* 上传证照原件表单（3 步清晰上传流，选填元数据默认折叠） */}
           {showUploadBox && canWrite && (
             <section className="bm-card bm-card-pad-sm" style={{ borderColor: 'var(--color-primary-border)' }}>
-              <div className="bm-card-header" style={{ marginBottom: '10px' }}>
+              <div className="bm-card-header" style={{ marginBottom: '8px' }}>
                 <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
                   <Upload size={14} color="var(--color-primary)" />
-                  <span>上传证照扫描件 / 照片</span>
+                  <span>上传证照 / 审计扫描件</span>
                 </h4>
                 <button
                   type="button"
                   onClick={() => setShowUploadBox(false)}
+                  title="收起上传区"
                   className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                   style={{ width: '24px', height: '24px' }}
                 >
@@ -1238,77 +1290,47 @@ export default function CompanyAssetsPanel({
                 </button>
               </div>
 
+              <div
+                style={{
+                  fontSize: '11.5px',
+                  lineHeight: 1.55,
+                  color: 'var(--color-text-secondary)',
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-sm)',
+                  padding: '8px 10px',
+                  marginBottom: '10px',
+                }}
+              >
+                <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                  上传步骤：① 选归属分类 → ② 选文件（PDF 可填页码范围） → ③ 点确认上传
+                </div>
+                <div style={{ marginTop: '2px' }}>
+                  仅本地隔离保存，永不入参考文档库/向量库、不发外部 AI；导出自动加防盗水印，暗标自动屏蔽。
+                </div>
+              </div>
+
               <input
                 ref={fileInputRef}
                 type="file"
                 accept={ALLOWED_ASSET_EXTS.join(',')}
                 onChange={(e) => {
-                  handlePickFile(e.target.files?.[0] || null);
+                  const picked = e.target.files?.[0] || null;
                   e.target.value = '';
+                  handlePickFile(picked);
                 }}
                 style={{ display: 'none' }}
               />
 
-              <div
-                onClick={() => !uploading && fileInputRef.current?.click()}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (!uploading) setIsDragOver(true);
-                }}
-                onDragLeave={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setIsDragOver(false);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setIsDragOver(false);
-                  if (!uploading && e.dataTransfer.files?.[0]) {
-                    handlePickFile(e.dataTransfer.files[0]);
-                  }
-                }}
-                style={{
-                  border: `1.5px dashed ${isDragOver ? 'var(--color-primary)' : 'var(--color-border-strong)'}`,
-                  borderRadius: 'var(--radius-md)',
-                  padding: '16px 12px',
-                  textAlign: 'center',
-                  background: isDragOver ? 'var(--color-primary-light)' : 'var(--color-surface-subtle)',
-                  cursor: uploading ? 'not-allowed' : 'pointer',
-                  marginBottom: '12px',
-                }}
-              >
-                {uploadFile ? (
-                  <div>
-                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)', wordBreak: 'break-all' }}>
-                      {uploadFile.name}
-                    </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
-                      {formatBytes(uploadFile.size)} · 点击可重新选择文件
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <Upload size={20} color="var(--color-text-secondary)" style={{ margin: '0 auto 6px' }} />
-                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                      点击或拖拽证照文件至此处
-                    </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
-                      支持 PNG / JPG / WEBP / 扫描版 PDF（≤30MB，PDF ≤20 页），独立保密保存
-                    </div>
-                  </>
-                )}
-              </div>
-
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div>
-                  <label className="bm-label">归属证照分类</label>
+                  <label className="bm-label">① 归属证照分类</label>
                   <select
                     value={uploadSlotSelect}
                     onChange={(e) => {
                       const val = e.target.value;
                       setUploadSlotSelect(val);
+                      setUploadError(null);
                       if (val === CUSTOM_SLOT_OPTION) {
                         setCustomSlotName('');
                         setCustomSlotKey('');
@@ -1318,7 +1340,12 @@ export default function CompanyAssetsPanel({
                       }
                       const m = slotMap.get(val);
                       if (m) {
-                        setUploadTitle(m.label);
+                        setSelectedSlotKey(m.slot_key);
+                        setUploadTitle(
+                          uploadFile && m.multi_allowed
+                            ? uploadFile.name.replace(/\.[^.]+$/, '')
+                            : m.label,
+                        );
                         setUploadSensitive(m.sensitive);
                         setUploadReplaceExisting(!m.multi_allowed);
                       }
@@ -1327,7 +1354,7 @@ export default function CompanyAssetsPanel({
                   >
                     {allSlots.map((s) => (
                       <option key={s.slot_key} value={s.slot_key}>
-                        {s.label}{s.sensitive ? ' [敏感]' : ''}
+                        {s.label}{s.sensitive ? ' [敏感保密]' : ''}
                       </option>
                     ))}
                     <option value={CUSTOM_SLOT_OPTION}>+ 新增自定义证照类型...</option>
@@ -1371,112 +1398,242 @@ export default function CompanyAssetsPanel({
                 )}
 
                 <div>
-                  <label className="bm-label">证照显示标题（用于 Word 图题注）</label>
+                  <label className="bm-label">② 选择图片或扫描版 PDF</label>
+                  <div
+                    onClick={() => !uploading && fileInputRef.current?.click()}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!uploading) setIsDragOver(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDragOver(false);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDragOver(false);
+                      if (!uploading && e.dataTransfer.files?.[0]) {
+                        handlePickFile(e.dataTransfer.files[0]);
+                      }
+                    }}
+                    style={{
+                      border: `1.5px dashed ${isDragOver ? 'var(--color-primary)' : uploadFile ? 'var(--color-primary-border)' : 'var(--color-border-strong)'}`,
+                      borderRadius: 'var(--radius-md)',
+                      padding: '14px 12px',
+                      textAlign: 'center',
+                      background: isDragOver ? 'var(--color-primary-light)' : uploadFile ? '#f8fbff' : 'var(--color-surface-subtle)',
+                      cursor: uploading ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {uploadFile ? (
+                      <div>
+                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)', wordBreak: 'break-all' }}>
+                          {uploadFile.name}
+                        </div>
+                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                          {formatBytes(uploadFile.size)} · 已选定，点击下方按钮确认上传（或点此更换文件）
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <Upload size={20} color="var(--color-text-secondary)" style={{ margin: '0 auto 6px' }} />
+                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                          点击选择或拖拽证照/审计文件至此处
+                        </div>
+                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
+                          支持 PNG / JPG / WEBP / PDF（≤50MB，当前分类单份最多 {currentUploadMaxPdfPages} 页，支持按页码范围截取）
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {(isSelectedPdfFile || uploadSlotSelect === 'audit_report') && (
+                  <div>
+                    <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                      <span>PDF 页码范围（选填，留空传全本）</span>
+                      {uploadPageRange.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setUploadPageRange('')}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            color: 'var(--color-text-muted)',
+                            fontSize: '11px',
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          清空（传全本）
+                        </button>
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      value={uploadPageRange}
+                      onChange={(e) => {
+                        setUploadPageRange(e.target.value);
+                        if (uploadError) setUploadError(null);
+                      }}
+                      placeholder={`如 1-8,38-40（留空传全本，当前分类最多 ${currentUploadMaxPdfPages} 页）`}
+                      className="bm-input bm-input-sm"
+                    />
+                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '3px', lineHeight: 1.45 }}>
+                      {uploadSlotSelect === 'audit_report'
+                        ? `审计报告支持整本上传（≤${currentUploadMaxPdfPages} 页）；若标书只需审计意见、三表与注会证，填页码范围即可直接截取，无需额外拆分 PDF。`
+                        : `当前分类单份最多 ${currentUploadMaxPdfPages} 页；长 PDF 可直接输入页码范围（如 1-5,18-20）只保留关键盖章页。`}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="bm-label">显示标题（选填，用于 Word 图题注）</label>
                   <input
                     type="text"
                     value={uploadTitle}
                     onChange={(e) => setUploadTitle(e.target.value)}
-                    placeholder="如：营业执照副本 / ISO9001质量体系认证证书"
+                    placeholder="如：2023年度财务审计报告 / 营业执照副本"
                     className="bm-input bm-input-sm"
                   />
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
-                  <div>
-                    <label className="bm-label">证书编号（选填）</label>
-                    <input
-                      type="text"
-                      value={uploadCertNo}
-                      onChange={(e) => setUploadCertNo(e.target.value)}
-                      placeholder="证书编号/注册号"
-                      className="bm-input bm-input-sm"
-                    />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
+                    {uploadSensitive ? (
+                      <span className="bm-badge bm-badge-warning">
+                        <Lock size={10} />
+                        敏感原件保护已开启
+                      </span>
+                    ) : (
+                      <span className="bm-badge bm-badge-neutral">常规证照原件</span>
+                    )}
+                    <span>{uploadReplaceExisting ? '覆盖同分类旧件' : '保留旧件并追加'}</span>
                   </div>
-                  <div>
-                    <label className="bm-label">发证机构（选填）</label>
-                    <input
-                      type="text"
-                      value={uploadIssuedBy}
-                      onChange={(e) => setUploadIssuedBy(e.target.value)}
-                      placeholder="发证单位名称"
-                      className="bm-input bm-input-sm"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMoreUploadFields((v) => !v)}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ height: '24px', padding: '0 6px', fontSize: '11.5px' }}
+                  >
+                    <span>{showMoreUploadFields ? '收起选填项' : '有效期 / 编号 / 隐私设置（选填）'}</span>
+                    {showMoreUploadFields ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                  </button>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
-                  <div>
-                    <label className="bm-label">发证日期</label>
-                    <input
-                      type="date"
-                      value={uploadIssueDate}
-                      onChange={(e) => setUploadIssueDate(e.target.value)}
-                      className="bm-input bm-input-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
-                      <span>有效期至</span>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', fontWeight: 400, cursor: 'pointer' }}>
+                {showMoreUploadFields && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '9px',
+                      padding: '10px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--color-surface-subtle)',
+                      border: '1px solid var(--color-border)',
+                    }}
+                  >
+                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
+                      <div>
+                        <label className="bm-label">证书编号（选填）</label>
+                        <input
+                          type="text"
+                          value={uploadCertNo}
+                          onChange={(e) => setUploadCertNo(e.target.value)}
+                          placeholder="证书编号/注册号"
+                          className="bm-input bm-input-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="bm-label">发证机构（选填）</label>
+                        <input
+                          type="text"
+                          value={uploadIssuedBy}
+                          onChange={(e) => setUploadIssuedBy(e.target.value)}
+                          placeholder="发证单位/会计师事务所"
+                          className="bm-input bm-input-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
+                      <div>
+                        <label className="bm-label">发证/出具日期</label>
+                        <input
+                          type="date"
+                          value={uploadIssueDate}
+                          onChange={(e) => setUploadIssueDate(e.target.value)}
+                          className="bm-input bm-input-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
+                          <span>有效期至</span>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', fontWeight: 400, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={uploadPermanent}
+                              onChange={(e) => {
+                                setUploadPermanent(e.target.checked);
+                                if (e.target.checked) setUploadExpiresAt('');
+                              }}
+                            />
+                            <span>长期有效</span>
+                          </label>
+                        </label>
+                        <input
+                          type="date"
+                          value={uploadExpiresAt}
+                          disabled={uploadPermanent}
+                          onChange={(e) => setUploadExpiresAt(e.target.value)}
+                          className="bm-input bm-input-sm"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="bm-label">备注（选填，多份证照可用关键词区分）</label>
+                      <input
+                        type="text"
+                        value={uploadNotes}
+                        onChange={(e) => setUploadNotes(e.target.value)}
+                        placeholder="如：2023年度审计报告 / 电子与智能化一级"
+                        className="bm-input bm-input-sm"
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: 'var(--color-text-body)' }}>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
                         <input
                           type="checkbox"
-                          checked={uploadPermanent}
-                          onChange={(e) => {
-                            setUploadPermanent(e.target.checked);
-                            if (e.target.checked) setUploadExpiresAt('');
-                          }}
+                          checked={uploadSensitive}
+                          onChange={(e) => setUploadSensitive(e.target.checked)}
                         />
-                        <span>长期有效</span>
+                        <span>标记为敏感原件（团队模式下限制无权成员预览，不向 AI 暴露编号备注）</span>
                       </label>
-                    </label>
-                    <input
-                      type="date"
-                      value={uploadExpiresAt}
-                      disabled={uploadPermanent}
-                      onChange={(e) => setUploadExpiresAt(e.target.value)}
-                      className="bm-input bm-input-sm"
-                    />
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={uploadReplaceExisting}
+                          onChange={(e) => setUploadReplaceExisting(e.target.checked)}
+                        />
+                        <span>替换同槽位旧证照（关闭则保留并追加一份）</span>
+                      </label>
+                    </div>
                   </div>
-                </div>
-
-                <div>
-                  <label className="bm-label">备注（选填，多份证照可用关键词区分）</label>
-                  <input
-                    type="text"
-                    value={uploadNotes}
-                    onChange={(e) => setUploadNotes(e.target.value)}
-                    placeholder="如：自然人股东张三身份证正反面 / 电子与智能化一级"
-                    className="bm-input bm-input-sm"
-                  />
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: 'var(--color-text-body)' }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={uploadSensitive}
-                      onChange={(e) => setUploadSensitive(e.target.checked)}
-                    />
-                    <span>标记为敏感身份原件（团队模式下限制无权成员预览）</span>
-                  </label>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={uploadReplaceExisting}
-                      onChange={(e) => setUploadReplaceExisting(e.target.checked)}
-                    />
-                    <span>替换同槽位旧证照（关闭则保留并追加一份）</span>
-                  </label>
-                </div>
+                )}
 
                 {uploadError && (
-                  <div className="bm-callout bm-callout-danger" style={{ padding: '8px 10px', fontSize: '12px' }}>
+                  <div className="bm-callout bm-callout-danger" style={{ padding: '8px 10px', fontSize: '12px', lineHeight: 1.5 }}>
                     <span>{uploadError}</span>
                   </div>
                 )}
 
                 {uploadSuccess && (
-                  <div className="bm-callout bm-callout-success" style={{ padding: '8px 10px', fontSize: '12px' }}>
+                  <div className="bm-callout bm-callout-success" style={{ padding: '8px 10px', fontSize: '12px', lineHeight: 1.5 }}>
                     <span>{uploadSuccess}</span>
                   </div>
                 )}
@@ -1493,7 +1650,13 @@ export default function CompanyAssetsPanel({
                   ) : (
                     <Upload size={14} />
                   )}
-                  <span>{uploading ? '正在本地处理并生成高清页图...' : '确认上传到证照库'}</span>
+                  <span>
+                    {uploading
+                      ? '正在本地处理并生成高清页图...'
+                      : uploadFile
+                        ? '③ 确认上传到资质证照库'
+                        : '请先在上方选择文件'}
+                  </span>
                 </button>
               </div>
             </section>

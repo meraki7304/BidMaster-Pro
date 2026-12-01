@@ -1109,25 +1109,77 @@ function ScoreCoveragePanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      {/* 单行紧凑覆盖摘要条（替代 4 张大型 KPI 卡片，默认折叠逐项对照表） */}
+      {/* 紧凑覆盖摘要条（替代 4 张大型 KPI 卡片，默认折叠逐项对照表）：标题与操作按钮同行，覆盖统计另起一行 */}
       <div
+        className="bm-head"
         style={{
           padding: '12px 16px',
           borderRadius: '10px',
           background: 'var(--color-surface-subtle)',
           border: '1px solid var(--color-border)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: '12px',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontSize: '12.5px' }}>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+        <div className="bm-head-row">
+          <div className="bm-head-title" style={{ gap: '6px' }}>
             <Target size={15} color="var(--color-success)" style={{ flexShrink: 0 }} />
             <strong style={{ fontSize: '13px', color: 'var(--color-text)' }}>评分项漏项核对</strong>
           </div>
+
+          <div className="bm-head-actions">
+            {uncoveredRows.length > 0 && (
+              <Tooltip
+                title="一键新增缺漏评分章节"
+                content="不会覆盖或删除您现有的目录，仅将未覆盖的评分项作为新章节追加到目录末尾并自动保存。"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const items = pendingToAdd.map((r) => ({
+                      title: (r.suggested_section || r.score_item).trim(),
+                      scoreItem: r.score_item,
+                    }));
+                    void onAddAllUncovered(items);
+                  }}
+                  disabled={syncing || pendingToAdd.length === 0}
+                  className={`bm-btn bm-btn-sm ${
+                    pendingToAdd.length === 0 ? 'bm-btn-secondary' : 'bm-btn-primary'
+                  }`}
+                >
+                  {syncing ? <Loader2 size={13} className="animate-spin" /> : <Plus size={14} />}
+                  {syncing
+                    ? '正在新增并重算...'
+                    : pendingToAdd.length === 0
+                      ? '缺漏已全部加入目录'
+                      : `一键新增 ${pendingToAdd.length} 个缺漏章节`}
+                </button>
+              </Tooltip>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowTable((prev) => !prev)}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              {showTable ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>
+                {showTable ? '收起逐项对照表' : `展开逐项对照表 (${allRows.length}项)`}
+              </span>
+            </button>
+            {onRecheck && (
+              <button
+                type="button"
+                onClick={onRecheck}
+                disabled={rechecking || syncing}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                title="重新对照招标评分表核查目录漏项"
+              >
+                <RefreshCw size={12} className={rechecking ? 'animate-spin' : ''} />
+                <span>{rechecking ? '核对中...' : '重新核对'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="bm-head-meta" style={{ gap: '12px', fontSize: '12.5px' }}>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
             <span style={{ color: 'var(--color-text-secondary)' }}>覆盖率</span>
             <strong style={{ fontSize: '15px', color: rateColor, fontVariantNumeric: 'tabular-nums' }}>
@@ -1183,59 +1235,6 @@ function ScoreCoveragePanel({
               </span>
             )}
           </span>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          {uncoveredRows.length > 0 && (
-            <Tooltip
-              title="一键新增缺漏评分章节"
-              content="不会覆盖或删除您现有的目录，仅将未覆盖的评分项作为新章节追加到目录末尾并自动保存。"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  const items = pendingToAdd.map((r) => ({
-                    title: (r.suggested_section || r.score_item).trim(),
-                    scoreItem: r.score_item,
-                  }));
-                  void onAddAllUncovered(items);
-                }}
-                disabled={syncing || pendingToAdd.length === 0}
-                className={`bm-btn bm-btn-sm ${
-                  pendingToAdd.length === 0 ? 'bm-btn-secondary' : 'bm-btn-primary'
-                }`}
-              >
-                {syncing ? <Loader2 size={13} className="animate-spin" /> : <Plus size={14} />}
-                {syncing
-                  ? '正在新增并重算...'
-                  : pendingToAdd.length === 0
-                    ? '缺漏已全部加入目录'
-                    : `一键新增 ${pendingToAdd.length} 个缺漏章节`}
-              </button>
-            </Tooltip>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowTable((prev) => !prev)}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            {showTable ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span>
-              {showTable ? '收起逐项对照表' : `展开逐项对照表 (${allRows.length}项)`}
-            </span>
-          </button>
-          {onRecheck && (
-            <button
-              type="button"
-              onClick={onRecheck}
-              disabled={rechecking || syncing}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              title="重新对照招标评分表核查目录漏项"
-            >
-              <RefreshCw size={12} className={rechecking ? 'animate-spin' : ''} />
-              <span>{rechecking ? '核对中...' : '重新核对'}</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -6979,7 +6978,7 @@ export default function GeneratePage() {
           className="bm-callout bm-callout-danger"
           style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
             <AlertTriangle size={15} style={{ flexShrink: 0 }} />
             <span>加载章节列表失败：{chaptersError}</span>
           </div>
@@ -7339,12 +7338,128 @@ export default function GeneratePage() {
           {/* Card 1: 大纲编排工作区 */}
           <div className="bm-card bm-card-pad">
             {/* Zone 1: 顶部极简标题栏（按当前状态最多展示 2 个主操作，不再堆砌 7 个控件） */}
-            <div className="bm-card-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h3 className="bm-section-title">
-                  <ListTree size={16} color="var(--color-primary)" />
-                  标书大纲编排
-                </h3>
+            <div className="bm-head" style={{ marginBottom: '14px' }}>
+              <div className="bm-head-row">
+                <div className="bm-head-title">
+                  <h3 className="bm-section-title">
+                    <ListTree size={16} color="var(--color-primary)" />
+                    标书大纲编排
+                  </h3>
+                </div>
+
+                <div className="bm-head-actions">
+                  {outlineNodes.length === 0 ? (
+                    <>
+                      <Tooltip
+                        title="目录生成方式"
+                        content="按招标评分项生成可确保每项打分点都有对应章节；按通用结构生成适合无评分表的项目。"
+                      >
+                        <select
+                          value={outlineMode}
+                          onChange={(e) => setOutlineMode(e.target.value)}
+                          className="bm-select bm-select-sm"
+                          style={{
+                            width: isMobile ? '100%' : 'auto',
+                            minWidth: isMobile ? 0 : '188px',
+                            maxWidth: '100%',
+                          }}
+                        >
+                          <option value="aligned">按招标评分项生成目录（推荐）</option>
+                          <option value="free">按通用标书结构生成</option>
+                        </select>
+                      </Tooltip>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateOutline()}
+                        disabled={loading || !selectedProjectId}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                        {loading ? '生成中...' : 'AI 生成目录'}
+                      </button>
+                    </>
+                  ) : hasUnsavedOutline ? (
+                    <>
+                      {(hasSavedOutline || chapters.length > 0) && selectedProjectId && (
+                        <button
+                          type="button"
+                          onClick={() => void loadOutline(selectedProjectId, true)}
+                          disabled={outlineSaving || loading}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <RotateCcw size={13} />
+                          放弃修改
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleSaveOutline}
+                        disabled={outlineSaving || !selectedProjectId}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                        {outlineSaving ? '保存中...' : '保存目录修改'}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <Tooltip
+                        title="按意见重写 / 重新生成目录"
+                        content="输入修改意见，AI 将基于当前目录与招标要求定向重写大纲；不填意见也可直接重新生成目录。"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setShowRegenBar((v) => !v)}
+                          disabled={loading || !selectedProjectId}
+                          className={`bm-btn bm-btn-sm ${showRegenBar ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                        >
+                          {loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                          <span>
+                            {loading
+                              ? outlineRewriteRunning
+                                ? '重写中...'
+                                : '生成中...'
+                              : '按意见重写 / 重生成'}
+                          </span>
+                          {!loading && outlineFeedback.trim() && (
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '6px',
+                                height: '6px',
+                                borderRadius: '50%',
+                                background: 'var(--color-primary)',
+                              }}
+                            />
+                          )}
+                          {!loading && (showRegenBar ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                        </button>
+                      </Tooltip>
+                      {chapters.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => requestSectionChange('generate')}
+                          className="bm-btn bm-btn-primary bm-btn-sm"
+                        >
+                          进入撰写正文 <ArrowRight size={13} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleSaveOutline}
+                          disabled={outlineSaving || !selectedProjectId}
+                          className="bm-btn bm-btn-primary bm-btn-sm"
+                        >
+                          {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                          {outlineSaving ? '保存中...' : '保存并同步目录'}
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="bm-head-meta">
                 {outlineNodes.length > 0 && (
                   <span
                     className="bm-badge bm-badge-neutral"
@@ -7360,117 +7475,6 @@ export default function GeneratePage() {
                     <CheckCircle2 size={11} /> 已同步
                   </span>
                 ) : null}
-              </div>
-
-              <div className="bm-filter-bar">
-                {outlineNodes.length === 0 ? (
-                  <>
-                    <Tooltip
-                      title="目录生成方式"
-                      content="按招标评分项生成可确保每项打分点都有对应章节；按通用结构生成适合无评分表的项目。"
-                    >
-                      <select
-                        value={outlineMode}
-                        onChange={(e) => setOutlineMode(e.target.value)}
-                        className="bm-select bm-select-sm"
-                        style={{
-                          width: isMobile ? '100%' : 'auto',
-                          minWidth: isMobile ? 0 : '188px',
-                          maxWidth: '100%',
-                        }}
-                      >
-                        <option value="aligned">按招标评分项生成目录（推荐）</option>
-                        <option value="free">按通用标书结构生成</option>
-                      </select>
-                    </Tooltip>
-                    <button
-                      type="button"
-                      onClick={() => void handleGenerateOutline()}
-                      disabled={loading || !selectedProjectId}
-                      className="bm-btn bm-btn-primary bm-btn-sm"
-                    >
-                      {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                      {loading ? '生成中...' : 'AI 生成目录'}
-                    </button>
-                  </>
-                ) : hasUnsavedOutline ? (
-                  <>
-                    {(hasSavedOutline || chapters.length > 0) && selectedProjectId && (
-                      <button
-                        type="button"
-                        onClick={() => void loadOutline(selectedProjectId, true)}
-                        disabled={outlineSaving || loading}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                      >
-                        <RotateCcw size={13} />
-                        放弃修改
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleSaveOutline}
-                      disabled={outlineSaving || !selectedProjectId}
-                      className="bm-btn bm-btn-primary bm-btn-sm"
-                    >
-                      {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                      {outlineSaving ? '保存中...' : '保存目录修改'}
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <Tooltip
-                      title="按意见重写 / 重新生成目录"
-                      content="输入修改意见，AI 将基于当前目录与招标要求定向重写大纲；不填意见也可直接重新生成目录。"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setShowRegenBar((v) => !v)}
-                        disabled={loading || !selectedProjectId}
-                        className={`bm-btn bm-btn-sm ${showRegenBar ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-                      >
-                        {loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                        <span>
-                          {loading
-                            ? outlineRewriteRunning
-                              ? '重写中...'
-                              : '生成中...'
-                            : '按意见重写 / 重生成'}
-                        </span>
-                        {!loading && outlineFeedback.trim() && (
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              width: '6px',
-                              height: '6px',
-                              borderRadius: '50%',
-                              background: 'var(--color-primary)',
-                            }}
-                          />
-                        )}
-                        {!loading && (showRegenBar ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
-                      </button>
-                    </Tooltip>
-                    {chapters.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => requestSectionChange('generate')}
-                        className="bm-btn bm-btn-primary bm-btn-sm"
-                      >
-                        进入撰写正文 <ArrowRight size={13} />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={handleSaveOutline}
-                        disabled={outlineSaving || !selectedProjectId}
-                        className="bm-btn bm-btn-primary bm-btn-sm"
-                      >
-                        {outlineSaving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                        {outlineSaving ? '保存中...' : '保存并同步目录'}
-                      </button>
-                    )}
-                  </>
-                )}
               </div>
             </div>
 
@@ -7634,7 +7638,7 @@ export default function GeneratePage() {
                   gap: '8px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
                   <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                   <span>
                     {generatingProgress ||
@@ -7692,7 +7696,7 @@ export default function GeneratePage() {
                     flexWrap: 'wrap',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
                     <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                     <span style={{ fontWeight: 600 }}>
                       正在应用「{structureProgress.label}」
@@ -7750,7 +7754,7 @@ export default function GeneratePage() {
                   padding: '9px 12px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flex: '1 1 240px', minWidth: 0 }}>
                   <Info size={14} style={{ flexShrink: 0 }} />
                   <span>目录已调整，请点击右上角「保存目录修改」同步至正文页，或重新核对评分覆盖率。</span>
                 </div>
@@ -7831,7 +7835,7 @@ export default function GeneratePage() {
                         padding: '9px 12px',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
                         <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                         <span>{coverageInfoMsg || '评分漏项核对暂时不可用，请稍后重试'}</span>
                       </div>
@@ -8960,7 +8964,7 @@ export default function GeneratePage() {
                         gap: '8px',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap', flex: '1 1 240px' }}>
                         <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                         <span style={{ fontVariantNumeric: 'tabular-nums' }}>
                           正在批量生成正文 · 已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
@@ -9558,44 +9562,39 @@ export default function GeneratePage() {
                         borderBottom: '1px solid var(--color-border)',
                       }}
                     >
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          gap: '10px',
-                          flexWrap: 'wrap',
-                          marginBottom: '12px',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            本章关联得分点与 ★/▲ 实质性要求
-                          </span>
-                          <span className="bm-section-meta">已自动注入 AI</span>
+                      <div className="bm-head" style={{ marginBottom: '12px' }}>
+                        <div className="bm-head-row">
+                          <div className="bm-head-title">
+                            <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                              本章关联得分点与 ★/▲ 实质性要求
+                            </span>
+                            <span className="bm-section-meta">已自动注入 AI</span>
+                          </div>
+                          <div className="bm-head-actions" style={{ gap: '6px' }}>
+                            <button
+                              type="button"
+                              onClick={() => navigate('/interpret')}
+                              className="bm-btn bm-btn-ghost bm-btn-sm"
+                            >
+                              查看全部实质性要求 <ArrowRight size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setActiveToolDrawer('none')}
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              title="收起面板"
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="bm-head-meta">
                           {scoringHintsCount > 0 && (
                             <span className="bm-badge bm-badge-warning">得分点 {scoringHintsCount}</span>
                           )}
                           {mandatoryHintsCount > 0 && (
                             <span className="bm-badge bm-badge-danger">★/▲ 参数 {mandatoryHintsCount}</span>
                           )}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <button
-                            type="button"
-                            onClick={() => navigate('/interpret')}
-                            className="bm-btn bm-btn-ghost bm-btn-sm"
-                          >
-                            查看全部实质性要求 <ArrowRight size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveToolDrawer('none')}
-                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                            title="收起面板"
-                          >
-                            <X size={14} />
-                          </button>
                         </div>
                       </div>
 
@@ -10237,7 +10236,7 @@ export default function GeneratePage() {
                               flexWrap: 'wrap',
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
                               <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                               <span style={{ fontSize: '12.5px', fontWeight: 600 }}>
                                 {expandTaskChapterId && expandTaskChapterId !== selectedChapterId
@@ -10420,7 +10419,7 @@ export default function GeneratePage() {
                                 flexWrap: 'wrap',
                               }}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                                 <ImageIcon size={15} color="var(--color-primary)" />
                                 <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                                   章节配图设置
@@ -10621,7 +10620,7 @@ export default function GeneratePage() {
                                     flexWrap: 'wrap',
                                   }}
                                 >
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 240px' }}>
                                     <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
                                     <span style={{ fontSize: '12.5px', fontWeight: 600 }}>
                                       {aiImageProgress.message}
@@ -10917,7 +10916,7 @@ export default function GeneratePage() {
                                   flexWrap: 'wrap',
                                 }}
                               >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap', flex: '1 1 200px', minWidth: 0 }}>
                                   <span
                                     style={{
                                       fontSize: '12px',
@@ -11150,7 +11149,7 @@ export default function GeneratePage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                        <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
                           编辑正文内容；可将光标定位到目标处，快捷插入企业信息项、证照原件贴图位或配图标记。
                         </span>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>

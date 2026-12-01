@@ -255,7 +255,7 @@ async def create_knowledge_base(
             "collection_name": collection_name,
         },
     )
-    await db.flush()
+    await db.commit()
 
     return {
         "id": str(new_kb.id),
@@ -462,12 +462,74 @@ def _delete_chunk_ids(
         return 0
 
 
-def _parse_temp_document_sync(tmp_path: str, file_ext: str) -> str:
+def _parse_temp_document_with_meta_sync(tmp_path: str, file_ext: str) -> tuple[str, dict]:
     from core.doc_engine import get_parser, strip_page_anchors
+
+    if file_ext == ".pdf":
+        import pymupdf
+
+        try:
+            probe_doc = pymupdf.open(tmp_path)
+        except Exception as exc:
+            raise ValueError("无法打开 PDF 文件，文件可能已损坏或格式无效") from exc
+        try:
+            if getattr(probe_doc, "needs_pass", False):
+                raise ValueError("该 PDF 文件已加密受保护，无法提取文字，请先解除密码保护后重新上传")
+        finally:
+            probe_doc.close()
 
     parser = get_parser(file_ext)
     parsed = parser.parse(tmp_path)
-    return strip_page_anchors(parsed.text)
+    meta = dict(parsed.metadata) if isinstance(getattr(parsed, "metadata", None), dict) else {}
+    return strip_page_anchors(parsed.text), meta
+
+
+def _parse_temp_document_sync(tmp_path: str, file_ext: str) -> str:
+    text, _ = _parse_temp_document_with_meta_sync(tmp_path, file_ext)
+    return text
+
+
+def _build_empty_document_error(
+    source_name: str,
+    file_ext: str,
+    parse_error: str | None,
+    meta: dict,
+) -> str:
+    if parse_error and "已加密" in parse_error:
+        return parse_error
+    if file_ext == ".pdf" and not parse_error:
+        page_count = int(meta.get("page_count") or 0)
+        if meta.get("is_scanned") or page_count > 0:
+            page_desc = f"共 {page_count} 页，" if page_count > 0 else ""
+            return (
+                f"文档「{source_name}」未能提取到可检索文字（{page_desc}疑似纯图片扫描版 PDF）。"
+                "参考文档库仅支持可复制文字的 Word / 文字版 PDF / TXT 文档；"
+                "若为营业执照、资质证书或财务审计报告等盖章扫描原件，请改传至「知识库 → 资质证照库」本地保密保存（不入向量库、不发外部 AI）。"
+            )
+    detail = "文档内容为空"
+    if parse_error:
+        detail += f"（解析错误: {parse_error}）"
+    else:
+        detail += "，请确认文件包含可读取的文字内容"
+    return detail
+
+
+def _collect_parse_warnings(
+    source_name: str,
+    file_ext: str,
+    text: str,
+    parse_error: str | None,
+    meta: dict,
+) -> list[str]:
+    warnings: list[str] = []
+    if parse_error:
+        warnings.append(f"文档解析部分失败: {parse_error}，已使用原始文本")
+    if file_ext == ".pdf" and meta.get("is_scanned"):
+        page_count = int(meta.get("page_count") or 0)
+        warnings.append(
+            f"检测到「{source_name}」（共 {page_count} 页）大部分页面为扫描图片，仅提取到 {len(text.strip())} 字，检索召回可能不完整；如为证照或财务审计扫描件，请改存「资质证照库」。"
+        )
+    return warnings
 
 
 async def _do_kb_upload_task(
@@ -484,18 +546,22 @@ async def _do_kb_upload_task(
 
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
+    if not content:
+        raise RuntimeError("上传文件内容为空，请确认原文件有效后重新选择")
+
     task.progress = 0.08
     task.progress_message = f"正在解析文档「{source_name}」..."
     await asyncio.sleep(0)
 
     text = ""
+    parse_meta: dict = {}
     parse_error = None
     with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp:
         tmp.write(content)
         tmp_path = tmp.name
 
     try:
-        text = await asyncio.to_thread(_parse_temp_document_sync, tmp_path, file_ext)
+        text, parse_meta = await asyncio.to_thread(_parse_temp_document_with_meta_sync, tmp_path, file_ext)
     except Exception as e:
         parse_error = str(e)
         logger.error(f"文档解析失败 [{source_name}]: {e}", exc_info=True)
@@ -505,10 +571,7 @@ async def _do_kb_upload_task(
         Path(tmp_path).unlink(missing_ok=True)
 
     if not text.strip():
-        detail = "文档内容为空"
-        if parse_error:
-            detail += f"（解析错误: {parse_error}）"
-        raise RuntimeError(detail)
+        raise RuntimeError(_build_empty_document_error(source_name, file_ext, parse_error, parse_meta))
 
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
@@ -592,8 +655,9 @@ async def _do_kb_upload_task(
         "replaced_chunks": removed_old_count,
         "total_docs": total_docs,
     }
-    if parse_error:
-        response["warnings"] = [f"文档解析部分失败: {parse_error}，已使用原始文本"]
+    parse_warnings = _collect_parse_warnings(source_name, file_ext, text, parse_error, parse_meta)
+    if parse_warnings:
+        response["warnings"] = parse_warnings
     return response
 
 
@@ -608,11 +672,13 @@ async def upload_documents(
     from pathlib import Path
     import tempfile
 
-    file_ext = Path(file.filename).suffix.lower() if file.filename else ""
+    raw_filename = (file.filename or "").strip()
+    clean_filename = Path(raw_filename).name if raw_filename else ""
+    file_ext = Path(clean_filename).suffix.lower() if clean_filename else ""
     if file_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"不支持的文件类型: {file_ext}，仅支持: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+            detail=f"不支持的文件类型: {file_ext or '无扩展名'}，仅支持: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
     result = await db.execute(
@@ -625,7 +691,9 @@ async def upload_documents(
     _ensure_embedding_configured()
 
     content = await file.read()
-    source_name = (file.filename or "document" + file_ext).strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="上传文件内容为空，请确认原文件有效后重新选择")
+    source_name = clean_filename or ("document" + file_ext)
 
     if async_mode:
         tm = TaskManager.instance()
@@ -655,34 +723,34 @@ async def upload_documents(
         }
 
     text = ""
+    parse_meta: dict = {}
     parse_error = None
     with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp:
         tmp.write(content)
         tmp_path = tmp.name
 
     try:
-        text = await asyncio.to_thread(_parse_temp_document_sync, tmp_path, file_ext)
+        text, parse_meta = await asyncio.to_thread(_parse_temp_document_with_meta_sync, tmp_path, file_ext)
     except Exception as e:
         parse_error = str(e)
-        logger.error(f"文档解析失败 [{file.filename}]: {e}", exc_info=True)
+        logger.error(f"文档解析失败 [{source_name}]: {e}", exc_info=True)
         if file_ext in {".txt", ".md", ".html"}:
             text = content.decode("utf-8", errors="ignore")
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
     if not text.strip():
-        detail = "文档内容为空"
-        if parse_error:
-            detail += f"（解析错误: {parse_error}）"
-        raise HTTPException(status_code=400, detail=detail)
+        raise HTTPException(
+            status_code=400,
+            detail=_build_empty_document_error(source_name, file_ext, parse_error, parse_meta),
+        )
 
     chunks = _smart_chunk(text, chunk_size=1000, overlap=200)
     if not chunks:
         raise HTTPException(status_code=400, detail="文档分块后无有效内容")
 
-    source_name = (file.filename or "").strip()
     chunk_ids = [f"{uuid.uuid4().hex}" for _ in chunks]
-    chunk_metadatas = [{"source": source_name or file.filename, "kb_id": kb_id} for _ in chunks]
+    chunk_metadatas = [{"source": source_name, "kb_id": kb_id} for _ in chunks]
 
     removed_old_count = 0
     try:
@@ -708,16 +776,16 @@ async def upload_documents(
                 existing_ids,
             )
     except EmbeddingError as e:
-        logger.warning(f"向量化失败 [{file.filename}]: {e}")
+        logger.warning(f"向量化失败 [{source_name}]: {e}")
         raise HTTPException(status_code=e.http_status, detail=str(e)) from e
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"向量入库失败 [{file.filename}]: {e}", exc_info=True)
+        logger.error(f"向量入库失败 [{source_name}]: {e}", exc_info=True)
         raise HTTPException(status_code=502, detail=f"向量入库失败: {e}") from e
 
     kb.doc_count = max(0, (kb.doc_count or 0) - removed_old_count) + len(chunks)
-    await db.flush()
+    await db.commit()
 
     response = {
         "success": True,
@@ -725,8 +793,9 @@ async def upload_documents(
         "replaced_chunks": removed_old_count,
         "total_docs": kb.doc_count,
     }
-    if parse_error:
-        response["warnings"] = [f"文档解析部分失败: {parse_error}，已使用原始文本"]
+    parse_warnings = _collect_parse_warnings(source_name, file_ext, text, parse_error, parse_meta)
+    if parse_warnings:
+        response["warnings"] = parse_warnings
     return response
 
 

@@ -1907,7 +1907,7 @@ export default function ExportPage() {
                 marginBottom: '12px',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap', fontSize: '13px', fontVariantNumeric: 'tabular-nums' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap', fontSize: '13px', fontVariantNumeric: 'tabular-nums', flex: '1 1 240px', minWidth: 0 }}>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
                   <CheckCircle2
                     size={15}
@@ -2028,7 +2028,7 @@ export default function ExportPage() {
                   padding: '8px 12px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
                   <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
                   <span style={{ overflowWrap: 'anywhere' }}>
                     《{readyExportDownload.filename}》已生成就绪
@@ -2166,21 +2166,54 @@ export default function ExportPage() {
       {/* Section A1.5: 企业档案绑定与证照防盗用水印 */}
       {selectedProjectId && (
         <section aria-label="企业档案绑定与证照防盗用水印" className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-              <h3 className="bm-section-title">
-                <Building2 size={16} color="var(--color-primary)" />
-                <span>二、企业档案与防盗用水印</span>
-              </h3>
+          <div className="bm-head" style={{ marginBottom: '12px' }}>
+            <div className="bm-head-row">
+              <div className="bm-head-title">
+                <h3 className="bm-section-title">
+                  <Building2 size={16} color="var(--color-primary)" />
+                  <span>二、企业档案与防盗用水印</span>
+                </h3>
+              </div>
+              <div className="bm-head-actions">
+                <button
+                  type="button"
+                  onClick={() => void loadCompanyBinding(selectedProjectId, projectSeqRef.current)}
+                  disabled={profilesLoading}
+                  className="bm-btn bm-btn-ghost bm-btn-sm"
+                >
+                  <RefreshCw size={12} />
+                  <span>{profilesLoading ? '刷新中...' : '刷新档案'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <Building2 size={12} />
+                  <span>{canWriteCompany ? '维护企业档案' : '查看企业档案'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <Upload size={12} />
+                  <span>{canWriteCompany ? '去上传证照' : '查看证照库'}</span>
+                </button>
+              </div>
+            </div>
+            <div className="bm-head-meta">
               {exportTemplate === '技术标暗标' ? (
                 <span className="bm-badge bm-badge-warning">
                   <EyeOff size={12} />
                   <span>暗标模式自动屏蔽企业信息与证照</span>
                 </span>
               ) : selectedProfile ? (
-                <span className="bm-badge bm-badge-success">
-                  已绑定：{selectedProfile.name}
-                  {typeof selectedProfile.asset_count === 'number' ? ` · ${selectedProfile.asset_count} 份证照` : ''}
+                <span className="bm-badge bm-badge-success" title={`已绑定：${selectedProfile.name}`}>
+                  <span className="bm-badge-text">
+                    已绑定：{selectedProfile.name}
+                    {typeof selectedProfile.asset_count === 'number' ? ` · ${selectedProfile.asset_count} 份证照` : ''}
+                  </span>
                 </span>
               ) : (
                 <span className="bm-badge bm-badge-neutral">未绑定企业档案</span>
@@ -2188,33 +2221,6 @@ export default function ExportPage() {
               {bindingDirty && exportTemplate !== '技术标暗标' && (
                 <span className="bm-badge bm-badge-warning">水印未保存</span>
               )}
-            </div>
-            <div className="bm-filter-bar">
-              <button
-                type="button"
-                onClick={() => void loadCompanyBinding(selectedProjectId, projectSeqRef.current)}
-                disabled={profilesLoading}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                <RefreshCw size={12} />
-                <span>{profilesLoading ? '刷新中...' : '刷新档案'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <Building2 size={12} />
-                <span>{canWriteCompany ? '维护企业档案' : '查看企业档案'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <Upload size={12} />
-                <span>{canWriteCompany ? '去上传证照' : '查看证照库'}</span>
-              </button>
             </div>
           </div>
 
@@ -2438,12 +2444,50 @@ export default function ExportPage() {
       {/* Section A2: 投标封面信息配置（默认折叠为单行摘要，暗标模式自动隐藏表单） */}
       {selectedProjectId && (
         <section aria-label="投标封面信息配置" className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ marginBottom: showCoverForm && exportTemplate !== '技术标暗标' ? '12px' : 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-              <h3 className="bm-section-title">
-                <Stamp size={16} color="var(--color-primary)" />
-                <span>三、投标封面信息配置</span>
-              </h3>
+          <div className="bm-head" style={{ marginBottom: showCoverForm && exportTemplate !== '技术标暗标' ? '12px' : 0 }}>
+            <div className="bm-head-row">
+              <div className="bm-head-title">
+                <h3 className="bm-section-title">
+                  <Stamp size={16} color="var(--color-primary)" />
+                  <span>三、投标封面信息配置</span>
+                </h3>
+              </div>
+              {exportTemplate !== '技术标暗标' && (
+                <div className="bm-head-actions">
+                  {showCoverForm && selectedProfile && (
+                    <button
+                      type="button"
+                      onClick={() => void handleApplyProfileToCover()}
+                      disabled={coverSaving || coverLoading}
+                      className="bm-btn bm-btn-soft bm-btn-sm"
+                    >
+                      <Sparkles size={12} />
+                      <span>从企业档案填充</span>
+                    </button>
+                  )}
+                  {showCoverForm && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveCover()}
+                      disabled={coverSaving || coverLoading}
+                      className="bm-btn bm-btn-primary bm-btn-sm"
+                    >
+                      <Save size={13} />
+                      <span>{coverSaving ? '保存中...' : '保存封面配置'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowCoverForm((prev) => !prev)}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    {showCoverForm ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>{showCoverForm ? '收起封面表单' : '展开填写 / 修改封面'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="bm-head-meta">
               {exportTemplate === '技术标暗标' ? (
                 <span className="bm-badge bm-badge-warning">暗标模式自动省略封面与作者信息</span>
               ) : (
@@ -2456,40 +2500,6 @@ export default function ExportPage() {
                 <span className="bm-badge bm-badge-warning">未保存</span>
               )}
             </div>
-            {exportTemplate !== '技术标暗标' && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
-                {showCoverForm && selectedProfile && (
-                  <button
-                    type="button"
-                    onClick={() => void handleApplyProfileToCover()}
-                    disabled={coverSaving || coverLoading}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                  >
-                    <Sparkles size={12} />
-                    <span>从企业档案填充</span>
-                  </button>
-                )}
-                {showCoverForm && (
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveCover()}
-                    disabled={coverSaving || coverLoading}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
-                  >
-                    <Save size={13} />
-                    <span>{coverSaving ? '保存中...' : '保存封面配置'}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowCoverForm((prev) => !prev)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  {showCoverForm ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <span>{showCoverForm ? '收起封面表单' : '展开填写 / 修改封面'}</span>
-                </button>
-              </div>
-            )}
           </div>
 
           {exportTemplate === '技术标暗标' ? (
@@ -2683,7 +2693,7 @@ export default function ExportPage() {
                   flexWrap: 'wrap',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                   <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>当前排版样式：</span>
                   <strong style={{ fontSize: '13.5px', color: 'var(--color-primary)' }}>
                     {activeOpt?.title || exportTemplate}
@@ -2865,7 +2875,7 @@ export default function ExportPage() {
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)', flex: '1 1 240px', minWidth: 0 }}>
                   <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                   <span>{formatCheckProgress?.message || '正在执行一键版式合规预检...'}</span>
                 </div>
@@ -2925,7 +2935,7 @@ export default function ExportPage() {
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', flex: '1 1 240px', minWidth: 0 }}>
                 <FileCheck2 size={15} color="var(--color-primary)" />
                 <span>版式合规预检结果（模板：{formatCheckResult.template}）</span>
               </div>
@@ -3113,7 +3123,7 @@ export default function ExportPage() {
                       style={{ flexDirection: 'column', gap: '8px', padding: '10px 12px' }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', width: '100%' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
                           <ShieldAlert size={15} />
                           <span>暗标泄密预警：正文中直接写出了企业明文信息，盲评阶段可能直接废标！</span>
                         </div>
@@ -3153,7 +3163,7 @@ export default function ExportPage() {
                       style={{ flexDirection: 'column', gap: '10px', padding: '10px 12px' }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', width: '100%' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
                           <ShieldAlert size={15} />
                           <span>
                             {hasBlockingExpired
@@ -3190,7 +3200,7 @@ export default function ExportPage() {
                                 fontSize: '12.5px',
                               }}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                                 <span className={`bm-badge ${cert.referenced ? 'bm-badge-danger' : 'bm-badge-neutral'}`}>
                                   {cert.referenced ? '正文已引用' : '未引用'}
                                 </span>
@@ -3284,7 +3294,7 @@ export default function ExportPage() {
                                 fontSize: '12.5px',
                               }}
                             >
-                              <span>
+                              <span style={{ flex: '1 1 240px', minWidth: 0 }}>
                                 · <strong>{cert.title || slotLabel}</strong>
                                 {cert.referenced ? '（正文已引用）' : ''}：将于 {cert.expires_at} 到期（剩余 {cert.days_remaining} 天）
                               </span>
@@ -3324,7 +3334,7 @@ export default function ExportPage() {
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)', flex: '1 1 240px', minWidth: 0 }}>
                           <AlertTriangle size={14} />
                           <span>
                             缺少 {missingFields.length} 项企业档案字段（导出时将保留为【待补】标记
@@ -3416,7 +3426,7 @@ export default function ExportPage() {
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)', flex: '1 1 240px', minWidth: 0 }}>
                           <AlertTriangle size={14} />
                           <span>
                             {canWriteCompany
@@ -3451,7 +3461,7 @@ export default function ExportPage() {
                               fontSize: '12.5px',
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                               <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                                 {cert.label || CERT_SLOT_LABELS[cert.slot_key]?.label || cert.slot_key}
                               </span>
@@ -3531,7 +3541,7 @@ export default function ExportPage() {
             style={{ marginBottom: '14px', flexDirection: 'column', gap: '8px' }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', width: '100%' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
                 <AlertTriangle size={16} />
                 <span>投递门禁提醒：当前项目废标自查尚未全部通过，直接投递存在废标风险</span>
               </div>
@@ -3754,7 +3764,7 @@ export default function ExportPage() {
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)', flex: '1 1 240px', minWidth: 0 }}>
                   <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                   <span>{exportTaskProgress?.message || '正在组装并生成标书交付文件...'}</span>
                 </div>
@@ -3866,7 +3876,7 @@ export default function ExportPage() {
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
             <ShieldCheck size={15} color="var(--color-warning)" style={{ flexShrink: 0 }} />
             <span>交标前建议体检：核查强制参数响应、废标红线与跨章一致性（若自查存在高风险项，导出前需人工确认）</span>
           </div>

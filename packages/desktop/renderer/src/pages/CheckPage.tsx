@@ -1342,7 +1342,7 @@ function StructuredCheckView({
               style={{ flexDirection: 'column', gap: '8px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', width: '100%' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                   {canSubmit ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
                   <span>{canSubmit ? '投递就绪：全部自动核查项已通过，满足投递条件' : '存在阻断或待检项，当前暂不建议直接投递'}</span>
                   {hasUnsavedManual && (
@@ -4313,7 +4313,7 @@ export default function CheckPage() {
               {attachedRisk && (
                 <div className={`bm-callout ${attachedRisk.veto ? 'bm-callout-danger' : 'bm-callout-info'}`} style={{ margin: 0, flexDirection: 'column', gap: '6px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                    <div style={{ fontWeight: 700, fontSize: '13.5px', flex: '1 1 240px', minWidth: 0 }}>
                       综合风险分：{String(attachedRisk.composite_score ?? '-')} 分（越低越安全）
                       {attachedRisk.veto ? ' · 已触发一票否决' : ''}
                     </div>
@@ -4334,7 +4334,7 @@ export default function CheckPage() {
               {attachedSelfcheck && (
                 <div className={`bm-callout ${attachedSelfcheck.can_submit ? 'bm-callout-success' : 'bm-callout-warning'}`} style={{ margin: 0, flexDirection: 'column', gap: '6px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                    <div style={{ fontWeight: 700, fontSize: '13.5px', flex: '1 1 240px', minWidth: 0 }}>
                       20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断或待检项，暂不建议直接投递'}
                     </div>
                     <button
@@ -4816,6 +4816,11 @@ export default function CheckPage() {
   const isUploadFileLost = checkMode === 'upload' && !bidFile;
   const isUploadMissingTenderForActive =
     checkMode === 'upload' && Boolean(bidFile) && needsTenderCheck(activeCheck) && !tenderFile;
+  // 折叠摘要条中的审查对象名称（项目名或文件名可能很长，单行省略并通过 title 展示全称）
+  const compactSetupTargetName =
+    checkMode === 'project'
+      ? selectedProject?.name || '当前项目标书'
+      : bidFile?.name || uploadFileHints.bidFileName || '本地上传文件';
   const isCurrentReportExporting = Boolean(
     reportMeta?.reportId && exportingKey?.startsWith(`${reportMeta.reportId}:`),
   );
@@ -5032,23 +5037,57 @@ export default function CheckPage() {
         /* 已有审查结果时支持将配置区折叠为单行摘要条，让审查报告直接呈现于首屏 */
         <section
           aria-label="审查配置摘要"
-          className="bm-card bm-card-pad-sm"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
-            flexWrap: 'wrap',
-          }}
+          className="bm-card bm-card-pad-sm bm-head"
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px', minWidth: 0 }}>
-            <ShieldCheck size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
-            <span style={{ color: 'var(--color-text-secondary)' }}>审查对象：</span>
-            <strong style={{ color: 'var(--color-text)' }}>
-              {checkMode === 'project'
-                ? selectedProject?.name || '当前项目标书'
-                : bidFile?.name || uploadFileHints.bidFileName || '本地上传文件'}
-            </strong>
+          <div className="bm-head-row">
+            <div className="bm-head-title" style={{ fontSize: '12.5px' }}>
+              <ShieldCheck size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+              <span style={{ color: 'var(--color-text-secondary)', flexShrink: 0 }}>审查对象：</span>
+              <strong
+                title={compactSetupTargetName}
+                style={{
+                  color: 'var(--color-text)',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {compactSetupTargetName}
+              </strong>
+            </div>
+            <div className="bm-head-actions">
+              <button
+                type="button"
+                onClick={() => setSetupCollapsed(false)}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                <ChevronRight size={13} />
+                <span>展开修改范围 / 文件</span>
+              </button>
+              {isUploadFileLost || isUploadMissingTenderForActive ? (
+                <button
+                  type="button"
+                  onClick={() => setSetupCollapsed(false)}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <Upload size={13} />
+                  <span>{isUploadFileLost ? '重新选择文件' : '补充招标文件'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={runDisabled}
+                  onClick={() => void handleCheck()}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <ShieldCheck size={13} />
+                  <span>重新执行检查</span>
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="bm-head-meta">
             <span className="bm-badge bm-badge-primary">
               {activeCheckOption?.label || getReportTypeLabel(activeCheck)}
             </span>
@@ -5061,36 +5100,6 @@ export default function CheckPage() {
               <span className="bm-badge bm-badge-warning">
                 当前检查项需同时上传招标文件
               </span>
-            )}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              onClick={() => setSetupCollapsed(false)}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <ChevronRight size={13} />
-              <span>展开修改范围 / 文件</span>
-            </button>
-            {isUploadFileLost || isUploadMissingTenderForActive ? (
-              <button
-                type="button"
-                onClick={() => setSetupCollapsed(false)}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <Upload size={13} />
-                <span>{isUploadFileLost ? '重新选择文件' : '补充招标文件'}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={runDisabled}
-                onClick={() => void handleCheck()}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <ShieldCheck size={13} />
-                <span>重新执行检查</span>
-              </button>
             )}
           </div>
         </section>
@@ -5143,11 +5152,8 @@ export default function CheckPage() {
                 <FolderOpen size={16} color="var(--color-primary)" />
                 <span>当前检查的投标项目</span>
               </h3>
-              <span
-                className="bm-badge bm-badge-success"
-                style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
-              >
-                当前项目：{selectedProject.name}
+              <span className="bm-badge bm-badge-success" title={`当前项目：${selectedProject.name}`}>
+                <span className="bm-badge-text">当前项目：{selectedProject.name}</span>
               </span>
             </div>
           </div>
@@ -5557,7 +5563,7 @@ export default function CheckPage() {
             borderTop: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
             <span>已选审查项：</span>
             <span className="bm-badge bm-badge-primary">{activeCheckOption?.label || getReportTypeLabel(activeCheck)}</span>
             {checkMode === 'upload' && !tenderFile && needsTenderCheck(activeCheck) && (
@@ -5699,127 +5705,137 @@ export default function CheckPage() {
 
       {results && (
         <section ref={resultsSectionRef} aria-label="审查结果详情" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
-          <div className="bm-card-header" style={{ flexWrap: 'wrap', gap: '10px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
-              <h3 className="bm-section-title">
-                <span>
-                  检查结果 · {reportMeta?.typeLabel || checkOptions.find(o => o.key === resultCheckType)?.label || getReportTypeLabel(resultCheckType)}
-                </span>
-              </h3>
+          <div className="bm-head" style={{ marginBottom: '14px' }}>
+            <div className="bm-head-row">
+              <div className="bm-head-title">
+                <h3 className="bm-section-title">
+                  <span>
+                    检查结果 · {reportMeta?.typeLabel || checkOptions.find(o => o.key === resultCheckType)?.label || getReportTypeLabel(resultCheckType)}
+                  </span>
+                </h3>
+              </div>
+
+              <div className="bm-head-actions">
+                {checkMode === 'project' && selectedProjectId && (
+                  <Tooltip
+                    title="前往投标生成修改"
+                    content={
+                      generateStepAccess.unlocked
+                        ? '根据审查发现的问题，前往投标生成页修改对应章节正文'
+                        : generateStepAccess.disabledReason
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={!generateStepAccess.unlocked}
+                      onClick={() => {
+                        if (!generateStepAccess.unlocked) return;
+                        setCurrentProject(selectedProjectId);
+                        navigate('/generate');
+                      }}
+                      className={`bm-btn bm-btn-sm ${
+                        resultRiskSummary.hasHighRisk
+                          ? 'bm-btn-primary'
+                          : resultRiskSummary.hasAnyIssues
+                            ? 'bm-btn-soft'
+                            : 'bm-btn-secondary'
+                      }`}
+                      style={{ cursor: generateStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
+                    >
+                      <Edit3 size={13} />
+                      <span>前往投标生成修改</span>
+                      {generateStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
+                    </button>
+                  </Tooltip>
+                )}
+
+                {checkMode === 'project' && reportMeta?.reportId && (
+                  <details style={{ position: 'relative' }}>
+                    <summary
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                      style={{
+                        listStyle: 'none',
+                        cursor: exportingKey ? 'wait' : 'pointer',
+                        userSelect: 'none',
+                        pointerEvents: exportingKey ? 'none' : undefined,
+                        opacity: exportingKey ? 0.72 : 1,
+                      }}
+                    >
+                      {isCurrentReportExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                      <span>{isCurrentReportExporting ? '导出中...' : '导出当前报告'}</span>
+                      <ChevronDown size={12} />
+                    </summary>
+                    <div
+                      className="bm-popover"
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        top: 'calc(100% + 6px)',
+                        minWidth: '156px',
+                        padding: '6px',
+                        zIndex: 40,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        disabled={Boolean(exportingKey)}
+                        onClick={(e) => void handleExportReport(reportMeta.reportId!, 'pdf', e.currentTarget)}
+                        className="bm-menu-item"
+                      >
+                        <Download size={12} />
+                        <span>PDF 报告</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(exportingKey)}
+                        onClick={(e) => void handleExportReport(reportMeta.reportId!, 'html', e.currentTarget)}
+                        className="bm-menu-item"
+                      >
+                        <Download size={12} />
+                        <span>HTML 网页报告</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(exportingKey)}
+                        onClick={(e) => void handleExportReport(reportMeta.reportId!, 'markdown', e.currentTarget)}
+                        className="bm-menu-item"
+                      >
+                        <Download size={12} />
+                        <span>Markdown 报告</span>
+                      </button>
+                    </div>
+                  </details>
+                )}
+              </div>
+            </div>
+
+            <div className="bm-head-meta">
               {reportMeta && reportMeta.source !== 'live' && (
-                <span
-                  className="bm-badge bm-badge-primary"
-                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                >
-                  {reportMeta.source === 'latest_report'
-                    ? '最新历史报告'
-                    : reportMeta.source === 'history_click'
-                      ? '历史报告回显'
-                      : '后台任务完成回显'}
-                  {reportMeta.createdAt ? ` · ${new Date(reportMeta.createdAt).toLocaleString()}` : ''}
+                <span className="bm-badge bm-badge-primary">
+                  <span className="bm-badge-text">
+                    {reportMeta.source === 'latest_report'
+                      ? '最新历史报告'
+                      : reportMeta.source === 'history_click'
+                        ? '历史报告回显'
+                        : '后台任务完成回显'}
+                    {reportMeta.createdAt ? ` · ${new Date(reportMeta.createdAt).toLocaleString()}` : ''}
+                  </span>
                 </span>
               )}
               {(results as Record<string, unknown>).source === 'upload' && (
                 <span
                   className="bm-badge bm-badge-neutral"
-                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                >
-                  上传文件
-                  {typeof (results as Record<string, unknown>).bid_filename === 'string' && ` · ${String((results as Record<string, unknown>).bid_filename)}`}
-                </span>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              {checkMode === 'project' && selectedProjectId && (
-                <Tooltip
-                  title="前往投标生成修改"
-                  content={
-                    generateStepAccess.unlocked
-                      ? '根据审查发现的问题，前往投标生成页修改对应章节正文'
-                      : generateStepAccess.disabledReason
+                  title={
+                    typeof (results as Record<string, unknown>).bid_filename === 'string'
+                      ? String((results as Record<string, unknown>).bid_filename)
+                      : undefined
                   }
                 >
-                  <button
-                    type="button"
-                    disabled={!generateStepAccess.unlocked}
-                    onClick={() => {
-                      if (!generateStepAccess.unlocked) return;
-                      setCurrentProject(selectedProjectId);
-                      navigate('/generate');
-                    }}
-                    className={`bm-btn bm-btn-sm ${
-                      resultRiskSummary.hasHighRisk
-                        ? 'bm-btn-primary'
-                        : resultRiskSummary.hasAnyIssues
-                          ? 'bm-btn-soft'
-                          : 'bm-btn-secondary'
-                    }`}
-                    style={{ cursor: generateStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
-                  >
-                    <Edit3 size={13} />
-                    <span>前往投标生成修改</span>
-                    {generateStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
-                  </button>
-                </Tooltip>
-              )}
-
-              {checkMode === 'project' && reportMeta?.reportId && (
-                <details style={{ position: 'relative' }}>
-                  <summary
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                    style={{
-                      listStyle: 'none',
-                      cursor: exportingKey ? 'wait' : 'pointer',
-                      userSelect: 'none',
-                      pointerEvents: exportingKey ? 'none' : undefined,
-                      opacity: exportingKey ? 0.72 : 1,
-                    }}
-                  >
-                    {isCurrentReportExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                    <span>{isCurrentReportExporting ? '导出中...' : '导出当前报告'}</span>
-                    <ChevronDown size={12} />
-                  </summary>
-                  <div
-                    className="bm-popover"
-                    style={{
-                      position: 'absolute',
-                      right: 0,
-                      top: 'calc(100% + 6px)',
-                      minWidth: '156px',
-                      padding: '6px',
-                      zIndex: 40,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      disabled={Boolean(exportingKey)}
-                      onClick={(e) => void handleExportReport(reportMeta.reportId!, 'pdf', e.currentTarget)}
-                      className="bm-menu-item"
-                    >
-                      <Download size={12} />
-                      <span>PDF 报告</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(exportingKey)}
-                      onClick={(e) => void handleExportReport(reportMeta.reportId!, 'html', e.currentTarget)}
-                      className="bm-menu-item"
-                    >
-                      <Download size={12} />
-                      <span>HTML 网页报告</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(exportingKey)}
-                      onClick={(e) => void handleExportReport(reportMeta.reportId!, 'markdown', e.currentTarget)}
-                      className="bm-menu-item"
-                    >
-                      <Download size={12} />
-                      <span>Markdown 报告</span>
-                    </button>
-                  </div>
-                </details>
+                  <span className="bm-badge-text">
+                    上传文件
+                    {typeof (results as Record<string, unknown>).bid_filename === 'string' && ` · ${String((results as Record<string, unknown>).bid_filename)}`}
+                  </span>
+                </span>
               )}
             </div>
           </div>
@@ -5852,7 +5868,7 @@ export default function CheckPage() {
               className="bm-callout bm-callout-warning"
               style={{ marginBottom: '14px', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', flex: '1 1 240px', minWidth: 0 }}>
                 <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                 <span>本次审查检出高风险或废标隐患，建议先前往「投标生成」逐条修改完善后再导出提交。</span>
               </div>
@@ -5882,7 +5898,7 @@ export default function CheckPage() {
           className="bm-callout bm-callout-warning"
           style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', flex: '1 1 240px', minWidth: 0 }}>
             <AlertTriangle size={15} style={{ flexShrink: 0 }} />
             <span>历史检查报告加载失败：{reportsLoadError}</span>
           </div>

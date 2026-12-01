@@ -164,15 +164,10 @@ export default function AdminConsolePage() {
       {/* Clean Page Header */}
       <div className="bm-page-header">
         <div className="bm-page-header-main">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <h2 className="bm-page-title" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              <ShieldCheck size={20} color="var(--color-primary)" />
-              <span>管理中心</span>
-            </h2>
-            <span className={`bm-badge ${authRequired ? 'bm-badge-primary' : 'bm-badge-success'}`}>
-              {authRequired ? '团队管理模式' : '本地单机模式'}
-            </span>
-          </div>
+          <h2 className="bm-page-title" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+            <ShieldCheck size={20} color="var(--color-primary)" />
+            <span>管理中心</span>
+          </h2>
           <p className="bm-page-subtitle">
             {authRequired
               ? '团队标书项目总览、招标摘要与合规风险透视、AI 费用对账与成员动态'

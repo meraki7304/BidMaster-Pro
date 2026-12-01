@@ -47,6 +47,8 @@ export interface CompanyAssetsListResponse {
 export interface CompanyAssetMutationResponse {
   success: boolean;
   asset: CompanyAsset;
+  source_page_count?: number;
+  selected_page_range?: string;
 }
 
 export const companyApi = {
@@ -140,13 +142,16 @@ export const companyApi = {
     if (payload.replace_existing !== undefined) {
       formData.append('replace_existing', payload.replace_existing ? 'true' : 'false');
     }
+    if (payload.page_range !== undefined && payload.page_range.trim()) {
+      formData.append('page_range', payload.page_range.trim());
+    }
 
     return api.post<CompanyAssetMutationResponse>(
       `/company/profiles/${encodeURIComponent(profileId)}/assets`,
       formData,
       {
         headers: { 'Content-Type': 'multipart/form-data' },
-        timeout: 120000,
+        timeout: 180000,
       },
     );
   },

@@ -1138,7 +1138,7 @@ export default function FormatPage() {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
             <CheckCircle size={17} />
             <span>一键排版已完成，已应用模板「{String(data.active_template || data.template || appliedTemplate || template)}」规范</span>
           </div>
@@ -1604,7 +1604,7 @@ export default function FormatPage() {
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', color: 'var(--color-primary-hover)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', color: 'var(--color-primary-hover)', flex: '1 1 240px', minWidth: 0 }}>
                     <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                     <span>{taskProgress?.message || '正在后台处理文档，请稍候...'}</span>
                   </div>
@@ -1987,7 +1987,7 @@ export default function FormatPage() {
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', color: 'var(--color-primary-hover)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', color: 'var(--color-primary-hover)', flex: '1 1 240px', minWidth: 0 }}>
                   <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                   <span>{revTaskProgress?.message || '正在后台生成修订对比文档，请稍候...'}</span>
                 </div>
@@ -2058,7 +2058,7 @@ export default function FormatPage() {
         {revResult && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
                 <CheckCircle size={17} />
                 <span>修订对比文档已生成，可在 Microsoft Word / WPS「审阅」面板逐条接受或拒绝</span>
               </div>
@@ -2166,10 +2166,10 @@ export default function FormatPage() {
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
           <span
             className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-            style={{ maxWidth: isMobile ? '100%' : '200px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            style={{ maxWidth: isMobile ? '100%' : '200px' }}
             title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
           >
-            {currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
+            <span className="bm-badge-text">{currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}</span>
           </span>
           <Tooltip
             title="去导出站内项目标书"

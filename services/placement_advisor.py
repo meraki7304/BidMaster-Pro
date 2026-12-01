@@ -393,22 +393,29 @@ def _classify_single_subject(
         ("iso_20000", ("iso20000", "iso 20000", "it服务管理", "信息技术服务管理"), "填写有效期截止日后，导出前可自动体检有效期状态。"),
         ("cmmi", ("cmmi", "软件能力成熟度"), "可填写认证等级与有效期，正文通过 [[证照:cmmi]] 自动贴入证书原件。"),
         ("credit_report", ("信用中国", "信用记录", "无重大违法", "失信被执行人", "政府采购网截图", "信用查询"), "信用截图具有强时效性（通常要求投标前近 30 天内查询），建议设置合理有效期截止日以防误用过期截图。"),
-        ("audit_report", ("审计报告", "财务审计", "资产负债表", "利润表", "现金流量表", "财务报表"), "双轨建议：审计报告关键扫描页（<=20页）上传证照原件库供贴图；近三年营收/净资产等文字汇总指标可整理成脱敏纯文本台账放入知识库便于 AI 撰写商务响应。"),
+        ("audit_report", ("审计报告", "财务审计", "资产负债表", "利润表", "现金流量表", "财务报表"), "双轨建议：财务审计报告原件请勿传「参考文档库」（既有财务隐私风险且扫描件无法提取文字）；请上传至「资质证照库 → 财务审计报告 / 关键页」（单份最高 80 页，也支持上传时按页码范围如 1-8,38-40 截取关键页），仅本地保密保存、不入向量库、导出自动加防盗水印。如需 AI 写商务响应，可另整理脱敏后的近三年营收/净资产汇总文字台账放入参考文档库。"),
         ("tax_social_proof", ("完税证明", "纳税证明", "税收证明", "社保证明", "社保缴纳", "社会保障资金"), "建议填好有效期并按季度更新，导出前系统自动提示是否过期。"),
         ("qualification_cert", ("资质证书", "高新技术企业", "高企证书", "软件著作权", "软著", "专利证书", "安防资质", "施工资质", "涉密", "等级保护", "cs1", "cs2", "cs3", "cs4", "itss", "体系认证", "iso证书", "iso认证", "检测报告"), "双轨建议：证照扫描件上传证照原件库用于正文高清贴图；若有多项资质需要 AI 在写标书时自动检索匹配，可额外维护一份纯文字《企业资质清单台账》放入知识库。"),
     ]
     for slot_key, keywords, dual_tip in cert_rules:
         if any(kw in probe_low for kw in keywords):
-            # 针对超大/纯文本审计说明或超过 20 页的整本财务报告给予特别提醒
+            # 针对超大文件给予特别提醒，同时按槽位默认敏感级别区分隐私提示
             size_note = ""
-            if size_mb is not None and size_mb > 30:
-                size_note = f"（检测到文件约 {size_mb:.1f}MB，超过单份证照 30MB 上限，请先仅截取关键盖章页/财务摘要页并压缩后再上传）"
+            if size_mb is not None and size_mb > 50:
+                size_note = f"（检测到文件约 {size_mb:.1f}MB，超过单份证照 50MB 上限，请先压缩或拆分后再上传）"
+            is_slot_sensitive = bool(STANDARD_SLOT_MAP.get(slot_key, {}).get("is_sensitive"))
+            risk_lv = "warning" if size_note else ("sensitive_local" if is_slot_sensitive else "safe")
+            privacy_desc = (
+                "属于企业敏感财务/身份原件，系统严格本地隔离保存、永不入 ChromaDB、永不发往外部 LLM，团队模式下默认限制无权成员预览，导出自动叠加「仅供本项目投标使用，他用无效」动态水印。"
+                if is_slot_sensitive
+                else "仅存储于本地证照库目录，支持设置有效期防过期废标，并可在导出时自动叠加「仅供本项目投标使用，他用无效」动态水印。"
+            )
             return _build_item(
                 target_zone="company_assets",
                 slot_key=slot_key,
-                risk_level="warning" if size_note else "safe",
-                ocr_embedding=f"证书/证明扫描件属于图片或影像 PDF，直接向量化检索效果差且浪费 Token；存入「企业证照原件库」不走 Embedding，导出 Word 时通过 [[证照:{slot_key}]] 高清原样嵌入。{size_note}",
-                privacy="仅存储于本地证照库目录，支持设置有效期防过期废标，并可在导出时自动叠加「仅供本项目投标使用，他用无效」动态水印。",
+                risk_level=risk_lv,
+                ocr_embedding=f"证书/证明扫描件属于图片或影像 PDF，直接向量化检索效果差且浪费 Token；存入「资质证照库」不走 Embedding，支持按页码范围截取关键页，导出 Word 时通过 [[证照:{slot_key}]] 高清原样嵌入。{size_note}",
+                privacy=privacy_desc,
                 dark_bid="选择「技术标暗标」导出时系统自动屏蔽所有企业证照原件，0 张图片写入暗标。",
                 dual_track_tip=dual_tip,
             )
@@ -480,7 +487,7 @@ def _classify_single_subject(
             ocr_embedding="可解析的办公文档/文字 PDF 适合上传至「企业知识库」进行文本切块与向量索引，供多项目标书撰写时自动语义召回。",
             privacy="入库前请核查文档内是否包含员工身份证号、内部底价或未脱敏敏感数据；如有请先脱敏。",
             dark_bid="暗标项目中系统将自动禁止注入企业名称与证照，但仍建议知识库文档尽量聚焦通用技术与履约能力。",
-            dual_track_tip="若该 PDF 是纯扫描证照且页数不超过 20 页，请改传「企业证照原件库」以获得高清原件贴图与有效期管理。",
+            dual_track_tip="若该 PDF 是纯扫描证照或财务审计报告，请改传「资质证照库」（支持按页码范围截取关键页，审计报告单份最高 80 页），以获得高清原件贴图、本地隐私隔离与防盗水印。",
         )
 
     # 默认兜底建议
@@ -705,7 +712,7 @@ async def advise_placement(
         "你是 BidMaster-Pro 招投标资料归类顾问。请根据用户问题与文件元信息（不含文件内容）给出精准的归类裁决与专业解释。\n"
         "允许的 target_zone 仅限以下 5 种：\n"
         "1. company_profile：企业结构化档案（如公司名/信用代码/开户行/法人及股东名单等精确文本）\n"
-        "2. company_assets：企业证照原件库（营业执照/身份证扫描件/ISO/资质/审计扫描页等图片或<=20页PDF），slot_key 必须从以下选择："
+        "2. company_assets：资质证照库（营业执照/身份证扫描件/ISO/资质/审计报告等图片或扫描PDF，常规≤20页、审计报告≤80页且支持按页码范围截取，严格本地保密），slot_key 必须从以下选择："
         f"[{allowed_slots_str}]\n"
         "3. knowledge_base：企业 RAG 知识库（可检索的历史标书/产品白皮书/技术方案/脱敏文字台账）\n"
         "4. project_supplement：单项目招标/补遗文件（is_tender_doc=true）或仅单项目临时补充素材（is_tender_doc=false）\n"

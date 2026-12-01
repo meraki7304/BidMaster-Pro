@@ -3178,7 +3178,7 @@ export default function SettingsPage() {
             className="bm-callout bm-callout-danger"
             style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
               <AlertCircle size={15} /> {hubError}
             </span>
             <button
@@ -3377,7 +3377,7 @@ export default function SettingsPage() {
             className="bm-callout bm-callout-success"
             style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
               <CheckCircle2 size={15} /> {quickStartFeedback.text}
             </span>
             <button
@@ -3394,7 +3394,7 @@ export default function SettingsPage() {
         {/* 第一层：默认能力模型分配（3 列严格等高对齐纯白卡片） */}
         <section>
           <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
               <h3 className="bm-section-title">
                 <Layers size={15} color="var(--color-primary)" />
                 <span>默认能力模型分配</span>
@@ -4529,7 +4529,7 @@ export default function SettingsPage() {
                       }}
                     >
                       <div className="bm-toolbar">
-                        <div>
+                        <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                           <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
                             可用模型清单管理（对话 {llmCount} · 知识库检索 {embCount} · 配图 {imgCount}）
                           </div>
@@ -4867,7 +4867,7 @@ export default function SettingsPage() {
                   className="bm-callout bm-callout-danger"
                   style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
                     <AlertCircle size={15} /> {usageError}
                   </span>
                   <button
@@ -4882,138 +4882,134 @@ export default function SettingsPage() {
               )}
 
               {/* 顶部标题与操作栏 */}
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  justifyContent: 'space-between',
-                  gap: '12px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div className="bm-head">
+                <div className="bm-head-row">
+                  <div className="bm-head-title">
                     <h3 className="bm-section-title" style={{ margin: 0 }}>
                       <BarChart3 size={15} color="var(--color-primary)" />
                       <span>模型调用与用量统计</span>
                     </h3>
-                    <span
-                      style={{
-                        fontSize: '11.5px',
-                        padding: '2px 8px',
-                        borderRadius: '999px',
-                        background: 'var(--color-surface-subtle)',
-                        border: '1px solid var(--color-border)',
-                        color: 'var(--color-text-secondary)',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      累计调用 {totalCalls.toLocaleString()} 次
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '11.5px',
-                        padding: '2px 8px',
-                        borderRadius: '999px',
-                        background: CAPABILITY_META.llm.bg,
-                        border: `1px solid ${CAPABILITY_META.llm.border}`,
-                        color: CAPABILITY_META.llm.color,
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      语言+向量 {totalTokensCombined.toLocaleString()} Tokens
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '11.5px',
-                        padding: '2px 8px',
-                        borderRadius: '999px',
-                        background: CAPABILITY_META.image.bg,
-                        border: `1px solid ${CAPABILITY_META.image.border}`,
-                        color: CAPABILITY_META.image.color,
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      AI 生图 {imgStats.images_generated.toLocaleString()} 张
-                    </span>
                   </div>
-                  <div
-                    style={{
-                      fontSize: '12px',
-                      color: 'var(--color-text-muted)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '12px',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <span>
-                      按大语言模型（Tokens）、向量模型（文本段数 / Tokens）、AI 生图（张数 / 尺寸）独立计量，本地持久化保存
-                    </span>
-                    {tokenUsage?.since_at && (
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontVariantNumeric: 'tabular-nums' }}>
-                        <Clock size={12} />
-                        统计起始：{formatUsageTime(tokenUsage.since_at)}
-                      </span>
-                    )}
+
+                  <div className="bm-head-actions">
+                    <button
+                      type="button"
+                      onClick={() => void refreshTokenUsage()}
+                      disabled={usageLoading}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      {usageLoading ? (
+                        <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <RefreshCw size={13} />
+                      )}
+                      <span>刷新统计</span>
+                    </button>
+                    {canManageLlm && (confirmResetUsage ? (
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <button
+                          type="button"
+                          onClick={() => void handleResetTokenUsage()}
+                          disabled={usageResetting}
+                          className="bm-btn bm-btn-sm"
+                          style={{
+                            background: '#dc2626',
+                            color: '#ffffff',
+                            borderColor: '#dc2626',
+                          }}
+                        >
+                          {usageResetting ? (
+                            <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                          ) : (
+                            <Trash2 size={13} />
+                          )}
+                          <span>确认清空</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResetUsage(false)}
+                          disabled={usageResetting}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetUsage(true)}
+                        disabled={usageResetting || totalCalls === 0}
+                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        title={totalCalls === 0 ? '当前无统计数据可清空' : '清零所有模型调用累计记录'}
+                      >
+                        <Trash2 size={13} />
+                        <span>清空统计</span>
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    onClick={() => void refreshTokenUsage()}
-                    disabled={usageLoading}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                <div className="bm-head-meta">
+                  <span
+                    style={{
+                      fontSize: '11.5px',
+                      padding: '2px 8px',
+                      borderRadius: '999px',
+                      background: 'var(--color-surface-subtle)',
+                      border: '1px solid var(--color-border)',
+                      color: 'var(--color-text-secondary)',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
                   >
-                    {usageLoading ? (
-                      <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                    ) : (
-                      <RefreshCw size={13} />
-                    )}
-                    <span>刷新统计</span>
-                  </button>
-                  {canManageLlm && (confirmResetUsage ? (
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                      <button
-                        type="button"
-                        onClick={() => void handleResetTokenUsage()}
-                        disabled={usageResetting}
-                        className="bm-btn bm-btn-sm"
-                        style={{
-                          background: '#dc2626',
-                          color: '#ffffff',
-                          borderColor: '#dc2626',
-                        }}
-                      >
-                        {usageResetting ? (
-                          <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                        ) : (
-                          <Trash2 size={13} />
-                        )}
-                        <span>确认清空</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmResetUsage(false)}
-                        disabled={usageResetting}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmResetUsage(true)}
-                      disabled={usageResetting || totalCalls === 0}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
-                      title={totalCalls === 0 ? '当前无统计数据可清空' : '清零所有模型调用累计记录'}
-                    >
-                      <Trash2 size={13} />
-                      <span>清空统计</span>
-                    </button>
-                  ))}
+                    累计调用 {totalCalls.toLocaleString()} 次
+                  </span>
+                  <span
+                    style={{
+                      fontSize: '11.5px',
+                      padding: '2px 8px',
+                      borderRadius: '999px',
+                      background: CAPABILITY_META.llm.bg,
+                      border: `1px solid ${CAPABILITY_META.llm.border}`,
+                      color: CAPABILITY_META.llm.color,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    语言+向量 {totalTokensCombined.toLocaleString()} Tokens
+                  </span>
+                  <span
+                    style={{
+                      fontSize: '11.5px',
+                      padding: '2px 8px',
+                      borderRadius: '999px',
+                      background: CAPABILITY_META.image.bg,
+                      border: `1px solid ${CAPABILITY_META.image.border}`,
+                      color: CAPABILITY_META.image.color,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    AI 生图 {imgStats.images_generated.toLocaleString()} 张
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    fontSize: '12px',
+                    color: 'var(--color-text-muted)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '12px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    按大语言模型（Tokens）、向量模型（文本段数 / Tokens）、AI 生图（张数 / 尺寸）独立计量，本地持久化保存
+                  </span>
+                  {tokenUsage?.since_at && (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontVariantNumeric: 'tabular-nums' }}>
+                      <Clock size={12} />
+                      统计起始：{formatUsageTime(tokenUsage.since_at)}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -6384,7 +6380,7 @@ export default function SettingsPage() {
 
         <section className="bm-card bm-card-pad">
           <div className="bm-card-header">
-            <div>
+            <div style={{ flex: '1 1 240px', minWidth: 0 }}>
               <h3 className="bm-section-title">
                 <Users size={16} color="var(--color-primary)" />
                 <span>用户管理</span>
@@ -6879,7 +6875,7 @@ export default function SettingsPage() {
                           gap: '10px',
                         }}
                       >
-                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
                           已绑定飞书身份{target.feishu_tenant_key ? `（企业 ${target.feishu_tenant_key}）` : ''}
                         </div>
                         {!confirmingUnbind ? (
@@ -7720,12 +7716,27 @@ export default function SettingsPage() {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {/* 顶部紧凑操作栏 */}
-        <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title" style={{ margin: 0 }}>
-              <SlidersHorizontal size={15} color="var(--color-primary)" />
-              <span>运行参数设置</span>
-            </h3>
+        <div className="bm-head">
+          <div className="bm-head-row">
+            <div className="bm-head-title">
+              <h3 className="bm-section-title" style={{ margin: 0 }}>
+                <SlidersHorizontal size={15} color="var(--color-primary)" />
+                <span>运行参数设置</span>
+              </h3>
+            </div>
+            <div className="bm-head-actions">
+              <button
+                type="button"
+                onClick={handleResetPrefs}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+                style={{ flexShrink: 0 }}
+              >
+                <RotateCcw size={13} />
+                <span>恢复默认推荐值</span>
+              </button>
+            </div>
+          </div>
+          <div className="bm-head-meta">
             <span className="bm-badge bm-badge-success" style={{ fontSize: '11px' }}>
               <CheckCircle2 size={11} /> 自动保存生效
             </span>
@@ -7735,15 +7746,6 @@ export default function SettingsPage() {
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={handleResetPrefs}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-            style={{ flexShrink: 0 }}
-          >
-            <RotateCcw size={13} />
-            <span>恢复默认推荐值</span>
-          </button>
         </div>
 
         {/* 分组 1：标书生成与任务并行策略 */}

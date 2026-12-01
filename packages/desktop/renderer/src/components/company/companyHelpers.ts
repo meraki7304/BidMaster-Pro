@@ -132,6 +132,7 @@ export interface UploadCompanyAssetPayload {
   is_sensitive?: boolean;
   notes?: string;
   replace_existing?: boolean;
+  page_range?: string;
 }
 
 export interface AssetSlotMeta {
@@ -141,6 +142,7 @@ export interface AssetSlotMeta {
   sensitive: boolean;
   multi_allowed: boolean;
   description: string;
+  max_pdf_pages?: number;
 }
 
 export interface PlaceholderSpec {
@@ -364,6 +366,7 @@ export const FALLBACK_STANDARD_ASSET_SLOTS: AssetSlotMeta[] = [
     sensitive: false,
     multi_allowed: true,
     description: '高新技术企业、电子与智能化、安防、ITSS 等多类行业资质证书',
+    max_pdf_pages: 40,
   },
   {
     slot_key: 'credit_report',
@@ -372,14 +375,16 @@ export const FALLBACK_STANDARD_ASSET_SLOTS: AssetSlotMeta[] = [
     sensitive: false,
     multi_allowed: true,
     description: '信用中国、中国政府采购网等无失信/重大违法记录查询截图',
+    max_pdf_pages: 20,
   },
   {
     slot_key: 'audit_report',
-    label: '财务审计关键页',
+    label: '财务审计报告 / 关键页',
     category: '信用财务与完税',
-    sensitive: false,
+    sensitive: true,
     multi_allowed: true,
-    description: '近三年审计报告正文及三表关键盖章页（单份建议 ≤ 20 页）',
+    description: '近三年审计报告完整版或关键盖章页（单份最高 80 页，支持按页码范围截取，严格本地保密保存）',
+    max_pdf_pages: 80,
   },
   {
     slot_key: 'tax_social_proof',
@@ -388,6 +393,7 @@ export const FALLBACK_STANDARD_ASSET_SLOTS: AssetSlotMeta[] = [
     sensitive: false,
     multi_allowed: true,
     description: '近期依法缴纳税收和社会保障资金的电子缴款凭证/证明',
+    max_pdf_pages: 40,
   },
   {
     slot_key: 'other_cert',
@@ -396,6 +402,7 @@ export const FALLBACK_STANDARD_ASSET_SLOTS: AssetSlotMeta[] = [
     sensitive: false,
     multi_allowed: true,
     description: '软件著作权、专利证书、授权书、获奖证书等其他扫描原件',
+    max_pdf_pages: 40,
   },
 ];
 
@@ -1276,6 +1283,62 @@ const BACKEND_SLOT_CATEGORY_LABELS: Record<string, string> = {
   other: '其他证照',
 };
 
+export function validatePdfPageRangeInput(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { valid: true, normalized: '' };
+  }
+  const normalized = trimmed
+    .replace(/[，、；;]/g, ',')
+    .replace(/[～~—–至]/g, '-')
+    .replace(/\s+/g, '');
+  const tokens = normalized.split(',').filter(Boolean);
+  if (tokens.length === 0) {
+    return { valid: true, normalized: '' };
+  }
+  for (const tok of tokens) {
+    if (tok.includes('-')) {
+      const parts = tok.split('-');
+      if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+        return {
+          valid: false,
+          normalized,
+          error: `页码范围格式无效（「${tok}」），请按如 1-8 或 1-6,38-40 填写`,
+        };
+      }
+      const start = Number(parts[0]);
+      const end = Number(parts[1]);
+      if (start < 1 || end < 1) {
+        return { valid: false, normalized, error: `页码必须从 1 开始（「${tok}」无效）` };
+      }
+      if (start > end) {
+        return { valid: false, normalized, error: `起始页不能大于结束页（「${tok}」无效）` };
+      }
+    } else if (!/^\d+$/.test(tok) || Number(tok) < 1) {
+      return {
+        valid: false,
+        normalized,
+        error: `页码格式无效（「${tok}」），请按如 1-8 或 1-6,38-40 填写`,
+      };
+    }
+  }
+  return { valid: true, normalized: tokens.join(',') };
+}
+
+export function getSlotMaxPdfPages(slot?: Partial<AssetSlotMeta> | null): number {
+  if (typeof slot?.max_pdf_pages === 'number' && Number.isFinite(slot.max_pdf_pages) && slot.max_pdf_pages > 0) {
+    return Math.floor(slot.max_pdf_pages);
+  }
+  const key = (slot?.slot_key || '').trim().toLowerCase();
+  if (key === 'audit_report') return 80;
+  if (key === 'qualification_cert' || key === 'tax_social_proof' || key === 'other_cert') return 40;
+  return 20;
+}
+
 export function normalizeAssetSlotMeta(raw: Record<string, unknown>): AssetSlotMeta | null {
   const slotKey = String(raw.slot_key ?? raw.key ?? '').trim();
   if (!slotKey) return null;
@@ -1292,6 +1355,11 @@ export function normalizeAssetSlotMeta(raw: Record<string, unknown>): AssetSlotM
       : BACKEND_SLOT_CATEGORY_LABELS[rawCategory.toLowerCase()] || rawCategory;
   const category = mappedCategory || fallback?.category || (sensitive ? '身份敏感原件' : '其他证照');
   const description = String(raw.description ?? fallback?.description ?? '').trim();
+  const rawMaxPages = Number(raw.max_pdf_pages);
+  const maxPdfPages =
+    Number.isFinite(rawMaxPages) && rawMaxPages > 0
+      ? Math.floor(rawMaxPages)
+      : fallback?.max_pdf_pages ?? getSlotMaxPdfPages({ slot_key: slotKey });
 
   return {
     slot_key: slotKey,
@@ -1300,6 +1368,7 @@ export function normalizeAssetSlotMeta(raw: Record<string, unknown>): AssetSlotM
     sensitive,
     multi_allowed: multiAllowed,
     description,
+    max_pdf_pages: maxPdfPages,
   };
 }
 

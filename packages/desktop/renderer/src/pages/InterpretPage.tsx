@@ -4552,7 +4552,7 @@ export default function InterpretPage() {
       <div>
         {/* 顶部操作栏 */}
         <div
-          className="bm-toolbar"
+          className="bm-head"
           style={{
             marginBottom: '16px',
             padding: '12px 14px',
@@ -4561,11 +4561,36 @@ export default function InterpretPage() {
             border: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <span className="bm-section-title" style={{ fontSize: '14px' }}>
-              <Shield size={16} color="var(--color-warning)" />
-              <span>废标红线与实质性要求核验</span>
-            </span>
+          <div className="bm-head-row">
+            <div className="bm-head-title">
+              <span className="bm-section-title" style={{ fontSize: '14px' }}>
+                <Shield size={16} color="var(--color-warning)" />
+                <span>废标红线与实质性要求核验</span>
+              </span>
+            </div>
+
+            <div className="bm-head-actions">
+              <Tooltip
+                content="逐段检索招标书全文中的 ★/▲、废标及无效标表述并复核，避免遗漏隐藏红线。"
+              >
+                <button
+                  type="button"
+                  onClick={handleExtractMandatory}
+                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                  className="bm-btn bm-btn-sm bm-btn-soft"
+                >
+                  {mandatoryLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Shield size={14} />
+                  )}
+                  <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书深度扫描隐藏红线'}</span>
+                </button>
+              </Tooltip>
+            </div>
+          </div>
+
+          <div className="bm-head-meta">
             {view && (
               <>
                 <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
@@ -4578,24 +4603,6 @@ export default function InterpretPage() {
               </>
             )}
           </div>
-
-          <Tooltip
-            content="逐段检索招标书全文中的 ★/▲、废标及无效标表述并复核，避免遗漏隐藏红线。"
-          >
-            <button
-              type="button"
-              onClick={handleExtractMandatory}
-              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-              className="bm-btn bm-btn-sm bm-btn-soft"
-            >
-              {mandatoryLoading ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Shield size={14} />
-              )}
-              <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书深度扫描隐藏红线'}</span>
-            </button>
-          </Tooltip>
         </div>
 
         {!view ? (
@@ -5413,7 +5420,7 @@ export default function InterpretPage() {
     return (
       <div>
         <div
-          className="bm-toolbar"
+          className="bm-head"
           style={{
             marginBottom: '16px',
             padding: '12px 14px',
@@ -5422,11 +5429,36 @@ export default function InterpretPage() {
             border: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <span className="bm-section-title" style={{ fontSize: '14px' }}>
-              <BarChart3 size={16} color="var(--color-success)" />
-              <span>评分细则与权重分布</span>
-            </span>
+          <div className="bm-head-row">
+            <div className="bm-head-title">
+              <span className="bm-section-title" style={{ fontSize: '14px' }}>
+                <BarChart3 size={16} color="var(--color-success)" />
+                <span>评分细则与权重分布</span>
+              </span>
+            </div>
+
+            <div className="bm-head-actions">
+              <Tooltip
+                content="重新精读评标办法章节，核准各项分值、满分条件与建议应答章节。"
+              >
+                <button
+                  type="button"
+                  onClick={handleBuildScoringMatrix}
+                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                  className="bm-btn bm-btn-sm bm-btn-soft"
+                >
+                  {matrixLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <RefreshCw size={14} />
+                  )}
+                  <span>{matrixLoading ? '正在重新提取...' : '重新提取评分表'}</span>
+                </button>
+              </Tooltip>
+            </div>
+          </div>
+
+          <div className="bm-head-meta">
             {matrix && (
               <span
                 className="bm-badge bm-badge-success"
@@ -5436,24 +5468,6 @@ export default function InterpretPage() {
               </span>
             )}
           </div>
-
-          <Tooltip
-            content="重新精读评标办法章节，核准各项分值、满分条件与建议应答章节。"
-          >
-            <button
-              type="button"
-              onClick={handleBuildScoringMatrix}
-              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-              className="bm-btn bm-btn-sm bm-btn-soft"
-            >
-              {matrixLoading ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <RefreshCw size={14} />
-              )}
-              <span>{matrixLoading ? '正在重新提取...' : '重新提取评分表'}</span>
-            </button>
-          </Tooltip>
         </div>
 
         {!matrix ? (
@@ -5735,7 +5749,7 @@ export default function InterpretPage() {
     return (
       <div>
         <div
-          className="bm-toolbar"
+          className="bm-head"
           style={{
             marginBottom: '16px',
             padding: '12px 14px',
@@ -5744,11 +5758,36 @@ export default function InterpretPage() {
             border: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <span className="bm-section-title" style={{ fontSize: '14px' }}>
-              <ShieldAlert size={16} color="var(--color-danger)" />
-              <span>控标排他风险与澄清建议</span>
-            </span>
+          <div className="bm-head-row">
+            <div className="bm-head-title">
+              <span className="bm-section-title" style={{ fontSize: '14px' }}>
+                <ShieldAlert size={16} color="var(--color-danger)" />
+                <span>控标排他风险与澄清建议</span>
+              </span>
+            </div>
+
+            <div className="bm-head-actions">
+              <Tooltip
+                content="排查排他性指标、苛刻商务条款与高主观分，输出法规依据与澄清建议。"
+              >
+                <button
+                  type="button"
+                  onClick={handleRiskAlert}
+                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                  className="bm-btn bm-btn-sm bm-btn-soft"
+                >
+                  {riskLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Shield size={14} />
+                  )}
+                  <span>{riskLoading ? '正在全书深度扫描...' : '深度扫描排他与控标风险'}</span>
+                </button>
+              </Tooltip>
+            </div>
+          </div>
+
+          <div className="bm-head-meta">
             {riskData && (
               <>
                 <span className={overallMeta.badgeClass}>综合等级：{overallMeta.label}</span>
@@ -5759,24 +5798,6 @@ export default function InterpretPage() {
               </>
             )}
           </div>
-
-          <Tooltip
-            content="排查排他性指标、苛刻商务条款与高主观分，输出法规依据与澄清建议。"
-          >
-            <button
-              type="button"
-              onClick={handleRiskAlert}
-              disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-              className="bm-btn bm-btn-sm bm-btn-soft"
-            >
-              {riskLoading ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Shield size={14} />
-              )}
-              <span>{riskLoading ? '正在全书深度扫描...' : '深度扫描排他与控标风险'}</span>
-            </button>
-          </Tooltip>
         </div>
 
         {!riskData ? (
@@ -5983,14 +6004,17 @@ export default function InterpretPage() {
                           marginBottom: risk.analysis || isExpanded ? '8px' : 0,
                         }}
                       >
-                        <span className={meta.badgeClass}>{meta.label}</span>
-                        <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
-                          {catLabel}
-                        </span>
-                        <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                          {risk.title || catLabel}
-                        </span>
-                        <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        {/* 左列：等级/类别标签与风险标题，标题过长时在本列内换行，不把右侧按钮挤到下一行 */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
+                          <span className={meta.badgeClass}>{meta.label}</span>
+                          <span className="bm-badge bm-badge-neutral" style={{ color: 'var(--color-text-body)' }}>
+                            {catLabel}
+                          </span>
+                          <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                            {risk.title || catLabel}
+                          </span>
+                        </div>
+                        <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
                           {locationText && (
                             <span
                               className="bm-badge bm-badge-neutral"
@@ -6238,18 +6262,131 @@ export default function InterpretPage() {
       <div style={{ minWidth: 0, maxWidth: '100%' }}>
         {/* 顶部简洁概览与辅助操作栏（不与主操作「下一步：投标生成」争抢视觉焦点） */}
         <div
-          className="bm-toolbar"
+          className="bm-head"
           style={{
             paddingBottom: '12px',
             marginBottom: '14px',
             borderBottom: '1px solid var(--color-border)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <CheckCircle2 size={17} color="var(--color-success)" />
-            <h3 className="bm-section-title" style={{ fontSize: '15px' }}>
-              解读结果总览
-            </h3>
+          <div className="bm-head-row">
+            <div className="bm-head-title">
+              <CheckCircle2 size={17} color="var(--color-success)" style={{ flexShrink: 0 }} />
+              <h3 className="bm-section-title" style={{ fontSize: '15px' }}>
+                解读结果总览
+              </h3>
+            </div>
+
+            <div className="bm-head-actions">
+              <button
+                type="button"
+                onClick={() => goToStep('upload')}
+                disabled={anyBusy}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+              >
+                <Upload size={13} />
+                <span>增补/重传文件</span>
+              </button>
+
+              <Tooltip content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。">
+                <button
+                  type="button"
+                  onClick={handleInterpret}
+                  disabled={anyBusy}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  {loading ? (
+                    <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>重新解读</span>
+                </button>
+              </Tooltip>
+
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  onClick={() => setShowExportMenu((prev) => !prev)}
+                  disabled={exportingFormat !== null}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  {exportingFormat !== null ? (
+                    <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  <span>{exportingFormat !== null ? '导出中...' : '导出报告'}</span>
+                  <ChevronDown size={13} />
+                </button>
+                {showExportMenu && (
+                  <>
+                    {isMobile && (
+                      <div
+                        aria-hidden="true"
+                        onClick={() => setShowExportMenu(false)}
+                        style={{
+                          position: 'fixed',
+                          inset: 0,
+                          zIndex: 139,
+                          background: 'rgba(15, 23, 42, 0.35)',
+                        }}
+                      />
+                    )}
+                    <div
+                      className="bm-popover"
+                      style={
+                        isMobile
+                          ? {
+                              position: 'fixed',
+                              left: '12px',
+                              right: '12px',
+                              bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
+                              width: 'auto',
+                              padding: '8px',
+                              zIndex: 140,
+                            }
+                          : {
+                              position: 'absolute',
+                              right: 0,
+                              top: 'calc(100% + 6px)',
+                              minWidth: '210px',
+                              maxWidth: 'calc(100vw - 24px)',
+                              padding: '6px',
+                              zIndex: 50,
+                            }
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowExportMenu(false);
+                          void handleExport('html');
+                        }}
+                        className="bm-menu-item"
+                      >
+                        <Download size={13} />
+                        <span>网页报告 (.html，可打印PDF)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowExportMenu(false);
+                          void handleExport('markdown');
+                        }}
+                        className="bm-menu-item"
+                      >
+                        <FileText size={13} />
+                        <span>纯文本报告 (.md)</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="bm-head-meta">
             <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
               {visibleDocuments.length > 0 ? `已解析 ${visibleDocuments.length} 份文件` : '已完成解读'}
               {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
@@ -6285,114 +6422,6 @@ export default function InterpretPage() {
             >
               高风险 {kpiMetrics.highRiskCount} / 共{kpiMetrics.riskTotalCount}条
             </button>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              onClick={() => goToStep('upload')}
-              disabled={anyBusy}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-            >
-              <Upload size={13} />
-              <span>增补/重传文件</span>
-            </button>
-
-            <Tooltip content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。">
-              <button
-                type="button"
-                onClick={handleInterpret}
-                disabled={anyBusy}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                {loading ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <RefreshCw size={13} />
-                )}
-                <span>重新解读</span>
-              </button>
-            </Tooltip>
-
-            <div style={{ position: 'relative' }}>
-              <button
-                type="button"
-                onClick={() => setShowExportMenu((prev) => !prev)}
-                disabled={exportingFormat !== null}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                {exportingFormat !== null ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <Download size={13} />
-                )}
-                <span>{exportingFormat !== null ? '导出中...' : '导出报告'}</span>
-                <ChevronDown size={13} />
-              </button>
-              {showExportMenu && (
-                <>
-                  {isMobile && (
-                    <div
-                      aria-hidden="true"
-                      onClick={() => setShowExportMenu(false)}
-                      style={{
-                        position: 'fixed',
-                        inset: 0,
-                        zIndex: 139,
-                        background: 'rgba(15, 23, 42, 0.35)',
-                      }}
-                    />
-                  )}
-                  <div
-                    className="bm-popover"
-                    style={
-                      isMobile
-                        ? {
-                            position: 'fixed',
-                            left: '12px',
-                            right: '12px',
-                            bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
-                            width: 'auto',
-                            padding: '8px',
-                            zIndex: 140,
-                          }
-                        : {
-                            position: 'absolute',
-                            right: 0,
-                            top: 'calc(100% + 6px)',
-                            minWidth: '210px',
-                            maxWidth: 'calc(100vw - 24px)',
-                            padding: '6px',
-                            zIndex: 50,
-                          }
-                    }
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowExportMenu(false);
-                        void handleExport('html');
-                      }}
-                      className="bm-menu-item"
-                    >
-                      <Download size={13} />
-                      <span>网页报告 (.html，可打印PDF)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowExportMenu(false);
-                        void handleExport('markdown');
-                      }}
-                      className="bm-menu-item"
-                    >
-                      <FileText size={13} />
-                      <span>纯文本报告 (.md)</span>
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
           </div>
         </div>
 
@@ -6993,7 +7022,10 @@ export default function InterpretPage() {
                         }}
                       >
                         <FileText size={13} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />
-                        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span
+                          style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          title={d.file_name}
+                        >
                           {d.file_name}
                         </span>
                         <span style={{ color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
@@ -7709,8 +7741,10 @@ export default function InterpretPage() {
                   }}
                 >
                   {metaEntries.map((item) => (
-                    <span key={item.key} className="bm-badge bm-badge-neutral">
-                      {item.label}：{item.value}
+                    <span key={item.key} className="bm-badge bm-badge-neutral" title={`${item.label}：${item.value}`}>
+                      <span className="bm-badge-text">
+                        {item.label}：{item.value}
+                      </span>
                     </span>
                   ))}
                 </div>

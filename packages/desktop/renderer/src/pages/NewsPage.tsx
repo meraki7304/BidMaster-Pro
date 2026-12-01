@@ -5005,7 +5005,7 @@ export default function NewsPage() {
                     marginBottom: '8px',
                   }}
                 >
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0, fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
                     <Loader2 size={14} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
                     <span>{aiPickProgress.message}</span>
                   </div>
@@ -5053,7 +5053,7 @@ export default function NewsPage() {
                   className={`bm-callout ${(aiPickResult.items?.length || 0) > 0 ? 'bm-callout-success' : 'bm-callout-info'}`}
                   style={{ marginBottom: '12px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
                     <Sparkles size={14} style={{ flexShrink: 0 }} />
                     <span>
                       本次共评估 <strong>{aiPickResult.scanned_count ?? 0}</strong> 条标讯，命中{' '}
@@ -5209,7 +5209,7 @@ export default function NewsPage() {
               marginBottom: '14px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
               <h3 className="bm-section-title">
                 <Newspaper size={16} color="var(--color-primary)" />
                 <span>标讯公告列表</span>
@@ -5767,7 +5767,7 @@ export default function NewsPage() {
         {/* 顶部定向查找控制面板（聚焦 3 步快速查找，75 站网格默认收起） */}
         <div className="bm-card bm-card-pad">
           <div className="bm-card-header" style={{ alignItems: 'center', marginBottom: '12px' }}>
-            <div>
+            <div style={{ flex: '1 1 240px', minWidth: 0 }}>
               <h3 className="bm-section-title">
                 <Globe size={16} color="var(--color-primary)" />
                 <span>源头直采 · 查找官网最新标讯</span>
@@ -6087,7 +6087,7 @@ export default function NewsPage() {
                 }}
               />
               <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                   <Loader2
                     size={16}
                     color="var(--color-primary)"
@@ -6396,7 +6396,7 @@ export default function NewsPage() {
                 />
 
                 <div className="bm-card-header" style={{ marginBottom: '14px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
                     <CheckCircle2 size={17} color="var(--color-primary)" />
                     <span className="bm-section-title">查找结果：{crawlReport.targetLabel}</span>
                     {crawlReport.data.crawled_at && (
@@ -6479,7 +6479,7 @@ export default function NewsPage() {
                       gap: '10px',
                     }}
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
                       <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
                       <span>
                         本次扫描的 {duplicatesSkipped} 条标讯均已在库中，点击前往标讯搜索库查看
@@ -6536,7 +6536,7 @@ export default function NewsPage() {
                       borderBottom: '1px solid var(--color-border)',
                     }}
                   >
-                    <h4 className="bm-section-title">
+                    <h4 className="bm-section-title" style={{ flex: '1 1 240px', minWidth: 0 }}>
                       本次新查到的标讯（展示前 {previewResults.length} 条 / 共 {reportResults.length} 条）
                     </h4>
                     <button
@@ -6692,20 +6692,29 @@ export default function NewsPage() {
                 gap: '10px',
               }}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '12px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <Globe size={15} color="var(--color-primary)" />
-                  <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                    已接入招采站点状态
-                  </span>
+              <div className="bm-head">
+                <div className="bm-head-row">
+                  <div className="bm-head-title">
+                    <Globe size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+                    <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                      已接入招采站点状态
+                    </span>
+                  </div>
+                  <div className="bm-head-actions">
+                    <button
+                      type="button"
+                      onClick={() => setShowSiteStatusGrid((prev) => !prev)}
+                      aria-expanded={showSiteStatusGrid}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      {showSiteStatusGrid ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      <span>
+                        {showSiteStatusGrid ? '收起各站点明细' : `展开查看各站点明细 (${sources.length} 站)`}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div className="bm-head-meta">
                   <span className="bm-badge bm-badge-success">
                     可用 {Math.max(0, sources.length - openBreakerCount)} / {sources.length} 站
                   </span>
@@ -6721,17 +6730,6 @@ export default function NewsPage() {
                     </span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowSiteStatusGrid((prev) => !prev)}
-                  aria-expanded={showSiteStatusGrid}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  {showSiteStatusGrid ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                  <span>
-                    {showSiteStatusGrid ? '收起各站点明细' : `展开查看各站点明细 (${sources.length} 站)`}
-                  </span>
-                </button>
               </div>
 
               {showSiteStatusGrid && (
@@ -6827,7 +6825,7 @@ export default function NewsPage() {
                 return (
                   <div key={reg.region} className="bm-card bm-card-pad">
                     <div className="bm-card-header" style={{ marginBottom: '14px' }}>
-                      <div>
+                      <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                           <h4 className="bm-section-title">
                             <MapPin size={15} color="var(--color-primary)" />
@@ -6931,7 +6929,7 @@ export default function NewsPage() {
                                   style={{ marginTop: '10px', padding: '8px 10px', flexDirection: 'column', gap: '6px', fontSize: '12px' }}
                                 >
                                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
-                                    <span style={{ fontWeight: 600 }}>
+                                    <span style={{ fontWeight: 600, flex: '1 1 160px', minWidth: 0 }}>
                                       该站点暂时访问受限（预计 {formatOpenUntil(src.breaker?.open_until)} 自动恢复）
                                     </span>
                                     <button
@@ -7108,6 +7106,8 @@ export default function NewsPage() {
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '7px',
+                  flex: '1 1 240px',
+                  minWidth: 0,
                   fontSize: '12.5px',
                   fontWeight: 600,
                   color: 'var(--color-primary-hover)',
@@ -7582,7 +7582,7 @@ export default function NewsPage() {
               borderBottom: '1px solid var(--color-border)',
             }}
           >
-            <h4 className="bm-section-title">{taskPreviewTitle}</h4>
+            <h4 className="bm-section-title" style={{ flex: '1 1 240px', minWidth: 0 }}>{taskPreviewTitle}</h4>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
               {taskPreviewTaskId && (
                 <button
@@ -7728,7 +7728,7 @@ export default function NewsPage() {
       {/* 监控任务列表与新建面板 */}
       <div className="bm-card bm-card-pad">
         <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
             <h3 className="bm-section-title">
               <Bell size={16} color="var(--color-primary)" />
               <span>定时监控任务</span>
@@ -8305,6 +8305,7 @@ export default function NewsPage() {
                       fontSize: '12.5px',
                       fontWeight: 600,
                       color: 'var(--color-primary-hover)',
+                      flex: '1 1 240px',
                       minWidth: 0,
                     }}
                   >
@@ -9163,8 +9164,8 @@ export default function NewsPage() {
                       </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
                         {annexNames.map((name, idx) => (
-                          <span key={`name-${idx}`} className="bm-badge bm-badge-primary">
-                            {name}
+                          <span key={`name-${idx}`} className="bm-badge bm-badge-primary" title={name}>
+                            <span className="bm-badge-text">{name}</span>
                           </span>
                         ))}
                       </div>
@@ -10339,7 +10340,7 @@ export default function NewsPage() {
               marginBottom: '8px',
             }}
           >
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0, fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)' }}>
               <Loader2 size={15} style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }} />
               <span>
                 正在后台立项《{convertProgress.title}》：{convertProgress.message}
@@ -10388,7 +10389,7 @@ export default function NewsPage() {
           className="bm-callout bm-callout-success"
           style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
             <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
             <span>
               {completedConvertProject.alreadyExists

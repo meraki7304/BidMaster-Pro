@@ -393,7 +393,7 @@ export default function ProjectsTab({
       <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
         {/* Compact Summary Header */}
         <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0, fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
             <span>
               共 <strong style={{ color: 'var(--color-text)' }}>{formatExactNumber(total)}</strong> 个项目
             </span>

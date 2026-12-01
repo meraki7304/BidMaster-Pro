@@ -504,6 +504,7 @@ async def upload_company_asset(
     is_sensitive: bool | None = Form(None),
     notes: str = Form(""),
     replace_existing: bool | None = Form(None),
+    page_range: str = Form(""),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("company.write")),
 ):
@@ -558,6 +559,8 @@ async def upload_company_asset(
             str(profile.id),
             new_asset_id,
             assets_root,
+            slot_key=clean_slot,
+            page_range=page_range,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -631,6 +634,9 @@ async def upload_company_asset(
             "is_sensitive": resolved_sensitive,
             "expires_at": asset.expires_at or "",
             "replaced_count": len(replaced_asset_ids),
+            "page_count": ingest_info["page_count"],
+            "source_page_count": ingest_info.get("source_page_count", ingest_info["page_count"]),
+            "selected_page_range": ingest_info.get("selected_page_range", ""),
         },
     )
     await db.commit()
@@ -643,6 +649,8 @@ async def upload_company_asset(
     return {
         "success": True,
         "asset": serialize_asset(asset, include_sensitive=can_sensitive),
+        "source_page_count": ingest_info.get("source_page_count", ingest_info["page_count"]),
+        "selected_page_range": ingest_info.get("selected_page_range", ""),
     }
 
 

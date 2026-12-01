@@ -13,6 +13,7 @@ import datetime
 import re
 from typing import Any
 
+from services.news.html_cleaner import clean_inline_text, clean_masked_field, strip_page_noise
 from services.news.identity import content_id as compute_content_id
 
 # 6 级预算金额优先级漏斗
@@ -516,12 +517,13 @@ def build_structured_notice(
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """将原始标题/正文及列表元数据统一组装为标准结构化标讯字典。"""
-    clean_t = " ".join((title or "").split())
-    text = detail_text or ""
+    # 入库前统一清洗：标题去掉源站高亮标签与实体，正文去掉源站页面杂项与脱敏占位
+    clean_t = clean_inline_text(title)
+    text = strip_page_noise(detail_text)
     fingerprint = compute_content_id(clean_t)
     budget_info = extract_budget_detail(text)
-    purchaser = extract_purchaser(text, clean_t) or purchaser_hint or None
-    agency = extract_agent(text) or agency_hint or None
+    purchaser = clean_masked_field(extract_purchaser(text, clean_t) or purchaser_hint) or None
+    agency = clean_masked_field(extract_agent(text) or agency_hint) or None
     method = extract_purchase_method(text) or purchase_method_hint or None
     project_code = extract_project_code(text) or project_code_hint or None
     end_time = extract_end_time(text) or tender_end_time_hint or None

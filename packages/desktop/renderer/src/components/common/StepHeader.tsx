@@ -4,6 +4,7 @@ import { useAppStore } from '../../stores/appStore';
 import { useResponsive } from '../../hooks/useResponsive';
 import { getProjectWorkflowState } from '../../utils/workflow';
 import Tooltip from './Tooltip';
+import PageHelpGuide, { type ModuleHelpKey } from './PageHelpGuide';
 
 export interface StepHeaderProps {
   step: number;
@@ -12,6 +13,8 @@ export interface StepHeaderProps {
   color: string;
   nextPath?: string;
   nextLabel?: string;
+  /** 页头「使用说明」对应的帮助内容 */
+  helpKey?: ModuleHelpKey;
 }
 
 const pipelineSteps = [
@@ -20,7 +23,7 @@ const pipelineSteps = [
   { path: '/export', label: '导出', fullLabel: '标书导出', color: '#0f766e' },
 ];
 
-export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel }: StepHeaderProps) {
+export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel, helpKey }: StepHeaderProps) {
   const navigate = useNavigate();
   const { isMobile } = useResponsive();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
@@ -35,7 +38,8 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
       className="bm-card step-slide-in"
       style={{
         position: 'relative',
-        overflow: 'hidden',
+        // 左侧 3px 语义色条用内阴影绘制，可随卡片圆角裁切，同时不必设置 overflow:hidden 以免裁掉「使用说明」弹层
+        boxShadow: `inset 3px 0 0 ${color}, var(--shadow-xs)`,
         padding: isMobile ? '12px 14px' : '14px 20px',
         marginBottom: isMobile ? '12px' : '16px',
         display: 'flex',
@@ -45,93 +49,42 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
         flexWrap: 'wrap',
       }}
     >
-      {/* Left 3px Semantic Accent Bar */}
-      <div
-        aria-hidden="true"
-        style={{
-          position: 'absolute',
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: '3px',
-          background: color,
-        }}
-      />
-
-      {/* Left Title & Concise Subtitle */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '10px' : '12px', flex: '1 1 240px', minWidth: 0 }}>
-        <div
+      {/* 左侧：页面标题与一句话说明（当前处于第几步由右侧流程胶囊表示） */}
+      <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+        <h2
           style={{
-            width: isMobile ? '30px' : '34px',
-            height: isMobile ? '30px' : '34px',
-            borderRadius: '9px',
-            background: `${color}14`,
-            border: `1px solid ${color}33`,
-            color,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: isMobile ? '14px' : '15px',
+            fontSize: isMobile ? '15.5px' : '17px',
             fontWeight: 700,
-            flexShrink: 0,
-            fontVariantNumeric: 'tabular-nums',
+            lineHeight: 1.3,
+            color: 'var(--color-text)',
+            margin: 0,
           }}
         >
-          {step}
-        </div>
-
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <h2
-              style={{
-                fontSize: isMobile ? '15.5px' : '17px',
-                fontWeight: 700,
-                lineHeight: 1.3,
-                color: 'var(--color-text)',
-                margin: 0,
-              }}
-            >
-              {title}
-            </h2>
-            <span
-              style={{
-                fontSize: '11px',
-                lineHeight: 1,
-                padding: '3px 7px',
-                borderRadius: '999px',
-                background: 'var(--color-surface-muted)',
-                color: 'var(--color-text-secondary)',
-                fontWeight: 600,
-                fontVariantNumeric: 'tabular-nums',
-              }}
-            >
-              步骤 {step}/3
-            </span>
-          </div>
-          {subtitle && (
-            <p
-              title={subtitle}
-              style={{
-                fontSize: isMobile ? '12px' : '13px',
-                lineHeight: 1.45,
-                color: 'var(--color-text-secondary)',
-                margin: '2px 0 0',
-                ...(isMobile
-                  ? {}
-                  : {
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }),
-              }}
-            >
-              {subtitle}
-            </p>
-          )}
-        </div>
+          {title}
+        </h2>
+        {subtitle && (
+          <p
+            title={subtitle}
+            style={{
+              fontSize: isMobile ? '12px' : '13px',
+              lineHeight: 1.45,
+              color: 'var(--color-text-secondary)',
+              margin: '2px 0 0',
+              ...(isMobile
+                ? {}
+                : {
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }),
+            }}
+          >
+            {subtitle}
+          </p>
+        )}
       </div>
 
-      {/* Right Clickable Stepper Capsule + Primary Next CTA */}
+      {/* 右侧：可点击的流程胶囊、使用说明与下一步主按钮 */}
       <div
         style={{
           display: 'flex',
@@ -236,6 +189,8 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
             );
           })}
         </nav>
+
+        {helpKey && <PageHelpGuide moduleKey={helpKey} />}
 
         {nextPath && nextLabel && (
           <Tooltip

@@ -18,7 +18,6 @@ import {
   resolveAdminTab,
   type AdminConsoleTabKey,
 } from '../utils/permissions';
-import Tooltip from '../components/common/Tooltip';
 import OverviewTab from '../components/admin/OverviewTab';
 import ProjectsTab from '../components/admin/ProjectsTab';
 import UsageTab from '../components/admin/UsageTab';
@@ -144,7 +143,7 @@ export default function AdminConsolePage() {
               lineHeight: 1.6,
             }}
           >
-            当前账号尚未开通管理中心访问权限。如需查看团队项目、AI 用量账单或操作日志，请联系管理员在「平台设置 → 角色与权限」中授权。
+            当前账号尚未开通管理中心访问权限。如需查看团队项目、AI 用量账单或操作日志，请联系管理员在「平台设置 → 权限管理」中授权。
           </p>
           <button
             type="button"
@@ -168,11 +167,6 @@ export default function AdminConsolePage() {
             <ShieldCheck size={20} color="var(--color-primary)" />
             <span>管理中心</span>
           </h2>
-          <p className="bm-page-subtitle">
-            {authRequired
-              ? '团队标书项目总览、招标摘要与合规风险透视、AI 费用对账与成员动态'
-              : '标书项目总览、招标摘要与合规风险透视、AI 用量与费用对账'}
-          </p>
         </div>
 
         <div className="bm-page-header-actions">
@@ -183,7 +177,7 @@ export default function AdminConsolePage() {
               className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               <Settings size={13} />
-              <span>成员与权限设置</span>
+              <span>权限管理</span>
             </button>
           )}
         </div>
@@ -203,18 +197,17 @@ export default function AdminConsolePage() {
         {visibleTabs.map((tab) => {
           const isActive = activeTab === tab.key;
           return (
-            <Tooltip key={tab.key} title={tab.label} content={tab.description}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => handleSelectTab(tab.key)}
-                className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
-              >
-                {TAB_ICONS[tab.key]}
-                <span>{tab.label}</span>
-              </button>
-            </Tooltip>
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => handleSelectTab(tab.key)}
+              className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
+            >
+              {TAB_ICONS[tab.key]}
+              <span>{tab.label}</span>
+            </button>
           );
         })}
       </div>

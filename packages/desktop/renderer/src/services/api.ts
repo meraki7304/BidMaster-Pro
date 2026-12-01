@@ -561,6 +561,10 @@ export interface OutlineNode {
 export interface OutlineCoverageSummary {
   unmapped_sp?: Array<string | Record<string, unknown>>;
   unmapped_req?: Array<string | Record<string, unknown>>;
+  /** 未对应评分项的可读明细（新版后端返回；旧目录数据可能缺省） */
+  unmapped_sp_items?: Array<{ sp_id: string; item?: string; score?: number | null }>;
+  /** 未对应 ★/▲ 条款的可读明细（新版后端返回；旧目录数据可能缺省） */
+  unmapped_req_items?: Array<{ req_id: string; marker?: string; clause_no?: string; requirement?: string }>;
   format_missing?: Array<string | Record<string, unknown>>;
 }
 
@@ -608,6 +612,7 @@ export interface BackgroundTaskResponse {
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
   progress?: number;
   progress_message?: string;
+  cancel_allowed?: boolean;
   result?: unknown;
   error?: string | null;
   elapsed_seconds?: number;
@@ -2987,6 +2992,10 @@ export const knowledgeApi = {
   search: (id: string, query: string, topK: number = 5) =>
     api.post<{ results: KnowledgeSearchResult[] }>(
       `/knowledge/${id}/search?query=${encodeURIComponent(query)}&top_k=${topK}`,
+    ),
+  reindex: (kbId: string) =>
+    api.post<{ task_id: string; task_type: string; status: string }>(
+      `/knowledge/${encodeURIComponent(kbId)}/reindex`,
     ),
   listDocuments: (kbId: string) =>
     api.get<KnowledgeDocumentListResponse>(`/knowledge/${encodeURIComponent(kbId)}/documents`),

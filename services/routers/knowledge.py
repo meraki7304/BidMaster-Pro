@@ -4,6 +4,8 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import AsyncIterator, Coroutine
+from typing import Any, TypeVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
@@ -27,9 +29,17 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md", ".html"}
 
+KB_REINDEX_TASK_TYPE = "kb_reindex"
+_REINDEX_ALT_SUFFIX = "_b"
+_REINDEX_PAGE_SIZE = 200
+# 大库逐批调用向量接口耗时较长，放宽到 4 小时（任务默认上限为 30 分钟）
+_REINDEX_TIMEOUT_SECONDS = 4 * 3600
+
 _embedder_instance: Embedder | None = None
 _vector_store_instance: VectorStore | None = None
 _vector_store_dir: str | None = None
+_kb_write_requests: set[str] = set()
+_T = TypeVar("_T")
 
 
 def _normalize_api_base(api_base: str | None) -> str:
@@ -95,6 +105,60 @@ def _get_vector_store() -> VectorStore:
 
 def _get_retriever() -> HybridRetriever:
     return HybridRetriever(vector_store=_get_vector_store(), embedder=_get_embedder())
+
+
+def _explain_index_error(exc: Exception) -> str:
+    """向量库报维度不一致（更换过向量模型）时给出可操作的提示，其余错误原样返回。"""
+    msg = str(exc)
+    if "expecting embedding with dimension" in msg.lower():
+        return "该知识库的索引由其他向量模型建立，与当前向量模型的维度不一致，请先在知识库页面点击「重建索引」后再试"
+    return msg
+
+
+async def _reserve_kb_write(kb_id: str) -> AsyncIterator[None]:
+    """先预留再读取集合指向；保护同步请求和已提交的后台任务（包括取消收尾）。"""
+    task_types = {KB_REINDEX_TASK_TYPE, "kb_upload"}
+    for task in TaskManager.instance().list_tasks(
+        task_types=task_types, active_only=True, include_cancelling=True
+    ):
+        if task.meta.get("kb_id") != kb_id:
+            continue
+        action = "重建索引" if task.task_type == KB_REINDEX_TASK_TYPE else "处理文档入库"
+        raise HTTPException(status_code=409, detail=f"该知识库正在{action}，请等待任务处理结束后再操作")
+    if kb_id in _kb_write_requests:
+        raise HTTPException(status_code=409, detail="该知识库有写入操作正在进行，请稍后再试")
+    _kb_write_requests.add(kb_id)
+    try:
+        yield
+    finally:
+        _kb_write_requests.remove(kb_id)
+
+
+async def _settle_kb_write(write: Coroutine[Any, Any, _T], *, finish_on_cancel: bool = False) -> _T:
+    """取消协程不会停止 Chroma 的写入线程；等写入结束才能安全回滚或释放写入保护。"""
+    pending = asyncio.create_task(write)
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(pending)
+            break
+        except asyncio.CancelledError:
+            if pending.cancelled():
+                raise
+            cancelled = True
+    if cancelled and not finish_on_cancel:
+        raise asyncio.CancelledError
+    return result
+
+
+def _reindex_target_collection(current: str) -> str:
+    """重建索引的目标集合名：在「原名」与「原名_b」之间交替。
+
+    目标名固定而非随机，中断后遗留的半成品才能被下次重建或服务启动时准确清掉。
+    """
+    if current.endswith(_REINDEX_ALT_SUFFIX):
+        return current[: -len(_REINDEX_ALT_SUFFIX)]
+    return current + _REINDEX_ALT_SUFFIX
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -270,6 +334,7 @@ async def delete_knowledge_base(
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("knowledge.delete")),
+    _write: None = Depends(_reserve_kb_write),
 ):
     result = await db.execute(
         select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
@@ -299,7 +364,7 @@ async def delete_knowledge_base(
         result="success",
         detail={"doc_count": doc_count, "collection_name": collection_name},
     )
-    await db.flush()
+    await db.commit()
     return {"success": True}
 
 
@@ -342,6 +407,7 @@ async def delete_knowledge_document(
     doc_name: str = Query(..., description="要删除的文档名称（与上传文件名一致）"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("knowledge.delete")),
+    _write: None = Depends(_reserve_kb_write),
 ):
     """删除知识库中单篇文档的全部向量切片（仅具备 knowledge.delete 权限的管理员可操作）。"""
     target_name = (doc_name or "").strip()
@@ -387,7 +453,7 @@ async def delete_knowledge_document(
             "remaining_chunks": kb.doc_count,
         },
     )
-    await db.flush()
+    await db.commit()
     return {
         "success": True,
         "kb_id": str(kb.id),
@@ -540,6 +606,7 @@ async def _do_kb_upload_task(
     source_name: str,
     file_ext: str,
     content: bytes,
+    embedder: Embedder,
 ) -> dict:
     from pathlib import Path
     import tempfile
@@ -591,7 +658,6 @@ async def _do_kb_upload_task(
     chunk_ids = [f"{uuid.uuid4().hex}" for _ in chunks]
     chunk_metadatas = [{"source": source_name, "kb_id": kb_id} for _ in chunks]
 
-    embedder = _get_embedder()
     vs = _get_vector_store()
     batch_size = max(1, int(getattr(embedder, "batch_size", 10) or 10))
     all_embeddings: list[list[float]] = []
@@ -613,26 +679,28 @@ async def _do_kb_upload_task(
         task.progress_message = "正在保存检索索引并更新同名文件..."
         await asyncio.sleep(0)
 
-        existing_ids = await asyncio.to_thread(
-            _find_existing_source_chunk_ids, vs, collection_name, kb_id, source_name
+        existing_ids = await _settle_kb_write(
+            asyncio.to_thread(_find_existing_source_chunk_ids, vs, collection_name, kb_id, source_name)
         )
-        await vs.add_documents(
-            collection_name=collection_name,
-            ids=chunk_ids,
-            texts=chunks,
-            embeddings=all_embeddings,
-            metadatas=chunk_metadatas,
+        await _settle_kb_write(
+            vs.add_documents(
+                collection_name=collection_name,
+                ids=chunk_ids,
+                texts=chunks,
+                embeddings=all_embeddings,
+                metadatas=chunk_metadatas,
+            )
         )
         removed_old_count = 0
         if existing_ids:
-            removed_old_count = await asyncio.to_thread(
-                _delete_chunk_ids, vs, collection_name, existing_ids
+            removed_old_count = await _settle_kb_write(
+                asyncio.to_thread(_delete_chunk_ids, vs, collection_name, existing_ids)
             )
     except asyncio.CancelledError:
         raise
     except Exception as e:
         logger.error(f"资料建立索引失败 [{source_name}]: {e}", exc_info=True)
-        raise RuntimeError(f"资料入库失败: {e}")
+        raise RuntimeError(f"资料入库失败: {_explain_index_error(e)}")
 
     task.progress = 0.95
     task.progress_message = "正在更新知识库资料统计..."
@@ -642,7 +710,11 @@ async def _do_kb_upload_task(
             await bg_db.execute(select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id))
         ).scalar_one_or_none()
         if kb_row is not None:
-            kb_row.doc_count = max(0, (kb_row.doc_count or 0) - removed_old_count) + total_chunks
+            other_chunks = max(0, (kb_row.doc_count or 0) - removed_old_count)
+            if other_chunks == 0:
+                # 库内没有其他资料时，索引完全由本次所用的模型建立，同步记录以便识别后续是否换过模型
+                kb_row.embedding_model = embedder.model_name
+            kb_row.doc_count = other_chunks + total_chunks
             total_docs = kb_row.doc_count
             await bg_db.commit()
 
@@ -668,6 +740,7 @@ async def upload_documents(
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("knowledge.upload")),
+    _write: None = Depends(_reserve_kb_write),
 ):
     from pathlib import Path
     import tempfile
@@ -689,6 +762,9 @@ async def upload_documents(
         raise HTTPException(status_code=404, detail="知识库不存在")
 
     _ensure_embedding_configured()
+    embedder = _get_embedder()
+    if kb.doc_count and kb.embedding_model and kb.embedding_model != embedder.model_name:
+        raise HTTPException(status_code=409, detail="该知识库的索引模型与当前向量模型不一致，请先重建索引再上传")
 
     content = await file.read()
     if not content:
@@ -705,6 +781,7 @@ async def upload_documents(
             source_name=source_name,
             file_ext=file_ext,
             content=content,
+            embedder=embedder,
             pass_task=True,
             owner_id=str(current_user.id),
             project_id=None,
@@ -754,7 +831,7 @@ async def upload_documents(
 
     removed_old_count = 0
     try:
-        retriever = _get_retriever()
+        retriever = HybridRetriever(vector_store=_get_vector_store(), embedder=embedder)
         existing_ids = await asyncio.to_thread(
             _find_existing_source_chunk_ids,
             retriever.vector_store,
@@ -782,9 +859,12 @@ async def upload_documents(
         raise
     except Exception as e:
         logger.error(f"向量入库失败 [{source_name}]: {e}", exc_info=True)
-        raise HTTPException(status_code=502, detail=f"向量入库失败: {e}") from e
+        raise HTTPException(status_code=502, detail=f"向量入库失败: {_explain_index_error(e)}") from e
 
-    kb.doc_count = max(0, (kb.doc_count or 0) - removed_old_count) + len(chunks)
+    other_chunks = max(0, (kb.doc_count or 0) - removed_old_count)
+    if other_chunks == 0:
+        kb.embedding_model = retriever.embedder.model_name
+    kb.doc_count = other_chunks + len(chunks)
     await db.commit()
 
     response = {
@@ -828,6 +908,152 @@ async def search_knowledge_base(
         raise HTTPException(status_code=e.http_status, detail=str(e)) from e
     except Exception as e:
         logger.error("知识库检索失败 [kb_id=%s]: %s", kb_id, e, exc_info=True)
-        raise HTTPException(status_code=502, detail=f"知识库检索失败：{e}") from e
+        raise HTTPException(status_code=502, detail=f"知识库检索失败：{_explain_index_error(e)}") from e
 
     return {"results": results}
+
+
+async def _publish_rebuilt_index(
+    vs: VectorStore, kb_id: str, old_collection: str, new_collection: str, model: str, count: int
+) -> None:
+    async with async_session()() as db:
+        kb = await db.get(KnowledgeBaseModel, kb_id)
+        if kb is None or kb.collection_name != old_collection:
+            raise RuntimeError("知识库在重建期间被删除或变更，已放弃本次重建")
+        kb.collection_name = new_collection
+        kb.embedding_model = model
+        kb.doc_count = count
+        await db.commit()
+    try:
+        await vs.delete_collection(old_collection)
+    except Exception:
+        logger.exception("新索引已启用，暂未能清理旧集合 %s", old_collection)
+
+
+async def _do_kb_reindex_task(
+    task: AsyncTask, *, kb_id: str, old_collection: str, embedder: Embedder
+) -> dict:
+    """重算已保存切片的向量。校验完成前，不修改现有索引及其指向。"""
+    vs = _get_vector_store()
+    new_collection = _reindex_target_collection(old_collection)
+    task.progress = 0.02
+    task.progress_message = "正在读取已收录资料..."
+    total = await vs.count(old_collection)
+    task.meta.update({"chunks_done": 0, "chunks_total": total})
+
+    try:
+        # 目标集合名固定，先清掉上次中断可能遗留的半成品。
+        await _settle_kb_write(vs.delete_collection(new_collection))
+        await _settle_kb_write(asyncio.to_thread(vs.get_or_create_collection, new_collection))
+        done = 0
+        while done < total:
+            ids, texts, metadatas = await vs.read_chunks_page(
+                old_collection, limit=_REINDEX_PAGE_SIZE, offset=done
+            )
+            if not ids:
+                break
+            for start in range(0, len(ids), embedder.batch_size):
+                end = min(start + embedder.batch_size, len(ids))
+                vectors = await embedder.embed(texts[start:end])
+                await _settle_kb_write(
+                    vs.add_documents(
+                        collection_name=new_collection,
+                        ids=ids[start:end],
+                        texts=texts[start:end],
+                        embeddings=vectors,
+                        metadatas=metadatas[start:end],
+                    )
+                )
+                done += end - start
+                task.meta["chunks_done"] = done
+                task.progress = round(0.05 + 0.88 * min(1.0, done / max(total, 1)), 3)
+                task.progress_message = f"正在用「{embedder.model_name}」重建索引（{done}/{total} 段）..."
+
+        if await vs.count(new_collection) != total or await vs.count(old_collection) != total:
+            raise RuntimeError("索引切片数量校验失败，已保留原索引，请重新发起重建")
+    except (Exception, asyncio.CancelledError):
+        try:
+            await _settle_kb_write(vs.delete_collection(new_collection))
+        except Exception:
+            logger.exception("未能清理重建索引的临时集合 %s", new_collection)
+        raise
+
+    task.progress = 0.95
+    task.progress_message = "正在切换到新索引..."
+    task.cancel_allowed = False
+    # 开始提交后不能再删除新集合：即便提交结果未知，也必须以数据库中的指向为准。
+    await _settle_kb_write(
+        _publish_rebuilt_index(vs, kb_id, old_collection, new_collection, embedder.model_name, total),
+        finish_on_cancel=True,
+    )
+    task.progress_message = f"索引重建完成（共 {total} 段资料）"
+    return {
+        "success": True,
+        "kb_id": kb_id,
+        "chunks_reindexed": total,
+        "total_docs": total,
+        "embedding_model": embedder.model_name,
+    }
+
+
+@router.post("/{kb_id}/reindex")
+async def reindex_knowledge_base(
+    kb_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("knowledge.upload")),
+    _write: None = Depends(_reserve_kb_write),
+):
+    """用当前向量模型重建知识库索引（更换向量模型后无需重新上传文档），以后台任务执行。"""
+    result = await db.execute(
+        select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
+    )
+    kb = result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+
+    if not kb.collection_name:
+        raise HTTPException(status_code=409, detail="该知识库缺少可重建的原索引")
+    _ensure_embedding_configured()
+
+    bg_task = await TaskManager.instance().submit(
+        KB_REINDEX_TASK_TYPE,
+        _do_kb_reindex_task,
+        kb_id=str(kb.id),
+        old_collection=kb.collection_name,
+        embedder=_get_embedder(),
+        pass_task=True,
+        timeout=_REINDEX_TIMEOUT_SECONDS,
+        owner_id=str(current_user.id),
+        project_id=None,
+        meta={
+            "kb_id": str(kb.id),
+            "kb_name": kb.name or "",
+            "chunks_done": 0,
+            "chunks_total": 0,
+        },
+    )
+    return {
+        "task_id": bg_task.task_id,
+        "task_type": bg_task.task_type,
+        "status": bg_task.status.value,
+    }
+
+
+async def cleanup_interrupted_reindex() -> None:
+    """服务启动时清理上次进程中断遗留的重建半成品集合。
+
+    服务启动时没有重建任务在运行，只清理数据库中未被知识库引用的备用集合。
+    """
+    async with async_session()() as db:
+        rows = (await db.execute(select(KnowledgeBaseModel.collection_name))).scalars().all()
+    current_names = {name for name in rows if name}
+    if not current_names:
+        return
+
+    vs = _get_vector_store()
+    existing = set(await asyncio.to_thread(vs.list_collections))
+    for name in current_names:
+        leftover = _reindex_target_collection(name)
+        if leftover in existing and leftover not in current_names:
+            await vs.delete_collection(leftover)
+            logger.info("已清理中断的索引重建残留集合 %s（知识库集合 %s）", leftover, name)

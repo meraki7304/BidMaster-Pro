@@ -231,16 +231,18 @@
   flex-wrap: wrap;
 }
 
+/* 标题区至少保留 260px：放不下右侧操作时整组操作换到下一行，而不是把标题和副标题挤成竖排 */
 .bm-page-header-main {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 260px;
 }
 
 .bm-page-header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .bm-page-title {
@@ -1167,6 +1169,12 @@
   border-color: var(--color-primary-border);
   background: #f8fbff;
   box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.08);
+}
+
+.bm-project-row:focus-visible {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: var(--focus-ring);
 }
 
 .bm-quick-chip {

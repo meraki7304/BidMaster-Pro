@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -17,7 +16,6 @@ import {
   SlidersHorizontal,
   TrendingUp,
   Wallet,
-  X,
 } from 'lucide-react';
 import {
   adminApi,
@@ -34,6 +32,7 @@ import { useAppStore } from '../../stores/appStore';
 import { useResponsive } from '../../hooks/useResponsive';
 import { ADMIN_PERMISSIONS, hasPermission } from '../../utils/permissions';
 import AdminDrawer from './AdminDrawer';
+import AdminFeedbackCallout, { type AdminFeedback } from './AdminFeedbackCallout';
 import { TrendDualAxisChart } from './AdminCharts';
 import {
   CAPABILITY_LABELS,
@@ -96,7 +95,7 @@ export default function UsageTab() {
   const [dailyItems, setDailyItems] = useState<AdminUsageSummaryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<AdminFeedback | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
 
   // Collapsible call logs
@@ -110,6 +109,7 @@ export default function UsageTab() {
   const [logScene, setLogScene] = useState('');
   const [logCapability, setLogCapability] = useState('');
   const [logModel, setLogModel] = useState('');
+  const [debouncedLogModel, setDebouncedLogModel] = useState('');
   const [members, setMembers] = useState<AdminMemberItem[]>([]);
 
   // Right slide-over Model Pricing Drawer
@@ -119,6 +119,14 @@ export default function UsageTab() {
   const [pricingError, setPricingError] = useState('');
   const [pricingCurrency, setPricingCurrency] = useState('CNY');
   const [priceDrafts, setPriceDrafts] = useState<PriceDraftRow[]>([]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedLogModel(logModel.trim());
+      setLogsPage(1);
+    }, 260);
+    return () => window.clearTimeout(t);
+  }, [logModel]);
 
   useEffect(() => {
     if (!canReadMembers) return;
@@ -177,7 +185,7 @@ export default function UsageTab() {
         user_id: logUserId || undefined,
         scene: logScene || undefined,
         capability: logCapability || undefined,
-        model: logModel.trim() || undefined,
+        model: debouncedLogModel || undefined,
         page: logsPage,
         page_size: 20,
       });
@@ -188,7 +196,7 @@ export default function UsageTab() {
     } finally {
       setLogsLoading(false);
     }
-  }, [fromDate, toDate, logUserId, logScene, logCapability, logModel, logsPage]);
+  }, [fromDate, toDate, logUserId, logScene, logCapability, debouncedLogModel, logsPage]);
 
   useEffect(() => {
     if (logsExpanded) {
@@ -205,7 +213,7 @@ export default function UsageTab() {
       setPricingCurrency(res.data.currency || 'CNY');
       const rows: PriceDraftRow[] = (res.data.items || []).map((item: AdminModelPriceItem) => ({
         provider_id: item.provider_id || '',
-        provider_name: item.provider_name || item.provider_id || '默认供应商',
+        provider_name: item.provider_name || item.provider_id || '默认平台',
         model: item.model || '',
         capability: item.capability || 'llm',
         calls: item.calls || 0,
@@ -249,7 +257,7 @@ export default function UsageTab() {
     try {
       await adminApi.updateUsagePricing(payloadItems);
       setPricingOpen(false);
-      setFeedback({ type: 'success', text: '模型单价配置已保存，参考费用已按最新单价重新折算' });
+      setFeedback({ type: 'success', text: '模型单价已保存，参考费用已重新折算' });
       void loadUsageOverview();
       if (logsExpanded) void loadLogs();
     } catch (e) {
@@ -372,25 +380,7 @@ export default function UsageTab() {
         </div>
       </div>
 
-      {feedback && (
-        <div
-          className={`bm-callout ${feedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-          style={{ alignItems: 'center', justifyContent: 'space-between' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            {feedback.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
-            <span>{feedback.text}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-            style={{ width: '24px', height: '24px' }}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
+      {feedback && <AdminFeedbackCallout feedback={feedback} onClose={() => setFeedback(null)} />}
 
       {error && (
         <div className="bm-callout bm-callout-danger">
@@ -425,13 +415,11 @@ export default function UsageTab() {
           <div className="bm-kpi-value" style={{ color: totalCost != null ? '#0f766e' : 'var(--color-text-secondary)' }}>
             {formatCost(totalCost, '未配置单价')}
           </div>
-          <div className="bm-kpi-meta">
-            {totalCost == null
-              ? '点击右上「模型单价配置」填写单价'
-              : (totals?.unpriced_tokens || 0) > 0
-                ? `按当前单价折算 · 另有 ${formatCompactNumber(totals?.unpriced_tokens)} 未定价`
-                : '按当前配置单价实时折算'}
-          </div>
+          {totalCost == null ? (
+            <div className="bm-kpi-meta">在「模型单价配置」中填写单价后显示</div>
+          ) : (totals?.unpriced_tokens || 0) > 0 ? (
+            <div className="bm-kpi-meta">另有 {formatCompactNumber(totals?.unpriced_tokens)} Token 未定价</div>
+          ) : null}
         </div>
 
         <div className="bm-kpi-card bm-kpi-accent-warning">
@@ -465,7 +453,7 @@ export default function UsageTab() {
             <span title="当模型接口未返回精确 Token 数时，系统按字数自动估算的占比">
               估算占比 {formatPercent(totals?.estimated_ratio ?? 0, 1)}
             </span>{' '}
-            · 生图 {formatExactNumber(totals?.images)} 张
+            · 配图 {formatExactNumber(totals?.images)} 张
           </div>
         </div>
       </div>
@@ -477,9 +465,6 @@ export default function UsageTab() {
             <TrendingUp size={15} color="var(--color-primary)" />
             <span>按日消耗趋势</span>
           </h3>
-          <span className="bm-section-meta">
-            参考费用按当前配置单价实时折算
-          </span>
         </div>
         {loading && dailyItems.length === 0 ? (
           <div className="bm-empty" style={{ padding: '44px' }}>
@@ -575,7 +560,7 @@ export default function UsageTab() {
                   return (
                     <tr key={row.key}>
                       <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                        {groupBy === 'scene' ? getSceneLabel(row.key) : row.label || row.key || '未归类'}
+                        {groupBy === 'scene' ? getSceneLabel(row.key, row.label) : row.label || row.key || '未归类'}
                       </td>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -644,9 +629,17 @@ export default function UsageTab() {
 
       {/* Collapsible Bottom Call Logs */}
       <section className="bm-card" style={{ overflow: 'hidden' }}>
-        <div
+        <button
+          type="button"
+          aria-expanded={logsExpanded}
           onClick={() => setLogsExpanded((v) => !v)}
           style={{
+            width: '100%',
+            borderTop: 'none',
+            borderLeft: 'none',
+            borderRight: 'none',
+            font: 'inherit',
+            textAlign: 'left',
             padding: '14px 20px',
             display: 'flex',
             alignItems: 'center',
@@ -657,20 +650,20 @@ export default function UsageTab() {
             borderBottom: logsExpanded ? '1px solid var(--color-border)' : 'none',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             {logsExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
             <ListFilter size={15} color="var(--color-primary)" />
             <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
               调用明细流水
             </span>
-            <span className="bm-section-meta">
-              {logsExpanded ? `共 ${formatExactNumber(logsTotal)} 条` : '点击展开检索单次模型调用与费用明细'}
-            </span>
-          </div>
+            {logsExpanded && (
+              <span className="bm-section-meta">共 {formatExactNumber(logsTotal)} 条</span>
+            )}
+          </span>
           <span style={{ fontSize: '12px', color: 'var(--color-primary)', fontWeight: 500 }}>
             {logsExpanded ? '收起' : '展开明细'}
           </span>
-        </div>
+        </button>
 
         {logsExpanded && (
           <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -724,8 +717,8 @@ export default function UsageTab() {
                 >
                   <option value="">全部能力</option>
                   <option value="llm">对话模型</option>
-                  <option value="embedding">知识库检索</option>
-                  <option value="image">AI 配图</option>
+                  <option value="embedding">检索模型</option>
+                  <option value="image">配图模型</option>
                 </select>
 
                 <div className="bm-search-box" style={{ width: '180px' }}>
@@ -735,10 +728,7 @@ export default function UsageTab() {
                   <input
                     type="text"
                     value={logModel}
-                    onChange={(e) => {
-                      setLogModel(e.target.value);
-                      setLogsPage(1);
-                    }}
+                    onChange={(e) => setLogModel(e.target.value)}
                     placeholder="搜索模型名称..."
                     className="bm-input bm-input-sm"
                   />
@@ -752,7 +742,7 @@ export default function UsageTab() {
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 <RefreshCw size={13} style={logsLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-                <span>查询</span>
+                <span>刷新</span>
               </button>
             </div>
 
@@ -814,7 +804,7 @@ export default function UsageTab() {
                           </td>
                           <td>
                             <span className="bm-badge bm-badge-neutral">
-                              {row.scene_label || getSceneLabel(row.scene)}
+                              {getSceneLabel(row.scene, row.scene_label)}
                             </span>
                           </td>
                           <td>
@@ -871,7 +861,7 @@ export default function UsageTab() {
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
               <span>
-                共 {formatExactNumber(logsTotal)} 条 · 第 {logsPage} / {logsTotalPages} 页
+                第 {logsPage} / {logsTotalPages} 页
               </span>
               <div style={{ display: 'flex', gap: '6px' }}>
                 <button
@@ -900,13 +890,13 @@ export default function UsageTab() {
       <AdminDrawer
         open={pricingOpen}
         title="模型单价配置"
-        subtitle={`参考费用按当前配置单价实时折算（币种：${pricingCurrency} ¥）`}
+        subtitle={`币种：${pricingCurrency}`}
         width="640px"
         onClose={() => setPricingOpen(false)}
         footer={
           <>
             <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-              {canEditPricing ? '单价留空表示暂不计费，保存后立即按新单价重新折算' : '当前账号仅可查看用量与单价，如需修改单价请联系管理员'}
+              {canEditPricing ? '' : '当前账号仅可查看单价，如需修改请联系管理员'}
             </span>
             <div style={{ display: 'flex', gap: '8px' }}>
               <button type="button" onClick={() => setPricingOpen(false)} className="bm-btn bm-btn-secondary bm-btn-sm">
@@ -931,7 +921,7 @@ export default function UsageTab() {
           <div className="bm-callout bm-callout-info" style={{ fontSize: '12.5px' }}>
             <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
             <div className="flex-1 leading-relaxed">
-              参考费用按当前配置单价实时折算，不改写原始调用流水。系统不内置默认单价，未配置单价的模型将显示「未定价」并单独计入未定价 Token 统计。
+              未填单价的模型显示「未定价」，不计入费用。
             </div>
           </div>
 
@@ -998,7 +988,7 @@ export default function UsageTab() {
                       {isImage ? (
                         <div>
                           <label className="bm-label" style={{ fontSize: '11.5px', marginBottom: '4px' }}>
-                            生图单价（¥ / 张）
+                            配图单价（¥ / 张）
                           </label>
                           <input
                             type="number"
@@ -1019,7 +1009,7 @@ export default function UsageTab() {
                       ) : isEmbedding ? (
                         <div>
                           <label className="bm-label" style={{ fontSize: '11.5px', marginBottom: '4px' }}>
-                            向量输入单价（¥ / 百万 Token）
+                            输入单价（¥ / 百万 Token）
                           </label>
                           <input
                             type="number"

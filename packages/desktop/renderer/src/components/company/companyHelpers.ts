@@ -2,7 +2,7 @@ import { hasPermission } from '../../utils/permissions';
 
 export type KnowledgeTab = 'kb' | 'profile' | 'assets';
 
-export type ExpiryStatus = 'valid' | 'expiring_soon' | 'expired' | 'permanent';
+export type ExpiryStatus = 'valid' | 'expiring_soon' | 'expired' | 'permanent' | 'unset';
 
 export type PlacementTargetZone =
   | 'company_profile'
@@ -934,7 +934,7 @@ export function getAssistantPageContext(
       return { route, tab: 'project', label: '标书合规审查 · 站内项目体检' };
     }
     if (rawMode === 'upload') {
-      return { route, tab: 'upload', label: '标书合规审查 · 外部双文件对比' };
+      return { route, tab: 'upload', label: '标书合规审查 · 外部标书对比' };
     }
     return { route, tab: '', label: '标书合规审查' };
   }
@@ -1028,7 +1028,7 @@ export function getRouteStarterQuestions(
 
   if (ctx.route === '/check') {
     return [
-      '站内项目体检和外部双文件对比有什么区别？',
+      '站内项目体检和外部标书对比有什么区别？',
       '废标自查里的线下人工核销项怎么确认通过？',
       '合规检查发现偏离或漏项怎么快速定位修改？',
     ];
@@ -1060,8 +1060,8 @@ export function getRouteStarterQuestions(
 
   if (ctx.route === '/settings') {
     return [
-      '对话模型、知识库检索模型和 AI 配图分别在哪里配置？',
-      '更换知识库检索模型后搜不到资料怎么办？',
+      '对话模型、检索模型和配图模型分别在哪里配置？',
+      '更换检索模型后搜不到资料怎么办？',
       '团队模式下谁能查看法人身份证号和股东敏感信息？',
       '样式模板和默认生成并发数在哪里调整？',
     ];
@@ -1182,13 +1182,13 @@ export function buildAssetPageUrl(
 export function validateCustomSlotKey(raw: string): { valid: boolean; normalized: string; error?: string } {
   const normalized = raw.trim().toLowerCase();
   if (!normalized) {
-    return { valid: false, normalized: '', error: '请输入自定义槽位标识' };
+    return { valid: false, normalized: '', error: '请输入自定义分类标识' };
   }
   if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(normalized)) {
     return {
       valid: false,
       normalized,
-      error: '槽位标识需为 2-64 位小写字母/数字/下划线/连字符，且以字母或数字开头',
+      error: '分类标识需为 2-64 位小写字母/数字/下划线/连字符，且以字母或数字开头',
     };
   }
   return { valid: true, normalized };
@@ -1208,12 +1208,34 @@ export function isMaskedSensitiveValue(value?: string | null): boolean {
   return /\*{3,}/.test(value);
 }
 
+// 本身没有有效期概念的证照分类：留空属正常情况，不提示「未填有效期」
+// （身份证有效期印在国徽面，故人像面不跟踪；股东证明、其他证照内容混杂，同样不跟踪）
+const EXPIRY_UNTRACKED_SLOT_KEYS = new Set([
+  'bank_permit',
+  'legal_rep_id_front',
+  'authorized_rep_id_front',
+  'shareholder_id',
+  'credit_report',
+  'audit_report',
+  'tax_social_proof',
+  'other_cert',
+]);
+
+/** 该分类证照是否应填写有效期（留空时提示「未填有效期」并默认展开有效期字段）。 */
+export function isExpiryTrackedSlot(slotKey?: string | null): boolean {
+  return !EXPIRY_UNTRACKED_SLOT_KEYS.has((slotKey || '').trim().toLowerCase());
+}
+
 export function computeExpiryStatusFromDate(
   expiresAt?: string | null,
   now: Date = new Date(),
 ): { status: ExpiryStatus; daysRemaining: number | null } {
   const raw = (expiresAt || '').trim();
-  if (!raw || raw === '长期' || raw === '长期有效') {
+  // 留空表示未填写有效期，不等同于长期有效（与后端 compute_expiry_status 保持一致）
+  if (!raw) {
+    return { status: 'unset', daysRemaining: null };
+  }
+  if (raw === '长期' || raw === '长期有效') {
     return { status: 'permanent', daysRemaining: null };
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
@@ -1248,7 +1270,8 @@ export function formatExpiryMeta(
     expiryStatus === 'valid' ||
     expiryStatus === 'expiring_soon' ||
     expiryStatus === 'expired' ||
-    expiryStatus === 'permanent'
+    expiryStatus === 'permanent' ||
+    expiryStatus === 'unset'
   ) {
     status = expiryStatus;
   } else {
@@ -1267,6 +1290,9 @@ export function formatExpiryMeta(
   }
   if (status === 'permanent') {
     return { status, label: '长期有效', badgeClass: 'bm-badge-neutral' };
+  }
+  if (status === 'unset') {
+    return { status, label: '未填有效期', badgeClass: 'bm-badge-warning' };
   }
   return {
     status,

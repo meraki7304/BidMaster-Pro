@@ -5,6 +5,7 @@ from collections import OrderedDict
 from typing import Any, List
 
 import chromadb
+from chromadb.errors import NotFoundError
 
 DEFAULT_CHROMA_ADD_BATCH_SIZE = 500
 
@@ -25,7 +26,7 @@ class VectorStore:
         ids: List[str],
         texts: List[str],
         embeddings: List[List[float]],
-        metadatas: List[dict] | None = None,
+        metadatas: list[dict | None] | None = None,
     ) -> None:
         collection = self.get_or_create_collection(collection_name)
         batch_size = DEFAULT_CHROMA_ADD_BATCH_SIZE
@@ -53,7 +54,7 @@ class VectorStore:
         ids: List[str],
         texts: List[str],
         embeddings: List[List[float]],
-        metadatas: List[dict] | None = None,
+        metadatas: list[dict | None] | None = None,
     ):
         if not ids:
             return
@@ -73,15 +74,19 @@ class VectorStore:
         top_k: int = 10,
         where: dict | None = None,
     ) -> dict:
-        collection = self.get_or_create_collection(collection_name)
-        count = int(collection.count() or 0)
-        if count <= 0:
-            return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
-        effective_n = max(1, min(int(top_k or 1), count))
-        kwargs: dict[str, Any] = {"query_embeddings": [query_embedding], "n_results": effective_n}
-        if where:
-            kwargs["where"] = where
-        return collection.query(**kwargs)
+        try:
+            collection = self.client.get_collection(collection_name)
+            count = int(collection.count() or 0)
+            if count > 0:
+                effective_n = max(1, min(int(top_k or 1), count))
+                kwargs: dict[str, Any] = {"query_embeddings": [query_embedding], "n_results": effective_n}
+                if where:
+                    kwargs["where"] = where
+                return collection.query(**kwargs)
+        except NotFoundError:
+            # 查询途中索引可能已切换，不要重新创建刚废弃的集合。
+            pass
+        return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
 
     async def query(
         self,
@@ -98,11 +103,38 @@ class VectorStore:
             where,
         )
 
+    def _count_sync(self, collection_name: str) -> int:
+        return int(self.client.get_collection(collection_name).count() or 0)
+
+    async def count(self, collection_name: str) -> int:
+        return await asyncio.to_thread(self._count_sync, collection_name)
+
+    def _read_chunks_page_sync(
+        self,
+        collection_name: str,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[str], list[str], list[dict | None]]:
+        collection = self.client.get_collection(collection_name)
+        raw = collection.get(include=["documents", "metadatas"], limit=limit, offset=offset)
+        ids = [str(i) for i in (raw.get("ids") or [])]
+        return ids, list(raw.get("documents") or []), list(raw.get("metadatas") or [])
+
+    async def read_chunks_page(
+        self,
+        collection_name: str,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[str], list[str], list[dict | None]]:
+        """分页读出切片的 ID、原文与元数据（不含向量），供重建索引时重新向量化。"""
+        return await asyncio.to_thread(self._read_chunks_page_sync, collection_name, limit, offset)
+
     def _list_document_summaries_sync(self, collection_name: str) -> list[dict[str, Any]]:
-        collection = self.get_or_create_collection(collection_name)
-        if int(collection.count() or 0) <= 0:
+        try:
+            collection = self.client.get_collection(collection_name)
+            raw = collection.get(include=["metadatas"])
+        except NotFoundError:
             return []
-        raw = collection.get(include=["metadatas"])
         metadatas = (raw.get("metadatas") if isinstance(raw, dict) else None) or []
         counts: OrderedDict[str, int] = OrderedDict()
         for meta in metadatas:
@@ -171,14 +203,11 @@ class VectorStore:
             kb_id,
         )
 
-    async def delete_collection(self, name: str):
-        def _del() -> None:
-            try:
-                self.client.delete_collection(name)
-            except Exception:
-                pass
-
-        await asyncio.to_thread(_del)
+    async def delete_collection(self, name: str) -> None:
+        try:
+            await asyncio.to_thread(self.client.delete_collection, name)
+        except NotFoundError:
+            pass
 
     def list_collections(self) -> list[str]:
         return [c.name for c in self.client.list_collections()]

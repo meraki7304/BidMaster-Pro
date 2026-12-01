@@ -35,6 +35,8 @@ type FormatSubMode = 'format' | 'pdf' | 'beautify';
 type PageTab = 'format' | 'check' | 'diff' | 'revision';
 
 const FORMAT_SNAPSHOT_KEY = 'format:workspace';
+// 修订作者留空时的默认值（摘要、placeholder 与实际提交保持一致）
+const DEFAULT_REVISION_AUTHOR = '审阅人';
 
 interface FormatTaskProgress {
   taskId: string;
@@ -936,7 +938,6 @@ export default function FormatPage() {
           <div className={`bm-kpi-card ${rateAccent}`}>
             <span className="bm-kpi-label">合规率</span>
             <div className="bm-kpi-value" style={{ color: rateColor }}>{complianceRate}%</div>
-            <span className="bm-kpi-meta">模板符合程度</span>
           </div>
           <div className={`bm-kpi-card ${fontIssues > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
             <span className="bm-kpi-label">字体问题</span>
@@ -1010,7 +1011,10 @@ export default function FormatPage() {
                         </td>
                         <td style={{ color: 'var(--color-text)', fontWeight: 500 }}>{issue.expected}</td>
                         <td style={{ color: 'var(--color-danger)', fontWeight: 500 }}>{issue.actual}</td>
-                        <td style={{ color: 'var(--color-text-secondary)', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <td
+                          title={issue.text_preview || issue.detail || undefined}
+                          style={{ color: 'var(--color-text-secondary)', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        >
                           {issue.text_preview || issue.detail || '-'}
                         </td>
                       </tr>
@@ -1023,7 +1027,7 @@ export default function FormatPage() {
         ) : (
           <div className="bm-callout bm-callout-success">
             <CheckCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>未检出格式不合规问题，当前文档符合所选排版样式模板规范。</span>
+            <span>未检出格式不合规问题，当前文档符合所选样式模板规范。</span>
           </div>
         )}
       </div>
@@ -1052,7 +1056,6 @@ export default function FormatPage() {
               {diffCount}{' '}
               <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>处</span>
             </div>
-            <span className="bm-kpi-meta">与目标模板标准逐项比对结果</span>
           </div>
           <div className={`bm-kpi-card ${autoFixable > 0 ? 'bm-kpi-accent-success' : 'bm-kpi-accent-neutral'}`}>
             <span className="bm-kpi-label">支持一键自动修正</span>
@@ -1060,7 +1063,6 @@ export default function FormatPage() {
               {autoFixable}{' '}
               <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>处</span>
             </div>
-            <span className="bm-kpi-meta">可切回「一键排版」自动对齐</span>
           </div>
         </div>
 
@@ -1106,7 +1108,10 @@ export default function FormatPage() {
                 <tbody>
                   {diffs.slice(0, 100).map((diff, idx) => (
                     <tr key={idx}>
-                      <td style={{ color: 'var(--color-text-body)', maxWidth: '220px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <td
+                        title={diff.location || undefined}
+                        style={{ color: 'var(--color-text-body)', maxWidth: '220px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      >
                         {diff.location}
                       </td>
                       <td>
@@ -1171,22 +1176,18 @@ export default function FormatPage() {
           <div className="bm-kpi-card bm-kpi-accent-primary">
             <span className="bm-kpi-label">处理段落</span>
             <div className="bm-kpi-value">{(stats.paragraphs as number) || 0}</div>
-            <span className="bm-kpi-meta">总扫描段落数</span>
           </div>
           <div className="bm-kpi-card bm-kpi-accent-success">
             <span className="bm-kpi-label">标题格式化</span>
             <div className="bm-kpi-value">{(stats.headings as number) || 0}</div>
-            <span className="bm-kpi-meta">大纲与层级对齐</span>
           </div>
           <div className="bm-kpi-card bm-kpi-accent-neutral">
             <span className="bm-kpi-label">正文格式化</span>
             <div className="bm-kpi-value">{(stats.body as number) || 0}</div>
-            <span className="bm-kpi-meta">字体行距与缩进</span>
           </div>
           <div className="bm-kpi-card bm-kpi-accent-neutral">
             <span className="bm-kpi-label">表格格式化</span>
             <div className="bm-kpi-value">{(stats.tables as number) || 0}</div>
-            <span className="bm-kpi-meta">表头与统一边框</span>
           </div>
         </div>
       </div>
@@ -1229,31 +1230,20 @@ export default function FormatPage() {
           ) : null}
         </div>
 
-        <div className="bm-kpi-grid bm-kpi-grid-3">
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+            gap: '12px',
+          }}
+        >
           <div className="bm-kpi-card bm-kpi-accent-primary">
             <span className="bm-kpi-label">总页数</span>
             <div className="bm-kpi-value">{Number(data.page_count || 0)}</div>
-            <span className="bm-kpi-meta">导出成稿页数</span>
           </div>
           <div className="bm-kpi-card bm-kpi-accent-success">
             <span className="bm-kpi-label">目录书签</span>
             <div className="bm-kpi-value">{Number(data.bookmark_count || 0)}</div>
-            <span className="bm-kpi-meta">已嵌入 PDF 大纲</span>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-neutral">
-            <span className="bm-kpi-label">转换方式</span>
-            <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-              {(() => {
-                const rawMethod = String(data.method || 'auto').toLowerCase();
-                if (rawMethod === 'auto') return '自动转换';
-                if (rawMethod.includes('libreoffice') || rawMethod.includes('soffice')) return 'LibreOffice 引擎';
-                if (rawMethod.includes('wps')) return 'WPS 引擎';
-                if (rawMethod.includes('word') || rawMethod.includes('com')) return 'Microsoft Word 引擎';
-                if (rawMethod.includes('reportlab') || rawMethod.includes('weasyprint')) return '内置排版引擎';
-                return String(data.method);
-              })()}
-            </div>
-            <span className="bm-kpi-meta">标准排版转 PDF</span>
           </div>
         </div>
       </div>
@@ -1367,23 +1357,29 @@ export default function FormatPage() {
               <Upload size={16} color="var(--color-primary)" />
               <span>文档上传与参数</span>
             </h3>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              {file && <span className="bm-badge bm-badge-success">已就绪</span>}
-              {hasAnyResult && (
-                <button
-                  type="button"
-                  onClick={() => setLeftPanelCollapsed(true)}
-                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                  style={{ height: '24px', padding: '0 6px', fontSize: '11.5px' }}
-                >
-                  收起
-                </button>
-              )}
-            </div>
+            {hasAnyResult && (
+              <button
+                type="button"
+                onClick={() => setLeftPanelCollapsed(true)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                style={{ height: '24px', padding: '0 6px', fontSize: '11.5px' }}
+              >
+                收起
+              </button>
+            )}
           </div>
 
           <div
+            role="button"
+            tabIndex={loading ? -1 : 0}
+            aria-disabled={loading}
+            aria-label={file ? `替换 Word 文件（当前：${file.name}）` : '选择 .docx Word 文件'}
             onClick={() => {
+              if (!loading) fileInputRef.current?.click();
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
               if (!loading) fileInputRef.current?.click();
             }}
             onDragOver={(e) => {
@@ -1444,19 +1440,8 @@ export default function FormatPage() {
           <input ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} style={{ display: 'none' }} />
 
           {pageTab === 'format' && formatSubMode === 'beautify' ? (
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: '8px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                fontSize: '12px',
-                color: 'var(--color-text-secondary)',
-                lineHeight: 1.55,
-              }}
-            >
-              <strong style={{ color: 'var(--color-text)' }}>自动精细美化模式：</strong>
-              无需选择样式模板，将自动清理标题双重编号、优化四/五级小标题层级与正文首行缩进（不修改原文件）。
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              深度精细美化无需选择样式模板。
             </div>
           ) : (
             <div>
@@ -1466,7 +1451,7 @@ export default function FormatPage() {
                   title={canManageTemplates ? '前往平台设置管理样式模板' : '查看样式模板参数'}
                   content={
                     canManageTemplates
-                      ? '在「平台设置 → 样式模板」中查看、修改或新增全站共用排版样式模板'
+                      ? '在「平台设置 → 样式模板」中查看、修改或新增全站共用的样式模板'
                       : '在「平台设置 → 样式模板」中查看各样式模板的字体、字号与页边距参数'
                   }
                 >
@@ -1488,20 +1473,32 @@ export default function FormatPage() {
                   </button>
                 </Tooltip>
               </div>
-              <select
-                value={template}
-                onChange={(e) => {
-                  setTemplate(e.target.value);
-                  patchWorkspaceSnapshot({ template: e.target.value });
-                }}
-                className="bm-select"
-              >
-                {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
-                  <option key={t.name} value={t.name}>
-                    {t.description ? `${t.name}（${t.description}）` : t.name}
-                  </option>
-                ))}
-              </select>
+              {(() => {
+                const templateOptions = templates.length > 0 ? templates : FALLBACK_TEMPLATES;
+                const selectedTemplate = templateOptions.find((t) => t.name === template);
+                const selectedLabel = selectedTemplate?.description
+                  ? `${selectedTemplate.name}（${selectedTemplate.description}）`
+                  : template;
+                return (
+                  <select
+                    value={template}
+                    title={selectedLabel}
+                    aria-label="目标样式模板"
+                    onChange={(e) => {
+                      setTemplate(e.target.value);
+                      patchWorkspaceSnapshot({ template: e.target.value });
+                    }}
+                    className="bm-select"
+                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {templateOptions.map(t => (
+                      <option key={t.name} value={t.name}>
+                        {t.description ? `${t.name}（${t.description}）` : t.name}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
             </div>
           )}
 
@@ -1571,9 +1568,10 @@ export default function FormatPage() {
                 <span>{workspaceTitle}</span>
               </h3>
             </div>
-            {file && (
+            {file && isLeftCollapsed && (
               <span
                 className="bm-section-meta"
+                title={file.name}
                 style={{ maxWidth: isMobile ? '100%' : '260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
               >
                 当前文件：{file.name}
@@ -1695,7 +1693,7 @@ export default function FormatPage() {
     const seq = ++formatRevSeq;
     const orig = revOrigFile;
     const revised = revNewFile;
-    const author = revAuthor.trim() || 'BidMaster-Pro';
+    const author = revAuthor.trim() || DEFAULT_REVISION_AUTHOR;
     setRevLoading(true);
     setRevError('');
     setRevResult(null);
@@ -1784,7 +1782,16 @@ export default function FormatPage() {
         <div>
           <label className="bm-label">原版标书（.docx）</label>
           <div
+            role="button"
+            tabIndex={revLoading ? -1 : 0}
+            aria-disabled={revLoading}
+            aria-label={revOrigFile ? `替换原版标书（当前：${revOrigFile.name}）` : '选择原版标书 .docx 文件'}
             onClick={() => {
+              if (!revLoading) revOrigInputRef.current?.click();
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
               if (!revLoading) revOrigInputRef.current?.click();
             }}
             onDragOver={(e) => {
@@ -1849,7 +1856,16 @@ export default function FormatPage() {
         <div>
           <label className="bm-label">修改版标书（.docx）</label>
           <div
+            role="button"
+            tabIndex={revLoading ? -1 : 0}
+            aria-disabled={revLoading}
+            aria-label={revNewFile ? `替换修改版标书（当前：${revNewFile.name}）` : '选择修改版标书 .docx 文件'}
             onClick={() => {
+              if (!revLoading) revNewInputRef.current?.click();
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
               if (!revLoading) revNewInputRef.current?.click();
             }}
             onDragOver={(e) => {
@@ -1928,7 +1944,7 @@ export default function FormatPage() {
               userSelect: 'none',
             }}
           >
-            高级选项：自定义 Word 修订作者名（当前：{revAuthor || '审阅人'}）
+            高级选项：自定义 Word 修订作者名（当前：{revAuthor.trim() || DEFAULT_REVISION_AUTHOR}）
           </summary>
           <div style={{ marginTop: '8px' }}>
             <input
@@ -1938,7 +1954,7 @@ export default function FormatPage() {
                 setRevAuthor(e.target.value);
                 patchWorkspaceSnapshot({ revAuthor: e.target.value });
               }}
-              placeholder="BidMaster-Pro"
+              placeholder={DEFAULT_REVISION_AUTHOR}
               className="bm-input bm-input-sm"
             />
           </div>
@@ -2093,21 +2109,18 @@ export default function FormatPage() {
                 <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>
                   {Number(revResult.added_count || 0)}
                 </div>
-                <span className="bm-kpi-meta">Word 审阅标为新增</span>
               </div>
               <div className="bm-kpi-card bm-kpi-accent-danger">
                 <span className="bm-kpi-label">删除段落</span>
                 <div className="bm-kpi-value" style={{ color: 'var(--color-danger)' }}>
                   {Number(revResult.deleted_count || 0)}
                 </div>
-                <span className="bm-kpi-meta">Word 审阅标为删除</span>
               </div>
               <div className="bm-kpi-card bm-kpi-accent-warning">
                 <span className="bm-kpi-label">修改段落</span>
                 <div className="bm-kpi-value" style={{ color: 'var(--color-warning)' }}>
                   {Number(revResult.modified_count || 0)}
                 </div>
-                <span className="bm-kpi-meta">字符级增删对比</span>
               </div>
               <div className="bm-kpi-card bm-kpi-accent-primary">
                 <span className="bm-kpi-label">总变更处</span>
@@ -2155,22 +2168,11 @@ export default function FormatPage() {
       {/* 统一独立工具页头 */}
       <div className="bm-page-header">
         <div className="bm-page-header-main">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <h2 className="bm-page-title">Word 排版</h2>
-            <span className="bm-badge bm-badge-neutral">独立工具</span>
-          </div>
-          <p className="bm-page-subtitle">
-            外部 .docx 一键排版、格式检查、前后对比与双版本修订对比
-          </p>
+          <h2 className="bm-page-title">Word 排版</h2>
+          <p className="bm-page-subtitle">处理外部 Word 文件</p>
         </div>
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
-          <span
-            className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-            style={{ maxWidth: isMobile ? '100%' : '200px' }}
-            title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
-          >
-            <span className="bm-badge-text">{currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}</span>
-          </span>
+          <PageHelpGuide moduleKey="format" />
           <Tooltip
             title="去导出站内项目标书"
             content={
@@ -2194,9 +2196,6 @@ export default function FormatPage() {
           </Tooltip>
         </div>
       </div>
-
-      {/* 顶部步骤指引 */}
-      <PageHelpGuide id="format-help-guide" moduleKey="format" />
 
       <div className="bm-toolbar">
         <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="Word 排版功能切换">

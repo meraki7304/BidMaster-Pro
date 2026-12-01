@@ -152,12 +152,13 @@ export default function AppLayout() {
                   <AlertTriangle size={16} style={{ flexShrink: 0 }} />
                   <span>
                     {disabledNotice.detail}
-                    {disabledNotice.detail.includes('智能体配置')
+                    {/* 后端提示已包含去哪里启用时不再重复补充 */}
+                    {disabledNotice.detail.includes('平台设置')
                       ? ''
                       : `${disabledNotice.detail.endsWith('。') ? '' : '。'}${
                           canManageAgents
-                            ? '请前往「平台设置 → 智能体配置」重新启用后再试。'
-                            : '请联系管理员在「平台设置 → 智能体配置」中重新启用后再试。'
+                            ? '请前往「平台设置 → 智能体」重新启用后再试。'
+                            : '请联系管理员在「平台设置 → 智能体」中重新启用后再试。'
                         }`}
                   </span>
                 </div>
@@ -172,7 +173,7 @@ export default function AppLayout() {
                       className="bm-btn bm-btn-primary bm-btn-sm"
                     >
                       <Settings size={13} />
-                      <span>前往智能体配置</span>
+                      <span>前往设置</span>
                     </button>
                   )}
                   <button
@@ -180,6 +181,7 @@ export default function AppLayout() {
                     onClick={() => setDisabledNotice(null)}
                     className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                     title="关闭提示"
+                    aria-label="关闭提示"
                   >
                     <X size={14} />
                   </button>

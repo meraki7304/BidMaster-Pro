@@ -1,27 +1,21 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
-  ArrowRight,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   Eye,
   KeyRound,
-  Laptop,
   Loader2,
   LogOut,
   MonitorSmartphone,
   RefreshCw,
   ScrollText,
   Search,
-  Settings,
   Shield,
   UserX,
   Users,
-  X,
 } from 'lucide-react';
 import {
   adminApi,
@@ -35,6 +29,7 @@ import {
 import { useAppStore } from '../../stores/appStore';
 import { ADMIN_PERMISSIONS, getRoleDisplayLabel, hasPermission } from '../../utils/permissions';
 import AdminDrawer from './AdminDrawer';
+import AdminFeedbackCallout, { type AdminFeedback } from './AdminFeedbackCallout';
 import { HorizontalShareBars, MiniSparkline } from './AdminCharts';
 import {
   AUDIT_CATEGORY_LABELS,
@@ -62,7 +57,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'auth.password.change': '修改登录密码',
   'permission.denied': '越权访问拦截',
   'session.revoke': '强制下线单个会话',
-  'session.revoke_all': '吊销成员全部会话',
+  'session.revoke_all': '强制下线成员全部会话',
   'project.create': '新建标书项目',
   'project.update': '更新标书项目',
   'project.transfer': '变更项目负责人',
@@ -88,22 +83,22 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'company.asset.upload': '上传企业证照原件',
   'company.asset.update': '更新企业证照信息',
   'company.asset.delete': '删除企业证照原件',
-  'knowledge.create': '新建企业知识库',
+  'knowledge.create': '新建知识库',
   'knowledge.upload': '上传知识库文档',
   'knowledge.delete': '删除知识库或文档',
-  'llm.provider.create': '新增模型服务商',
-  'llm.provider.update': '更新模型服务商',
-  'llm.provider.delete': '删除模型服务商',
+  'llm.provider.create': '新增模型平台',
+  'llm.provider.update': '更新模型平台',
+  'llm.provider.delete': '删除模型平台',
   'llm.binding.update': '切换默认 AI 模型',
-  'llm.embedding.update': '更新知识库检索模型',
+  'llm.embedding.update': '更新检索模型',
   'llm.agent.update': '更新智能体配置',
   'llm.agent.reset': '重置智能体配置',
   'llm.usage.reset': '清空用量统计',
-  'monitor.task.create': '新建资讯监控任务',
-  'monitor.task.update': '修改资讯监控任务',
-  'monitor.task.toggle': '启停资讯监控任务',
-  'monitor.task.delete': '删除资讯监控任务',
-  'notice.delete': '删除招投标资讯',
+  'monitor.task.create': '新建监控任务',
+  'monitor.task.update': '修改监控任务',
+  'monitor.task.toggle': '启停监控任务',
+  'monitor.task.delete': '删除监控任务',
+  'notice.delete': '删除标讯',
 };
 
 function getAuditActionLabel(action?: string | null): string {
@@ -121,14 +116,12 @@ export default function MembersAndLogsTab({
   initialSubTab,
   onConsumedInitialAction,
 }: MembersAndLogsTabProps) {
-  const navigate = useNavigate();
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
 
   const canReadMembers = hasPermission(user, ADMIN_PERMISSIONS.MEMBERS_READ, authRequired);
   const canManageSessions = hasPermission(user, ADMIN_PERMISSIONS.SESSIONS_MANAGE, authRequired);
   const canReadAudit = hasPermission(user, ADMIN_PERMISSIONS.AUDIT_READ, authRequired);
-  const canManageRbac = authRequired && hasPermission(user, 'settings.rbac', authRequired);
 
   const availableSubTabs = useMemo(() => {
     const list: Array<{ key: MembersLogsSubTab; label: string; icon: React.ReactNode }> = [];
@@ -151,7 +144,9 @@ export default function MembersAndLogsTab({
   );
 
   const [subTab, setSubTab] = useState<MembersLogsSubTab>(() => resolveSub(initialSubTab));
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // 列表内操作的结果显示在板块顶部；成员详情抽屉内操作的结果显示在抽屉里，避免被遮罩挡住
+  const [feedback, setFeedback] = useState<AdminFeedback | null>(null);
+  const [drawerFeedback, setDrawerFeedback] = useState<AdminFeedback | null>(null);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -313,8 +308,14 @@ export default function MembersAndLogsTab({
     }
   }, [subTab, loadMembers, loadSessions, loadAuditLogs, canReadMembers, members.length, auditMeta]);
 
+  const closeMemberDrawer = () => {
+    setDetailUser(null);
+    setDrawerFeedback(null);
+  };
+
   const handleOpenMemberDrawer = async (m: AdminMemberItem) => {
     setDetailUser(m);
+    setDrawerFeedback(null);
     setDetailData(null);
     setDetailError('');
     setDetailLoading(true);
@@ -336,29 +337,30 @@ export default function MembersAndLogsTab({
     setFeedback(null);
     try {
       await adminApi.revokeSession(session.session_id);
-      setFeedback({ type: 'success', text: `已下线 ${session.user_name} 的会话（${session.client_ip || session.device || '未知终端'}）` });
+      setFeedback({ type: 'success', text: `已强制下线 ${session.user_name} 的会话（${session.client_ip || session.device || '未知终端'}）` });
       void loadSessions();
     } catch (e) {
-      setFeedback({ type: 'error', text: getApiErrorMessage(e, '踢出会话失败') });
+      setFeedback({ type: 'error', text: getApiErrorMessage(e, '强制下线失败') });
     } finally {
       setRevokingId('');
     }
   };
 
-  const handleRevokeAllUserSessions = async (userId: string, userName: string) => {
+  const handleRevokeAllUserSessions = async (userId: string, userName: string, fromDrawer = false) => {
     if (revokingId) return;
+    const report = fromDrawer ? setDrawerFeedback : setFeedback;
     setConfirmRevokeKey(null);
     setRevokingId(`all:${userId}`);
-    setFeedback(null);
+    report(null);
     try {
       const res = await adminApi.revokeUserSessions(userId);
-      setFeedback({
+      report({
         type: 'success',
-        text: `已吊销 ${userName} 名下 ${res.data?.revoked ?? 0} 条其他活跃会话`,
+        text: `已强制下线 ${userName} 的 ${res.data?.revoked ?? 0} 个其他会话`,
       });
       void loadSessions();
     } catch (e) {
-      setFeedback({ type: 'error', text: getApiErrorMessage(e, '吊销全部会话失败') });
+      report({ type: 'error', text: getApiErrorMessage(e, '强制下线全部会话失败') });
     } finally {
       setRevokingId('');
     }
@@ -395,7 +397,7 @@ export default function MembersAndLogsTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-      {/* Top Clean Segment Switcher + Settings Shortcut */}
+      {/* Top Clean Segment Switcher */}
       <div className="bm-toolbar">
         <div className="bm-segmented bm-scroll-tabs" role="tablist" aria-label="成员与日志子视图">
           {availableSubTabs.map((t) => (
@@ -412,39 +414,9 @@ export default function MembersAndLogsTab({
             </button>
           ))}
         </div>
-
-        {canManageRbac && (
-          <button
-            type="button"
-            onClick={() => navigate('/settings?tab=rbac')}
-            className="bm-btn bm-btn-soft bm-btn-sm"
-          >
-            <Settings size={13} />
-            <span>角色与权限配置</span>
-            <ArrowRight size={12} />
-          </button>
-        )}
       </div>
 
-      {feedback && (
-        <div
-          className={`bm-callout ${feedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-          style={{ alignItems: 'center', justifyContent: 'space-between' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            {feedback.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
-            <span>{feedback.text}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-            style={{ width: '24px', height: '24px' }}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
+      {feedback && <AdminFeedbackCallout feedback={feedback} onClose={() => setFeedback(null)} />}
 
       {/* ==================== SEGMENT 1: TEAM MEMBERS ==================== */}
       {subTab === 'members' && canReadMembers && (
@@ -742,207 +714,193 @@ export default function MembersAndLogsTab({
       {/* ==================== SEGMENT 2: ONLINE SESSIONS ==================== */}
       {subTab === 'sessions' && canManageSessions && authRequired && (
         <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          {!authRequired ? (
-            <div className="bm-callout bm-callout-info" style={{ alignItems: 'center', padding: '14px 16px' }}>
-              <Laptop size={18} style={{ flexShrink: 0 }} />
-              <div className="flex-1 leading-relaxed">
-                <div style={{ fontWeight: 600 }}>当前为单机免登录模式</div>
-                <div style={{ fontSize: '12.5px', marginTop: '2px' }}>
-                  单机模式不签发远程登录会话令牌。部署为 PostgreSQL 团队服务端后，此处可查看所有在线设备并踢出异常会话。
-                </div>
-              </div>
+          <div className="bm-toolbar">
+            <div className="bm-filter-bar">
+              <select
+                value={sessionUserFilter}
+                onChange={(e) => setSessionUserFilter(e.target.value)}
+                className="bm-select bm-select-sm"
+                style={{ width: '150px' }}
+                aria-label="按成员筛选会话"
+              >
+                <option value="">全部成员会话</option>
+                {members.map((m) => (
+                  <option key={m.user_id} value={m.user_id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer', color: 'var(--color-text-body)' }}>
+                <input
+                  type="checkbox"
+                  checked={onlineOnly}
+                  onChange={(e) => setOnlineOnly(e.target.checked)}
+                  style={{ cursor: 'pointer' }}
+                />
+                <span>仅显示 15 分钟内活跃</span>
+              </label>
             </div>
-          ) : (
-            <>
-              <div className="bm-toolbar">
-                <div className="bm-filter-bar">
-                  <select
-                    value={sessionUserFilter}
-                    onChange={(e) => setSessionUserFilter(e.target.value)}
-                    className="bm-select bm-select-sm"
-                    style={{ width: '150px' }}
-                    aria-label="按成员筛选会话"
-                  >
-                    <option value="">全部成员会话</option>
-                    {members.map((m) => (
-                      <option key={m.user_id} value={m.user_id}>
-                        {m.name}
-                      </option>
-                    ))}
-                  </select>
 
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer', color: 'var(--color-text-body)' }}>
-                    <input
-                      type="checkbox"
-                      checked={onlineOnly}
-                      onChange={(e) => setOnlineOnly(e.target.checked)}
-                      style={{ cursor: 'pointer' }}
-                    />
-                    <span>仅显示 15 分钟内活跃</span>
-                  </label>
-                </div>
+            <button
+              type="button"
+              onClick={() => void loadSessions()}
+              disabled={sessionsLoading}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              <RefreshCw size={13} style={sessionsLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
+              <span>刷新</span>
+            </button>
+          </div>
 
-                <button
-                  type="button"
-                  onClick={() => void loadSessions()}
-                  disabled={sessionsLoading}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  <RefreshCw size={13} style={sessionsLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-                  <span>刷新</span>
-                </button>
-              </div>
+          {sessionsError && <div className="bm-callout bm-callout-danger">{sessionsError}</div>}
 
-              {sessionsError && <div className="bm-callout bm-callout-danger">{sessionsError}</div>}
-
-              <div className="bm-table-wrap">
-                <table className="bm-table">
-                  <thead>
-                    <tr>
-                      <th>成员</th>
-                      <th>认证方式</th>
-                      <th>客户端 IP</th>
-                      <th>设备终端</th>
-                      <th>登录与最近活跃</th>
-                      <th>状态</th>
-                      <th style={{ textAlign: 'right' }}>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sessionsLoading && sessions.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '40px' }}>
-                          <Loader2 size={18} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
-                        </td>
-                      </tr>
-                    ) : sessions.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '36px', color: 'var(--color-text-muted)' }}>
-                          当前没有有效登录会话
-                        </td>
-                      </tr>
-                    ) : (
-                      sessions.map((s) => (
-                        <tr key={s.session_id}>
-                          <td>
-                            <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{s.user_name}</div>
-                            <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>{s.email}</div>
-                          </td>
-                          <td>
-                            <span className={`bm-badge ${s.auth_method === 'feishu' ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
-                              {s.auth_method === 'feishu' ? '飞书 SSO' : s.auth_method || '密码登录'}
-                            </span>
-                          </td>
-                          <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
-                            {s.client_ip || '—'}
-                          </td>
-                          <td style={{ maxWidth: '220px' }}>
-                            <div style={{ fontSize: '12.5px', fontWeight: 500 }}>{s.device || '未知终端'}</div>
-                            {s.user_agent && (
-                              <div
-                                style={{
-                                  fontSize: '11px',
-                                  color: 'var(--color-text-muted)',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
-                                title={s.user_agent}
+          <div className="bm-table-wrap">
+            <table className="bm-table">
+              <thead>
+                <tr>
+                  <th>成员</th>
+                  <th>认证方式</th>
+                  <th>客户端 IP</th>
+                  <th>设备终端</th>
+                  <th>登录与最近活跃</th>
+                  <th>状态</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sessionsLoading && sessions.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: '40px' }}>
+                      <Loader2 size={18} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
+                    </td>
+                  </tr>
+                ) : sessions.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: '36px', color: 'var(--color-text-muted)' }}>
+                      当前没有有效登录会话
+                    </td>
+                  </tr>
+                ) : (
+                  sessions.map((s) => (
+                    <tr key={s.session_id}>
+                      <td>
+                        <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{s.user_name}</div>
+                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>{s.email}</div>
+                      </td>
+                      <td>
+                        <span className={`bm-badge ${s.auth_method === 'feishu' ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
+                          {s.auth_method === 'feishu' ? '飞书 SSO' : s.auth_method || '密码登录'}
+                        </span>
+                      </td>
+                      <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
+                        {s.client_ip || '—'}
+                      </td>
+                      <td style={{ maxWidth: '220px' }}>
+                        <div style={{ fontSize: '12.5px', fontWeight: 500 }}>{s.device || '未知终端'}</div>
+                        {s.user_agent && (
+                          <div
+                            style={{
+                              fontSize: '11px',
+                              color: 'var(--color-text-muted)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title={s.user_agent}
+                          >
+                            {s.user_agent}
+                          </div>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
+                        <div>活跃：{formatRelativeTime(s.last_seen_at)}</div>
+                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                          登录：{formatDateTime(s.created_at, true)}
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                          {s.is_online ? (
+                            <span className="bm-badge bm-badge-success">在线</span>
+                          ) : (
+                            <span className="bm-badge bm-badge-neutral">空闲</span>
+                          )}
+                          {s.is_current && <span className="bm-badge bm-badge-primary">当前会话</span>}
+                        </div>
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                          {confirmRevokeKey === `one:${s.session_id}` ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={Boolean(revokingId)}
+                                onClick={() => void handleRevokeSession(s)}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
                               >
-                                {s.user_agent}
-                              </div>
-                            )}
-                          </td>
-                          <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
-                            <div>活跃：{formatRelativeTime(s.last_seen_at)}</div>
-                            <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                              登录：{formatDateTime(s.created_at, true)}
-                            </div>
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                              {s.is_online ? (
-                                <span className="bm-badge bm-badge-success">在线</span>
-                              ) : (
-                                <span className="bm-badge bm-badge-neutral">空闲</span>
-                              )}
-                              {s.is_current && <span className="bm-badge bm-badge-primary">当前会话</span>}
-                            </div>
-                          </td>
-                          <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
-                              {confirmRevokeKey === `one:${s.session_id}` ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(revokingId)}
-                                    onClick={() => void handleRevokeSession(s)}
-                                    className="bm-btn bm-btn-danger bm-btn-sm"
-                                  >
-                                    <span>{revokingId === s.session_id ? '处理中...' : '确认踢出'}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(revokingId)}
-                                    onClick={() => setConfirmRevokeKey(null)}
-                                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : confirmRevokeKey === `all:${s.session_id}` ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(revokingId)}
-                                    onClick={() => void handleRevokeAllUserSessions(s.user_id, s.user_name)}
-                                    className="bm-btn bm-btn-danger bm-btn-sm"
-                                  >
-                                    <span>{revokingId === `all:${s.user_id}` ? '处理中...' : '确认全部下线'}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(revokingId)}
-                                    onClick={() => setConfirmRevokeKey(null)}
-                                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={s.is_current || Boolean(revokingId)}
-                                    title={s.is_current ? '当前会话请通过右上角退出登录' : '踢出该条会话'}
-                                    onClick={() => setConfirmRevokeKey(`one:${s.session_id}`)}
-                                    className="bm-btn bm-btn-danger bm-btn-sm"
-                                  >
-                                    <LogOut size={12} />
-                                    <span>{revokingId === s.session_id ? '处理中...' : '踢出'}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(revokingId)}
-                                    title="吊销该成员全部其他活跃会话"
-                                    onClick={() => setConfirmRevokeKey(`all:${s.session_id}`)}
-                                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                                  >
-                                    <Shield size={12} />
-                                    <span>吊销全部</span>
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
+                                <span>{revokingId === s.session_id ? '处理中...' : '确认下线'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(revokingId)}
+                                onClick={() => setConfirmRevokeKey(null)}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : confirmRevokeKey === `all:${s.session_id}` ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={Boolean(revokingId)}
+                                onClick={() => void handleRevokeAllUserSessions(s.user_id, s.user_name)}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
+                              >
+                                <span>{revokingId === `all:${s.user_id}` ? '处理中...' : '确认全部下线'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(revokingId)}
+                                onClick={() => setConfirmRevokeKey(null)}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={s.is_current || Boolean(revokingId)}
+                                title={s.is_current ? '当前会话请通过退出登录结束' : undefined}
+                                onClick={() => setConfirmRevokeKey(`one:${s.session_id}`)}
+                                className="bm-btn bm-btn-danger bm-btn-sm"
+                              >
+                                <LogOut size={12} />
+                                <span>{revokingId === s.session_id ? '处理中...' : '强制下线'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(revokingId)}
+                                title="强制下线该成员的全部其他会话"
+                                onClick={() => setConfirmRevokeKey(`all:${s.session_id}`)}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                              >
+                                <Shield size={12} />
+                                <span>全部下线</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
@@ -1083,7 +1041,19 @@ export default function MembersAndLogsTab({
                           style={{ cursor: 'pointer' }}
                         >
                           <td style={{ paddingRight: 0, color: 'var(--color-text-muted)' }}>
-                            {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={isExpanded ? '收起日志详情' : '展开日志详情'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedAuditId(isExpanded ? null : item.id);
+                              }}
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              style={{ width: '22px', height: '22px' }}
+                            >
+                              {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                            </button>
                           </td>
                           <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
                             {formatDateTime(item.created_at)}
@@ -1241,7 +1211,12 @@ export default function MembersAndLogsTab({
         title={detailUser ? `成员产出画像 · ${detailUser.name}` : '成员画像'}
         subtitle={detailUser ? `${detailUser.email} · 近 ${memberRangeDays} 天统计` : undefined}
         width="640px"
-        onClose={() => setDetailUser(null)}
+        onClose={closeMemberDrawer}
+        notice={
+          drawerFeedback ? (
+            <AdminFeedbackCallout feedback={drawerFeedback} onClose={() => setDrawerFeedback(null)} />
+          ) : undefined
+        }
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
             <div>
@@ -1249,15 +1224,15 @@ export default function MembersAndLogsTab({
                 confirmRevokeKey === `drawer:${detailUser.user_id}` ? (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: '12px', color: 'var(--color-danger)', fontWeight: 500 }}>
-                      确认下线该成员全部活跃会话？
+                      确认强制下线该成员的全部会话？
                     </span>
                     <button
                       type="button"
                       disabled={Boolean(revokingId)}
-                      onClick={() => void handleRevokeAllUserSessions(detailUser.user_id, detailUser.name)}
+                      onClick={() => void handleRevokeAllUserSessions(detailUser.user_id, detailUser.name, true)}
                       className="bm-btn bm-btn-danger bm-btn-sm"
                     >
-                      <span>{revokingId === `all:${detailUser.user_id}` ? '处理中...' : '确认吊销'}</span>
+                      <span>{revokingId === `all:${detailUser.user_id}` ? '处理中...' : '确认下线'}</span>
                     </button>
                     <button
                       type="button"
@@ -1276,12 +1251,12 @@ export default function MembersAndLogsTab({
                     className="bm-btn bm-btn-danger bm-btn-sm"
                   >
                     <LogOut size={13} />
-                    <span>吊销全部会话</span>
+                    <span>强制下线全部会话</span>
                   </button>
                 )
               )}
             </div>
-            <button type="button" onClick={() => setDetailUser(null)} className="bm-btn bm-btn-secondary bm-btn-sm">
+            <button type="button" onClick={closeMemberDrawer} className="bm-btn bm-btn-secondary bm-btn-sm">
               关闭
             </button>
           </div>
@@ -1346,7 +1321,7 @@ export default function MembersAndLogsTab({
                   const tok = s.total_tokens ?? s.tokens ?? 0;
                   return {
                     key: s.scene,
-                    label: s.label || getSceneLabel(s.scene),
+                    label: getSceneLabel(s.scene, s.label),
                     sublabel: `${formatExactNumber(s.calls)} 次`,
                     value: tok,
                     displayValue: `${formatCompactNumber(tok)} Token`,

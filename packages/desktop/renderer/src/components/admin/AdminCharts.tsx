@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { AdminStageDistributionItem } from '../../services/api';
 import { formatCompactNumber, formatCost, formatExactNumber } from './adminFormatters';
 
@@ -36,11 +36,26 @@ export function TrendDualAxisChart({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const safePoints = useMemo(() => (Array.isArray(points) ? points : []), [points]);
 
-  const width = 680;
+  // 窄容器（手机）按实际宽度绘制，坐标文字保持真实字号；宽容器沿用 680 设计宽度等比放大
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  useEffect(() => {
+    const el = containerEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && w > 0) setContainerWidth(Math.round(w));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [containerEl]);
+
+  const width = containerWidth ? Math.max(280, Math.min(680, containerWidth)) : 680;
+  const isCompact = width < 480;
   const padTop = 20;
-  const padRight = 56;
+  const padRight = isCompact ? 44 : 56;
   const padBottom = 32;
-  const padLeft = 56;
+  const padLeft = isCompact ? 44 : 56;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
@@ -88,10 +103,10 @@ export function TrendDualAxisChart({
       secVal: secondaryFormat === 'currency' ? ySecMax * t : Math.round(ySecMax * t),
     }));
 
-    const labelStride = Math.max(1, Math.ceil(safePoints.length / 7));
+    const labelStride = Math.max(1, Math.ceil(safePoints.length / (isCompact ? 4 : 7)));
 
     return { coords, tokenLinePath, tokenAreaPath, secLinePath, yTicks, labelStride, stepX };
-  }, [safePoints, plotW, plotH, secondaryFormat]);
+  }, [safePoints, plotW, plotH, padLeft, secondaryFormat, isCompact]);
 
   if (!computed || safePoints.length === 0) {
     return (
@@ -113,6 +128,18 @@ export function TrendDualAxisChart({
   const activeCoord = hoverIdx !== null && computed.coords[hoverIdx] ? computed.coords[hoverIdx] : null;
   const activePoint = activeCoord?.point ?? null;
 
+  // 鼠标悬停、触屏点按都按横坐标选中最近的一天
+  const selectNearestPoint = (e: React.PointerEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const x = ((e.clientX - rect.left) / rect.width) * width;
+    let nearest = 0;
+    computed.coords.forEach((c, idx) => {
+      if (Math.abs(c.x - x) < Math.abs(computed.coords[nearest].x - x)) nearest = idx;
+    });
+    setHoverIdx(nearest);
+  };
+
   const formatSecTick = (v: number) =>
     secondaryFormat === 'currency'
       ? v === 0
@@ -123,7 +150,7 @@ export function TrendDualAxisChart({
       : formatCompactNumber(v);
 
   return (
-    <div style={{ position: 'relative', width: '100%' }}>
+    <div ref={setContainerEl} style={{ position: 'relative', width: '100%' }}>
       <div
         style={{
           display: 'flex',
@@ -153,59 +180,63 @@ export function TrendDualAxisChart({
           </span>
         </div>
 
-        <div
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '10px',
-            minHeight: '22px',
-            padding: activePoint ? '2px 10px' : '2px 0',
-            borderRadius: '999px',
-            background: activePoint ? 'var(--color-surface-subtle)' : 'transparent',
-            border: activePoint ? '1px solid var(--color-border)' : '1px solid transparent',
-            fontVariantNumeric: 'tabular-nums',
-            color: 'var(--color-text-secondary)',
-          }}
-        >
-          {activePoint ? (
-            <>
-              <strong style={{ color: 'var(--color-text)' }}>{activePoint.date}</strong>
+        {activePoint && (
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '4px 10px',
+              minHeight: '22px',
+              padding: '2px 10px',
+              borderRadius: '10px',
+              background: 'var(--color-surface-subtle)',
+              border: '1px solid var(--color-border)',
+              fontVariantNumeric: 'tabular-nums',
+              color: 'var(--color-text-secondary)',
+            }}
+          >
+            <strong style={{ color: 'var(--color-text)' }}>{activePoint.date}</strong>
+            <span>
+              Token <strong style={{ color: '#2563eb' }}>{formatExactNumber(activePoint.tokens)}</strong>
+            </span>
+            {typeof activePoint.cost === 'number' && (
               <span>
-                Token <strong style={{ color: '#2563eb' }}>{formatExactNumber(activePoint.tokens)}</strong>
+                费用 <strong style={{ color: '#0f766e' }}>{formatCost(activePoint.cost)}</strong>
               </span>
-              {typeof activePoint.cost === 'number' && (
-                <span>
-                  费用 <strong style={{ color: '#0f766e' }}>{formatCost(activePoint.cost)}</strong>
-                </span>
-              )}
-              {typeof activePoint.projects_created === 'number' && (
-                <span>
-                  新建项目 <strong style={{ color: secondaryColor }}>{activePoint.projects_created}</strong>
-                </span>
-              )}
-              {typeof activePoint.calls === 'number' && (
-                <span>
-                  调用 <strong>{formatExactNumber(activePoint.calls)}</strong>
-                </span>
-              )}
-              {typeof activePoint.active_users === 'number' && (
-                <span>
-                  活跃成员 <strong>{activePoint.active_users}</strong>
-                </span>
-              )}
-            </>
-          ) : (
-            <span style={{ color: 'var(--color-text-muted)' }}>悬停查看单日明细</span>
-          )}
-        </div>
+            )}
+            {typeof activePoint.projects_created === 'number' && (
+              <span>
+                新建项目 <strong style={{ color: secondaryColor }}>{activePoint.projects_created}</strong>
+              </span>
+            )}
+            {typeof activePoint.calls === 'number' && (
+              <span>
+                调用 <strong>{formatExactNumber(activePoint.calls)}</strong>
+              </span>
+            )}
+            {typeof activePoint.active_users === 'number' && (
+              <span>
+                活跃成员 <strong>{activePoint.active_users}</strong>
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible' }}
+        style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', cursor: 'crosshair' }}
         role="img"
         aria-label={`每日 Token 消耗与${secondaryLabel}趋势图`}
-        onMouseLeave={() => setHoverIdx(null)}
+        onPointerMove={(e) => {
+          if (e.pointerType === 'mouse') selectNearestPoint(e);
+        }}
+        onPointerDown={selectNearestPoint}
+        onPointerLeave={(e) => {
+          // 触屏抬起手指也会触发 leave，保留点按选中的那一天
+          if (e.pointerType === 'mouse') setHoverIdx(null);
+        }}
       >
         <defs>
           <linearGradient id="bmAdminV2TokenArea" x1="0" y1="0" x2="0" y2="1">
@@ -284,7 +315,6 @@ export function TrendDualAxisChart({
           const showLabel =
             idx === 0 || idx === computed.coords.length - 1 || idx % computed.labelStride === 0;
           const shortDate = c.point.date.length >= 10 ? c.point.date.slice(5) : c.point.date;
-          const hitWidth = computed.coords.length > 1 ? Math.max(12, computed.stepX) : plotW;
           return (
             <g key={c.point.date || idx}>
               {showLabel && (
@@ -319,15 +349,6 @@ export function TrendDualAxisChart({
                   />
                 </>
               )}
-              <rect
-                x={c.x - hitWidth / 2}
-                y={padTop}
-                width={hitWidth}
-                height={plotH + 16}
-                fill="transparent"
-                style={{ cursor: 'crosshair' }}
-                onMouseEnter={() => setHoverIdx(idx)}
-              />
             </g>
           );
         })}

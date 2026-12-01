@@ -89,6 +89,10 @@ async def lifespan(app: FastAPI):
         except Exception:
             logging.getLogger(__name__).exception("模型供应商中心初始化失败")
         try:
+            await knowledge.cleanup_interrupted_reindex()
+        except Exception:
+            logging.getLogger(__name__).exception("清理中断的知识库索引重建残留失败")
+        try:
             from services.usage_log_writer import get_usage_log_writer
 
             await get_usage_log_writer().start()

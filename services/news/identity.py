@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import re
 
+from services.news.html_cleaner import clean_inline_text
+
 _STRIP_SYMBOLS = re.compile(r"[【】\[\]（）()\-—_《》<>「」『』·•:：,，.。!！?？\s]+")
 
 
@@ -11,7 +13,8 @@ def clean_title(title: str | None) -> str:
     """去除空白、括号及连接标点并转小写，消除不同平台转载时的前后缀符号差异。"""
     if not title:
         return ""
-    text = title.strip()
+    # 先去掉源站高亮标签与 HTML 实体，保证列表原始标题与入库清洗后标题的指纹一致
+    text = clean_inline_text(title)
     text = _STRIP_SYMBOLS.sub("", text)
     return text.lower()
 

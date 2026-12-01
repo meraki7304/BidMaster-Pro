@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
 import { X } from 'lucide-react';
 import { useResponsive } from '../../hooks/useResponsive';
+import { useTopLayerEscape } from './useTopLayerEscape';
 
 interface AdminModalProps {
   open: boolean;
@@ -23,16 +23,7 @@ export default function AdminModal({
 }: AdminModalProps) {
   const { isMobile } = useResponsive();
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  useTopLayerEscape(open, onClose);
 
   if (!open) return null;
 

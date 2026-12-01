@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
 import { X } from 'lucide-react';
 import { useResponsive } from '../../hooks/useResponsive';
+import { useTopLayerEscape } from './useTopLayerEscape';
 
 interface AdminDrawerProps {
   open: boolean;
@@ -9,6 +9,8 @@ interface AdminDrawerProps {
   width?: string;
   onClose: () => void;
   headerExtra?: React.ReactNode;
+  /** 操作结果提示：固定在底栏上方，不随正文滚动，保证抽屉内操作的成功/失败一定可见 */
+  notice?: React.ReactNode;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }
@@ -20,21 +22,13 @@ export default function AdminDrawer({
   width = '640px',
   onClose,
   headerExtra,
+  notice,
   children,
   footer,
 }: AdminDrawerProps) {
   const { isMobile } = useResponsive();
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  useTopLayerEscape(open, onClose);
 
   if (!open) return null;
 
@@ -124,6 +118,18 @@ export default function AdminDrawer({
         >
           {children}
         </div>
+
+        {notice && (
+          <div
+            style={{
+              padding: isMobile ? '10px 14px' : '10px 22px',
+              borderTop: '1px solid var(--color-border)',
+              flexShrink: 0,
+            }}
+          >
+            {notice}
+          </div>
+        )}
 
         {footer && (
           <div

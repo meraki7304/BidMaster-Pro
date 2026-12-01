@@ -217,20 +217,6 @@ export default function FloatingAssistant() {
     }
   }, [location.pathname, location.search, location.hash, navigate]);
 
-  // 展开状态下按 Esc 快捷关闭
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setOpen(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
-
   // 打开抽屉时自动聚焦输入框
   useEffect(() => {
     if (!open) return;
@@ -405,9 +391,16 @@ export default function FloatingAssistant() {
           id="bm-floating-assistant-panel"
           role="dialog"
           aria-modal="false"
-          aria-label="BidMaster AI 助手"
+          aria-label="AI 助手"
           hidden={!open}
           className={`bm-advisor-drawer bm-assistant-drawer${effectiveDocked ? ' is-docked-mode' : ''}`}
+          onKeyDown={(e) => {
+            // 仅在焦点位于助手内时响应 Esc，并阻止冒泡，避免连带关闭页面上的弹窗或抽屉
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              setOpen(false);
+            }
+          }}
         >
           <header className="bm-advisor-drawer-header bm-assistant-header">
             <div className="bm-assistant-header-title">
@@ -415,9 +408,6 @@ export default function FloatingAssistant() {
                 <Sparkles size={14} />
               </span>
               <span className="bm-assistant-title-text">AI 助手</span>
-              <span className="bm-assistant-context-pill" title={`当前：${pageContext.label}`}>
-                当前：{pageContext.label}
-              </span>
             </div>
 
             <div className="bm-assistant-header-actions">
@@ -461,15 +451,6 @@ export default function FloatingAssistant() {
           <div className="bm-assistant-messages" role="log" aria-live="polite">
             {messages.length === 0 ? (
               <div className="bm-assistant-welcome">
-                <div className="bm-assistant-welcome-head">
-                  <span className="bm-assistant-welcome-icon" aria-hidden="true">
-                    <Sparkles size={16} />
-                  </span>
-                  <p className="bm-assistant-welcome-intro">
-                    你好，我是 BidMaster AI 助手，随时解答功能操作、资料归类与投标流程问题。
-                  </p>
-                </div>
-
                 <div className="bm-assistant-starter-section">
                   <div className="bm-assistant-starter-label">当前页面常见提问</div>
                   <div className="bm-assistant-starter-list">
@@ -632,7 +613,7 @@ export default function FloatingAssistant() {
             onClick={handleToggleOpen}
             aria-expanded={open}
             aria-controls="bm-floating-assistant-panel"
-            title={open ? '收起 AI 助手 (Esc)' : '打开 BidMaster AI 助手，随时咨询操作与流程问题'}
+            title={open ? '收起 AI 助手' : '打开 AI 助手'}
             className="bm-advisor-fab-main"
           >
             {open ? <X size={15} /> : <Sparkles size={15} />}

@@ -600,10 +600,33 @@ def _enrich_and_compute_coverage(
         if not matched:
             format_missing.append(req_title)
 
+    # 未对应项的可读明细（条款号 / 要求摘要），供前端定位；unmapped_sp / unmapped_req 仍保留内部 ID 以兼容旧调用方
+    sp_by_id = {sp["sp_id"]: sp for sp in scoring_points}
+    req_by_id = {r["req_id"]: r for r in mandatory_reqs}
+    unmapped_sp_items = [
+        {
+            "sp_id": sp_id,
+            "item": str(sp_by_id.get(sp_id, {}).get("item") or ""),
+            "score": sp_by_id.get(sp_id, {}).get("score"),
+        }
+        for sp_id in unmapped_sp
+    ]
+    unmapped_req_items = [
+        {
+            "req_id": req_id,
+            "marker": str(req_by_id.get(req_id, {}).get("marker") or ""),
+            "clause_no": str(req_by_id.get(req_id, {}).get("clause_no") or ""),
+            "requirement": str(req_by_id.get(req_id, {}).get("requirement") or "")[:120],
+        }
+        for req_id in unmapped_req
+    ]
+
     outline["score_mapping"] = legacy_score_map
     outline["coverage"] = {
         "unmapped_sp": unmapped_sp,
         "unmapped_req": unmapped_req,
+        "unmapped_sp_items": unmapped_sp_items,
+        "unmapped_req_items": unmapped_req_items,
         "format_missing": format_missing,
         "auto_mapped_sp": auto_mapped_sp,
         "auto_mapped_req": auto_mapped_req,

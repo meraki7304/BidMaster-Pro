@@ -245,7 +245,7 @@ async def execute_skill(
                 if bound_agent_key is None:
                     raise HTTPException(
                         status_code=409,
-                        detail=f"技能「{skill_name}」已在「智能体模型配置」中停用，请先重新启用后再执行",
+                        detail=f"技能「{skill_name}」已在「平台设置 → 智能体」中停用，请先重新启用后再执行",
                     )
                 effective_agent_key = bound_agent_key
 

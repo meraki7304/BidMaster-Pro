@@ -67,5 +67,6 @@ test_outline_gen.py
 # ===== 工具目录 =====
 /.codeartsdoer/
 /docs/
-/tests/
+/tests/*
+!/tests/test_knowledge_reindex.py
 

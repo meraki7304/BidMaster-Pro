@@ -43,6 +43,7 @@ class AsyncTask:
     wall_created_at: float = field(default_factory=time.time)
     meta: dict[str, Any] = field(default_factory=dict)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    cancel_allowed: bool = field(default=True, repr=False)
 
     def to_dict(self) -> dict:
         elapsed = 0.0
@@ -55,6 +56,7 @@ class AsyncTask:
             "status": self.status.value,
             "progress": self.progress,
             "progress_message": self.progress_message,
+            "cancel_allowed": self.cancel_allowed and self.status in (TaskStatus.PENDING, TaskStatus.RUNNING),
             "result": self.result,
             "error": self.error,
             "elapsed_seconds": round(elapsed, 1),
@@ -238,6 +240,7 @@ class TaskManager:
         include_shared: bool = False,
         task_types: set[str] | None = None,
         active_only: bool = False,
+        include_cancelling: bool = False,
         terminal_only: bool = False,
         projectless_only: bool = False,
         max_age_seconds: float | None = None,
@@ -260,7 +263,9 @@ class TaskManager:
             if task_types and task.task_type not in task_types:
                 continue
             if active_only and task.status not in active_statuses:
-                continue
+                bg = self._bg_tasks.get(task.task_id)
+                if not (include_cancelling and task.status == TaskStatus.CANCELLED and bg and not bg.done()):
+                    continue
             if terminal_only and task.status not in terminal_statuses:
                 continue
             if max_age_seconds is not None:
@@ -312,7 +317,7 @@ class TaskManager:
     def cancel_task(self, task_id: str) -> bool:
         """请求取消任务：置位 cancel_event 并真正取消后台 asyncio.Task，避免后台继续写库。"""
         task = self._tasks.get(task_id)
-        if not task or task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+        if not task or not task.cancel_allowed or task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
             return False
         task.cancel_event.set()
         task.status = TaskStatus.CANCELLED
@@ -454,12 +459,13 @@ class TaskManager:
         now = time.monotonic()
         expired = [
             tid for tid, t in self._tasks.items()
-            if now - t.created_at > self._max_task_age
+            if now - (t.completed_at or t.created_at) > self._max_task_age
         ]
         for tid in expired:
             task = self._tasks.get(tid)
-            if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
-                continue  # 运行中的任务交给超时机制处理，不静默删除
+            bg = self._bg_tasks.get(tid)
+            if (task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING)) or (bg and not bg.done()):
+                continue  # 不清理仍在执行或取消收尾的任务
             self._bg_tasks.pop(tid, None)
             del self._tasks[tid]
         if expired:

@@ -54,7 +54,7 @@ interface DashboardTaskVisualMeta {
 
 const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
   tender_parse: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '招标文件解析中' },
-  tender_interpret: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '全量AI解读中' },
+  tender_interpret: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '全量 AI 解读中' },
   interpret_key_points: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '重点条款提炼中' },
   interpret_scoring_matrix: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '评分细则提取中' },
   interpret_risk_alert: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '深度风险扫描中' },
@@ -68,7 +68,7 @@ const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
   batch_chapter_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '批量撰写章节中' },
   chapter_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节正文撰写中' },
   chapter_expand: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节扩写润色中' },
-  chapter_image_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节AI配图生成中' },
+  chapter_image_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节 AI 配图生成中' },
 
   full_check: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '全面合规审查中' },
   upload_full_check: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '标书全面审查中' },
@@ -80,9 +80,9 @@ const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
   project_export: { route: '/export', color: '#0f766e', bg: '#f0fdfa', fallbackLabel: '标书文件导出中' },
 
   news_crawl: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '商机资讯采集中' },
-  news_ai_pick: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI筛选商机中' },
+  news_ai_pick: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI 挑标中' },
   news_task_run: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '监控任务采集中' },
-  news_semantic_filter: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI筛选高匹配商机中' },
+  news_semantic_filter: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI 筛选高匹配商机中' },
   news_refresh_hot: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '刷新今日热点商机中' },
   news_to_project: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '商机一键立项中' },
 };
@@ -125,56 +125,28 @@ const pipelineSteps = [
     path: '/interpret',
     icon: FileSearch,
     label: '招标解读',
-    shortLabel: '解读',
     color: '#2563eb',
     bg: '#eff6ff',
-    desc: '上传招标文件，提取实质要求与评分点',
-    input: '招标文件 (PDF/DOCX/TXT)',
-    output: '15维度解读报告、★▲实质性要求清单、评分矩阵、风险预警',
-    rules: [
-      '支持自动解析表格与章节结构',
-      '自动提取 ★/▲ 实质性条款与废标红线',
-      '评分细则结构化映射，驱动后续大纲与撰写',
-    ],
   },
   {
     path: '/generate',
     icon: PenTool,
     label: '投标生成',
-    shortLabel: '生成',
     color: '#059669',
     bg: '#ecfdf5',
-    desc: '大纲编排覆盖诊断，AI撰写与改写正文',
-    input: '解读结果 + 章节补充素材 + 企业知识库',
-    output: '结构化标书大纲、各章节投标正文、AI配图',
-    rules: [
-      '大纲支持拖拽编排、结构模板套用与评分覆盖诊断',
-      '各章节支持补充素材、在线精修与按修改建议重写',
-      '支持单章流式撰写与批量一键生成',
-    ],
   },
   {
     path: '/export',
     icon: Download,
     label: '标书导出',
-    shortLabel: '导出',
     color: '#0f766e',
     bg: '#f0fdfa',
-    desc: '章节进度汇总，套用模板导出Word/PDF',
-    input: '已生成的项目章节正文 + 排版样式模板',
-    output: '规范排版 Word (.docx)、带书签 PDF、ZIP 打包文件',
-    rules: [
-      '自动汇总章节完成度与累计正文字数',
-      '自动生成标题目录、跨页表头、页码与嵌入配图',
-      '正式导出前可随时联动「标书合规审查」执行体检',
-    ],
   },
 ];
 
 const quickActions = [
-  { path: '/interpret', icon: FileSearch, label: '开始招标解读', desc: '上传招标文件并解析要点', color: '#2563eb', bg: '#eff6ff' },
-  { path: '/check?mode=upload', icon: ShieldAlert, label: '本地标书合规审查', desc: '上传本地招/投标文件做合规对比', color: '#d97706', bg: '#fffbeb' },
-  { path: '/format?tab=format', icon: Wand2, label: '本地Word一键排版', desc: '上传本地 Word 套用规范标书版式', color: '#475569', bg: '#f1f5f9' },
+  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书对比', desc: '上传外部招标/投标文件做合规对比', color: '#d97706', bg: '#fffbeb' },
+  { path: '/format?tab=format', icon: Wand2, label: 'Word 排版', desc: '上传 Word 套用标书样式模板', color: '#475569', bg: '#f1f5f9' },
   { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '查看最新招投标热点资讯', color: '#059669', bg: '#ecfdf5' },
 ];
 
@@ -502,12 +474,12 @@ export default function DashboardPage() {
     {
       key: 'completed',
       icon: CheckCircle2,
-      label: '已完成',
+      label: '完成/归档',
       value: completedProjects,
       accentClass: 'bm-kpi-accent-neutral',
       iconColor: '#475569',
       iconBg: '#f1f5f9',
-      hint: '已完结或已归档',
+      hint: '已完成或已归档（含中途归档）',
     },
   ];
 
@@ -522,6 +494,7 @@ export default function DashboardPage() {
           </p>
         </div>
         <div className="bm-page-header-actions" style={{ gap: '10px', flexWrap: 'wrap' }}>
+          <PageHelpGuide moduleKey="dashboard" />
           {canSwitchScope && (
             <div
               className="bm-segmented"
@@ -570,7 +543,6 @@ export default function DashboardPage() {
       </div>
 
       {/* 2. Top-Pinned Focused Current Project Card */}
-      <PageHelpGuide moduleKey="dashboard" />
 
       {llmReady === false && !llmGuideDismissed && (
         <div
@@ -617,7 +589,7 @@ export default function DashboardPage() {
 
       {currentProject && (
         <section
-          aria-label="继续上次项目"
+          aria-label="当前项目"
           className="bm-card"
           style={{
             position: 'relative',
@@ -659,23 +631,6 @@ export default function DashboardPage() {
                   marginBottom: '4px',
                 }}
               >
-                <span
-                  style={{
-                    fontWeight: 600,
-                    color: 'var(--color-primary)',
-                    background: 'var(--color-primary-light)',
-                    border: '1px solid var(--color-primary-border)',
-                    borderRadius: '999px',
-                    padding: '1px 8px',
-                    fontSize: '11.5px',
-                  }}
-                >
-                  {isCurrentArchived
-                    ? '已归档项目'
-                    : isCurrentCompleted
-                      ? '已完结项目'
-                      : '继续上次项目'}
-                </span>
                 {formatRecentActivity(currentProject.updated_at || currentProject.created_at) && (
                   <span>
                     最近更新 {formatRecentActivity(currentProject.updated_at || currentProject.created_at)}
@@ -999,8 +954,8 @@ export default function DashboardPage() {
         </section>
       )}
 
-      {/* 3. 空工作台时保留简明快捷入口（已有项目时左侧主导航已完整覆盖） */}
-      {projects.length === 0 && (
+      {/* 3. 空工作台时保留简明快捷入口（已有项目时左侧主导航已完整覆盖）；加载中或加载失败时不显示，避免闪现 */}
+      {projectsLoaded && !projectsLoading && !projectsError && projects.length === 0 && (
         <section aria-label="快捷入口" className="bm-card bm-card-pad-sm">
           <div className="bm-toolbar">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -1014,40 +969,32 @@ export default function DashboardPage() {
               >
                 快捷入口
               </span>
-              {quickActions.map((action) => {
-                const stepAccess = currentWorkflow.getStepByPath(action.path);
-                const isLocked = Boolean(stepAccess && !stepAccess.unlocked);
-                return (
-                  <button
-                    key={action.path}
-                    type="button"
-                    disabled={isLocked}
-                    title={isLocked ? stepAccess?.disabledReason : action.desc}
-                    onClick={() => {
-                      if (!isLocked) navigate(action.path);
+              {quickActions.map((action) => (
+                <button
+                  key={action.path}
+                  type="button"
+                  title={action.desc}
+                  onClick={() => navigate(action.path)}
+                  className="bm-quick-chip"
+                >
+                  <span
+                    style={{
+                      width: '22px',
+                      height: '22px',
+                      borderRadius: '6px',
+                      background: action.bg,
+                      color: action.color,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
                     }}
-                    className="bm-quick-chip"
-                    style={isLocked ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
                   >
-                    <span
-                      style={{
-                        width: '22px',
-                        height: '22px',
-                        borderRadius: '6px',
-                        background: isLocked ? 'var(--color-surface-muted)' : action.bg,
-                        color: isLocked ? 'var(--color-text-muted)' : action.color,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}
-                    >
-                      {isLocked ? <Lock size={12} /> : <action.icon size={13} />}
-                    </span>
-                    <span>{action.label}</span>
-                  </button>
-                );
-              })}
+                    <action.icon size={13} />
+                  </span>
+                  <span>{action.label}</span>
+                </button>
+              ))}
             </div>
           </div>
         </section>
@@ -1059,7 +1006,7 @@ export default function DashboardPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <FolderOpen size={16} color="var(--color-primary)" />
-              <span>{canSwitchScope && projectScope === 'all' ? '全部项目' : '项目列表'}</span>
+              <span>项目列表</span>
             </h3>
             <div
               className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
@@ -1320,7 +1267,7 @@ export default function DashboardPage() {
                   setNewProjectName('');
                   setCreateError('');
                 }}
-                className="bm-btn bm-btn-primary"
+                className="bm-btn bm-btn-secondary"
               >
                 <Plus size={15} />
                 <span>创建第一个项目</span>
@@ -1375,7 +1322,18 @@ export default function DashboardPage() {
               return (
                 <div
                   key={project.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-current={isActive ? 'true' : undefined}
                   onClick={() => setCurrentProject(project.id)}
+                  onKeyDown={(e) => {
+                    // 只响应行本身获得焦点时的按键，行内按钮自行处理
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setCurrentProject(project.id);
+                    }
+                  }}
                   className={`bm-project-row${isActive ? ' is-active' : ''}`}
                   style={
                     isMobile
@@ -1456,33 +1414,12 @@ export default function DashboardPage() {
                           </span>
                         )}
                       </div>
-                      <div
-                        style={{
-                          fontSize: '12px',
-                          color: 'var(--color-text-muted)',
-                          marginTop: '2px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <span>
-                          {pStep >= 3
-                            ? isArchived
-                              ? '三步流程已完结 · 已归档'
-                              : '三步流程已完结'
-                            : isArchived
-                              ? '项目已归档'
-                              : `第 ${stepIdx + 1}/3 步 · ${pipelineSteps[stepIdx].label}`}
-                        </span>
-                        {(recentActivity || createdDate) && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{recentActivity ? `更新于 ${recentActivity}` : createdDate}</span>
-                          </>
-                        )}
-                      </div>
+                      {/* 阶段只由右侧状态徽标表达一次，这里只留时间 */}
+                      {(recentActivity || createdDate) && (
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                          {recentActivity ? `更新于 ${recentActivity}` : `创建于 ${createdDate}`}
+                        </div>
+                      )}
                       {primaryTask && taskMeta && (
                         <button
                           type="button"
@@ -1593,7 +1530,7 @@ export default function DashboardPage() {
                     </div>
                   </div>
 
-                  {/* Middle & Right: Clean 3-Step Mini Progress + Status Badge + Clear Action */}
+                  {/* Right: Status Badge + Clear Action */}
                   <div
                     style={
                       isMobile
@@ -1611,48 +1548,6 @@ export default function DashboardPage() {
                           }
                     }
                   >
-                  {/* Middle: Clean 3-Step Mini Progress Indicator */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                      flexShrink: 0,
-                    }}
-                  >
-                    {pipelineSteps.map((s, i) => {
-                      const sAccess = pWorkflow.steps[i];
-                      const done = sAccess.completed;
-                      const current = !done && sAccess.unlocked && pWorkflow.recommendedPath === s.path;
-                      return (
-                        <div
-                          key={s.path}
-                          title={`${s.label}：${sAccess.statusLabel}`}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '5px',
-                            fontSize: '12px',
-                            color: done || current ? 'var(--color-text-body)' : 'var(--color-text-muted)',
-                            fontWeight: current ? 600 : 400,
-                          }}
-                        >
-                          <span
-                            style={{
-                              width: '7px',
-                              height: '7px',
-                              borderRadius: '50%',
-                              background: done || current ? s.color : 'var(--color-border-strong)',
-                              opacity: done || current ? 1 : 0.65,
-                            }}
-                          />
-                          <span>{s.shortLabel}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Right: Status Badge + Clear Action */}
                   <div
                     style={{
                       display: 'flex',
@@ -1733,7 +1628,7 @@ export default function DashboardPage() {
                             disabled={Boolean(archivingId) || Boolean(restoringId) || Boolean(deletingId)}
                             className="bm-btn bm-btn-ghost bm-btn-sm"
                             style={{ color: 'var(--color-text-secondary)' }}
-                            title="归档项目（移入已完成/已归档，随时可恢复）"
+                            title="归档项目（移入「完成/归档」，随时可恢复）"
                           >
                             <Archive size={13} />
                             <span>{isArchiving ? '归档中...' : '归档'}</span>

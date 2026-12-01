@@ -352,7 +352,7 @@ CERT_PLACEHOLDER_RE = re.compile(
 )
 
 _EXPIRY_DATE_RE = re.compile(r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$")
-_PERMANENT_KEYWORDS = frozenset({"", "长期", "永久", "无固定期限", "长期有效", "permanent"})
+_PERMANENT_KEYWORDS = frozenset({"长期", "永久", "无固定期限", "长期有效", "permanent"})
 
 
 def get_slot_spec(slot_key: str) -> dict[str, Any] | None:
@@ -430,10 +430,13 @@ def compute_expiry_status(
 
     Returns:
         (expiry_status, days_remaining)
-        expiry_status: 'permanent' | 'valid' | 'expiring_soon' | 'expired'
+        expiry_status: 'unset' | 'permanent' | 'valid' | 'expiring_soon' | 'expired'
+        留空表示未填写有效期（'unset'），不等同于长期有效；长期需显式填写「长期」。
     """
     raw = (expires_at or "").strip()
-    if not raw or raw.lower() in _PERMANENT_KEYWORDS:
+    if not raw:
+        return ("unset", None)
+    if raw.lower() in _PERMANENT_KEYWORDS:
         return ("permanent", None)
     m = _EXPIRY_DATE_RE.match(raw)
     if not m:
@@ -985,6 +988,7 @@ def build_llm_safe_company_context(
             status_zh = {
                 "valid": "有效",
                 "permanent": "长期有效",
+                "unset": "未填有效期",
                 "expiring_soon": "即将到期",
                 "expired": "已过期",
             }.get(status, "")

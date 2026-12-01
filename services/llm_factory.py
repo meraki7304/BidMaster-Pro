@@ -57,7 +57,7 @@ _AGENT_CLASS_IMPORTS: dict[str, tuple[str, str]] = {
 DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     {
         "name": "interpret",
-        "display_name": "招标解读Agent",
+        "display_name": "招标解读智能体",
         "description": "解读招标文件，提取关键信息、评分标准、资质要求",
         "provider_id": "",
         "model": "",
@@ -74,8 +74,8 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "outline",
-        "display_name": "大纲生成Agent",
-        "description": "根据解读结果生成投标大纲，对齐评分项",
+        "display_name": "目录生成智能体",
+        "description": "根据解读结果生成投标目录，对齐评分项",
         "provider_id": "",
         "model": "",
         "temperature": 0.2,
@@ -91,8 +91,8 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "content",
-        "display_name": "内容生成Agent",
-        "description": "根据大纲逐章节生成标书内容",
+        "display_name": "内容生成智能体",
+        "description": "根据目录逐章节生成标书内容",
         "provider_id": "",
         "model": "",
         "temperature": 0.7,
@@ -108,7 +108,7 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "check",
-        "display_name": "质量检查Agent",
+        "display_name": "质量检查智能体",
         "description": "对生成内容进行合规性、一致性、完整性检查",
         "provider_id": "",
         "model": "",
@@ -125,7 +125,7 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "format",
-        "display_name": "格式排版Agent",
+        "display_name": "格式排版智能体",
         "description": "对文档进行格式排版和美化",
         "provider_id": "",
         "model": "",
@@ -142,7 +142,7 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "final_check",
-        "display_name": "终审Agent",
+        "display_name": "终审智能体",
         "description": "最终全面检查，确保无遗漏",
         "provider_id": "",
         "model": "",
@@ -159,7 +159,7 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "export",
-        "display_name": "导出Agent",
+        "display_name": "导出智能体",
         "description": "导出最终投标文件",
         "provider_id": "",
         "model": "",
@@ -179,6 +179,26 @@ DEFAULT_AGENT_SPECS: list[dict[str, Any]] = [
 _DEFAULT_AGENT_MAP: dict[str, dict[str, Any]] = {
     item["name"]: item for item in DEFAULT_AGENT_SPECS
 }
+
+# 旧版默认名称/说明：界面不提供改名，保存配置时会把当时的默认值原样写回；
+# 读取时视同未自定义，回落到当前默认值，保证改名后已保存的配置也显示统一叫法
+_LEGACY_DEFAULT_TEXTS: frozenset[str] = frozenset({
+    "招标解读Agent",
+    "大纲生成Agent",
+    "内容生成Agent",
+    "质量检查Agent",
+    "格式排版Agent",
+    "终审Agent",
+    "导出Agent",
+    "根据解读结果生成投标大纲，对齐评分项",
+    "根据大纲逐章节生成标书内容",
+})
+
+
+def resolve_agent_text(stored: Any, default: str) -> str:
+    """返回智能体展示名称/说明：未填写或仍是旧版默认值时使用当前默认值。"""
+    value = str(stored or "").strip()
+    return default if not value or value in _LEGACY_DEFAULT_TEXTS else value
 
 
 def normalize_skill_names(raw: Any) -> list[str]:
@@ -417,7 +437,7 @@ class AgentDisabledError(Exception):
         self.display_name = display_name or _DEFAULT_AGENT_MAP.get(agent_key, {}).get(
             "display_name", agent_key
         )
-        msg = detail or f"「{self.display_name}」已被停用，请在平台设置 → 智能体模型配置中重新启用"
+        msg = detail or f"「{self.display_name}」已被停用，请在「平台设置 → 智能体」中重新启用"
         super().__init__(msg)
 
 
@@ -793,7 +813,7 @@ async def resolve_agent_config(
     if provider_id.lower() == "default":
         provider_id = ""
     model = str(cfg.get("model") or "").strip()
-    display_name = str(cfg.get("display_name") or "").strip() or default["display_name"]
+    display_name = resolve_agent_text(cfg.get("display_name"), default["display_name"])
 
     raw_temp = cfg.get("temperature")
     temperature = (

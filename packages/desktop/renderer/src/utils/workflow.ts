@@ -146,7 +146,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
           : '已生成正文'
         : wf.has_outline
           ? '待写正文'
-          : '待编排大纲';
+          : '待编排目录';
 
   const step3Unlocked = wf.can_enter_export;
   const step3Completed =
@@ -156,7 +156,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
     : !step2Unlocked
       ? '请先完成第 1 步「招标解读」与第 2 步「投标生成」后解锁'
       : !wf.has_outline
-        ? '请先在第 2 步「投标生成」中编排大纲并生成至少 1 个章节正文后解锁'
+        ? '请先在第 2 步「投标生成」中编排目录并生成至少 1 个章节正文后解锁'
         : '请先在第 2 步「投标生成」中生成至少 1 个章节正文后解锁';
   const step3StatusLabel = !step3Unlocked
     ? '待解锁'
@@ -274,7 +274,7 @@ export function getProjectDisplayStatus(project: Project): {
     created: { label: '待启动', tone: 'neutral', dotColor: '#64748b' },
     interpreting: { label: '解读中', tone: 'primary', dotColor: '#2563eb' },
     analyzing: { label: '分析中', tone: 'primary', dotColor: '#2563eb' },
-    outlining: { label: '大纲中', tone: 'success', dotColor: '#059669' },
+    outlining: { label: '编排目录', tone: 'success', dotColor: '#059669' },
     generating: { label: '生成中', tone: 'success', dotColor: '#059669' },
     checking: { label: '检查中', tone: 'warning', dotColor: '#d97706' },
     formatting: { label: '导出排版中', tone: 'success', dotColor: '#0f766e' },

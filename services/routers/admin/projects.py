@@ -48,18 +48,18 @@ router = APIRouter()
 SCENE_LABELS: dict[str, str] = {
     "interpret": "招标解读",
     "generate": "投标生成",
-    "check": "投标检查",
-    "format": "文档排版",
+    "check": "合规审查",
+    "format": "Word 排版",
     "assistant": "AI 助手",
-    "knowledge": "知识库检索",
+    "knowledge": "知识库",
     "company": "企业档案",
     "ai_image": "AI 配图",
-    "agent": "多智能体编排",
+    "agent": "智能体流水线",
     "news": "资讯中心",
-    "news_monitor": "标讯定时监控",
-    "settings_test": "模型连通测试",
-    "mcp": "MCP 外部调用",
-    "other": "其他",
+    "news_monitor": "资讯自动监控",
+    "settings_test": "模型测试",
+    "mcp": "MCP 服务",
+    "other": "其他调用",
 }
 
 _VALID_RISK_LEVELS = frozenset({"high", "medium", "low", "none"})

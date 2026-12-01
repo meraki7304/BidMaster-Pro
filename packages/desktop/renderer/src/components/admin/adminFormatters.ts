@@ -4,21 +4,21 @@ export const SCENE_LABELS: Record<string, string> = {
   check: '合规审查',
   format: 'Word 排版',
   assistant: 'AI 助手',
-  knowledge: '企业知识库',
+  knowledge: '知识库',
   company: '企业档案',
   ai_image: 'AI 配图',
   agent: '智能体流水线',
-  news: '资讯商机',
-  news_monitor: '资讯监控',
+  news: '资讯中心',
+  news_monitor: '资讯自动监控',
   settings_test: '模型测试',
   mcp: 'MCP 服务',
   other: '其他调用',
 };
 
 export const CAPABILITY_LABELS: Record<string, { label: string; color: string; bg: string; border: string }> = {
-  llm: { label: '对话 LLM', color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' },
-  embedding: { label: '向量检索', color: '#047857', bg: '#ecfdf5', border: '#a7f3d0' },
-  image: { label: 'AI 生图', color: '#6d28d9', bg: '#f5f3ff', border: '#ddd6fe' },
+  llm: { label: '对话模型', color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' },
+  embedding: { label: '检索模型', color: '#047857', bg: '#ecfdf5', border: '#a7f3d0' },
+  image: { label: '配图模型', color: '#6d28d9', bg: '#f5f3ff', border: '#ddd6fe' },
 };
 
 export const PROJECT_STATUS_META: Record<
@@ -29,7 +29,7 @@ export const PROJECT_STATUS_META: Record<
   interpreting: { label: '解读中', tone: 'primary', dot: '#2563eb' },
   analyzing: { label: '分析中', tone: 'primary', dot: '#2563eb' },
   interpreted: { label: '已解读', tone: 'primary', dot: '#2563eb' },
-  outlining: { label: '大纲编排', tone: 'primary', dot: '#0284c7' },
+  outlining: { label: '目录编排', tone: 'primary', dot: '#0284c7' },
   generating: { label: '生成中', tone: 'warning', dot: '#d97706' },
   generated: { label: '已生成', tone: 'success', dot: '#059669' },
   checking: { label: '审查中', tone: 'warning', dot: '#d97706' },
@@ -93,7 +93,7 @@ export const AUDIT_CATEGORY_LABELS: Record<string, string> = {
   llm_config: '模型配置',
   company: '企业档案',
   knowledge: '知识库',
-  news: '资讯商机',
+  news: '资讯中心',
   system: '系统安全',
 };
 
@@ -103,9 +103,10 @@ export const AUDIT_RESULT_META: Record<string, { label: string; tone: 'success' 
   denied: { label: '越权拒绝', tone: 'warning' },
 };
 
-export function getSceneLabel(scene?: string | null): string {
+// 前端统一叫法优先；后端返回的 label 只用于前端未收录的新场景
+export function getSceneLabel(scene?: string | null, serverLabel?: string | null): string {
   const key = String(scene || '').trim().toLowerCase();
-  return SCENE_LABELS[key] || scene || '其他';
+  return SCENE_LABELS[key] || serverLabel || scene || '其他';
 }
 
 export function getProjectStatusMeta(status?: string | null) {

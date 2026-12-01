@@ -2,7 +2,6 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   BookOpen,
   Save,
-  Plus,
   Trash2,
   RotateCcw,
   ChevronDown,
@@ -112,7 +111,7 @@ const CONFIG_GROUPS: ConfigGroup[] = [
   // ========== 常用版式速调（默认展开，满足 90% 招投标排版调整需求） ==========
   {
     key: 'common_body',
-    label: '正文与行距（最常用）',
+    label: '正文与行距',
     description: '正文字体、常用中文字号（小四/四号/五号）与段落行距',
     tier: 'common',
     sections: [
@@ -337,10 +336,6 @@ for (const group of CONFIG_GROUPS) {
       }
     }
   }
-}
-
-function countGroupFields(group: ConfigGroup): number {
-  return group.sections.reduce((sum, s) => sum + s.fields.length, 0);
 }
 
 function sanitizeTemplateNameLikeBackend(raw: string): string {
@@ -652,7 +647,7 @@ export default function StyleTemplateSettingsPanel({
     if (isBuiltinTemplate) {
       setConfigMessage({
         type: 'error',
-        text: '内置标准模板不可直接覆盖，请点击「基于此模板创建自定义模板」另存为自定义名称',
+        text: '内置模板不能直接修改，请点击「另存为自定义模板」后再调整',
       });
       return;
     }
@@ -757,38 +752,6 @@ export default function StyleTemplateSettingsPanel({
     } catch (e: unknown) {
       if (!mountedRef.current) return;
       setConfigMessage({ type: 'error', text: getApiErrorMessage(e, '创建模板失败') });
-    } finally {
-      if (mountedRef.current) {
-        setConfigSaving(false);
-      }
-    }
-  };
-
-  const handleDuplicateTemplate = async () => {
-    if (!canManageTemplates) return;
-    const validated = validateAndBuildSavePayload();
-    if (!validated.ok) {
-      setConfigMessage({ type: 'error', text: validated.error });
-      return;
-    }
-    const existingNames = new Set(templates.map((t) => t.name));
-    const newName = buildUniqueCopyName(configTemplate, existingNames, '副本');
-    setConfigSaving(true);
-    setConfigMessage(null);
-    try {
-      const res = await formatApi.saveTemplate(newName, validated.payload);
-      if (!mountedRef.current) return;
-      const savedName =
-        typeof res.data?.name === 'string' && res.data.name.trim() ? res.data.name.trim() : newName;
-      setConfirmDelete(false);
-      setNumberDrafts({});
-      setFieldErrors({});
-      setConfigTemplate(savedName);
-      setConfigMessage({ type: 'success', text: `已复制为自定义模板「${savedName}」，可直接编辑并保存` });
-      await loadTemplates();
-    } catch (e: unknown) {
-      if (!mountedRef.current) return;
-      setConfigMessage({ type: 'error', text: getApiErrorMessage(e, '复制模板失败') });
     } finally {
       if (mountedRef.current) {
         setConfigSaving(false);
@@ -1059,9 +1022,6 @@ export default function StyleTemplateSettingsPanel({
               {group.description}
             </span>
           </div>
-          <span className="bm-badge bm-badge-neutral" style={{ flexShrink: 0 }}>
-            {countGroupFields(group)} 项
-          </span>
         </button>
 
         {isOpen && (
@@ -1112,7 +1072,6 @@ export default function StyleTemplateSettingsPanel({
     );
   };
 
-  const advancedFieldTotal = ADVANCED_GROUPS.reduce((sum, g) => sum + countGroupFields(g), 0);
 
   return (
     <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -1122,17 +1081,14 @@ export default function StyleTemplateSettingsPanel({
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <BookOpen size={16} color="var(--color-primary)" />
-              <span>{canManageTemplates ? '排版样式模板管理' : '排版样式模板预览'}</span>
+              <span>样式模板</span>
             </h3>
-            <span className="bm-tab-count">{templates.length}</span>
             {canManageTemplates && !isBuiltinTemplate && isConfigModified && (
               <span className="bm-badge bm-badge-warning">有未保存修改</span>
             )}
           </div>
           <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-            {canManageTemplates
-              ? '全站共用排版样式中心，支持常用中文字号快捷选择，保存后同步应用于「标书导出」与「Word 排版」。'
-              : '全站共用排版样式中心，您可浏览所有内置及企业样式模板的参数规范并在导出与排版时直接选用。'}
+            保存后用于「标书导出」与「Word 排版」
           </p>
         </div>
 
@@ -1227,9 +1183,6 @@ export default function StyleTemplateSettingsPanel({
                 </option>
               ))}
             </select>
-            <span className={`bm-badge ${!canManageTemplates || isBuiltinTemplate ? 'bm-badge-neutral' : 'bm-badge-primary'}`}>
-              {!canManageTemplates ? '只读预览' : isBuiltinTemplate ? '内置只读' : '自定义可编辑'}
-            </span>
           </div>
 
           {canManageTemplates && (
@@ -1246,17 +1199,8 @@ export default function StyleTemplateSettingsPanel({
                 disabled={configSaving}
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <Plus size={13} />
-                <span>新建模板</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDuplicateTemplate()}
-                disabled={configSaving || configLoading}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-              >
                 <Copy size={13} />
-                <span>一键复制副本</span>
+                <span>另存为自定义模板</span>
               </button>
               {!isBuiltinTemplate && !confirmDelete && (
                 <button
@@ -1301,47 +1245,22 @@ export default function StyleTemplateSettingsPanel({
             color: 'var(--color-text-secondary)',
           }}
         >
-          {activeTemplateInfo?.description
-            ? `模板说明：${activeTemplateInfo.description}`
-            : '自定义排版样式模板，支持常用版式速调与精细排版参数定制。'}
+          {activeTemplateInfo?.description ? `模板说明：${activeTemplateInfo.description}` : ''}
         </div>
       </div>
 
-      {/* 内置模板只读提示条 + 醒目「基于此模板创建自定义模板」主操作按钮 */}
+      {/* 只读提示：无管理权限时整页只读；内置模板需另存为自定义模板后才能修改 */}
       {!canManageTemplates ? (
         <div className="bm-callout bm-callout-info" style={{ padding: '9px 12px' }}>
           <Info size={14} style={{ flexShrink: 0 }} />
           <span>
-            企业共享样式模板（只读）：您可查看全部版式参数，并在「标书导出」和「Word 排版」中直接选用；如需新增或调整自定义模板请联系管理员。
+            样式模板为只读，可在「标书导出」和「Word 排版」中直接选用；如需新增或调整请联系管理员。
           </span>
         </div>
-      ) : isBuiltinTemplate ? (
-        <div
-          className="bm-callout bm-callout-warning"
-          style={{
-            padding: '10px 14px',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '10px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 280px' }}>
-            <Info size={15} style={{ flexShrink: 0 }} />
-            <span>
-              「{configTemplate}」为内置标准模板，不支持直接修改原模板参数。您可以一键基于它创建专属自定义模板再自由调整。
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={openCreateFromCurrent}
-            disabled={configSaving || configLoading}
-            className="bm-btn bm-btn-primary bm-btn-sm"
-            style={{ flexShrink: 0 }}
-          >
-            <Plus size={13} />
-            <span>基于此模板创建自定义模板</span>
-          </button>
+      ) : isBuiltinTemplate && !showNewTemplate ? (
+        <div className="bm-callout bm-callout-info" style={{ padding: '9px 12px', alignItems: 'center' }}>
+          <Info size={14} style={{ flexShrink: 0 }} />
+          <span>内置模板不能直接修改，可「另存为自定义模板」后调整。</span>
         </div>
       ) : null}
 
@@ -1470,9 +1389,8 @@ export default function StyleTemplateSettingsPanel({
             )}
             <SlidersHorizontal size={14} color="var(--color-primary)" />
             <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-              更多精细排版参数（四至八级标题、段间距、表格与图表附件）
+              更多排版参数
             </span>
-            <span className="bm-badge bm-badge-neutral">{advancedFieldTotal} 项</span>
           </div>
           <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', flexShrink: 0 }}>
             {showAdvancedSection ? '收起' : '展开'}

@@ -365,7 +365,8 @@ describe('极简双角色界面契约静态检查（无权限码泄露、无误�
   it('公开资料库与用量页不向普通用户展示英文内部权限码', () => {
     const profileSrc = read('components/company/CompanyProfilePanel.tsx');
     assert.strictEqual(profileSrc.includes('缺少 <code>company.write</code>'), false);
-    assert.ok(profileSrc.includes('企业公共资料库（只读）'));
+    // 只读说明已精简，仍须给出面向用户的说明而非权限码
+    assert.ok(profileSrc.includes('只读，如需修改请联系管理员'));
 
     const assetsSrc = read('components/company/CompanyAssetsPanel.tsx');
     assert.strictEqual(assetsSrc.includes('缺少 company.sensitive'), false);
@@ -390,7 +391,8 @@ describe('极简双角色界面契约静态检查（无权限码泄露、无误�
     assert.ok(kbSrc.includes("hasPermission(user, 'knowledge.create', authRequired)"));
     assert.ok(kbSrc.includes("hasPermission(user, 'knowledge.upload', authRequired)"));
     assert.ok(kbSrc.includes("hasPermission(user, 'knowledge.delete', authRequired)"));
-    assert.ok(kbSrc.includes('企业共享知识库'));
+    // 只读成员看到统一的一行只读说明
+    assert.ok(kbSrc.includes('只读，如需修改请联系管理员'));
 
     const templateSrc = read('components/settings/StyleTemplateSettingsPanel.tsx');
     assert.ok(templateSrc.includes("hasPermission(user, 'format.template', authRequired)"));
@@ -568,7 +570,9 @@ describe('Phase 2 全局外壳与核心 3 步流水线体验与权限回归', ()
 
   it('第三步导出审核前置快捷导出、修正底部矛盾文案并隐藏原始模板代码', () => {
     const exportSrc = read('pages/ExportPage.tsx');
-    assert.ok(exportSrc.includes('快捷导出 Word'));
+    // 卡片一的快捷导出已收敛为跳到导出区的「去导出」锚点，导出按钮只保留下方一套
+    assert.strictEqual(exportSrc.includes('快捷导出 Word'), false);
+    assert.ok(exportSrc.includes("getElementById('export-delivery-section')"));
     assert.strictEqual(exportSrc.includes('不阻塞直接导出'), false);
     assert.ok(exportSrc.includes('导出前需人工确认'));
     assert.ok(exportSrc.includes("hasPermission(user, 'company.write', authRequired)"));

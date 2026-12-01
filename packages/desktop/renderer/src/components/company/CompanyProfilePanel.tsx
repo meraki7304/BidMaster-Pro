@@ -561,7 +561,7 @@ export default function CompanyProfilePanel({
     try {
       await companyApi.setDefaultProfile(selectedProfileId);
       setForm((prev) => ({ ...prev, is_default: true }));
-      setSuccessMsg('已设为默认投标主体');
+      setSuccessMsg('已设为默认企业档案');
       await onProfilesChanged(selectedProfileId);
     } catch (err: unknown) {
       setErrorMsg(getApiErrorMessage(err, '设置默认企业档案失败'));
@@ -592,7 +592,7 @@ export default function CompanyProfilePanel({
       { id: 'basic' as const, label: '基础工商信息' },
       { id: 'bank' as const, label: '开户银行' },
       { id: 'reps' as const, label: '法人与授权代表' },
-      { id: 'sensitive' as const, label: '隐私保密字段（绝不发送外部 AI）' },
+      { id: 'sensitive' as const, label: '敏感字段' },
     ],
     [],
   );
@@ -618,7 +618,7 @@ export default function CompanyProfilePanel({
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
               <Building2 size={16} color="var(--color-primary)" />
               <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                投标主体档案
+                企业档案
               </span>
             </div>
 
@@ -638,7 +638,7 @@ export default function CompanyProfilePanel({
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
-                    {p.is_default ? '（默认主体）' : ''}
+                    {p.is_default ? '（默认）' : ''}
                   </option>
                 ))}
               </select>
@@ -652,28 +652,11 @@ export default function CompanyProfilePanel({
               <span className="bm-badge bm-badge-warning">有未保存修改</span>
             )}
 
-            {activeProfile && !creatingNew && (
-              <>
-                {activeProfile.is_default && (
-                  <span className="bm-badge bm-badge-success">
-                    <Star size={11} />
-                    默认主体
-                  </span>
-                )}
-                <span className="bm-badge bm-badge-neutral">
-                  已传证照 {activeProfile.asset_count ?? 0} 份
-                </span>
-                {(activeProfile.expired_asset_count ?? 0) > 0 && (
-                  <span className="bm-badge bm-badge-danger">
-                    已过期 {activeProfile.expired_asset_count} 份
-                  </span>
-                )}
-                {(activeProfile.expiring_soon_count ?? 0) > 0 && (
-                  <span className="bm-badge bm-badge-warning">
-                    即将到期 {activeProfile.expiring_soon_count} 份
-                  </span>
-                )}
-              </>
+            {activeProfile && !creatingNew && activeProfile.is_default && (
+              <span className="bm-badge bm-badge-success">
+                <Star size={11} />
+                默认
+              </span>
             )}
           </div>
 
@@ -784,30 +767,28 @@ export default function CompanyProfilePanel({
             </div>
           </div>
         )}
-      </section>
 
-      {!canWrite && (
-        <div className="bm-callout bm-callout-info">
-          <Lock size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <div>
-            企业公共资料库（只读）：编写与导出标书时可直接引用企业信息与证照；如需新增或变更资料请联系管理员。
+        {/* 保存/删除等操作反馈放在吸顶栏内，底部保存按钮触发时也能看到 */}
+        {errorMsg && (
+          <div className="bm-callout bm-callout-danger" style={{ marginTop: '10px' }}>
+            <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{errorMsg}</span>
           </div>
-        </div>
-      )}
+        )}
 
-      {errorMsg && (
-        <div className="bm-callout bm-callout-danger">
-          <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>{errorMsg}</span>
-        </div>
-      )}
+        {successMsg && (
+          <div className="bm-callout bm-callout-success" style={{ marginTop: '10px' }}>
+            <ShieldCheck size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{successMsg}</span>
+          </div>
+        )}
 
-      {successMsg && (
-        <div className="bm-callout bm-callout-success">
-          <ShieldCheck size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>{successMsg}</span>
-        </div>
-      )}
+        {!canWrite && (
+          <div className="bm-section-meta" style={{ marginTop: '8px' }}>
+            只读，如需修改请联系管理员
+          </div>
+        )}
+      </section>
 
       {isEmptyState ? (
         <section className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
@@ -824,7 +805,7 @@ export default function CompanyProfilePanel({
               marginBottom: '18px',
             }}
           >
-            录入企业工商信息、开户银行、法人及授权代表后，编写与导出 Word/PDF 标书时将自动填充封面与商务表格；银行账号、身份证号与股东名单独立保密保存，绝不发送给外部 AI。
+            录入后，导出标书时自动填充封面与商务表格；银行账号、证件号和股东信息不会发送给外部 AI。
           </div>
           {canWrite && (
             <button type="button" onClick={handleStartCreate} className="bm-btn bm-btn-primary">
@@ -842,9 +823,6 @@ export default function CompanyProfilePanel({
                 <Building2 size={15} color="var(--color-primary)" />
                 <span>企业基础工商信息</span>
               </h3>
-              <span className="bm-section-meta">
-                AI 撰写商务标/资格审查表时仅引用脱敏字段名，导出时精确回填真实文本
-              </span>
             </div>
 
             <div
@@ -1017,7 +995,6 @@ export default function CompanyProfilePanel({
                   <Landmark size={15} color="var(--color-primary)" />
                   <span>开户银行与基本户信息</span>
                 </h3>
-                <span className="bm-badge bm-badge-neutral">银行账号绝不发送外部 AI</span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <div>
@@ -1038,7 +1015,7 @@ export default function CompanyProfilePanel({
                     value={form.bank_account}
                     disabled={!canWrite}
                     onChange={(e) => updateField('bank_account', e.target.value)}
-                    placeholder="仅用于导出标书时自动回填，绝不发送给外部 AI"
+                    placeholder="如：1100 1016 5000 5300 1234"
                     className="bm-input"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   />
@@ -1147,27 +1124,26 @@ export default function CompanyProfilePanel({
             }}
           >
             <div className="bm-card-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h3 className="bm-section-title">
-                  <Lock size={15} color="var(--color-warning-hover)" />
-                  <span>隐私身份信息专区（证件号与股东结构）</span>
-                </h3>
-                <span className="bm-badge bm-badge-warning">独立保密保存 · 绝不发送外部 AI</span>
-              </div>
-              {!canSensitive && (
-                <span className="bm-badge bm-badge-neutral">
-                  <Lock size={11} />
-                  隐私保护中 · 导出自动回填
-                </span>
-              )}
+              <h3 className="bm-section-title">
+                <Lock size={15} color="var(--color-warning-hover)" />
+                <span>隐私身份信息专区（证件号与股东结构）</span>
+              </h3>
             </div>
 
-            <div className="bm-callout bm-callout-warning" style={{ marginBottom: '14px' }}>
-              <ShieldCheck size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <div>
-                <strong>隐私保护说明：</strong>
-                本区身份证号与股东出资明细<strong>独立保存在系统安全库中</strong>，绝不进入参考文档库、绝不发送给任何外部 AI；导出 Word/PDF 标书时由系统自动安全回填（选择「技术标暗标」时会自动完全屏蔽）。
-              </div>
+            {/* 本页唯一的隐私说明：数据与普通档案字段同库保存，并无独立加密，故只陈述外发与回填规则 */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '6px',
+                marginBottom: '14px',
+                fontSize: '12.5px',
+                lineHeight: 1.55,
+                color: 'var(--color-text-secondary)',
+              }}
+            >
+              <ShieldCheck size={14} color="var(--color-warning-hover)" style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>银行账号、证件号和股东信息不会发送给外部 AI，导出时自动回填（暗标导出不填）。</span>
             </div>
 
             <div
@@ -1179,19 +1155,14 @@ export default function CompanyProfilePanel({
               }}
             >
               <div style={{ minWidth: 0 }}>
-                <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
-                  <span>法定代表人身份证号</span>
-                  <span style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontWeight: 400 }}>
-                    导出时自动回填
-                  </span>
-                </label>
+                <label className="bm-label">法定代表人身份证号</label>
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <input
                     type={showLegalId || legalIdMasked ? 'text' : 'password'}
                     value={form.legal_rep_id_no}
                     disabled={!canWrite || !canSensitive}
                     onChange={(e) => updateField('legal_rep_id_no', e.target.value)}
-                    placeholder={canSensitive ? '18 位居民身份证号（独立保密保存）' : '已受隐私保护（导出标书时自动回填）'}
+                    placeholder={canSensitive ? '18 位居民身份证号' : '无权限查看'}
                     className="bm-input"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   />
@@ -1200,6 +1171,7 @@ export default function CompanyProfilePanel({
                       type="button"
                       onClick={() => setShowLegalId((v) => !v)}
                       title={showLegalId ? '隐藏证件号' : '显示证件号'}
+                      aria-label={showLegalId ? '隐藏法定代表人证件号' : '显示法定代表人证件号'}
                       className="bm-btn bm-btn-secondary bm-btn-icon"
                     >
                       {showLegalId ? <EyeOff size={14} /> : <Eye size={14} />}
@@ -1209,19 +1181,14 @@ export default function CompanyProfilePanel({
               </div>
 
               <div style={{ minWidth: 0 }}>
-                <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
-                  <span>授权代表身份证号</span>
-                  <span style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontWeight: 400 }}>
-                    导出时自动回填
-                  </span>
-                </label>
+                <label className="bm-label">授权代表身份证号</label>
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <input
                     type={showAuthId || authIdMasked ? 'text' : 'password'}
                     value={form.authorized_rep_id_no}
                     disabled={!canWrite || !canSensitive}
                     onChange={(e) => updateField('authorized_rep_id_no', e.target.value)}
-                    placeholder={canSensitive ? '18 位居民身份证号（独立保密保存）' : '已受隐私保护（导出标书时自动回填）'}
+                    placeholder={canSensitive ? '18 位居民身份证号' : '无权限查看'}
                     className="bm-input"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   />
@@ -1230,6 +1197,7 @@ export default function CompanyProfilePanel({
                       type="button"
                       onClick={() => setShowAuthId((v) => !v)}
                       title={showAuthId ? '隐藏证件号' : '显示证件号'}
+                      aria-label={showAuthId ? '隐藏授权代表证件号' : '显示授权代表证件号'}
                       className="bm-btn bm-btn-secondary bm-btn-icon"
                     >
                       {showAuthId ? <EyeOff size={14} /> : <Eye size={14} />}
@@ -1309,6 +1277,7 @@ export default function CompanyProfilePanel({
                             type="button"
                             onClick={() => handleRemoveShareholder(idx)}
                             title="移除该股东"
+                            aria-label="移除该股东"
                             className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                           >
                             <Trash2 size={13} color="var(--color-danger)" />
@@ -1465,6 +1434,7 @@ export default function CompanyProfilePanel({
                                 type="button"
                                 onClick={() => handleRemoveShareholder(idx)}
                                 title="移除该股东"
+                                aria-label="移除该股东"
                                 className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                               >
                                 <Trash2 size={13} color="var(--color-danger)" />
@@ -1506,6 +1476,7 @@ export default function CompanyProfilePanel({
                 <button
                   type="button"
                   onClick={() => setShowExtraFields((v) => !v)}
+                  aria-expanded={showExtraFields}
                   className="bm-btn bm-btn-ghost bm-btn-sm"
                 >
                   {showExtraFields ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -1558,6 +1529,7 @@ export default function CompanyProfilePanel({
                               type="button"
                               onClick={() => handleRemoveExtraField(idx)}
                               title="删除字段"
+                              aria-label="删除字段"
                               className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                               style={{ flexShrink: 0 }}
                             >
@@ -1597,6 +1569,7 @@ export default function CompanyProfilePanel({
                           type="button"
                           onClick={() => handleRemoveExtraField(idx)}
                           title="删除字段"
+                          aria-label="删除字段"
                           className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                         >
                           <Trash2 size={13} color="var(--color-danger)" />
@@ -1628,6 +1601,7 @@ export default function CompanyProfilePanel({
               <button
                 type="button"
                 onClick={() => setShowPlaceholders((v) => !v)}
+                aria-expanded={showPlaceholders}
                 className="bm-btn bm-btn-ghost bm-btn-sm"
               >
                 {showPlaceholders ? <ChevronUp size={13} /> : <ChevronDown size={13} />}

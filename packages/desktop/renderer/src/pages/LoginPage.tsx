@@ -10,7 +10,6 @@ import {
   Loader2,
   Pencil,
   Server,
-  ShieldCheck,
 } from 'lucide-react';
 import logoImg from '../assets/logo.png';
 import WindowControls from '../components/layout/WindowControls';
@@ -665,29 +664,31 @@ export default function LoginPage() {
         )}
 
         {feishuExchanging && (
-          <div
-            className="bm-callout"
-            style={{
-              marginBottom: '16px',
-              background: '#eff6ff',
-              borderColor: '#bfdbfe',
-              color: '#1d4ed8',
-              alignItems: 'center',
-            }}
-          >
+          <div className="bm-callout bm-callout-info" style={{ marginBottom: '16px', alignItems: 'center' }}>
             <Loader2 size={15} style={{ flexShrink: 0, animation: 'spin 1s linear infinite' }} />
             <span>飞书授权成功，正在验证并进入工作台...</span>
           </div>
         )}
 
+        {/* 认证方式探测完成前不渲染登录表单，避免只开飞书时密码表单先出现再消失 */}
+        {!providersLoaded && (
+          <div
+            role="status"
+            aria-label="正在获取登录方式"
+            style={{ display: 'flex', justifyContent: 'center', padding: '36px 0' }}
+          >
+            <Loader2 size={20} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite' }} />
+          </div>
+        )}
+
         {/* 飞书 OAuth 2.0 登录入口 */}
-        {feishuEnabled && (
+        {providersLoaded && feishuEnabled && (
           <div style={{ marginBottom: passwordEnabled ? '18px' : '6px' }}>
             {desktopPollSession ? (
               <div
                 style={{
-                  border: '1px solid #bfdbfe',
-                  background: '#eff6ff',
+                  border: '1px solid var(--color-primary-border)',
+                  background: 'var(--color-primary-light)',
                   borderRadius: '12px',
                   padding: '16px',
                   textAlign: 'center',
@@ -700,14 +701,14 @@ export default function LoginPage() {
                     gap: '8px',
                     fontSize: '13.5px',
                     fontWeight: 600,
-                    color: '#1d4ed8',
+                    color: 'var(--color-primary)',
                     marginBottom: '6px',
                   }}
                 >
                   <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                   <span>正在等待浏览器完成飞书授权...</span>
                 </div>
-                <p style={{ fontSize: '12px', color: '#475569', margin: '0 0 12px', lineHeight: 1.5 }}>
+                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '0 0 12px', lineHeight: 1.5 }}>
                   请在已打开的系统浏览器中完成飞书扫码或授权确认，完成后本窗口将自动登录。
                 </p>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -767,27 +768,10 @@ export default function LoginPage() {
                 <span>{feishuLoading ? '正在连接飞书登录...' : '使用飞书登录'}</span>
               </button>
             )}
-
-            {!passwordEnabled && providersLoaded && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                  marginTop: '12px',
-                  fontSize: '12px',
-                  color: 'var(--color-text-secondary)',
-                }}
-              >
-                <ShieldCheck size={13} color="var(--color-primary)" />
-                <span>已启用企业飞书统一身份认证</span>
-              </div>
-            )}
           </div>
         )}
 
-        {feishuEnabled && passwordEnabled && (
+        {providersLoaded && feishuEnabled && passwordEnabled && (
           <div
             style={{
               display: 'flex',
@@ -804,7 +788,7 @@ export default function LoginPage() {
           </div>
         )}
 
-        {passwordEnabled && (
+        {providersLoaded && passwordEnabled && (
           <form onSubmit={handleLogin}>
             <div style={{ marginBottom: '16px' }}>
               <label className="bm-label" htmlFor="login-email">

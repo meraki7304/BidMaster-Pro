@@ -37,6 +37,10 @@ export type AgentSkillPanelView = 'agents' | 'skills';
 export interface AgentSkillSettingsPanelProps {
   agents: AgentModelConfig[];
   skills: SkillSummary[];
+  /** 智能体/技能列表加载中（用于区分加载中与真正为空） */
+  loading?: boolean;
+  /** 智能体/技能列表加载失败信息 */
+  loadError?: string | null;
   hubProviders: ModelProviderItem[];
   defaultLlmProviderId: string;
   defaultLlmModel: string;
@@ -96,13 +100,11 @@ const DEFAULT_MAX_ITERATIONS_BY_AGENT: Record<string, number> = {
 };
 
 const AGENT_RECOMMENDATION_HINTS: Record<string, string> = {
-  interpret: '推荐逻辑推理强、支持长文档阅读的模型（默认已调优）',
-  outline: '推荐综合规划能力强的对话模型（默认已调优）',
-  content: '推荐中文写作流畅、支持长文本输出的模型（默认已调优）',
-  check: '推荐严谨细致、指令遵循度高的模型（默认已调优）',
-  format: '保持跟随全局默认模型即可',
-  final_check: '推荐综合判断严谨的强推理模型（默认已调优）',
-  export: '保持跟随全局默认模型即可',
+  interpret: '推荐逻辑推理强、支持长文档阅读的模型',
+  outline: '推荐综合规划能力强的对话模型',
+  content: '推荐中文写作流畅、支持长文本输出的模型',
+  check: '推荐严谨细致、指令遵循度高的模型',
+  final_check: '推荐综合判断严谨的强推理模型',
 };
 
 const CUSTOM_INSTRUCTION_EXAMPLES: Array<{ label: string; text: string }> = [
@@ -130,15 +132,15 @@ const SKILL_CN_NAMES: Record<string, string> = {
   scoring_matrix: '评分标准矩阵拆解',
   risk_alert: '废标风险预警分析',
   interpret_export: '解读报告导出',
-  outline_gen: '投标大纲智能生成',
+  outline_gen: '投标目录智能生成',
   structure_template: '标书结构模板匹配',
   score_coverage: '评分点覆盖率核验',
   mandatory_req_extract: '实质性星标条款提取',
   content_gen: '章节正文智能撰写',
   content_expand: '章节内容深度扩写',
   knowledge_assist: '企业知识库检索辅助',
-  multi_agent_pipeline: '多环节流水线编排',
-  ai_image: '章节 AI 自动配图',
+  multi_agent_pipeline: '多智能体流水线编排',
+  ai_image: '章节 AI 配图',
   compliance_check: '商务与技术合规审查',
   pricing_check: '报价合规性核查',
   pricing_logic_check: '报价算术与逻辑校验',
@@ -161,7 +163,7 @@ const SKILL_CN_NAMES: Record<string, string> = {
   sample_report_check: '检测报告与样品核查',
   joint_bid_check: '联合体投标规范核查',
   ebid_submit_check: '电子标书上传规范检查',
-  full_check: '标书全量深度体检',
+  full_check: '标书全面体检',
   docx_format: 'Word 自动排版美化',
   pdf_export: 'PDF 格式转换导出',
   bid_docx_export: '完整标书 Word 组装导出',
@@ -329,6 +331,8 @@ function clampNumber(value: number, min: number, max: number): number {
 export default function AgentSkillSettingsPanel({
   agents,
   skills,
+  loading = false,
+  loadError = null,
   hubProviders,
   defaultLlmProviderId,
   defaultLlmModel,
@@ -350,6 +354,12 @@ export default function AgentSkillSettingsPanel({
   const [confirmDisableAgentName, setConfirmDisableAgentName] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // 单个智能体保存结果显示在底部保存栏旁（表单较长，顶部提示用户看不到）
+  const [agentSaveFeedback, setAgentSaveFeedback] = useState<{
+    agentName: string;
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // 编辑态辅助 UI 状态
   const [advancedExpanded, setAdvancedExpanded] = useState<Record<string, boolean>>({});
@@ -498,6 +508,8 @@ export default function AgentSkillSettingsPanel({
   ) => {
     const saved = savedAgentMap.get(agentName);
     if (!saved) return;
+    // 再次编辑后，上一次的保存结果已过期
+    setAgentSaveFeedback((prev) => (prev && prev.agentName === agentName ? null : prev));
     setDirtyDrafts((prev) => {
       const base = prev[agentName] ?? saved;
       const next = updater(base);
@@ -600,6 +612,7 @@ export default function AgentSkillSettingsPanel({
 
     setSavingAgentName(draft.name);
     setFeedback(null);
+    setAgentSaveFeedback(null);
     try {
       await llmApi.updateAgentModel(draft.name, {
         name: draft.name,
@@ -638,10 +651,14 @@ export default function AgentSkillSettingsPanel({
       setCustomMaxTokensMode((prev) => ({ ...prev, [draft.name]: false }));
       setCustomTopPMode((prev) => ({ ...prev, [draft.name]: false }));
       setCustomContextMode((prev) => ({ ...prev, [draft.name]: false }));
-      setFeedback({ type: 'success', text: `「${draft.display_name}」配置已保存并生效` });
+      setAgentSaveFeedback({ agentName: draft.name, type: 'success', text: '已保存并生效' });
     } catch (e: unknown) {
       if (!mountedRef.current) return;
-      setFeedback({ type: 'error', text: getApiErrorMessage(e, `保存「${draft.display_name}」配置失败`) });
+      setAgentSaveFeedback({
+        agentName: draft.name,
+        type: 'error',
+        text: getApiErrorMessage(e, `保存「${draft.display_name}」配置失败`),
+      });
     } finally {
       if (mountedRef.current) {
         setSavingAgentName('');
@@ -670,7 +687,7 @@ export default function AgentSkillSettingsPanel({
       setCustomModelAgent('');
       setCustomModelInput('');
       setConfirmResetAll(false);
-      setFeedback({ type: 'success', text: '已将全部智能体的模型、上下文参数、提示词与 Skill 恢复为默认值' });
+      setFeedback({ type: 'success', text: '已将全部智能体的模型、上下文参数、提示词与技能恢复为默认值' });
     } catch (e: unknown) {
       if (!mountedRef.current) return;
       setFeedback({ type: 'error', text: getApiErrorMessage(e, '恢复默认失败') });
@@ -708,7 +725,7 @@ export default function AgentSkillSettingsPanel({
       setViewingSkillDetail(res.data);
     } catch (e: unknown) {
       if (!mountedRef.current || skillDetailReqSeqRef.current !== seq) return;
-      setViewingSkillError(getApiErrorMessage(e, '加载 Skill 详情失败'));
+      setViewingSkillError(getApiErrorMessage(e, '加载技能详情失败'));
     } finally {
       if (mountedRef.current && skillDetailReqSeqRef.current === seq) {
         setViewingSkillLoading(false);
@@ -731,15 +748,44 @@ export default function AgentSkillSettingsPanel({
   const selectedAgentSaved = selectedAgentName ? savedAgentMap.get(selectedAgentName) || null : null;
   const selectedAgentDirty = selectedAgent ? isAgentDirty(selectedAgent.name) : false;
 
+  // 列表为空时区分加载中、加载失败与真正为空
+  const renderListPlaceholder = (emptyText: string) => {
+    if (loading) {
+      return (
+        <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px', gap: '8px' }}>
+          <Loader2 size={20} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite' }} />
+          <span>正在加载...</span>
+        </div>
+      );
+    }
+    if (loadError) {
+      return (
+        <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px', gap: '10px' }}>
+          <span style={{ color: 'var(--color-danger)' }}>{loadError}</span>
+          {onRefreshAll && (
+            <button
+              type="button"
+              onClick={() => void handleRefresh()}
+              disabled={refreshing}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              <RefreshCw size={13} />
+              <span>{refreshing ? '重试中...' : '重试'}</span>
+            </button>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
+        {emptyText}
+      </div>
+    );
+  };
+
   const renderAgentConfigView = () => {
     if (agents.length === 0) {
-      return (
-        <section className="bm-card bm-card-pad">
-          <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
-            暂无可配置的智能体，请稍后刷新重试
-          </div>
-        </section>
-      );
+      return <section className="bm-card bm-card-pad">{renderListPlaceholder('暂无可配置的智能体')}</section>;
     }
 
     const renderSelectedDetail = (agent: NormalizedAgentConfig) => {
@@ -901,32 +947,6 @@ export default function AgentSkillSettingsPanel({
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', flexShrink: 0 }}>
-              {selectedAgentDirty && (
-                <button
-                  type="button"
-                  onClick={() => discardAgentDraft(agent.name)}
-                  disabled={isAnySaving}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  放弃修改
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => void handleSaveAgent(agent)}
-                disabled={isAnySaving}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                {savingAgentName === agent.name ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <Save size={13} />
-                )}
-                <span>{savingAgentName === agent.name ? '保存中...' : '保存配置'}</span>
-              </button>
-            </div>
           </div>
 
           {!agent.enabled && (
@@ -936,19 +956,19 @@ export default function AgentSkillSettingsPanel({
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
                 <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-                <span>当前环节已停用，业务流程调用此环节时将被拦截。如需恢复请点击右侧按钮重新启用。</span>
+                <span>该智能体已停用，业务流程调用时会被拦截。点击「恢复启用」后保存即可恢复。</span>
               </span>
               <button
                 type="button"
                 onClick={() => updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: true }))}
-                className="bm-btn bm-btn-primary bm-btn-sm"
+                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 恢复启用
               </button>
             </div>
           )}
 
-          {/* 主配置 1：本环节使用模型 */}
+          {/* 主配置 1：该智能体使用的模型 */}
           <div
             style={{
               padding: '16px',
@@ -971,7 +991,7 @@ export default function AgentSkillSettingsPanel({
             >
               <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
                 <Cpu size={15} color="var(--color-primary)" />
-                <span>一、本环节使用模型</span>
+                <span>一、使用模型</span>
               </h4>
               {recHint && (
                 <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
@@ -985,8 +1005,8 @@ export default function AgentSkillSettingsPanel({
                 <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
                 <span>
                   {onNavigateToLlm
-                    ? '当前尚未在「模型配置」中配置可用模型平台；本环节默认跟随全局对话模型运行。'
-                    : '当前账号无模型池管理权限，或管理员尚未配置可用模型；本环节将默认跟随系统全局对话模型运行。'}
+                    ? '尚未在「模型配置」中配置可用模型平台，将跟随全局对话模型运行。'
+                    : '当前账号无模型配置权限，或管理员尚未配置可用模型，将跟随全局对话模型运行。'}
                 </span>
               </div>
             )}
@@ -1018,11 +1038,11 @@ export default function AgentSkillSettingsPanel({
                     </option>
                   ))}
                 </select>
-                <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                  {selectedProviderId
-                    ? `单独使用「${effectiveProvider?.name || selectedProviderId}」平台`
-                    : '默认跟随全局对话模型，无需逐个环节重复设置'}
-                </div>
+                {selectedProviderId && (
+                  <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                    单独使用「{effectiveProvider?.name || selectedProviderId}」平台
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1128,12 +1148,12 @@ export default function AgentSkillSettingsPanel({
                     gap: '8px',
                   }}
                 >
-                  <span>
-                    当前生效：
-                    <strong style={{ color: 'var(--color-text-body)', fontWeight: 500 }}>
-                      {agent.model || (defaultLlmModel ? `跟随默认（${defaultLlmModel}）` : '跟随全局默认')}
-                    </strong>
-                  </span>
+                  {agent.model && (
+                    <span>
+                      当前生效：
+                      <strong style={{ color: 'var(--color-text-body)', fontWeight: 500 }}>{agent.model}</strong>
+                    </span>
+                  )}
                   {agent.model && (
                     <button
                       type="button"
@@ -1143,7 +1163,7 @@ export default function AgentSkillSettingsPanel({
                       }}
                       style={{
                         fontSize: '12px',
-                        color: 'var(--color-danger)',
+                        color: 'var(--color-primary)',
                         background: 'none',
                         border: 'none',
                         cursor: 'pointer',
@@ -1225,10 +1245,6 @@ export default function AgentSkillSettingsPanel({
               </div>
             </div>
 
-            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
-              在此写明贵公司的投标口径、禁令或突出优势，每次执行「{agent.display_name}」时 AI 都会自动遵守，无需修改复杂底层参数。
-            </div>
-
             <textarea
               rows={4}
               maxLength={4000}
@@ -1262,7 +1278,7 @@ export default function AgentSkillSettingsPanel({
             </div>
           </div>
 
-          {/* 默认折叠：高级开发者参数（系统默认已调优，一般无需修改） */}
+          {/* 默认折叠：高级参数 */}
           <div
             style={{
               border: '1px solid var(--color-border)',
@@ -1298,11 +1314,10 @@ export default function AgentSkillSettingsPanel({
                 )}
                 <SlidersHorizontal size={14} color="var(--color-text-secondary)" />
                 <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                  高级开发者参数（系统默认已调优，一般无需修改）
+                  高级参数
                 </span>
                 {isPromptCustomized && <span className="bm-badge bm-badge-primary">自定义提示词</span>}
                 {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">自定义技能</span>}
-                {!agent.enabled && <span className="bm-badge bm-badge-danger">环节已停用</span>}
               </div>
               <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', flexShrink: 0 }}>
                 {isAdvancedOpen ? '收起' : '展开'}
@@ -1313,7 +1328,7 @@ export default function AgentSkillSettingsPanel({
               <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                   <span>
-                    内部环节标识：
+                    内部标识：
                     <code
                       style={{
                         fontFamily: 'var(--font-mono)',
@@ -1326,7 +1341,6 @@ export default function AgentSkillSettingsPanel({
                       {agent.name}
                     </code>
                   </span>
-                  <span>非专业人员建议保持默认配置</span>
                 </div>
 
                 {/* 生成与上下文微调参数 */}
@@ -1791,7 +1805,7 @@ export default function AgentSkillSettingsPanel({
                       />
                     </label>
                     <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
-                      开启后执行任务时自动带入当前项目的招标解读摘要与大纲结构
+                      开启后执行任务时自动带入当前项目的招标解读摘要与目录结构
                     </div>
                   </div>
                 </div>
@@ -1842,9 +1856,7 @@ export default function AgentSkillSettingsPanel({
                       )}
                       <FileText size={13} color="var(--color-primary)" />
                       <span>底层系统提示词 (system_prompt)</span>
-                      <span className={`bm-badge ${isPromptCustomized ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
-                        {isPromptCustomized ? '已自定义' : '默认'}
-                      </span>
+                      {isPromptCustomized && <span className="bm-badge bm-badge-primary">已自定义</span>}
                     </button>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -1922,7 +1934,7 @@ export default function AgentSkillSettingsPanel({
                       <div className="bm-head-title">
                         <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
                           <Layers size={14} color="var(--color-primary)" />
-                          <span>已绑定的业务技能模块 (Skill)</span>
+                          <span>已绑定的技能</span>
                         </h4>
                       </div>
 
@@ -1943,7 +1955,8 @@ export default function AgentSkillSettingsPanel({
                             setShowSkillPicker((prev) => !prev);
                             setSkillPickerQuery('');
                           }}
-                          className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+                          className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-secondary' : 'bm-btn-soft'}`}
+                          aria-expanded={showSkillPicker}
                         >
                           <Plus size={13} />
                           <span>{showSkillPicker ? '收起技能库' : '挂载其他技能'}</span>
@@ -1955,7 +1968,6 @@ export default function AgentSkillSettingsPanel({
                       <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
                         已启用 {enabledCount} / {unionSkillNames.length}
                       </span>
-                      {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">已自定义绑定</span>}
                     </div>
                   </div>
 
@@ -2022,7 +2034,7 @@ export default function AgentSkillSettingsPanel({
                         <div style={{ padding: '16px', textAlign: 'center', fontSize: '12.5px', color: 'var(--color-text-muted)' }}>
                           {skillPickerQuery.trim()
                             ? `未找到匹配「${skillPickerQuery}」的可挂载技能`
-                            : '平台全部技能均已挂载到当前环节'}
+                            : '平台全部技能均已挂载到当前智能体'}
                         </div>
                       ) : (
                         <div
@@ -2126,7 +2138,7 @@ export default function AgentSkillSettingsPanel({
                         border: '1px dashed var(--color-border-strong)',
                       }}
                     >
-                      该环节暂未关联技能模块，点击右上角「挂载其他技能」可按需添加。
+                      该智能体暂未关联技能，可点击「挂载其他技能」按需添加。
                     </div>
                   ) : (
                     <div
@@ -2233,21 +2245,12 @@ export default function AgentSkillSettingsPanel({
                               style={{
                                 display: 'flex',
                                 alignItems: 'center',
-                                justifyContent: 'space-between',
+                                justifyContent: 'flex-end',
                                 gap: '8px',
                                 paddingTop: '6px',
                                 borderTop: '1px solid var(--color-surface-muted)',
                               }}
                             >
-                              <span
-                                style={{
-                                  fontSize: '11.5px',
-                                  color: isChecked ? 'var(--color-success)' : 'var(--color-text-muted)',
-                                  fontWeight: 500,
-                                }}
-                              >
-                                {isChecked ? '已授权调用' : '已取消启用'}
-                              </span>
                               <button
                                 type="button"
                                 onClick={() => void handleViewSkillDetail(meta)}
@@ -2265,7 +2268,8 @@ export default function AgentSkillSettingsPanel({
                   )}
                 </div>
 
-                {/* 高危启停开关（带二次确认，防止误停核心环节导致业务报错） */}
+                {/* 停用开关（带二次确认，防止误停核心智能体导致业务报错）；已停用时由顶部警示条恢复启用 */}
+                {agent.enabled && (
                 <div
                   style={{
                     padding: '12px 14px',
@@ -2280,17 +2284,14 @@ export default function AgentSkillSettingsPanel({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
                     <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                       <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                        环节启用状态（高危开关）
+                        停用智能体
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-                        {agent.enabled
-                          ? `当前已启用「${agent.display_name}」。停用后标书流程中该环节将被阻断，请谨慎操作。`
-                          : `「${agent.display_name}」当前处于停用状态，需重新启用并保存后才能恢复该业务功能。`}
+                        停用后标书流程中「{agent.display_name}」相关功能将被阻断，请谨慎操作。
                       </div>
                     </div>
 
-                    {agent.enabled ? (
-                      confirmDisableAgentName === agent.name ? (
+                    {confirmDisableAgentName === agent.name ? (
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                           <button
                             type="button"
@@ -2300,7 +2301,7 @@ export default function AgentSkillSettingsPanel({
                             }}
                             className="bm-btn bm-btn-danger bm-btn-sm"
                           >
-                            确认停用该环节
+                            确认停用
                           </button>
                           <button
                             type="button"
@@ -2317,44 +2318,57 @@ export default function AgentSkillSettingsPanel({
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                           style={{ color: 'var(--color-danger)', borderColor: 'var(--color-danger)' }}
                         >
-                          停用本环节
+                          停用此智能体
                         </button>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: true }))}
-                        className="bm-btn bm-btn-primary bm-btn-sm"
-                      >
-                        重新启用
-                      </button>
-                    )}
+                      )}
                   </div>
                   {confirmDisableAgentName === agent.name && (
                     <div style={{ fontSize: '12px', color: 'var(--color-danger)', lineHeight: 1.5 }}>
-                      确认要停用「{agent.display_name}」吗？停用并保存后，所有成员使用该功能时都会收到“智能体已停用”拦截提示。
+                      确认要停用「{agent.display_name}」吗？停用并保存后，所有成员使用该功能时都会收到「智能体已停用」拦截提示。
                     </div>
                   )}
                 </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* 底部保存条 */}
+          {/* 底部保存条：固定在可视区底部，保存结果就近显示 */}
           <div
             style={{
+              position: 'sticky',
+              bottom: 0,
+              zIndex: 2,
+              background: 'var(--color-surface)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: '12px',
               flexWrap: 'wrap',
-              paddingTop: '12px',
+              padding: '12px 0',
               borderTop: '1px solid var(--color-border)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0, fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              <span>保存后立即对「{agent.display_name}」的后续任务生效。</span>
-              {selectedAgentDirty && <span className="bm-badge bm-badge-warning">有未保存修改</span>}
+            <div
+              role="status"
+              style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0, fontSize: '12.5px' }}
+            >
+              {agentSaveFeedback && agentSaveFeedback.agentName === agent.name && (
+                <>
+                  {agentSaveFeedback.type === 'success' ? (
+                    <CheckCircle2 size={14} color="var(--color-success)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <XCircle size={14} color="var(--color-danger)" style={{ flexShrink: 0 }} />
+                  )}
+                  <span
+                    style={{
+                      color: agentSaveFeedback.type === 'success' ? 'var(--color-success)' : 'var(--color-danger)',
+                    }}
+                  >
+                    {agentSaveFeedback.text}
+                  </span>
+                </>
+              )}
             </div>
             <div
               style={{
@@ -2387,7 +2401,7 @@ export default function AgentSkillSettingsPanel({
                 ) : (
                   <Save size={14} />
                 )}
-                <span>{savingAgentName === agent.name ? '保存中...' : '保存当前环节配置'}</span>
+                <span>{savingAgentName === agent.name ? '保存中...' : '保存配置'}</span>
               </button>
             </div>
           </div>
@@ -2409,7 +2423,6 @@ export default function AgentSkillSettingsPanel({
           <div className="bm-card-header" style={{ marginBottom: '10px' }}>
             <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
               <span>智能体列表</span>
-              <span className="bm-tab-count">{agents.length}</span>
             </h4>
           </div>
           <div
@@ -2510,31 +2523,25 @@ export default function AgentSkillSettingsPanel({
                     {effective.model || '跟随全局默认模型'}
                   </div>
 
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      flexWrap: 'wrap',
-                      marginTop: '6px',
-                      paddingLeft: isMobile ? 0 : '20px',
-                    }}
-                  >
-                    <span
-                      className={`bm-badge ${effective.skills.length > 0 ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                      style={{ height: '19px', fontSize: '10.5px', fontVariantNumeric: 'tabular-nums' }}
+                  {ctxBadge && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        flexWrap: 'wrap',
+                        marginTop: '6px',
+                        paddingLeft: isMobile ? 0 : '20px',
+                      }}
                     >
-                      已绑定 {effective.skills.length} 个 Skill
-                    </span>
-                    {ctxBadge && (
                       <span
                         className="bm-badge bm-badge-neutral"
                         style={{ height: '19px', fontSize: '10.5px', fontVariantNumeric: 'tabular-nums' }}
                       >
                         {ctxBadge}
                       </span>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -2588,7 +2595,7 @@ export default function AgentSkillSettingsPanel({
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <Layers size={15} color="var(--color-primary)" />
-              <span>平台已注册 Skill 库</span>
+              <span>平台技能库</span>
               <span className="bm-tab-count">
                 {filteredSkills.length === skills.length
                   ? skills.length
@@ -2607,7 +2614,7 @@ export default function AgentSkillSettingsPanel({
             }}
           >
             <select
-              aria-label="按所属智能体筛选 Skill"
+              aria-label="按所属智能体筛选技能"
               value={libraryAgentFilter}
               onChange={(e) => setLibraryAgentFilter(e.target.value)}
               className="bm-select bm-select-sm"
@@ -2654,12 +2661,10 @@ export default function AgentSkillSettingsPanel({
         </div>
 
         {skills.length === 0 ? (
-          <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
-            暂无注册的 Skill
-          </div>
+          renderListPlaceholder('暂无注册的技能')
         ) : filteredSkills.length === 0 ? (
           <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
-            未找到符合当前筛选条件的 Skill
+            未找到符合当前筛选条件的技能
           </div>
         ) : (
           <div
@@ -2876,7 +2881,7 @@ export default function AgentSkillSettingsPanel({
                   type="button"
                   onClick={closeSkillDetailModal}
                   className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  aria-label="关闭 Skill 详情"
+                  aria-label="关闭技能详情"
                 >
                   <X size={15} />
                 </button>
@@ -2931,7 +2936,7 @@ export default function AgentSkillSettingsPanel({
             {viewingSkillLoading && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                <span>正在加载 Skill 详细配置与说明...</span>
+                <span>正在加载技能详细配置与说明...</span>
               </div>
             )}
 
@@ -3088,13 +3093,13 @@ export default function AgentSkillSettingsPanel({
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
           <h3 className="bm-section-title">
             <Bot size={15} color="var(--color-primary)" />
-            <span>智能体模型与 Skill 配置</span>
+            <span>智能体模型与技能配置</span>
           </h3>
 
           <div
             className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
             role="tablist"
-            aria-label="智能体与 Skill 视图切换"
+            aria-label="智能体与技能视图切换"
             style={isMobile ? { maxWidth: '100%' } : undefined}
           >
             <button
@@ -3116,7 +3121,7 @@ export default function AgentSkillSettingsPanel({
               className={`bm-segmented-item${activeView === 'skills' ? ' is-active' : ''}`}
             >
               <Layers size={13} />
-              <span>全部 Skill 库</span>
+              <span>全部技能库</span>
               <span className="bm-tab-count">{skills.length}</span>
             </button>
           </div>
@@ -3171,6 +3176,14 @@ export default function AgentSkillSettingsPanel({
           )}
         </div>
       </div>
+
+      {/* 列表已有数据时刷新失败：保留旧数据并明确提示 */}
+      {loadError && (agents.length > 0 || skills.length > 0) && (
+        <div className="bm-callout bm-callout-danger" role="alert">
+          <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span>{loadError}</span>
+        </div>
+      )}
 
       {feedback && (
         <div

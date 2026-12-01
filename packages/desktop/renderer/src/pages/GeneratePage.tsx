@@ -90,7 +90,6 @@ import { usePreferencesStore } from '../stores/preferencesStore';
 import { useResponsive } from '../hooks/useResponsive';
 import { hasPermission } from '../utils/permissions';
 import StepHeader from '../components/common/StepHeader';
-import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip, { InfoTip } from '../components/common/Tooltip';
 
 const STRUCTURE_TEMPLATES = [
@@ -127,7 +126,7 @@ const STRUCTURE_TEMPLATES = [
 ];
 
 const GEN_MODE_SHORT_LABELS: Record<string, string> = {
-  A: '知识库+大纲',
+  A: '知识库+目录',
   B: '仅用知识库',
   C: '按招标要求',
   D: '自由扩充',
@@ -239,6 +238,64 @@ const PIPELINE_STAGE_GATE: Record<string, string> = {
 };
 
 const AI_ILLUSTRATION_PREFS_KEY = 'bidmaster_ai_illustration_prefs';
+
+// 页面统一确认弹窗承载的待确认动作
+type PendingConfirmAction =
+  | { type: 'generate_outline'; feedback?: string }
+  | { type: 'save_outline'; nodes: OutlineNode[] }
+  | { type: 'replace_structure'; structureType: string; tplLabel: string; nodes: OutlineNode[] }
+  | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
+  | { type: 'switch_section'; targetSection: 'outline' | 'generate' }
+  | { type: 'switch_chapter'; chapterId: string }
+  | { type: 'batch_force_regenerate' }
+  | { type: 'restore_version'; versionId: string }
+  | { type: 'apply_refine' }
+  | { type: 'leave_page'; to: string }
+  | { type: 'clear_suggestions' }
+  | { type: 'discard_outline' }
+  | { type: 'reload_outline' }
+  | { type: 'reset_review' };
+
+function getConfirmDialogCopy(action: PendingConfirmAction | null): {
+  title: string;
+  cancelLabel: string;
+  confirmLabel: string;
+} {
+  switch (action?.type) {
+    case 'save_outline':
+      return { title: '确认保存目录并删除章节', cancelLabel: '取消', confirmLabel: '确认删除并保存目录' };
+    case 'replace_structure':
+    case 'replace_structure_async':
+      return { title: '覆盖目录确认', cancelLabel: '取消', confirmLabel: '确认覆盖并替换目录' };
+    case 'switch_section':
+      return { title: '目录有未保存修改', cancelLabel: '留在目录页', confirmLabel: '继续切换' };
+    case 'switch_chapter':
+      return { title: '当前章节有未保存修改', cancelLabel: '留在本章', confirmLabel: '放弃修改并切换' };
+    case 'batch_force_regenerate':
+      return { title: '确认批量重新生成全部章节', cancelLabel: '取消', confirmLabel: '确认重新生成全部章节' };
+    case 'restore_version':
+      return { title: '当前章节有未保存修改', cancelLabel: '留在本章', confirmLabel: '放弃修改并回退' };
+    case 'apply_refine':
+      return { title: '当前章节有未保存修改', cancelLabel: '取消', confirmLabel: '覆盖并应用精修' };
+    case 'leave_page':
+      return { title: '有未保存的修改', cancelLabel: '留在本页', confirmLabel: '放弃修改并离开' };
+    case 'clear_suggestions':
+      return { title: '清空历史修改建议', cancelLabel: '取消', confirmLabel: '确认清空' };
+    case 'discard_outline':
+      return { title: '放弃目录修改', cancelLabel: '取消', confirmLabel: '放弃修改' };
+    case 'reload_outline':
+      return { title: '重新加载已存目录', cancelLabel: '取消', confirmLabel: '放弃修改并重新加载' };
+    case 'reset_review':
+      return { title: '重置审核', cancelLabel: '取消', confirmLabel: '确认重置' };
+    case 'generate_outline':
+      if (action.feedback) {
+        return { title: '确认按意见重写目录', cancelLabel: '取消', confirmLabel: '确认覆盖并按意见重写' };
+      }
+      return { title: '覆盖目录确认', cancelLabel: '取消', confirmLabel: '确认覆盖并重新生成' };
+    default:
+      return { title: '覆盖目录确认', cancelLabel: '取消', confirmLabel: '确认覆盖并重新生成' };
+  }
+}
 
 interface BatchActiveChapterItem {
   chapter_id: string;
@@ -562,7 +619,7 @@ function ChapterRichPreview({
   let tableBuf: string[][] = [];
   let figureRendered = false;
 
-  const renderFigureSlot = (captionText: string, key: string, appendedAtEnd = false) => {
+  const renderFigureSlot = (captionText: string, key: string) => {
     const cleanCaption = (captionText || `${chapterTitle || '本章'}示意图`).trim();
     if (illustrationUrl) {
       return (
@@ -603,9 +660,6 @@ function ChapterRichPreview({
             }}
           >
             <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>{cleanCaption}</span>
-            <span className="bm-badge bm-badge-success">
-              {appendedAtEnd ? '导出 Word/PDF 时自动附于章末' : '导出 Word/PDF 时在此处原位嵌入'}
-            </span>
             <button
               type="button"
               onClick={onOpenIllustrationSettings}
@@ -638,14 +692,12 @@ function ChapterRichPreview({
           <ImageIcon size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
           <div style={{ fontSize: '12.5px', lineHeight: 1.5, color: 'var(--color-text-body)' }}>
             <strong>建议配图位置：</strong>《{cleanCaption}》
-            <span style={{ color: 'var(--color-text-muted)', marginLeft: '6px' }}>
-              （未生成配图时，导出 Word/PDF 会自动忽略此提示）
-            </span>
           </div>
         </div>
         <button
           type="button"
           disabled={aiImageLoading}
+          title="未生成配图时，导出 Word/PDF 会自动忽略此占位"
           onClick={() => onGenerateForPlaceholder(cleanCaption)}
           className="bm-btn bm-btn-soft bm-btn-sm"
           style={{ height: '26px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
@@ -718,6 +770,7 @@ function ChapterRichPreview({
       blocks.push(
         <div
           key={`cert-${idx}`}
+          title="导出 Word/PDF 时将从企业证照库自动居中贴图并叠加防盗用水印（技术标暗标模式下自动屏蔽）"
           style={{
             margin: '12px 0',
             padding: '11px 14px',
@@ -751,9 +804,6 @@ function ChapterRichPreview({
                     <span>隐私保护原件</span>
                   </span>
                 )}
-              </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                导出 Word/PDF 时将从企业证照库自动居中贴图并叠加防盗用水印（技术标暗标模式下自动屏蔽）
               </div>
             </div>
           </div>
@@ -797,6 +847,7 @@ function ChapterRichPreview({
                 <strong style={{ color: 'var(--color-text)' }}>股东名单及出资结构表</strong>
                 <span
                   className="bm-badge"
+                  title="导出时直接从企业档案生成标准股东信息表格（暗标模式下自动屏蔽）"
                   style={{
                     background: '#ffffff',
                     color: '#6d28d9',
@@ -806,9 +857,6 @@ function ChapterRichPreview({
                   <Lock size={10} />
                   <span>导出自动生成表格 · 不传 AI</span>
                 </span>
-              </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                导出时直接从企业档案生成标准股东信息表格（暗标模式下自动屏蔽）
               </div>
             </div>
           </div>
@@ -887,7 +935,7 @@ function ChapterRichPreview({
   }
 
   if (illustrationUrl && !figureRendered) {
-    blocks.push(renderFigureSlot(`${chapterTitle || '本章'}示意图`, 'fig-end', true));
+    blocks.push(renderFigureSlot(`${chapterTitle || '本章'}示意图`, 'fig-end'));
   }
 
   return <div>{blocks}</div>;
@@ -1156,6 +1204,7 @@ function ScoreCoveragePanel({
             )}
             <button
               type="button"
+              aria-expanded={showTable}
               onClick={() => setShowTable((prev) => !prev)}
               className="bm-btn bm-btn-secondary bm-btn-sm"
             >
@@ -1185,25 +1234,6 @@ function ScoreCoveragePanel({
             <strong style={{ fontSize: '15px', color: rateColor, fontVariantNumeric: 'tabular-nums' }}>
               {String(cData.coverage_rate ?? '0').replace('%', '')}%
             </strong>
-            <div
-              style={{
-                width: '64px',
-                height: '6px',
-                background: 'var(--color-surface-muted)',
-                borderRadius: '999px',
-                overflow: 'hidden',
-              }}
-            >
-              <div
-                style={{
-                  width: `${Math.min(100, Math.max(0, coverageRateNum))}%`,
-                  height: '100%',
-                  background: rateColor,
-                  borderRadius: '999px',
-                  transition: 'width 0.35s ease',
-                }}
-              />
-            </div>
             <span
               className={`bm-badge ${
                 coverageRateNum >= 90
@@ -1246,7 +1276,7 @@ function ScoreCoveragePanel({
         </div>
       )}
 
-      {/* 展开后显示筛选栏与评分细则 ↔ 投标大纲逐项对照表 */}
+      {/* 展开后显示筛选栏与评分细则 ↔ 标书目录逐项对照表 */}
       {showTable && (
         <>
           <div className="bm-toolbar">
@@ -1287,7 +1317,7 @@ function ScoreCoveragePanel({
             </div>
           </div>
 
-      {/* 评分细则 ↔ 投标大纲逐项对照表 */}
+      {/* 评分细则 ↔ 标书目录逐项对照表 */}
       {filteredRows.length > 0 ? (
         <div
           className="bm-table-wrap"
@@ -1301,7 +1331,7 @@ function ScoreCoveragePanel({
                 <th style={{ width: '170px' }}>评分项名称</th>
                 <th style={{ width: '74px' }}>分值</th>
                 <th>评分标准要求</th>
-                <th style={{ width: '220px' }}>对应大纲章节 / 建议补充章节</th>
+                <th style={{ width: '220px' }}>对应目录章节 / 建议补充章节</th>
                 <th style={{ width: '124px', textAlign: 'center' }}>操作</th>
               </tr>
             </thead>
@@ -1358,7 +1388,7 @@ function ScoreCoveragePanel({
                             fontWeight: 500,
                           }}
                         >
-                          {row.matched_section || '已匹配大纲章节'}
+                          {row.matched_section || '已匹配目录章节'}
                         </span>
                       ) : (
                         <div>
@@ -1375,10 +1405,10 @@ function ScoreCoveragePanel({
                     </td>
                     <td style={{ verticalAlign: 'top', textAlign: 'center' }}>
                       {row.covered ? (
-                        <span style={{ fontSize: '12px', color: 'var(--color-success)', fontWeight: 500 }}>已覆盖</span>
+                        <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                       ) : alreadyInOutline ? (
                         <span className="bm-badge bm-badge-success">
-                          <Check size={11} /> 已在大纲中
+                          <Check size={11} /> 已在目录中
                         </span>
                       ) : (
                         <button
@@ -1439,6 +1469,7 @@ export default function GeneratePage() {
       : 'outline',
   );
   const [error, setError] = useState<string>('');
+  const errorBarRef = useRef<HTMLDivElement | null>(null);
 
   // Tab 1: Outline & Template Library & Live Score Coverage
   const [loading, setLoading] = useState(false);
@@ -1456,6 +1487,9 @@ export default function GeneratePage() {
     totalItems: number;
   } | null>(null);
   const [outlineDirty, setOutlineDirty] = useState(false);
+  // 点击「AI 生成目录」后到真正提交前的探测阶段（查询运行中任务 / 已有目录），防止连点重复提交
+  const [outlineGenChecking, setOutlineGenChecking] = useState(false);
+  const outlineGenCheckingRef = useRef(false);
   const [outlineSaving, setOutlineSaving] = useState(false);
   const [outlineSaveMsg, setOutlineSaveMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [editingNode, setEditingNode] = useState<string | null>(null);
@@ -1474,16 +1508,12 @@ export default function GeneratePage() {
   const structurePollTokenRef = useRef(0);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
   const [overwriteMsg, setOverwriteMsg] = useState<string>('');
-  const [pendingConfirmAction, setPendingConfirmAction] = useState<
-    | { type: 'generate_outline'; feedback?: string }
-    | { type: 'save_outline'; nodes: OutlineNode[] }
-    | { type: 'replace_structure'; structureType: string; tplLabel: string; nodes: OutlineNode[] }
-    | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
-    | { type: 'switch_section'; targetSection: 'outline' | 'generate' }
-    | { type: 'switch_chapter'; chapterId: string }
-    | { type: 'batch_force_regenerate' }
-    | null
-  >(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingConfirmAction | null>(null);
+  const openConfirmDialog = (action: PendingConfirmAction, message: string) => {
+    setPendingConfirmAction(action);
+    setOverwriteMsg(message);
+    setShowOverwriteConfirm(true);
+  };
   const [hasSavedOutline, setHasSavedOutline] = useState(false);
   const [outlineCoverageStale, setOutlineCoverageStale] = useState(false);
   const [showRegenBar, setShowRegenBar] = useState(false);
@@ -1574,6 +1604,8 @@ export default function GeneratePage() {
   const [pipelineGateNotes, setPipelineGateNotes] = useState<Record<string, string>>({});
   const [pipelineResumeStage, setPipelineResumeStage] = useState<string | null>(null);
   const [pipelineMsg, setPipelineMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  // 正在批准 / 重置的审核阶段（'__all__' 表示全部重置），用于禁用审核按钮防重复提交
+  const [pipelineGateBusy, setPipelineGateBusy] = useState<string | null>(null);
   const pipelineRunTokenRef = useRef(0);
   const [contentDirty, setContentDirty] = useState(false);
   const contentDirtyRef = useRef(contentDirty);
@@ -1610,6 +1642,7 @@ export default function GeneratePage() {
   const chapterLoadSeqRef = useRef(0);
   const expandSeqRef = useRef(0);
   const [batchRunning, setBatchRunning] = useState(false);
+  const [batchStopping, setBatchStopping] = useState(false);
   const [batchTaskId, setBatchTaskId] = useState<string | null>(null);
   const batchTaskIdRef = useRef<string | null>(null);
   const [batchCurrentChapterId, setBatchCurrentChapterId] = useState<string | null>(null);
@@ -1759,6 +1792,8 @@ export default function GeneratePage() {
   const aiImagePollTokensRef = useRef<Record<string, number>>({});
   const aiImageSessionGenRef = useRef(0);
   const [aiImageResultByChapter, setAiImageResultByChapter] = useState<Record<string, string>>({});
+  // 已生成但未能保存到章节的配图地址（按章节分桶），用于提示「未保存」并提供重试
+  const [aiImageUnsavedUrlByChapter, setAiImageUnsavedUrlByChapter] = useState<Record<string, string>>({});
   const [aiImageHistoryByChapter, setAiImageHistoryByChapter] = useState<
     Record<string, Array<{ prompt: string; url: string; timestamp: number }>>
   >({});
@@ -1781,6 +1816,22 @@ export default function GeneratePage() {
   const [removeWatermark, setRemoveWatermark] = useState(
     () => usePreferencesStore.getState().defaultRemoveWatermark,
   );
+
+  // 出错时把错误条滚动到可见位置（错误条就近渲染在目录卡或章节工作台内）
+  useEffect(() => {
+    if (!error) return;
+    const timer = window.setTimeout(() => {
+      errorBarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [error]);
+
+  // 覆盖率补齐结果提示与页面其他成功提示一致，4 秒后自动消失，避免过期结论常驻
+  useEffect(() => {
+    if (!coverageFeedbackMsg) return;
+    const timer = window.setTimeout(() => setCoverageFeedbackMsg(''), 4000);
+    return () => window.clearTimeout(timer);
+  }, [coverageFeedbackMsg]);
 
   // 持久化 AI 配图开关与参数偏好，切页/刷新不丢失
   useEffect(() => {
@@ -2107,7 +2158,7 @@ export default function GeneratePage() {
           setScoreCoverage(null);
           setCoverageStatus('no_matrix');
           setCoverageInfoMsg(
-            '当前项目尚未在「Step 1 招标解读」中提取到评分细则，完成解读后将自动对照大纲诊断评分覆盖率。',
+            '当前项目尚未在「Step 1 招标解读」中提取到评分细则，完成解读后将自动对照目录诊断评分覆盖率。',
           );
         } else {
           setCoverageStatus('error');
@@ -2252,7 +2303,7 @@ export default function GeneratePage() {
         } else {
           setHasSavedOutline(false);
           if (notifyIfEmpty) {
-            setOutlineSaveMsg({ type: 'error', text: '当前项目暂无已保存的大纲，请点击「AI 生成大纲」或手动添加章节' });
+            setOutlineSaveMsg({ type: 'error', text: '当前项目暂无已保存的目录，请点击「AI 生成目录」或手动添加章节' });
             setTimeout(() => {
               if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
             }, 4000);
@@ -2264,7 +2315,7 @@ export default function GeneratePage() {
         if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
         console.error('加载已保存大纲失败', e);
         if (notifyIfEmpty) {
-          setError(getApiErrorMessage(e, '重新加载已存大纲失败'));
+          setError(getApiErrorMessage(e, '重新加载已存目录失败'));
         }
       }
     },
@@ -2343,8 +2394,8 @@ export default function GeneratePage() {
       setGeneratingProgress(
         initialTask?.progress_message ||
           (isRewriteTask
-            ? '正在按修改意见重写标书大纲，请耐心等待（约 1-3 分钟）...'
-            : '大纲生成中，请耐心等待（约 1-3 分钟）...'),
+            ? '正在按修改意见重写标书目录，请耐心等待（约 1-3 分钟）...'
+            : '目录生成中，请耐心等待（约 1-3 分钟）...'),
       );
       useTaskStore.getState().notifyTaskStarted({
         task_id: taskId,
@@ -2354,7 +2405,7 @@ export default function GeneratePage() {
         progress: initialTask?.progress ?? 0.1,
         progress_message:
           initialTask?.progress_message ||
-          (isRewriteTask ? '正在按修改意见重写标书大纲...' : '正在生成标书大纲...'),
+          (isRewriteTask ? '正在按修改意见重写标书目录...' : '正在生成标书目录...'),
       });
 
       const maxPolls = 180;
@@ -2386,7 +2437,7 @@ export default function GeneratePage() {
               if (result && result.success === false) {
                 setError(
                   result.error ||
-                    (isRewriteTask ? '按意见重写大纲失败，请重试' : '大纲生成结果为空，请重试'),
+                    (isRewriteTask ? '按意见重写目录失败，请重试' : '目录生成结果为空，请重试'),
                 );
                 setLoading(false);
                 return;
@@ -2409,8 +2460,8 @@ export default function GeneratePage() {
               setOutlineSaveMsg({
                 type: 'success',
                 text: wasRewrite
-                  ? `已按修改意见重写大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
-                  : `已重新生成标书大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
+                  ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
+                  : `已重新生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
               });
               setTimeout(() => {
                 if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
@@ -2423,11 +2474,11 @@ export default function GeneratePage() {
                 task.error ||
                   (task.status === 'cancelled'
                     ? isRewriteTask
-                      ? '按意见重写大纲已取消'
-                      : '大纲生成已取消'
+                      ? '按意见重写目录已取消'
+                      : '目录生成已取消'
                     : isRewriteTask
-                      ? '按意见重写大纲失败'
-                      : '大纲生成失败'),
+                      ? '按意见重写目录失败'
+                      : '目录生成失败'),
               );
               setLoading(false);
               return;
@@ -2438,7 +2489,7 @@ export default function GeneratePage() {
                   ? `${Math.round(task.progress <= 1 ? task.progress * 100 : task.progress)}%`
                   : '';
               const msg =
-                task.progress_message || (isRewriteTask ? '正在按意见重写大纲...' : '大纲生成中...');
+                task.progress_message || (isRewriteTask ? '正在按意见重写目录...' : '目录生成中...');
               const suffix = [pct, elapsed].filter(Boolean).join(' · ');
               setGeneratingProgress(suffix ? `${msg} (${suffix})` : msg);
             }
@@ -2451,8 +2502,8 @@ export default function GeneratePage() {
         setGeneratingProgress('');
         setError(
           isRewriteTask
-            ? '按意见重写大纲超时，请稍后刷新查看结果'
-            : '大纲生成超时，请稍后刷新查看结果',
+            ? '按意见重写目录超时，请稍后刷新查看结果'
+            : '目录生成超时，请稍后刷新查看结果',
         );
       } finally {
         if (!isStale()) {
@@ -2922,7 +2973,10 @@ export default function GeneratePage() {
               void refreshProjects().catch(() => undefined);
 
               if (task.status === 'cancelled') {
-                setError('批量生成已停止，已完成章节已自动保留。再次点击「一键生成未完成章节」将继续生成剩余章节。');
+                setChapterSaveMsg({ type: 'success', text: '已停止批量生成，已完成章节已保留' });
+                setTimeout(() => {
+                  if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+                }, 4000);
               } else {
                 setError(task.error || '批量生成失败，请重试');
               }
@@ -2984,7 +3038,7 @@ export default function GeneratePage() {
       }
       setStructureProgress({
         progress: Math.max(8, toPct(initialTask?.progress)),
-        message: String(initialTask?.progress_message || `正在生成「${tplLabel}」并自动同步大纲...`),
+        message: String(initialTask?.progress_message || `正在生成「${tplLabel}」并自动同步目录...`),
         elapsed: Math.round(Number(initialTask?.elapsed_seconds || 0)),
         label: tplLabel,
       });
@@ -3049,10 +3103,10 @@ export default function GeneratePage() {
               const finalLabel = r.structure_label || curLabel;
               const msg =
                 r.apply_mode === 'replace'
-                  ? `已使用「${finalLabel}」目录骨架替换大纲并自动保存（共 ${r.total_chapters ?? 0} 章）`
+                  ? `已使用「${finalLabel}」替换目录并自动保存（共 ${r.total_chapters ?? 0} 章）`
                   : (r.added_count ?? 0) > 0
                     ? `已从「${finalLabel}」目录库追加 ${r.added_count} 个章节并自动保存，评分覆盖率已刷新`
-                    : `「${finalLabel}」目录中的章节均已在大纲中，无需重复追加`;
+                    : `「${finalLabel}」中的章节均已在目录中，无需重复追加`;
               setOutlineSaveMsg({ type: 'success', text: msg });
               setTimeout(() => {
                 if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
@@ -3337,6 +3391,7 @@ export default function GeneratePage() {
                     : `data:image/png;base64,${inner.base64}`
                   : '');
               let boundOk = Boolean(r.saved_illustration || inner.saved_illustration);
+              let bindError = '';
 
               // 无论用户当前停留在哪一章，若后端未完成绑定落盘则兜底调用落盘接口，杜绝跨章漏绑
               if (!boundOk && imageUrl && projectId && chapterId) {
@@ -3346,11 +3401,20 @@ export default function GeneratePage() {
                     base64: inner.base64,
                   });
                   boundOk = true;
-                } catch {
-                  // 忽略兜底落盘异常，保留前端预览
+                } catch (saveErr: unknown) {
+                  // 落盘失败保留前端预览，但必须明确告知未绑定，避免导出时缺图
+                  bindError = getApiErrorMessage(saveErr, '保存配图失败');
                 }
                 if (isStale()) return;
               }
+              const bindFailed = Boolean(chapterId && imageUrl && !boundOk);
+              setAiImageUnsavedUrlByChapter((prev) => {
+                if (bindFailed) return { ...prev, [chapterKey]: imageUrl };
+                if (!(chapterKey in prev)) return prev;
+                const next = { ...prev };
+                delete next[chapterKey];
+                return next;
+              });
 
               if (imageUrl) {
                 const histPrompt = promptText || String(task.meta?.prompt || 'AI 配图');
@@ -3379,21 +3443,25 @@ export default function GeneratePage() {
                     });
                   }
                 }
-                setChapterSaveMsg({
-                  type: 'success',
-                  text: boundOk
-                    ? 'AI 配图生成完成并已自动绑定到当前章节（导出 Word/PDF 时自动嵌入）'
-                    : 'AI 配图生成完成',
-                });
-                setTimeout(() => {
-                  if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
-                }, 4000);
+                if (bindFailed) {
+                  setError(`配图已生成但未保存到本章（${bindError}），请在「章节配图」中点击「重新保存」`);
+                } else {
+                  setChapterSaveMsg({
+                    type: 'success',
+                    text: boundOk ? 'AI 配图已生成并绑定到本章' : 'AI 配图生成完成',
+                  });
+                  setTimeout(() => {
+                    if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+                  }, 4000);
+                }
+              } else if (bindFailed) {
+                setError(`后台章节配图已生成但未保存到对应章节（${bindError}），请切回该章在「章节配图」中重新保存`);
               } else {
                 setChapterSaveMsg({
                   type: 'success',
                   text: boundOk
-                    ? '后台章节 AI 配图已生成完成并自动绑定，切回对应章节即可预览！'
-                    : '后台章节 AI 配图已生成完成，切回对应章节即可查看！',
+                    ? '后台章节 AI 配图已生成并绑定，切回对应章节即可预览'
+                    : '后台章节 AI 配图已生成，切回对应章节即可查看',
                 });
                 setTimeout(() => {
                   if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
@@ -3825,7 +3893,7 @@ export default function GeneratePage() {
           const latestOutline = latestByType.outline_gen;
           if (latestOutline && !isTaskConsumed(latestOutline.task_id)) {
             if (!latestOutline.success && latestOutline.status !== 'cancelled') {
-              setError(latestOutline.error || '大纲生成失败，请重试');
+              setError(latestOutline.error || '目录生成失败，请重试');
             } else if (latestOutline.status === 'completed') {
               shouldSyncWorkflow = true;
             }
@@ -3981,7 +4049,7 @@ export default function GeneratePage() {
               void loadChapters(projectId);
               setOutlineSaveMsg({
                 type: 'success',
-                text: latestStructure.progress_message || '后台标准目录骨架已生成并保存至大纲',
+                text: latestStructure.progress_message || '常用章节模板已应用并保存',
               });
             }
             markTaskConsumed(latestStructure.task_id);
@@ -4130,6 +4198,7 @@ export default function GeneratePage() {
     batchTaskIdRef.current = null;
     setBatchTaskId(null);
     setBatchRunning(false);
+    setBatchStopping(false);
     setBatchCurrentChapterId(null);
     setBatchActiveChapters([]);
     setBatchProgress(null);
@@ -4142,6 +4211,7 @@ export default function GeneratePage() {
     aiImageSyncPendingByChapterRef.current = {};
     setAiImageSyncPendingByChapter({});
     setAiImageResultByChapter({});
+    setAiImageUnsavedUrlByChapter({});
     setAiImageHistoryByChapter({});
     setAiImagePromptsByChapter({});
     completedExpandByChapterRef.current = {};
@@ -4206,6 +4276,7 @@ export default function GeneratePage() {
     setChapterSaveMsg(null);
     setPipelineGates([]);
     setPipelineGateNotes({});
+    setPipelineGateBusy(null);
     setPipelineProgress(null);
     setPipelineMsg(null);
     setExpandPreview(null);
@@ -4650,6 +4721,18 @@ export default function GeneratePage() {
   }, [selectedProjectId, selectedChapterId]);
 
   const handleGenerateOutline = async (options?: { feedback?: string }) => {
+    if (!selectedProjectId || loading || outlineGenCheckingRef.current) return;
+    outlineGenCheckingRef.current = true;
+    setOutlineGenChecking(true);
+    try {
+      await prepareGenerateOutline(options);
+    } finally {
+      outlineGenCheckingRef.current = false;
+      setOutlineGenChecking(false);
+    }
+  };
+
+  const prepareGenerateOutline = async (options?: { feedback?: string }) => {
     if (!selectedProjectId) return;
     const projectId = selectedProjectId;
     const reqSeq = projectSeqRef.current;
@@ -4688,11 +4771,11 @@ export default function GeneratePage() {
         setOverwriteMsg(
           isRewrite
             ? genCount > 0
-              ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前目录按您的修改意见重写大纲：\n「${feedbackPreview}」\n\n重写将覆盖现有大纲；一级标题发生变化的章节，其已生成的正文会被清除。\n\n确定要按意见重写大纲吗？`
-              : `系统将基于当前目录按您的修改意见重写大纲：\n「${feedbackPreview}」\n\n重写后将覆盖现有目录结构，确定要继续吗？`
+              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前目录按您的修改意见重写目录：\n「${feedbackPreview}」\n\n重写将覆盖现有目录；一级标题发生变化的章节，其已生成的正文会被清除。\n\n确定要按意见重写目录吗？`
+              : `系统将基于当前目录按您的修改意见重写目录：\n「${feedbackPreview}」\n\n重写后将覆盖现有目录结构，确定要继续吗？`
             : genCount > 0
-              ? `当前项目已有一版大纲，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有大纲；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
-              : '当前项目已有一版大纲，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？',
+              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有目录；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
+              : '当前项目已有一版目录，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？',
         );
         setShowOverwriteConfirm(true);
         return;
@@ -4752,8 +4835,8 @@ export default function GeneratePage() {
         setOutlineSaveMsg({
           type: 'success',
           text: effectiveRewrite
-            ? `已按修改意见重写大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
-            : `已重新生成标书大纲并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
+            ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
+            : `已重新生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
         });
         setTimeout(() => {
           if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
@@ -4770,8 +4853,8 @@ export default function GeneratePage() {
           status: submitRes.data?.status || 'pending',
           progress: 0.05,
           progress_message: effectiveRewrite
-            ? '正在按修改意见重写标书大纲，请耐心等待（约 1-3 分钟）...'
-            : '大纲生成中，请耐心等待（约 1-3 分钟）...',
+            ? '正在按修改意见重写标书目录，请耐心等待（约 1-3 分钟）...'
+            : '目录生成中，请耐心等待（约 1-3 分钟）...',
           meta: { rewritten: effectiveRewrite },
         },
         effectiveRewrite,
@@ -4779,7 +4862,7 @@ export default function GeneratePage() {
     } catch (e: unknown) {
       if (isStale()) return;
       setGeneratingProgress('');
-      setError(getApiErrorMessage(e, isRewrite ? '按意见重写大纲失败' : '大纲生成失败'));
+      setError(getApiErrorMessage(e, isRewrite ? '按意见重写目录失败' : '目录生成失败'));
       setLoading(false);
       setOutlineRewriteRunning(false);
     }
@@ -4907,7 +4990,7 @@ export default function GeneratePage() {
 
       setOutlineSaveMsg({
         type: 'success',
-        text: `已使用「${tplLabel}」目录骨架替换大纲并自动保存（共 ${nextNodes.length} 章）`,
+        text: `已使用「${tplLabel}」替换目录并自动保存（共 ${nextNodes.length} 章）`,
       });
       setTimeout(() => {
         if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
@@ -4915,7 +4998,7 @@ export default function GeneratePage() {
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineDirty(true);
-      setError(getApiErrorMessage(e, '替换大纲并保存失败'));
+      setError(getApiErrorMessage(e, '替换目录并保存失败'));
     } finally {
       if (!isStale()) {
         setStructureLoadingKey(null);
@@ -5009,7 +5092,7 @@ export default function GeneratePage() {
         if (addedCount === 0) {
           setOutlineSaveMsg({
             type: 'success',
-            text: `「${tplLabel}」目录中的章节均已在大纲中，无需重复追加`,
+            text: `「${tplLabel}」中的章节均已在目录中，无需重复追加`,
           });
           setStructureLoadingKey(null);
           return;
@@ -5059,8 +5142,8 @@ export default function GeneratePage() {
       });
       setOverwriteMsg(
         generatedCount > 0
-          ? `确定要使用「${tplLabel}」标准分册目录替换当前大纲吗？\n\n当前项目已有 ${outlineNodes.length} 个一级章节（含 ${generatedCount} 个已生成正文/草稿的章节），替换后不匹配的旧章节将被清除。如需保留现有章节，请改用「+ 追加到大纲」。`
-          : `确定要使用「${tplLabel}」标准分册目录完全覆盖现有大纲（当前有 ${outlineNodes.length} 个一级章节）吗？\n如需保留现有章节，请改用「+ 追加到大纲」。`,
+          ? `确定要使用常用章节模板「${tplLabel}」替换当前目录吗？\n\n当前项目已有 ${outlineNodes.length} 个一级章节（含 ${generatedCount} 个已生成正文/草稿的章节），替换后不匹配的旧章节将被清除。如需保留现有章节，请改用「追加到末尾」。`
+          : `确定要使用常用章节模板「${tplLabel}」完全覆盖现有目录（当前有 ${outlineNodes.length} 个一级章节）吗？\n如需保留现有章节，请改用「追加到末尾」。`,
       );
       setShowOverwriteConfirm(true);
       return;
@@ -5079,7 +5162,7 @@ export default function GeneratePage() {
     if (!cleanTitle) return;
     const existing = collectOutlineTitles(outlineNodes);
     if (existing.has(cleanTitle.toLowerCase())) {
-      setCoverageFeedbackMsg(`大纲中已存在「${cleanTitle}」，无需重复添加。`);
+      setCoverageFeedbackMsg(`目录中已存在「${cleanTitle}」，无需重复添加。`);
       return;
     }
 
@@ -5103,7 +5186,7 @@ export default function GeneratePage() {
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
-        setError('补齐章节并保存大纲未完成，请点击「保存大纲修改」重试');
+        setError('补齐章节并保存目录未完成，请点击「保存目录修改」重试');
         return;
       }
       clearOutlineResultCoverage();
@@ -5121,12 +5204,12 @@ export default function GeneratePage() {
           : nextRate !== null
           ? `，当前覆盖率 ${nextRate}%`
           : '';
-      setCoverageFeedbackMsg(`已补齐章节「${cleanTitle}」并自动保存同步大纲${rateDelta}`);
+      setCoverageFeedbackMsg(`已补齐章节「${cleanTitle}」并自动保存同步目录${rateDelta}`);
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineDirty(true);
       setCoverageFeedbackMsg('');
-      setError(getApiErrorMessage(e, '补齐章节并更新覆盖率失败，变更尚未保存，请点击「保存大纲修改」重试'));
+      setError(getApiErrorMessage(e, '补齐章节并更新覆盖率失败，变更尚未保存，请点击「保存目录修改」重试'));
     } finally {
       if (!isStale()) {
         setCoverageSyncing(false);
@@ -5160,7 +5243,7 @@ export default function GeneratePage() {
     });
 
     if (toAdd.length === 0) {
-      setCoverageFeedbackMsg('所有缺失评分项均已在大纲中。');
+      setCoverageFeedbackMsg('所有缺失评分项均已在目录中。');
       return;
     }
 
@@ -5176,7 +5259,7 @@ export default function GeneratePage() {
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
-        setError('批量补齐章节并保存大纲未完成，请点击「保存大纲修改」重试');
+        setError('批量补齐章节并保存目录未完成，请点击「保存目录修改」重试');
         return;
       }
       clearOutlineResultCoverage();
@@ -5194,12 +5277,12 @@ export default function GeneratePage() {
           : nextRate !== null
           ? `，当前覆盖率 ${nextRate}%`
           : '';
-      setCoverageFeedbackMsg(`已一键补齐 ${toAdd.length} 个缺失章节并自动保存大纲${rateDelta}`);
+      setCoverageFeedbackMsg(`已一键补齐 ${toAdd.length} 个缺失章节并自动保存目录${rateDelta}`);
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineDirty(true);
       setCoverageFeedbackMsg('');
-      setError(getApiErrorMessage(e, '批量补齐缺失章节失败，变更尚未保存，请点击「保存大纲修改」重试'));
+      setError(getApiErrorMessage(e, '批量补齐缺失章节失败，变更尚未保存，请点击「保存目录修改」重试'));
     } finally {
       if (!isStale()) {
         setCoverageSyncing(false);
@@ -5238,7 +5321,7 @@ export default function GeneratePage() {
       setOutlineDirty(false);
       setHasSavedOutline(true);
       syncSavedOutlineNodeMap(nodesToSave);
-      setOutlineSaveMsg({ type: 'success', text: '大纲已保存，章节列表与评分覆盖诊断已同步' });
+      setOutlineSaveMsg({ type: 'success', text: '目录已保存，章节列表与评分覆盖诊断已同步' });
       await loadChapters(projectId);
       if (isStale()) return;
       void refreshChapterNodeIdMap(projectId, reqSeq);
@@ -5246,7 +5329,7 @@ export default function GeneratePage() {
       await evaluateCoverage(projectId, nodesToSave, false, true);
     } catch (e: unknown) {
       if (isStale()) return;
-      setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '大纲保存失败') });
+      setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '目录保存失败') });
     } finally {
       if (!isStale()) {
         setOutlineSaving(false);
@@ -5264,7 +5347,7 @@ export default function GeneratePage() {
     if (lostChapters.length > 0) {
       setPendingConfirmAction({ type: 'save_outline', nodes: effectiveNodes });
       setOverwriteMsg(
-        `保存当前大纲将永久删除以下 ${lostChapters.length} 个已生成正文/草稿的章节（含补充说明、历史版本与配图）：\n${formatLostChaptersList(lostChapters)}\n\n删除后无法恢复，确定要继续保存吗？`,
+        `保存当前目录将永久删除以下 ${lostChapters.length} 个已生成正文/草稿的章节（含补充说明、历史版本与配图）：\n${formatLostChaptersList(lostChapters)}\n\n删除后无法恢复，确定要继续保存吗？`,
       );
       setShowOverwriteConfirm(true);
       return;
@@ -5358,7 +5441,7 @@ export default function GeneratePage() {
           setRevisionHistory(savedCh.revision_history);
         }
         setSupplementDirty(false);
-        setChapterSaveMsg({ type: 'success', text: '本章补充说明已保存，AI 生成或重写时将自动融合' });
+        setChapterSaveMsg({ type: 'success', text: '本章补充说明已保存' });
         setTimeout(() => {
           if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
             setChapterSaveMsg(null);
@@ -5490,7 +5573,7 @@ export default function GeneratePage() {
         setRevisionHistory(Array.isArray(res.data?.revision_history) ? res.data.revision_history : []);
         setChapterSaveMsg({
           type: 'success',
-          text: '已清空本章多轮修改建议记忆',
+          text: '已清空本章历史修改建议',
         });
         setTimeout(() => {
           if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
@@ -5510,8 +5593,15 @@ export default function GeneratePage() {
   };
 
   // 一键回退至所选历史版本快照（仅当前正在生成的章禁用，查看其他已完成章随时可用）
-  const handleRestoreVersion = async (versionId: string) => {
+  const handleRestoreVersion = async (versionId: string, skipDirtyCheck: boolean = false) => {
     if (!selectedProjectId || !selectedChapterId || isCurrentChapterStreaming || restoringVersionId) return;
+    if (!skipDirtyCheck && contentDirty) {
+      openConfirmDialog(
+        { type: 'restore_version', versionId },
+        '本章正文有未保存的修改，回退后这些修改将被覆盖，且不会进入历史版本。\n\n确定要放弃修改并回退到所选版本吗？',
+      );
+      return;
+    }
     const projectId = selectedProjectId;
     const reqChapterId = selectedChapterId;
     const reqSeq = projectSeqRef.current;
@@ -5724,43 +5814,59 @@ export default function GeneratePage() {
   // 显式点击「停止批量生成」才调用后端取消批量任务（切页绝不调用）
   const handleStopBatch = async () => {
     const projectId = selectedProjectIdRef.current;
-    if (!projectId) return;
+    if (!projectId || batchStopping) return;
     const reqSeq = projectSeqRef.current;
-    batchPollTokenRef.current += 1;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
 
-    let tid = batchTaskIdRef.current || batchTaskId;
-    if (!tid) {
-      try {
-        const res = await tasksApi.list({
-          project_id: projectId,
-          task_types: ['batch_chapter_gen'],
-        });
-        tid = (res.data?.active_tasks || [])[0]?.task_id || null;
-      } catch {
-        // 忽略探测异常
+    setBatchStopping(true);
+    setError('');
+    try {
+      let tid = batchTaskIdRef.current || batchTaskId;
+      if (!tid) {
+        try {
+          const res = await tasksApi.list({
+            project_id: projectId,
+            task_types: ['batch_chapter_gen'],
+          });
+          tid = (res.data?.active_tasks || [])[0]?.task_id || null;
+        } catch (e: unknown) {
+          if (isStale()) return;
+          setError(getApiErrorMessage(e, '停止批量生成失败，请重试'));
+          return;
+        }
       }
-    }
 
-    if (tid) {
-      try {
-        await tasksApi.cancel(tid);
-      } catch {
-        // 忽略已终态取消异常
+      if (tid) {
+        try {
+          await tasksApi.cancel(tid);
+        } catch (e: unknown) {
+          // 取消失败时后台可能仍在生成：保留运行状态与轮询，由轮询感知真实终态
+          if (isStale()) return;
+          setError(getApiErrorMessage(e, '停止批量生成失败，后台可能仍在生成，请重试'));
+          return;
+        }
+        useTaskStore.getState().markTaskConsumed(tid);
       }
-      useTaskStore.getState().markTaskConsumed(tid);
-    }
 
-    if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-    batchTaskIdRef.current = null;
-    setBatchTaskId(null);
-    setBatchRunning(false);
-    setBatchCurrentChapterId(null);
-    setBatchActiveChapters([]);
-    setBatchProgress(null);
-    setError('批量生成已停止，已完成章节已自动保留。再次点击「一键生成未完成章节」将继续生成剩余章节。');
-    await loadChapters(projectId);
-    if (selectedChapterIdRef.current) {
-      void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+      if (isStale()) return;
+      batchPollTokenRef.current += 1;
+      batchTaskIdRef.current = null;
+      setBatchTaskId(null);
+      setBatchRunning(false);
+      setBatchCurrentChapterId(null);
+      setBatchActiveChapters([]);
+      setBatchProgress(null);
+      setChapterSaveMsg({ type: 'success', text: '已停止批量生成，已完成章节已保留' });
+      setTimeout(() => {
+        if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+      }, 4000);
+      await loadChapters(projectId);
+      if (selectedChapterIdRef.current) {
+        void refreshSelectedChapterContent(projectId, selectedChapterIdRef.current, reqSeq);
+      }
+    } finally {
+      if (!isStale()) setBatchStopping(false);
     }
   };
 
@@ -5894,6 +6000,22 @@ export default function GeneratePage() {
       setContentCopied(true);
       setTimeout(() => setContentCopied(false), 2000);
     }
+  };
+
+  // 页面内跳往其他页面的入口：正文、补充素材或目录有未保存修改时先确认，避免本地修改静默丢失
+  const navigateWithUnsavedGuard = (to: string) => {
+    const dirtyParts: string[] = [];
+    if (contentDirty && !isCurrentChapterStreaming) dirtyParts.push('章节正文');
+    if (supplementDirty) dirtyParts.push('补充素材');
+    if (outlineDirty || editingNode) dirtyParts.push('目录');
+    if (dirtyParts.length > 0) {
+      openConfirmDialog(
+        { type: 'leave_page', to },
+        `${dirtyParts.join('、')}有未保存的修改，离开本页后这些修改将丢失。\n\n确定要放弃修改并离开吗？`,
+      );
+      return;
+    }
+    navigate(to);
   };
 
   const requestSectionChange = (target: 'outline' | 'generate') => {
@@ -6040,6 +6162,7 @@ export default function GeneratePage() {
             : `data:image/png;base64,${inner.base64}`
           : '');
       let boundOk = Boolean(body?.saved_illustration || inner.saved_illustration);
+      let bindError = '';
       if (!boundOk && imageUrl && projectId && reqChapterId) {
         try {
           await generateApi.saveChapterIllustration(projectId, reqChapterId, {
@@ -6047,10 +6170,22 @@ export default function GeneratePage() {
             base64: inner.base64,
           });
           boundOk = true;
-        } catch {
-          /* 落盘失败不阻断前端预览 */
+        } catch (saveErr: unknown) {
+          // 落盘失败保留前端预览，但必须明确告知未绑定
+          bindError = getApiErrorMessage(saveErr, '保存配图失败');
         }
         if (isProjectStale()) return;
+      }
+      const bindFailed = Boolean(reqChapterId && imageUrl && !boundOk);
+      setAiImageUnsavedUrlByChapter((prev) => {
+        if (bindFailed) return { ...prev, [chapterKey]: imageUrl };
+        if (!(chapterKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[chapterKey];
+        return next;
+      });
+      if (bindFailed) {
+        setError(`配图已生成但未保存到本章（${bindError}），请在「章节配图」中点击「重新保存」`);
       }
       if (imageUrl) {
         setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: imageUrl }));
@@ -6081,24 +6216,46 @@ export default function GeneratePage() {
     }
   };
 
+  // 选用历史配图或重新保存未落盘的配图：仅在保存成功后才更新本章绑定状态
   const handleSelectHistoryImage = async (url: string) => {
     if (!url) return;
     const reqChapterId = selectedChapterId;
     const chapterKey = reqChapterId || '__project__';
-    setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: url }));
-    setChapterIllustrationUrl(url);
-    setChapterHasIllustration(true);
-    if (selectedProjectId && reqChapterId) {
-      try {
-        await generateApi.saveChapterIllustration(
-          selectedProjectId,
-          reqChapterId,
-          url.startsWith('data:') ? { base64: url } : { image_url: url },
-        );
-        void loadChapters(selectedProjectId);
-      } catch {
-        /* 历史切换保存失败不阻断预览 */
+    if (aiImageSyncPendingByChapterRef.current[chapterKey]) return;
+    if (!selectedProjectId || !reqChapterId) {
+      setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: url }));
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    setChapterAiImageSyncPending(chapterKey, true);
+    setError('');
+    try {
+      await generateApi.saveChapterIllustration(
+        projectId,
+        reqChapterId,
+        url.startsWith('data:') ? { base64: url } : { image_url: url },
+      );
+      if (isProjectStale()) return;
+      setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: url }));
+      setAiImageUnsavedUrlByChapter((prev) => {
+        if (!(chapterKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[chapterKey];
+        return next;
+      });
+      if (selectedChapterIdRef.current === reqChapterId) {
+        setChapterIllustrationUrl(url);
+        setChapterHasIllustration(true);
       }
+      void loadChapters(projectId);
+    } catch (e: unknown) {
+      if (isProjectStale()) return;
+      setError(`配图未保存，请重试：${getApiErrorMessage(e, '保存配图失败')}`);
+    } finally {
+      if (!isProjectStale()) setChapterAiImageSyncPending(chapterKey, false);
     }
   };
 
@@ -6594,7 +6751,7 @@ export default function GeneratePage() {
   };
 
   const handleApprovePipelineGate = async (stage: string) => {
-    if (!selectedProjectId) return;
+    if (!selectedProjectId || pipelineGateBusy) return;
     const readinessError = getGateReadinessError(stage);
     if (readinessError) {
       setPipelineMsg({ type: 'error', text: readinessError });
@@ -6605,6 +6762,7 @@ export default function GeneratePage() {
     const isStale = () =>
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     setPipelineMsg(null);
+    setPipelineGateBusy(stage);
     try {
       await generateApi.approvePipelineGate(projectId, stage, pipelineGateNotes[stage] || '');
       if (isStale()) return;
@@ -6617,16 +6775,19 @@ export default function GeneratePage() {
     } catch (e: unknown) {
       if (isStale()) return;
       setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '阶段确认失败') });
+    } finally {
+      if (!isStale()) setPipelineGateBusy(null);
     }
   };
 
   const handleResetPipelineGates = async (stage?: string) => {
-    if (!selectedProjectId) return;
+    if (!selectedProjectId || pipelineGateBusy) return;
     const projectId = selectedProjectId;
     const reqSeq = projectSeqRef.current;
     const isStale = () =>
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     setPipelineMsg(null);
+    setPipelineGateBusy(stage || '__all__');
     try {
       const stagesToReset = stage
         ? [stage]
@@ -6654,7 +6815,22 @@ export default function GeneratePage() {
     } catch (e: unknown) {
       if (isStale()) return;
       setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置阶段确认失败') });
+    } finally {
+      if (!isStale()) setPipelineGateBusy(null);
     }
+  };
+
+  // 「重置审核」会一次清空全部已通过阶段，先确认
+  const requestResetAllPipelineGates = () => {
+    const confirmedCount = pipelineGates.filter((g) => g.status === 'confirmed').length;
+    if (confirmedCount === 0) {
+      void handleResetPipelineGates();
+      return;
+    }
+    openConfirmDialog(
+      { type: 'reset_review' },
+      `将把已通过的 ${confirmedCount} 个阶段全部重置为待审核，之后需逐项重新批准。\n\n确定要重置吗？`,
+    );
   };
 
   const handleCancelExpandTask = async () => {
@@ -6786,8 +6962,27 @@ export default function GeneratePage() {
     }
   };
 
-  const handleApplyExpandPreview = async () => {
+  const handleApplyExpandPreview = async (skipDirtyCheck: boolean = false) => {
     if (!selectedProjectId || !selectedChapterId || !expandPreview?.revised) return;
+    const useSelectionRange = Boolean(
+      expandSelectionRange &&
+        expandSelectionRange.start >= 0 &&
+        expandSelectionRange.end <= streamContent.length &&
+        expandSelectionRange.start < expandSelectionRange.end,
+    );
+    // 整章精修结果基于上次保存的正文生成，本地有未保存修改时整章替换会覆盖这些修改
+    if (
+      !skipDirtyCheck &&
+      contentDirty &&
+      !useSelectionRange &&
+      streamContent.trim() !== (expandPreview.original || '').trim()
+    ) {
+      openConfirmDialog(
+        { type: 'apply_refine' },
+        '本章正文有未保存的修改，而整章精修结果基于上次保存的正文生成。应用后这些修改将被覆盖，且不会进入历史版本。\n\n如需保留，请取消后先「保存修改」，再重新精修。',
+      );
+      return;
+    }
     const projectId = selectedProjectId;
     const reqChapterId = selectedChapterId;
     const reqSeq = projectSeqRef.current;
@@ -6805,10 +7000,7 @@ export default function GeneratePage() {
     setError('');
     try {
       const nextContent =
-        expandSelectionRange &&
-        expandSelectionRange.start >= 0 &&
-        expandSelectionRange.end <= streamContent.length &&
-        expandSelectionRange.start < expandSelectionRange.end
+        useSelectionRange && expandSelectionRange
           ? streamContent.slice(0, expandSelectionRange.start) +
             expandPreview.revised +
             streamContent.slice(expandSelectionRange.end)
@@ -6853,6 +7045,61 @@ export default function GeneratePage() {
   };
 
   const pendingChaptersCount = chapters.filter((c) => !isChapterCompleted(c.status)).length;
+  // 桌面端侧栏展开时章节标题与状态已在侧栏显示，标题栏不再重复
+  const chapterSidebarVisible = !isMobile && !chapterSidebarCollapsed;
+  const confirmDialogCopy = getConfirmDialogCopy(pendingConfirmAction);
+
+  // 错误条渲染在操作所在区域：目录页在目录卡内，撰写页在章节工作台内（无工作台时在页面上方）
+  const renderErrorBar = (style?: React.CSSProperties) => {
+    if (!error) return null;
+    return (
+      <div
+        ref={errorBarRef}
+        role="alert"
+        className="bm-callout bm-callout-danger"
+        style={{
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px',
+          ...style,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 260px' }}>
+          <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+          <span>
+            {error}
+            {isLlmConfigErrorMessage(error) && !canManageLlm
+              ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
+              : ''}
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+          {isLlmConfigErrorMessage(error) && canManageLlm && (
+            <button
+              type="button"
+              onClick={() => navigateWithUnsavedGuard('/settings?tab=llm')}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              <Settings size={13} />
+              <span>前往配置 AI 模型</span>
+              <ArrowRight size={13} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setError('')}
+            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+            style={{ color: 'var(--color-danger)' }}
+            title="关闭提示"
+            aria-label="关闭错误提示"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="bm-page">
@@ -6860,14 +7107,13 @@ export default function GeneratePage() {
         <StepHeader
           step={2}
           title="投标生成"
-          subtitle="大纲编排、评分覆盖诊断与章节正文生成"
+          helpKey="generate"
+          subtitle="目录编排、评分覆盖诊断与章节正文生成"
           color="#059669"
           nextPath="/export"
           nextLabel="下一步：标书导出"
         />
       </div>
-
-      <PageHelpGuide id="generate-help-guide" moduleKey="generate" />
 
       {!selectedProjectId && (
         <div className="bm-callout bm-callout-warning" style={{ alignItems: 'center' }}>
@@ -6897,15 +7143,13 @@ export default function GeneratePage() {
             >
               <ListTree size={14} />
               <span>① 编排标书目录</span>
-              {liveCoverageRate !== null && (
+              {liveCoverageRate !== null && activeSection !== 'outline' && (
                 <span
                   className="bm-tab-count"
                   style={
-                    activeSection !== 'outline'
-                      ? liveCoverageRate >= 90
-                        ? { background: 'var(--color-success-light)', color: 'var(--color-success)' }
-                        : { background: 'var(--color-warning-light)', color: 'var(--color-warning-hover)' }
-                      : undefined
+                    liveCoverageRate >= 90
+                      ? { background: 'var(--color-success-light)', color: 'var(--color-success)' }
+                      : { background: 'var(--color-warning-light)', color: 'var(--color-warning-hover)' }
                   }
                 >
                   覆盖 {liveCoverageRate}%
@@ -6994,6 +7238,9 @@ export default function GeneratePage() {
         </div>
       )}
 
+      {/* 撰写正文页未渲染章节工作台（无项目 / 章节加载中 / 无章节）时，错误在此显示 */}
+      {activeSection === 'generate' && !(selectedProjectId && chapters.length > 0) && renderErrorBar()}
+
       {/* 全流程自动生成抽屉面板 */}
       {showPipelinePanel && selectedProjectId && (
         <section
@@ -7007,7 +7254,6 @@ export default function GeneratePage() {
                 <Workflow size={16} color="var(--color-primary)" />
                 <span>全流程自动生成</span>
               </h3>
-              <span className="bm-badge bm-badge-primary">解读 → 生成目录 → 批量写正文 → 合规自检</span>
             </div>
             <div className="bm-filter-bar">
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer' }}>
@@ -7045,12 +7291,16 @@ export default function GeneratePage() {
               {(!pipelineSkipGates || Boolean(pipelineResumeStage)) && (
                 <button
                   type="button"
-                  disabled={pipelineRunning}
-                  onClick={() => void handleResetPipelineGates()}
+                  disabled={pipelineRunning || pipelineGateBusy !== null}
+                  onClick={requestResetAllPipelineGates}
                   className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
-                  <RotateCcw size={12} />
-                  <span>重置审核</span>
+                  {pipelineGateBusy === '__all__' ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <RotateCcw size={12} />
+                  )}
+                  <span>{pipelineGateBusy === '__all__' ? '重置中...' : '重置审核'}</span>
                 </button>
               )}
               <button
@@ -7058,27 +7308,11 @@ export default function GeneratePage() {
                 onClick={() => setShowPipelinePanel(false)}
                 className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                 title="收起面板"
+                aria-label="收起全流程自动生成面板"
               >
                 <X size={14} />
               </button>
             </div>
-          </div>
-
-          <div
-            style={{
-              fontSize: '12.5px',
-              color: 'var(--color-text-secondary)',
-              lineHeight: 1.6,
-              padding: '8px 12px',
-              borderRadius: '8px',
-              background: 'var(--color-surface)',
-              border: '1px solid var(--color-border)',
-              marginBottom: '12px',
-            }}
-          >
-            <strong style={{ color: 'var(--color-text)' }}>适用场景：</strong>
-            适合想一次性快速出标书初稿时使用——系统会从当前未完成步骤起，连续推进目录编排、全书正文撰写与合规自检。
-            若希望精雕细琢，可不点此按钮，直接在下方「① 编排标书目录」和「② 撰写章节正文」分步操作；如需每步把关，勾选右侧「每完成一阶段暂停」即可逐项人工审核放行。
           </div>
 
           {pipelineProgress && (
@@ -7153,12 +7387,17 @@ export default function GeneratePage() {
                       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                         <button
                           type="button"
+                          disabled={pipelineRunning || pipelineGateBusy !== null}
                           onClick={() => void handleResetPipelineGates(g.stage)}
                           className="bm-btn bm-btn-ghost bm-btn-sm"
                           style={{ height: '24px', fontSize: '11.5px' }}
                         >
-                          <RotateCcw size={11} />
-                          <span>重置</span>
+                          {pipelineGateBusy === g.stage ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <RotateCcw size={11} />
+                          )}
+                          <span>{pipelineGateBusy === g.stage ? '重置中...' : '重置'}</span>
                         </button>
                       </div>
                     ) : (
@@ -7173,12 +7412,17 @@ export default function GeneratePage() {
                         />
                         <button
                           type="button"
+                          disabled={pipelineGateBusy !== null}
                           onClick={() => void handleApprovePipelineGate(g.stage)}
                           className="bm-btn bm-btn-soft bm-btn-sm"
                           style={{ height: '28px', flexShrink: 0 }}
                         >
-                          <Check size={12} />
-                          <span>批准通过</span>
+                          {pipelineGateBusy === g.stage ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Check size={12} />
+                          )}
+                          <span>{pipelineGateBusy === g.stage ? '提交中...' : '批准通过'}</span>
                         </button>
                       </div>
                     )}
@@ -7191,7 +7435,7 @@ export default function GeneratePage() {
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
-          Tab 1: ① 大纲编排与评分覆盖（三区职责分层：顶栏状态推进 / 核对诊断条 / 目录树贴身工具栏）
+          Tab 1: ① 目录编排与评分覆盖（三区职责分层：顶栏状态推进 / 核对诊断条 / 目录树贴身工具栏）
       ══════════════════════════════════════════════════════════════════ */}
       {activeSection === 'outline' && (() => {
         const hasUnsavedOutline = outlineDirty || Boolean(editingNode);
@@ -7227,10 +7471,10 @@ export default function GeneratePage() {
                   }}
                 >
                   <Layers size={15} color="var(--color-primary)" />
-                  常用标书分册模板
+                  常用章节模板
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
-                  快速补全标书常见分册骨架：点击<strong>「追加到末尾」</strong>会在现有目录后新增这些章节，点击<strong>「替换目录」</strong>会清空当前目录并改用该模板（均会自动保存）。
+                  操作后自动保存
                 </div>
               </div>
               <button
@@ -7238,6 +7482,7 @@ export default function GeneratePage() {
                 onClick={() => setShowTemplateDrawer(false)}
                 className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                 title="收起"
+                aria-label="收起常用章节模板"
               >
                 <X size={15} />
               </button>
@@ -7298,7 +7543,7 @@ export default function GeneratePage() {
                           lineHeight: 1.45,
                         }}
                       >
-                        含：{tpl.examples}
+                        {tpl.examples}
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: '6px' }}>
@@ -7341,10 +7586,7 @@ export default function GeneratePage() {
             <div className="bm-head" style={{ marginBottom: '14px' }}>
               <div className="bm-head-row">
                 <div className="bm-head-title">
-                  <h3 className="bm-section-title">
-                    <ListTree size={16} color="var(--color-primary)" />
-                    标书大纲编排
-                  </h3>
+                  {hasUnsavedOutline && <span className="bm-badge bm-badge-warning">有未保存修改</span>}
                 </div>
 
                 <div className="bm-head-actions">
@@ -7371,10 +7613,10 @@ export default function GeneratePage() {
                       <button
                         type="button"
                         onClick={() => void handleGenerateOutline()}
-                        disabled={loading || !selectedProjectId}
+                        disabled={loading || outlineGenChecking || !selectedProjectId}
                         className="bm-btn bm-btn-primary bm-btn-sm"
                       >
-                        {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                        {loading || outlineGenChecking ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
                         {loading ? '生成中...' : 'AI 生成目录'}
                       </button>
                     </>
@@ -7383,7 +7625,12 @@ export default function GeneratePage() {
                       {(hasSavedOutline || chapters.length > 0) && selectedProjectId && (
                         <button
                           type="button"
-                          onClick={() => void loadOutline(selectedProjectId, true)}
+                          onClick={() =>
+                            openConfirmDialog(
+                              { type: 'discard_outline' },
+                              '将放弃对目录的全部未保存修改，恢复为上次保存的目录。\n\n确定要放弃修改吗？',
+                            )
+                          }
                           disabled={outlineSaving || loading}
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
@@ -7405,10 +7652,11 @@ export default function GeneratePage() {
                     <>
                       <Tooltip
                         title="按意见重写 / 重新生成目录"
-                        content="输入修改意见，AI 将基于当前目录与招标要求定向重写大纲；不填意见也可直接重新生成目录。"
+                        content="输入修改意见，AI 将基于当前目录与招标要求定向重写目录；不填意见也可直接重新生成目录。"
                       >
                         <button
                           type="button"
+                          aria-expanded={showRegenBar}
                           onClick={() => setShowRegenBar((v) => !v)}
                           disabled={loading || !selectedProjectId}
                           className={`bm-btn bm-btn-sm ${showRegenBar ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
@@ -7459,23 +7707,6 @@ export default function GeneratePage() {
                 </div>
               </div>
 
-              <div className="bm-head-meta">
-                {outlineNodes.length > 0 && (
-                  <span
-                    className="bm-badge bm-badge-neutral"
-                    style={{ fontVariantNumeric: 'tabular-nums' }}
-                  >
-                    {outlineNodes.length} 个一级章 · 共 {countOutlineNodes(outlineNodes)} 节
-                  </span>
-                )}
-                {hasUnsavedOutline ? (
-                  <span className="bm-badge bm-badge-warning">有未保存修改</span>
-                ) : outlineNodes.length > 0 && chapters.length > 0 ? (
-                  <span className="bm-badge bm-badge-success">
-                    <CheckCircle2 size={11} /> 已同步
-                  </span>
-                ) : null}
-              </div>
             </div>
 
             {/* 按需展开的「按意见重写大纲 / 重新生成目录」内联面板（参考正文侧按意见重写交互） */}
@@ -7502,11 +7733,8 @@ export default function GeneratePage() {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <RefreshCw size={14} color="var(--color-primary)" />
-                    <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                      按意见重写大纲 / 重新生成目录
-                    </span>
                     <select
+                      aria-label="目录生成方式"
                       value={outlineMode}
                       disabled={loading}
                       onChange={(e) => setOutlineMode(e.target.value)}
@@ -7538,8 +7766,8 @@ export default function GeneratePage() {
                         <button
                           type="button"
                           onClick={() => void handleGenerateOutline({ feedback: '' })}
-                          disabled={loading || !selectedProjectId}
-                          title="忽略上方修改意见，按所选模式直接重新生成全新目录"
+                          disabled={loading || outlineGenChecking || !selectedProjectId}
+                          title="忽略修改意见，按所选方式直接重新生成目录"
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
                           <Sparkles size={12} />
@@ -7548,20 +7776,18 @@ export default function GeneratePage() {
                         <button
                           type="button"
                           onClick={() => void handleGenerateOutline({ feedback: outlineFeedback.trim() })}
-                          disabled={loading || !selectedProjectId}
-                          title="基于当前已有目录与招标要求，严格落实您的修改意见重写大纲"
+                          disabled={loading || outlineGenChecking || !selectedProjectId}
                           className="bm-btn bm-btn-primary bm-btn-sm"
                         >
                           <RefreshCw size={12} />
-                          <span>按意见重写大纲</span>
+                          <span>按意见重写目录</span>
                         </button>
                       </>
                     ) : (
                       <button
                         type="button"
                         onClick={() => void handleGenerateOutline({ feedback: '' })}
-                        disabled={loading || !selectedProjectId}
-                        title="未填写修改意见，将按所选模式直接重新生成完整目录"
+                        disabled={loading || outlineGenChecking || !selectedProjectId}
                         className="bm-btn bm-btn-primary bm-btn-sm"
                       >
                         <Sparkles size={12} />
@@ -7573,6 +7799,7 @@ export default function GeneratePage() {
                       onClick={() => setShowRegenBar(false)}
                       className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                       title="收起面板"
+                      aria-label="收起按意见重写面板"
                     >
                       <X size={14} />
                     </button>
@@ -7601,27 +7828,10 @@ export default function GeneratePage() {
                   value={outlineFeedback}
                   disabled={loading}
                   onChange={(e) => setOutlineFeedback(e.target.value)}
-                  placeholder="输入大纲修改意见（留空则直接重新生成），例如：增加应急心理干预与驻场服务方案章节；精简三级子目录层级，突出售后服务与培训体系..."
+                  placeholder="输入目录修改意见，例如：增加应急心理干预与驻场服务方案章节；精简三级子目录层级，突出售后服务与培训体系..."
                   className="bm-textarea"
                   style={{ minHeight: '68px' }}
                 />
-
-                <div
-                  style={{
-                    fontSize: '12px',
-                    color: 'var(--color-text-secondary)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                  }}
-                >
-                  <Info size={12} style={{ flexShrink: 0 }} />
-                  <span>
-                    {outlineFeedback.trim()
-                      ? '将基于当前目录基线与招标评分要求，逐条落实修改意见并覆盖现有目录（不丢失实质性响应与评分项覆盖）。'
-                      : '未填意见时将直接按招标文件重新生成全新目录并覆盖当前目录结构；点击上方快捷标签或输入意见即可定向重写。'}
-                  </span>
-                </div>
               </div>
             )}
 
@@ -7675,6 +7885,9 @@ export default function GeneratePage() {
                 <span>{outlineSaveMsg.text}</span>
               </div>
             )}
+
+            {/* 目录区操作（生成 / 补齐 / 套用模板 / 重新加载）的错误就近显示在目录卡内 */}
+            {renderErrorBar({ marginBottom: '14px' })}
 
             {/* 标准目录骨架后台异步生成实时进度条 */}
             {structureProgress && (
@@ -7741,34 +7954,14 @@ export default function GeneratePage() {
               </div>
             )}
 
-            {/* 大纲调整后的覆盖率过期提示 */}
-            {(outlineCoverageStale || outlineDirty) && outlineNodes.length > 0 && coverageStatus !== 'loading' && (
+            {/* 目录已保存但覆盖率尚未重新核对时的过期提示（未保存修改由头部徽标提示） */}
+            {outlineCoverageStale && !outlineDirty && outlineNodes.length > 0 && coverageStatus !== 'loading' && (
               <div
                 className="bm-callout bm-callout-info"
-                style={{
-                  marginBottom: '12px',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '8px',
-                  padding: '9px 12px',
-                }}
+                style={{ marginBottom: '12px', alignItems: 'center', gap: '7px', padding: '9px 12px' }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flex: '1 1 240px', minWidth: 0 }}>
-                  <Info size={14} style={{ flexShrink: 0 }} />
-                  <span>目录已调整，请点击右上角「保存目录修改」同步至正文页，或重新核对评分覆盖率。</span>
-                </div>
-                {selectedProjectId && (
-                  <button
-                    type="button"
-                    disabled={coverageSyncing}
-                    onClick={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                  >
-                    <RefreshCw size={12} /> 重新核对覆盖率
-                  </button>
-                )}
+                <Info size={14} style={{ flexShrink: 0 }} />
+                <span>目录已调整，覆盖率结果已过期</span>
               </div>
             )}
 
@@ -7818,7 +8011,7 @@ export default function GeneratePage() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => navigate('/interpret')}
+                        onClick={() => navigateWithUnsavedGuard('/interpret')}
                         className="bm-btn bm-btn-soft bm-btn-sm"
                       >
                         去「招标解读」提取评分细则 <ArrowRight size={12} />
@@ -7854,8 +8047,19 @@ export default function GeneratePage() {
 
             {/* 补充条款与格式查漏提醒（已有上方评分核对时不再重复展示评分项） */}
             {outlineRootCoverage && (() => {
-              const unmappedSp = !scoreCoverage && Array.isArray(outlineRootCoverage.unmapped_sp) ? outlineRootCoverage.unmapped_sp : [];
-              const unmappedReq = Array.isArray(outlineRootCoverage.unmapped_req) ? outlineRootCoverage.unmapped_req : [];
+              // 优先用带条款号与要求摘要的明细；旧目录数据只有内部 ID 时退回原字段
+              const unmappedSp: Array<string | Record<string, unknown>> = scoreCoverage
+                ? []
+                : Array.isArray(outlineRootCoverage.unmapped_sp_items)
+                  ? outlineRootCoverage.unmapped_sp_items
+                  : Array.isArray(outlineRootCoverage.unmapped_sp)
+                    ? outlineRootCoverage.unmapped_sp
+                    : [];
+              const unmappedReq: Array<string | Record<string, unknown>> = Array.isArray(outlineRootCoverage.unmapped_req_items)
+                ? outlineRootCoverage.unmapped_req_items
+                : Array.isArray(outlineRootCoverage.unmapped_req)
+                  ? outlineRootCoverage.unmapped_req
+                  : [];
               const formatMissing = Array.isArray(outlineRootCoverage.format_missing) ? outlineRootCoverage.format_missing : [];
               if (unmappedSp.length === 0 && unmappedReq.length === 0 && formatMissing.length === 0) {
                 return null;
@@ -7864,9 +8068,23 @@ export default function GeneratePage() {
               if (unmappedSp.length > 0) summaryParts.push(`未对应评分项 ${unmappedSp.length} 项`);
               if (unmappedReq.length > 0) summaryParts.push(`未对应 ★/强制条款 ${unmappedReq.length} 项`);
               if (formatMissing.length > 0) summaryParts.push(`疑似缺失标书组成 ${formatMissing.length} 项`);
+              // 明细最多列 6 项，超出补「等 N 项」；对象项按「条款号 + 要求前 20 字」展示，不回显原始 JSON
+              const formatCoverageList = (list: Array<string | Record<string, unknown>>): string => {
+                const labels = list
+                  .slice(0, 6)
+                  .map((x) => {
+                    if (typeof x === 'string') return x;
+                    const clause = `${pickString(x, 'marker')}${pickString(x, 'clause_no')}`;
+                    const text = pickString(x, 'requirement', 'item', 'title', 'name');
+                    const short = text.length > 20 ? `${text.slice(0, 20)}…` : text;
+                    return [clause, short].filter(Boolean).join(' ') || pickString(x, 'req_id', 'sp_id', 'id');
+                  })
+                  .filter(Boolean);
+                return `${labels.join('、')}${list.length > 6 ? ` 等 ${list.length} 项` : ''}`;
+              };
               return (
                 <details
-                  className="bm-callout bm-callout-warning"
+                  className="bm-callout bm-callout-warning bm-collapsible"
                   style={{ marginBottom: '12px', display: 'block', padding: '9px 12px' }}
                 >
                   <summary
@@ -7881,37 +8099,27 @@ export default function GeneratePage() {
                       listStyle: 'none',
                     }}
                   >
+                    <ChevronRight size={14} className="bm-collapsible-chevron" style={{ flexShrink: 0 }} />
                     <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-                    <span>
-                      强制条款与组成查漏提醒：{summaryParts.join(' · ')}（点击展开明细）
-                    </span>
+                    <span>强制条款与组成查漏提醒：{summaryParts.join(' · ')}</span>
                   </summary>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '8px', paddingLeft: '20px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '8px', paddingLeft: '40px' }}>
                     {unmappedSp.length > 0 && (
                       <div style={{ fontSize: '12px', lineHeight: 1.55 }}>
                         <strong>尚未对应的评分项（{unmappedSp.length}）：</strong>
-                        {unmappedSp
-                          .slice(0, 6)
-                          .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).item || (x as Record<string, unknown>).sp_id || JSON.stringify(x))))
-                          .join('、')}
+                        {formatCoverageList(unmappedSp)}
                       </div>
                     )}
                     {unmappedReq.length > 0 && (
                       <div style={{ fontSize: '12px', lineHeight: 1.55 }}>
                         <strong>尚未对应的 ★/强制条款（{unmappedReq.length}）：</strong>
-                        {unmappedReq
-                          .slice(0, 6)
-                          .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>).clause_no || (x as Record<string, unknown>).req_id || JSON.stringify(x))))
-                          .join('、')}
+                        {formatCoverageList(unmappedReq)}
                       </div>
                     )}
                     {formatMissing.length > 0 && (
                       <div style={{ fontSize: '12px', lineHeight: 1.55 }}>
                         <strong>可能缺失的标书必备组成（{formatMissing.length}）：</strong>
-                        {formatMissing
-                          .slice(0, 6)
-                          .map((x) => (typeof x === 'string' ? x : JSON.stringify(x)))
-                          .join('、')}
+                        {formatCoverageList(formatMissing)}
                       </div>
                     )}
                   </div>
@@ -7942,16 +8150,24 @@ export default function GeneratePage() {
                     flexWrap: 'wrap',
                   }}
                 >
-                  <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>
-                    章节结构
+                  <span
+                    style={{
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      color: 'var(--color-text-secondary)',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {outlineNodes.length} 章 · {countOutlineNodes(outlineNodes)} 节
                   </span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                     <Tooltip
                       title="常用章节模板"
-                      content="内置商务、技术、实施、报价、资质 5 套常见标书分册模板，可一键追加到当前目录或替换整个目录。"
+                      content={`内置${STRUCTURE_TEMPLATES.map((tpl) => tpl.label).join('、')}共 ${STRUCTURE_TEMPLATES.length} 套模板，可追加到当前目录或替换整个目录。`}
                     >
                       <button
                         type="button"
+                        aria-expanded={showTemplateDrawer}
                         onClick={() => setShowTemplateDrawer((v) => !v)}
                         disabled={!selectedProjectId}
                         className={`bm-btn bm-btn-sm ${
@@ -8049,22 +8265,13 @@ export default function GeneratePage() {
                   <ListTree size={28} color="var(--color-text-muted)" />
                   <div style={{ fontSize: '13px', maxWidth: '540px', lineHeight: 1.6 }}>
                     {outlineResult
-                      ? '目录解析结果为空，请点击「AI 生成目录」重试或手动添加章节'
+                      ? '目录解析结果为空，请重新生成或手动添加章节'
                       : outlineDirty && (hasSavedOutline || chapters.length > 0)
-                        ? '编辑区目录已清空（未保存），可重新加载已存目录或重新生成'
-                        : '暂无标书目录，可点击「AI 生成目录」、手动添加或从常用模板快速套用'}
+                        ? '目录已清空（未保存）'
+                        : '暂无标书目录'}
                   </div>
                   {selectedProjectId && (
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
-                      <button
-                        type="button"
-                        onClick={() => void handleGenerateOutline()}
-                        disabled={loading}
-                        className="bm-btn bm-btn-primary bm-btn-sm"
-                      >
-                        {loading ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                        AI 生成目录
-                      </button>
                       <button
                         type="button"
                         onClick={handleAddRootOutlineNode}
@@ -8073,15 +8280,6 @@ export default function GeneratePage() {
                         <Plus size={13} />
                         添加章节
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void loadOutline(selectedProjectId, true)}
-                        disabled={loading}
-                        className="bm-btn bm-btn-soft bm-btn-sm"
-                      >
-                        <RotateCcw size={13} />
-                        重新加载已存目录
-                      </button>
                       {!showTemplateDrawer && (
                         <button
                           type="button"
@@ -8089,7 +8287,27 @@ export default function GeneratePage() {
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
                           <Layers size={13} />
-                          展开常用章节模板
+                          常用章节模板
+                        </button>
+                      )}
+                      {(hasSavedOutline || chapters.length > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (outlineDirty) {
+                              openConfirmDialog(
+                                { type: 'reload_outline' },
+                                '将放弃对目录的全部未保存修改，重新加载上次保存的目录。\n\n确定要继续吗？',
+                              );
+                              return;
+                            }
+                            void loadOutline(selectedProjectId, true);
+                          }}
+                          disabled={loading}
+                          className="bm-btn bm-btn-soft bm-btn-sm"
+                        >
+                          <RotateCcw size={13} />
+                          重新加载已存目录
                         </button>
                       )}
                     </div>
@@ -8328,6 +8546,9 @@ export default function GeneratePage() {
                         position: 'sticky',
                         top: '12px',
                         overflow: 'hidden',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        maxHeight: 'calc(100vh - var(--header-height) - 24px)',
                       }
                 }
               >
@@ -8419,12 +8640,11 @@ export default function GeneratePage() {
                   {batchRunning ? (
                     <button
                       type="button"
-                      onClick={() => void handleStopBatch()}
-                      className="bm-btn bm-btn-danger bm-btn-sm"
+                      disabled
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
                       style={{ width: '100%' }}
                     >
-                      <Square size={12} /> 停止批量生成
-                      {batchProgress ? ` (${batchProgress.completed}/${batchProgress.total})` : ''}
+                      <Loader2 size={12} className="animate-spin" /> 批量生成中...
                     </button>
                   ) : (
                     <Tooltip
@@ -8495,7 +8715,7 @@ export default function GeneratePage() {
                     >
                       <SlidersHorizontal size={12} color="var(--color-primary)" style={{ flexShrink: 0 }} />
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {GEN_MODE_SHORT_LABELS[genMode] || '知识库+大纲'} · 自动配图{enableIllustration ? '开' : '关'}
+                        {GEN_MODE_SHORT_LABELS[genMode] || GEN_MODE_SHORT_LABELS.A} · 自动配图{enableIllustration ? '开' : '关'}
                       </span>
                     </span>
                     <span
@@ -8523,29 +8743,18 @@ export default function GeneratePage() {
                       }}
                     >
                       <div>
-                        <div
+                        <label
+                          htmlFor="bm-gen-mode-select"
                           style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
+                            display: 'block',
                             marginBottom: '4px',
+                            fontSize: '11.5px',
+                            fontWeight: 500,
+                            color: 'var(--color-text-secondary)',
                           }}
                         >
-                          <label
-                            htmlFor="bm-gen-mode-select"
-                            style={{
-                              fontSize: '11.5px',
-                              fontWeight: 500,
-                              color: 'var(--color-text-secondary)',
-                            }}
-                          >
-                            章节编写方式
-                          </label>
-                          <InfoTip
-                            title="章节编写方式"
-                            content="结合知识库+大纲：引用企业素材并按大纲撰写；严格仅用知识库：仅整理原文不发挥；按大纲编写：无知识库时按行业方案生成；自由扩充：拓展亮点方案。"
-                          />
-                        </div>
+                          章节编写方式
+                        </label>
                         <select
                           id="bm-gen-mode-select"
                           value={genMode}
@@ -8553,9 +8762,9 @@ export default function GeneratePage() {
                           disabled={isCurrentChapterStreaming || batchRunning}
                           className="bm-select bm-select-sm"
                         >
-                          <option value="A">结合企业知识库 + 大纲编写（推荐）</option>
+                          <option value="A">结合企业知识库 + 目录编写（推荐）</option>
                           <option value="B">严格仅用企业知识库（客观资质专用）</option>
-                          <option value="C">按招标要求与大纲编写（无需知识库）</option>
+                          <option value="C">按招标要求与目录编写（无需知识库）</option>
                           <option value="D">自由发散扩充构思（亮点方案适用）</option>
                         </select>
                       </div>
@@ -8613,32 +8822,23 @@ export default function GeneratePage() {
                             fontSize: '11px',
                           }}
                         >
-                          <span
-                            style={{
-                              color: aiImageProvidersLoading
-                                ? 'var(--color-text-muted)'
-                                : aiImageStatus.effectiveConfigured
-                                  ? 'var(--color-success)'
+                          {(aiImageProvidersLoading || !aiImageStatus.effectiveConfigured) && (
+                            <span
+                              style={{
+                                color: aiImageProvidersLoading
+                                  ? 'var(--color-text-muted)'
                                   : 'var(--color-warning-hover)',
-                              lineHeight: 1.4,
-                            }}
-                          >
-                            {aiImageProvidersLoading
-                              ? '读取配图模型...'
-                              : aiImageStatus.effectiveConfigured
-                                ? `已就绪：${
-                                    aiImageStatus.selectedProviderInfo
-                                      ? aiImageStatus.selectedProviderInfo.display_name ||
-                                        aiImageStatus.selectedProviderInfo.name
-                                      : aiImageStatus.activeSummary
-                                  }`
-                                : '未配置 AI 配图'}
-                          </span>
+                                lineHeight: 1.4,
+                              }}
+                            >
+                              {aiImageProvidersLoading ? '读取配图模型...' : '未配置 AI 配图'}
+                            </span>
+                          )}
                           {!aiImageProvidersLoading && !aiImageStatus.effectiveConfigured ? (
                             canManageLlm ? (
                               <button
                                 type="button"
-                                onClick={() => navigate('/settings?tab=llm')}
+                                onClick={() => navigateWithUnsavedGuard('/settings?tab=llm')}
                                 style={{
                                   border: 'none',
                                   background: 'transparent',
@@ -8684,13 +8884,12 @@ export default function GeneratePage() {
                           type="button"
                           onClick={() => {
                             if (isMobile) setMobileChapterDrawerOpen(false);
-                            setPendingConfirmAction({ type: 'batch_force_regenerate' });
-                            setOverwriteMsg(
-                              `确定要重新生成全部 ${chapters.length} 个章节吗？\n\n系统会在重写每一章前自动将原有正文备份至「历史版本」（可随时一键回退）${
-                                enableIllustration ? '，并同步重新生成各章配图' : ''
-                              }。\n生成期间每完成一章即可立即点击查看，切换其他页面后台也会继续运行。`,
+                            openConfirmDialog(
+                              { type: 'batch_force_regenerate' },
+                              `将重新生成全部 ${chapters.length} 章${
+                                enableIllustration ? '（含配图）' : ''
+                              }，原正文会先备份到「历史版本」，可回退。`,
                             );
-                            setShowOverwriteConfirm(true);
                           }}
                           disabled={hasActiveChapterTasks || chapters.length === 0}
                           className="bm-btn bm-btn-ghost bm-btn-sm"
@@ -8722,8 +8921,8 @@ export default function GeneratePage() {
                           WebkitOverflowScrolling: 'touch',
                         }
                       : {
-                          maxHeight: 'calc(100vh - 240px)',
-                          minHeight: '280px',
+                          flex: '1 1 auto',
+                          minHeight: '120px',
                           overflowY: 'auto',
                         }),
                   }}
@@ -8749,10 +8948,8 @@ export default function GeneratePage() {
                           batchCurrentChapterId === ch.id &&
                           !batchActiveChapterMap.has(ch.id)),
                     );
-                    const chGeneratingLabel = isChBatchContent
-                      ? batchActiveInfo!.chars > 0
-                        ? `编写中 ${batchActiveInfo!.chars.toLocaleString()}字`
-                        : '编写中...'
+                    const chGeneratingLabel = isChBatchContent && batchActiveInfo!.chars > 0
+                      ? `生成中（${batchActiveInfo!.chars.toLocaleString()} 字）`
                       : '生成中...';
                     const showSupplementTag =
                       Boolean(ch.has_supplement) || (isActive && Boolean(chapterSupplement.trim()));
@@ -8856,7 +9053,7 @@ export default function GeneratePage() {
                                   : isGenerated
                                     ? `已生成 · ${(ch.word_count || 0).toLocaleString()} 字`
                                     : isPartial
-                                      ? `草稿（半途保存）· ${(ch.word_count || 0).toLocaleString()} 字`
+                                      ? `未完成草稿 · ${(ch.word_count || 0).toLocaleString()} 字`
                                       : '待生成'}
                               </span>
                               {(isChIllustrating || showSupplementTag || showIllustrationTag || (ch.revision_count || 0) > 0) && (
@@ -8884,14 +9081,14 @@ export default function GeneratePage() {
                                   )}
                                   {showIllustrationTag && !isChIllustrating && (
                                     <span
-                                      title="本章已绑定 AI 配图，导出 Word / PDF 时自动嵌入"
+                                      title="本章已绑定 AI 配图"
                                       style={{
                                         display: 'inline-flex',
                                         alignItems: 'center',
                                         gap: '2px',
                                         fontSize: '10.5px',
-                                        color: '#0369a1',
-                                        background: '#e0f2fe',
+                                        color: 'var(--color-success)',
+                                        background: 'var(--color-success-light)',
                                         padding: '0 5px',
                                         borderRadius: '999px',
                                         fontWeight: 500,
@@ -8917,7 +9114,7 @@ export default function GeneratePage() {
                                   )}
                                   {(ch.revision_count || 0) > 0 && (
                                     <span
-                                      title={`本章已记录 ${ch.revision_count} 条多轮修改建议约束`}
+                                      title={`本章已记录 ${ch.revision_count} 条历史修改建议`}
                                       style={{
                                         fontSize: '10.5px',
                                         color: '#7c3aed',
@@ -8928,7 +9125,7 @@ export default function GeneratePage() {
                                         fontVariantNumeric: 'tabular-nums',
                                       }}
                                     >
-                                      精修{ch.revision_count}
+                                      意见{ch.revision_count}
                                     </span>
                                   )}
                                 </div>
@@ -8970,24 +9167,21 @@ export default function GeneratePage() {
                           正在批量生成正文 · 已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
                           {batchActiveChapters.length === 0 && batchProgress.title ? (
                             <>
-                              {' '}· 正在撰写《<strong>{batchProgress.title}</strong>》
+                              {' '}· 正在生成《<strong>{batchProgress.title}</strong>》
                             </>
                           ) : null}
                         </span>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
-                        <span style={{ fontSize: '12px', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
-                          {batchProgress.progress}%
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleStopBatch()}
-                          className="bm-btn bm-btn-danger bm-btn-sm"
-                          style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                        >
-                          <Square size={10} /> 停止批量生成
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleStopBatch()}
+                        disabled={batchStopping}
+                        className="bm-btn bm-btn-danger bm-btn-sm"
+                        style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                      >
+                        {batchStopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
+                        {batchStopping ? '停止中...' : '停止批量生成'}
+                      </button>
                     </div>
                     <div
                       style={{
@@ -9051,7 +9245,7 @@ export default function GeneratePage() {
                               {item.phase === 'illustration'
                                 ? '配图中'
                                 : item.chars > 0
-                                  ? `${item.chars.toLocaleString()}字`
+                                  ? `${item.chars.toLocaleString()} 字`
                                   : '准备中'}
                             </span>
                           </button>
@@ -9077,7 +9271,7 @@ export default function GeneratePage() {
                   >
                     <div style={{ minWidth: 0, flex: isMobile ? '1 1 100%' : '1 1 280px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        {(isMobile || chapterSidebarCollapsed) && (
+                        {!chapterSidebarVisible && (
                           <div
                             style={{
                               display: 'flex',
@@ -9130,18 +9324,22 @@ export default function GeneratePage() {
                             </select>
                           </div>
                         )}
-                        <h3
-                          style={{
-                            fontSize: '16px',
-                            fontWeight: 700,
-                            margin: 0,
-                            color: 'var(--color-text)',
-                            lineHeight: 1.35,
-                          }}
-                        >
-                          {selectedChapter ? selectedChapter.title : '请选择章节'}
-                        </h3>
-                        {selectedChapter && (
+                        {/* 侧栏收起后由快速切换下拉框显示章节标题，不再重复 h3 */}
+                        {chapterSidebarVisible && (
+                          <h3
+                            style={{
+                              fontSize: '16px',
+                              fontWeight: 700,
+                              margin: 0,
+                              color: 'var(--color-text)',
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {selectedChapter ? selectedChapter.title : '请选择章节'}
+                          </h3>
+                        )}
+                        {/* 章节状态在侧栏已显示，仅在侧栏不可见时于标题栏回显 */}
+                        {selectedChapter && !chapterSidebarVisible && (
                           <span
                             className={`bm-badge ${
                               isChapterCompleted(selectedChapter.status)
@@ -9155,13 +9353,8 @@ export default function GeneratePage() {
                             {isChapterCompleted(selectedChapter.status)
                               ? `已生成 · ${(selectedChapter.word_count || 0).toLocaleString()} 字`
                               : selectedChapter.status === 'partial'
-                              ? `草稿（半途保存）· ${(selectedChapter.word_count || 0).toLocaleString()} 字`
+                              ? `未完成草稿 · ${(selectedChapter.word_count || 0).toLocaleString()} 字`
                               : '待生成'}
-                          </span>
-                        )}
-                        {chapterHasIllustration && (
-                          <span className="bm-badge bm-badge-primary">
-                            <ImageIcon size={11} /> 已绑定配图
                           </span>
                         )}
                         {!isSelectedChapterStreaming && (() => {
@@ -9199,18 +9392,18 @@ export default function GeneratePage() {
                             style={{ fontVariantNumeric: 'tabular-nums' }}
                           >
                             <Loader2 size={11} className="animate-spin" />
-                            流式生成中（{streamContent.length.toLocaleString()} 字）
+                            生成中（{streamContent.length.toLocaleString()} 字）
                           </span>
                         )}
-                        {!isSelectedChapterStreaming && isSelectedChapterBatchGenerating && (
+                        {!isSelectedChapterStreaming && isSelectedChapterBatchGenerating && !chapterSidebarVisible && (
                           <span
                             className="bm-badge bm-badge-primary"
                             style={{ fontVariantNumeric: 'tabular-nums' }}
                           >
                             <Loader2 size={11} className="animate-spin" />
                             {(selectedBatchActiveChapter?.chars || 0) > 0
-                              ? `后台撰写中（${selectedBatchActiveChapter!.chars.toLocaleString()} 字）`
-                              : '后台撰写中...'}
+                              ? `生成中（${selectedBatchActiveChapter!.chars.toLocaleString()} 字）`
+                              : '生成中...'}
                           </span>
                         )}
                         {!isSelectedChapterStreaming &&
@@ -9239,7 +9432,7 @@ export default function GeneratePage() {
                           ) : (
                             <Save size={13} />
                           )}
-                          {chapterSaving ? '保存中...' : contentDirty ? '保存正文修改' : '保存修改'}
+                          {chapterSaving ? '保存中...' : '保存修改'}
                         </button>
                       )}
 
@@ -9252,12 +9445,8 @@ export default function GeneratePage() {
                           <Square size={12} /> 停止生成
                         </button>
                       ) : isSelectedChapterBatchGenerating ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleStopBatch()}
-                          className="bm-btn bm-btn-danger bm-btn-sm"
-                        >
-                          <Square size={12} /> 停止批量生成
+                        <button type="button" disabled className="bm-btn bm-btn-secondary bm-btn-sm">
+                          <Loader2 size={12} className="animate-spin" /> 后台生成中
                         </button>
                       ) : (
                         <Tooltip
@@ -9308,6 +9497,7 @@ export default function GeneratePage() {
                           onClick={() =>
                             setActiveToolDrawer((prev) => (prev === 'hints' ? 'none' : 'hints'))
                           }
+                          aria-expanded={activeToolDrawer === 'hints'}
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'hints' ? 'is-active' : ''
                           }`}
@@ -9344,6 +9534,7 @@ export default function GeneratePage() {
                               prev === 'supplement' ? 'none' : 'supplement',
                             )
                           }
+                          aria-expanded={activeToolDrawer === 'supplement'}
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'supplement' ? 'is-active' : ''
                           }`}
@@ -9361,8 +9552,6 @@ export default function GeneratePage() {
                             >
                               未保存
                             </span>
-                          ) : chapterSupplement.trim() ? (
-                            <span className="bm-tab-count">已填</span>
                           ) : null}
                         </button>
                       </Tooltip>
@@ -9378,6 +9567,7 @@ export default function GeneratePage() {
                               prev === 'revision' ? 'none' : 'revision',
                             )
                           }
+                          aria-expanded={activeToolDrawer === 'revision'}
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'revision' ? 'is-active' : ''
                           }`}
@@ -9425,6 +9615,7 @@ export default function GeneratePage() {
                               prev === 'expand' ? 'none' : 'expand',
                             )
                           }
+                          aria-expanded={activeToolDrawer === 'expand'}
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'expand' ? 'is-active' : ''
                           }`}
@@ -9454,6 +9645,7 @@ export default function GeneratePage() {
                               prev === 'illustration' ? 'none' : 'illustration',
                             )
                           }
+                          aria-expanded={activeToolDrawer === 'illustration'}
                           className={`bm-tab-underline ${
                             activeToolDrawer === 'illustration' ? 'is-active' : ''
                           }`}
@@ -9461,17 +9653,6 @@ export default function GeneratePage() {
                         >
                           <ImageIcon size={13} />
                           <span>章节配图</span>
-                          {chapterHasIllustration && (
-                            <span
-                              className="bm-tab-count"
-                              style={{
-                                background: 'var(--color-success-light)',
-                                color: 'var(--color-success)',
-                              }}
-                            >
-                              已配
-                            </span>
-                          )}
                         </button>
                       </Tooltip>
 
@@ -9487,6 +9668,7 @@ export default function GeneratePage() {
                                 prev === 'versions' ? 'none' : 'versions',
                               )
                             }
+                            aria-expanded={activeToolDrawer === 'versions'}
                             className={`bm-tab-underline ${
                               activeToolDrawer === 'versions' ? 'is-active' : ''
                             }`}
@@ -9566,14 +9748,13 @@ export default function GeneratePage() {
                         <div className="bm-head-row">
                           <div className="bm-head-title">
                             <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                              本章关联得分点与 ★/▲ 实质性要求
+                              本章得分点
                             </span>
-                            <span className="bm-section-meta">已自动注入 AI</span>
                           </div>
                           <div className="bm-head-actions" style={{ gap: '6px' }}>
                             <button
                               type="button"
-                              onClick={() => navigate('/interpret')}
+                              onClick={() => navigateWithUnsavedGuard('/interpret')}
                               className="bm-btn bm-btn-ghost bm-btn-sm"
                             >
                               查看全部实质性要求 <ArrowRight size={12} />
@@ -9583,18 +9764,11 @@ export default function GeneratePage() {
                               onClick={() => setActiveToolDrawer('none')}
                               className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                               title="收起面板"
+                              aria-label="收起本章得分点"
                             >
                               <X size={14} />
                             </button>
                           </div>
-                        </div>
-                        <div className="bm-head-meta">
-                          {scoringHintsCount > 0 && (
-                            <span className="bm-badge bm-badge-warning">得分点 {scoringHintsCount}</span>
-                          )}
-                          {mandatoryHintsCount > 0 && (
-                            <span className="bm-badge bm-badge-danger">★/▲ 参数 {mandatoryHintsCount}</span>
-                          )}
                         </div>
                       </div>
 
@@ -9776,9 +9950,8 @@ export default function GeneratePage() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           <FileText size={15} color="var(--color-primary)" />
                           <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            本章补充说明与自有素材
+                            补充素材
                           </span>
-                          {supplementDirty && <span className="bm-badge bm-badge-warning">未保存</span>}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                           <button
@@ -9794,13 +9967,14 @@ export default function GeneratePage() {
                             ) : (
                               <Save size={12} />
                             )}
-                            保存补充说明
+                            保存补充素材
                           </button>
                           <button
                             type="button"
                             onClick={() => setActiveToolDrawer('none')}
                             className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                             title="收起面板"
+                            aria-label="收起补充素材"
                           >
                             <X size={14} />
                           </button>
@@ -9814,7 +9988,7 @@ export default function GeneratePage() {
                           setChapterSupplement(e.target.value);
                           setSupplementDirty(true);
                         }}
-                        placeholder="输入产品型号、团队配置、承诺指标等自有素材（AI 生成时自动融合）..."
+                        placeholder="输入产品型号、团队配置、承诺指标等自有素材..."
                         className="bm-textarea"
                       />
                     </div>
@@ -9841,9 +10015,9 @@ export default function GeneratePage() {
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <Sparkles size={15} color="var(--color-primary)" />
+                          <RefreshCw size={15} color="var(--color-primary)" />
                           <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            按修改建议重新生成
+                            按意见重写
                           </span>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -9881,13 +10055,14 @@ export default function GeneratePage() {
                             className="bm-btn bm-btn-primary bm-btn-sm"
                           >
                             <RefreshCw size={12} />
-                            按建议重新生成
+                            开始重写
                           </button>
                           <button
                             type="button"
                             onClick={() => setActiveToolDrawer('none')}
                             className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                             title="收起面板"
+                            aria-label="收起按意见重写"
                           >
                             <X size={14} />
                           </button>
@@ -9897,6 +10072,7 @@ export default function GeneratePage() {
                       {/* 多轮建议上下文记忆区（默认折叠为单行摘要，避免压低输入框） */}
                       {revisionHistory.length > 0 ? (
                         <details
+                          className="bm-collapsible"
                           style={{
                             padding: '8px 12px',
                             background: 'var(--color-surface)',
@@ -9917,6 +10093,7 @@ export default function GeneratePage() {
                             }}
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <ChevronRight size={13} className="bm-collapsible-chevron" style={{ flexShrink: 0 }} />
                               <History size={13} color="#7c3aed" />
                               <span
                                 style={{
@@ -9925,13 +10102,10 @@ export default function GeneratePage() {
                                   color: 'var(--color-text)',
                                 }}
                               >
-                                多轮建议上下文记忆（共 {revisionHistory.length} 条 ·{' '}
-                                {applyRevisionHistory ? '重写时自动携带' : '已暂停携带'}）
+                                历史修改建议
+                                {applyRevisionHistory ? '' : '（已暂停携带）'}
                               </span>
                             </div>
-                            <span style={{ fontSize: '11.5px', color: 'var(--color-primary)', fontWeight: 500 }}>
-                              展开查看 / 管理
-                            </span>
                           </summary>
 
                           <div
@@ -9970,7 +10144,12 @@ export default function GeneratePage() {
                               <button
                                 type="button"
                                 disabled={isCurrentChapterStreaming || revisionBusy}
-                                onClick={() => void handleClearRevisions()}
+                                onClick={() =>
+                                  openConfirmDialog(
+                                    { type: 'clear_suggestions' },
+                                    `将删除本章 ${revisionHistory.length} 条历史修改建议，删除后无法恢复。\n\n确定要清空吗？`,
+                                  )
+                                }
                                 className="bm-btn bm-btn-ghost bm-btn-sm"
                                 style={{
                                   height: '24px',
@@ -10142,13 +10321,14 @@ export default function GeneratePage() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                           <Wand2 size={15} color="var(--color-primary)" />
-                          <span style={{ fontSize: '13.5px', fontWeight: 600 }}>AI 章节精修</span>
+                          <span style={{ fontSize: '13.5px', fontWeight: 600 }}>扩写/润色</span>
                         </div>
                         <button
                           type="button"
                           onClick={() => setActiveToolDrawer('none')}
                           className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                           title="收起"
+                          aria-label="收起扩写/润色"
                         >
                           <X size={14} />
                         </button>
@@ -10407,6 +10587,9 @@ export default function GeneratePage() {
                       {(() => {
                         const { activeSummary, effectiveConfigured } = aiImageStatus;
                         const drawerPreviewUrl = aiImageResult || chapterIllustrationUrl;
+                        // 已生成但保存到章节失败的配图：明确显示未保存并提供重试，避免误以为已绑定
+                        const unsavedImageUrl = aiImageUnsavedUrlByChapter[currentAiImageKey] || '';
+                        const previewIsUnsaved = Boolean(unsavedImageUrl) && drawerPreviewUrl === unsavedImageUrl;
 
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -10424,15 +10607,12 @@ export default function GeneratePage() {
                                 <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                                   章节配图设置
                                 </span>
-                                <span className="bm-badge bm-badge-neutral">
-                                  {aiImageProvidersLoading ? '读取默认配置...' : `当前模型：${activeSummary}`}
-                                </span>
                               </div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                                 {canManageLlm && (
                                   <button
                                     type="button"
-                                    onClick={() => navigate('/settings?tab=llm')}
+                                    onClick={() => navigateWithUnsavedGuard('/settings?tab=llm')}
                                     className="bm-btn bm-btn-secondary bm-btn-sm"
                                   >
                                     <Settings size={12} /> 前往模型配置
@@ -10453,7 +10633,12 @@ export default function GeneratePage() {
                                     type="checkbox"
                                     checked={enableIllustration}
                                     onChange={(e) => setEnableIllustration(e.target.checked)}
-                                    style={{ width: '15px', height: '15px', cursor: 'pointer' }}
+                                    disabled={isCurrentChapterStreaming || batchRunning}
+                                    style={{
+                                      width: '15px',
+                                      height: '15px',
+                                      cursor: isCurrentChapterStreaming || batchRunning ? 'not-allowed' : 'pointer',
+                                    }}
                                   />
                                   生成正文时自动配图
                                 </label>
@@ -10462,6 +10647,7 @@ export default function GeneratePage() {
                                   onClick={() => setActiveToolDrawer('none')}
                                   className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                                   title="收起面板"
+                                  aria-label="收起章节配图设置"
                                 >
                                   <X size={14} />
                                 </button>
@@ -10494,7 +10680,7 @@ export default function GeneratePage() {
                                   className="bm-label"
                                   style={{ fontSize: '12px', marginBottom: '4px' }}
                                 >
-                                  配图供应商
+                                  配图平台
                                 </label>
                                 <select
                                   value={aiImageProvider}
@@ -10643,7 +10829,7 @@ export default function GeneratePage() {
                                       className="bm-btn bm-btn-danger bm-btn-sm"
                                       style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
                                     >
-                                      <Square size={10} /> 取消生图
+                                      <Square size={10} /> 取消生成配图
                                     </button>
                                   </div>
                                 </div>
@@ -10695,36 +10881,70 @@ export default function GeneratePage() {
                                   }}
                                 />
                                 <div style={{ flex: 1, minWidth: 0 }}>
-                                  <div
-                                    style={{
-                                      fontSize: '12.5px',
-                                      color: 'var(--color-success)',
-                                      fontWeight: 600,
-                                      marginBottom: aiImageHistory.length > 1 ? '8px' : 0,
-                                    }}
-                                  >
-                                    已绑定本章配图（导出 Word / PDF 自动嵌入）
-                                  </div>
+                                  {previewIsUnsaved ? (
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '8px',
+                                        flexWrap: 'wrap',
+                                        marginBottom: aiImageHistory.length > 1 ? '8px' : 0,
+                                      }}
+                                    >
+                                      <span style={{ fontSize: '12.5px', color: 'var(--color-danger)', fontWeight: 600 }}>
+                                        配图未保存到本章，导出时不会包含
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleSelectHistoryImage(unsavedImageUrl)}
+                                        disabled={aiImageLoading}
+                                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                                      >
+                                        <RefreshCw size={12} />
+                                        <span>重新保存</span>
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div
+                                      style={{
+                                        fontSize: '12.5px',
+                                        color: 'var(--color-success)',
+                                        fontWeight: 600,
+                                        marginBottom: aiImageHistory.length > 1 ? '8px' : 0,
+                                      }}
+                                    >
+                                      已绑定本章配图（导出 Word / PDF 自动嵌入）
+                                    </div>
+                                  )}
                                   {aiImageHistory.length > 1 && (
                                     <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                                       {aiImageHistory.slice(0, 4).map((item, idx) => (
-                                        <img
+                                        <button
                                           key={idx}
-                                          src={item.url}
-                                          alt={item.prompt}
+                                          type="button"
                                           onClick={() => void handleSelectHistoryImage(item.url)}
+                                          disabled={aiImageLoading}
+                                          aria-label="使用此配图"
+                                          aria-pressed={drawerPreviewUrl === item.url}
+                                          title={item.prompt}
                                           style={{
-                                            width: '48px',
-                                            height: '34px',
-                                            objectFit: 'cover',
+                                            padding: 0,
+                                            background: 'none',
+                                            cursor: aiImageLoading ? 'not-allowed' : 'pointer',
                                             borderRadius: '4px',
-                                            cursor: 'pointer',
                                             border:
                                               drawerPreviewUrl === item.url
                                                 ? '2px solid var(--color-primary)'
                                                 : '1px solid var(--color-border)',
+                                            lineHeight: 0,
                                           }}
-                                        />
+                                        >
+                                          <img
+                                            src={item.url}
+                                            alt=""
+                                            style={{ width: '48px', height: '34px', objectFit: 'cover', borderRadius: '3px' }}
+                                          />
+                                        </button>
                                       ))}
                                     </div>
                                   )}
@@ -10782,7 +11002,7 @@ export default function GeneratePage() {
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', flex: isMobile ? '1 1 100%' : '1 1 320px', minWidth: 0, fontSize: '12.5px' }}>
                             <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
                               <Info size={14} />
-                              <span>标书正文质量提示（温和建议）</span>
+                              <span>标书正文质量提示</span>
                             </div>
                             {banned.length > 0 && (
                               <div>检出可替换套话：{banned.slice(0, 6).join('、')}</div>
@@ -10821,6 +11041,9 @@ export default function GeneratePage() {
                       </div>
                     );
                   })()}
+
+                  {/* 章节生成、批量、配图、精修、回退等操作的错误就近显示在章节工作台内 */}
+                  {error && <div style={{ padding: '12px 20px 0' }}>{renderErrorBar()}</div>}
 
                   {chapterSaveMsg && (
                     <div style={{ padding: '12px 20px 0' }}>
@@ -10866,10 +11089,7 @@ export default function GeneratePage() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                           <History size={15} color="var(--color-primary)" />
                           <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            本章历史版本快照（最近 5 版，支持一键回退）
-                          </span>
-                          <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                            共 {chapterVersions.length} 版
+                            历史版本
                           </span>
                         </div>
                         <button
@@ -10981,7 +11201,7 @@ export default function GeneratePage() {
                                     type="button"
                                     disabled={isCurrentChapterStreaming || restoringVersionId !== null}
                                     onClick={() => void handleRestoreVersion(ver.id)}
-                                    className="bm-btn bm-btn-primary bm-btn-sm"
+                                    className="bm-btn bm-btn-secondary bm-btn-sm"
                                     style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
                                   >
                                     {isRestoring ? (
@@ -11065,9 +11285,6 @@ export default function GeneratePage() {
                           ? `正在撰写本章 · 已产出 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字`
                           : '正在撰写本章正文...'}
                       </div>
-                      <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', maxWidth: '460px', lineHeight: 1.6 }}>
-                        生成完成后将自动展示正文内容，期间您可以随时点击左侧查看其他已完成章节。
-                      </span>
                     </div>
                   ) : chapterLoading && !isSelectedChapterStreaming ? (
                     <div className="bm-empty" style={{ padding: '76px 24px', gap: '10px' }}>
@@ -11087,17 +11304,7 @@ export default function GeneratePage() {
                       >
                         本章尚未生成正文
                       </div>
-                      <p
-                        style={{
-                          fontSize: '13px',
-                          color: 'var(--color-text-secondary)',
-                          maxWidth: '460px',
-                          margin: '0 auto 20px',
-                          lineHeight: 1.65,
-                        }}
-                      >
-                        点击下方由 AI 撰写初稿，或直接手动编写与粘贴。
-                      </p>
+                      <div style={{ height: '14px' }} />
                       <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                         <button
                           type="button"
@@ -11149,10 +11356,7 @@ export default function GeneratePage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
-                          编辑正文内容；可将光标定位到目标处，快捷插入企业信息项、证照原件贴图位或配图标记。
-                        </span>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginLeft: 'auto' }}>
                           <div ref={placeholderMenuRef} style={{ position: 'relative' }}>
                             <button
                               type="button"
@@ -11334,7 +11538,7 @@ export default function GeneratePage() {
                                     <>
                                       <div>
                                         <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '5px' }}>
-                                          主体与身份证明（导出时自动居中贴图并加防盗水印）
+                                          主体与身份证明
                                         </div>
                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
                                           {CERT_QUICK_INSERT_ITEMS.filter((it) => it.group === 'cert_core').map((item) => (
@@ -11359,9 +11563,6 @@ export default function GeneratePage() {
                                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
                                                 {item.sensitive ? <Lock size={11} color="#6d28d9" /> : <Stamp size={11} color="var(--color-teal)" />}
                                                 <span>{item.label}</span>
-                                              </span>
-                                              <span style={{ fontSize: '11px', color: item.sensitive ? '#6d28d9' : 'var(--color-teal)' }}>
-                                                点击插入
                                               </span>
                                             </button>
                                           ))}
@@ -11395,9 +11596,6 @@ export default function GeneratePage() {
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
                                                 {item.label}
                                               </span>
-                                              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
-                                                点击插入
-                                              </span>
                                             </button>
                                           ))}
                                         </div>
@@ -11424,7 +11622,7 @@ export default function GeneratePage() {
                                     type="button"
                                     onClick={() => {
                                       setShowPlaceholderMenu(false);
-                                      navigate(
+                                      navigateWithUnsavedGuard(
                                         buildKnowledgeJumpRoute(placeholderMenuTab === 'cert' ? 'assets' : 'profile'),
                                       );
                                     }}
@@ -11457,7 +11655,7 @@ export default function GeneratePage() {
                           setStreamContent(e.target.value);
                           setContentDirty(true);
                         }}
-                        placeholder="在此直接输入、补充修改或粘贴本章正文内容，完成后点击右上角「保存正文修改」..."
+                        placeholder="在此直接输入、补充修改或粘贴本章正文内容，完成后点击「保存修改」..."
                         className="bm-textarea"
                         style={{
                           minHeight: isMobile ? '52dvh' : '500px',
@@ -11513,9 +11711,9 @@ export default function GeneratePage() {
                           void handleGenerateAiImage(title);
                         }}
                         onOpenIllustrationSettings={() => setActiveToolDrawer('illustration')}
-                        onOpenAssetSlot={(slotKey) => navigate(buildKnowledgeJumpRoute('assets', slotKey))}
+                        onOpenAssetSlot={(slotKey) => navigateWithUnsavedGuard(buildKnowledgeJumpRoute('assets', slotKey))}
                         onOpenCompanyProfile={(sensitive) =>
-                          navigate(buildKnowledgeJumpRoute(sensitive ? 'profile_sensitive' : 'profile'))
+                          navigateWithUnsavedGuard(buildKnowledgeJumpRoute(sensitive ? 'profile_sensitive' : 'profile'))
                         }
                       />
                     </div>
@@ -11527,52 +11725,7 @@ export default function GeneratePage() {
         </>
       )}
 
-      {/* 全局错误提示条 */}
-      {error && (
-        <div
-          className="bm-callout bm-callout-danger"
-          style={{
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '10px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 260px' }}>
-            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-            <span>
-              {error}
-              {isLlmConfigErrorMessage(error) && !canManageLlm
-                ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
-                : ''}
-            </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-            {isLlmConfigErrorMessage(error) && canManageLlm && (
-              <button
-                type="button"
-                onClick={() => navigate('/settings?tab=llm')}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <Settings size={13} />
-                <span>前往配置 AI 模型</span>
-                <ArrowRight size={13} />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setError('')}
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              style={{ color: 'var(--color-danger)' }}
-              title="关闭提示"
-            >
-              <X size={14} />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 覆盖大纲确认弹窗 */}
+      {/* 统一确认弹窗（覆盖目录、丢弃未保存修改、清空/重置等） */}
       {showOverwriteConfirm && (
         <div
           style={{
@@ -11588,6 +11741,9 @@ export default function GeneratePage() {
           }}
         >
           <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="bm-generate-confirm-title"
             className="bm-card bm-card-pad"
             style={{
               width: 'min(440px, calc(100vw - 24px))',
@@ -11598,22 +11754,12 @@ export default function GeneratePage() {
             }}
           >
             <h3
+              id="bm-generate-confirm-title"
               className="bm-section-title"
               style={{ fontSize: '16px', marginBottom: '10px' }}
             >
               <AlertTriangle size={18} color="var(--color-warning)" />{' '}
-              {pendingConfirmAction?.type === 'save_outline'
-                ? '确认保存大纲并删除章节'
-                : pendingConfirmAction?.type === 'switch_section'
-                  ? '大纲有未保存修改'
-                  : pendingConfirmAction?.type === 'switch_chapter'
-                    ? '当前章节有未保存修改'
-                    : pendingConfirmAction?.type === 'batch_force_regenerate'
-                      ? '确认批量重新生成全部章节'
-                      : pendingConfirmAction?.type === 'generate_outline' &&
-                          pendingConfirmAction.feedback
-                        ? '确认按意见重写大纲'
-                        : '覆盖大纲确认'}
+              {confirmDialogCopy.title}
             </h3>
             <p
               style={{
@@ -11635,11 +11781,7 @@ export default function GeneratePage() {
                 }}
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                {pendingConfirmAction?.type === 'switch_section'
-                  ? '留在大纲页'
-                  : pendingConfirmAction?.type === 'switch_chapter'
-                    ? '留在本章'
-                    : '取消'}
+                {confirmDialogCopy.cancelLabel}
               </button>
               <button
                 type="button"
@@ -11663,6 +11805,18 @@ export default function GeneratePage() {
                     setSelectedChapterId(action.chapterId);
                   } else if (action?.type === 'batch_force_regenerate') {
                     void handleBatchGenerate(true);
+                  } else if (action?.type === 'restore_version') {
+                    void handleRestoreVersion(action.versionId, true);
+                  } else if (action?.type === 'apply_refine') {
+                    void handleApplyExpandPreview(true);
+                  } else if (action?.type === 'leave_page') {
+                    navigate(action.to);
+                  } else if (action?.type === 'clear_suggestions') {
+                    void handleClearRevisions();
+                  } else if (action?.type === 'discard_outline' || action?.type === 'reload_outline') {
+                    if (selectedProjectId) void loadOutline(selectedProjectId, true);
+                  } else if (action?.type === 'reset_review') {
+                    void handleResetPipelineGates();
                   } else if (action?.type === 'generate_outline') {
                     void doGenerateOutline({ feedback: action.feedback });
                   } else {
@@ -11671,21 +11825,7 @@ export default function GeneratePage() {
                 }}
                 className="bm-btn bm-btn-danger bm-btn-sm"
               >
-                {pendingConfirmAction?.type === 'save_outline'
-                  ? '确认删除并保存大纲'
-                  : pendingConfirmAction?.type === 'replace_structure' ||
-                      pendingConfirmAction?.type === 'replace_structure_async'
-                    ? '确认覆盖并替换大纲'
-                    : pendingConfirmAction?.type === 'switch_section'
-                      ? '继续切换'
-                      : pendingConfirmAction?.type === 'switch_chapter'
-                        ? '放弃修改并切换'
-                        : pendingConfirmAction?.type === 'batch_force_regenerate'
-                          ? '确认重新生成全部章节'
-                          : pendingConfirmAction?.type === 'generate_outline' &&
-                              pendingConfirmAction.feedback
-                            ? '确认覆盖并按意见重写'
-                            : '确认覆盖并重新生成'}
+                {confirmDialogCopy.confirmLabel}
               </button>
             </div>
           </div>

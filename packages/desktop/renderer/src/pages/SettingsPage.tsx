@@ -44,7 +44,6 @@ import {
 import {
   llmApi,
   skillApi,
-  formatApi,
   rbacApi,
   authApi,
   checkHealth,
@@ -143,7 +142,7 @@ const CAPABILITY_META: Record<
   { label: string; shortLabel: string; bg: string; color: string; border: string; activeBg: string }
 > = {
   llm: {
-    label: '对话写作模型',
+    label: '对话模型',
     shortLabel: '对话',
     bg: '#eff6ff',
     color: '#1d4ed8',
@@ -151,16 +150,16 @@ const CAPABILITY_META: Record<
     activeBg: '#2563eb',
   },
   embedding: {
-    label: '知识库检索模型',
-    shortLabel: '知识库检索',
+    label: '检索模型',
+    shortLabel: '检索',
     bg: '#ecfdf5',
     color: '#047857',
     border: '#a7f3d0',
     activeBg: '#059669',
   },
   image: {
-    label: 'AI 配图模型',
-    shortLabel: 'AI 配图',
+    label: '配图模型',
+    shortLabel: '配图',
     bg: '#f5f3ff',
     color: '#6d28d9',
     border: '#ddd6fe',
@@ -173,7 +172,7 @@ const BUILTIN_PROVIDER_GUIDES: Record<
   { tagline: string; keyUrl: string; keyUrlLabel: string; preferredLlmKeywords: string[]; preferredEmbKeywords: string[] }
 > = {
   siliconflow: {
-    tagline: '一站式模型平台：配置 1 个密钥即可同时用于写标对话、知识库检索与 AI 配图（推荐）',
+    tagline: '一站式模型平台：配置 1 个密钥即可同时用于写标对话、知识库检索与 AI 配图',
     keyUrl: 'https://cloud.siliconflow.cn/account/ak',
     keyUrlLabel: '前往硅基流动获取密钥',
     preferredLlmKeywords: ['deepseek-v3', 'deepseek-ai/deepseek-v3', 'qwen2.5-72b', 'qwen3', 'deepseek'],
@@ -212,6 +211,10 @@ const BUILTIN_PROVIDER_GUIDES: Record<
 const QUICK_START_PROVIDER_IDS = ['siliconflow', 'deepseek', 'dashscope'] as const;
 
 const EMAIL_FORMAT_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isFeishuPlaceholderEmail(email?: string | null): boolean {
+  return (email || '').endsWith('@feishu.local');
+}
 
 function validateHttpUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -754,6 +757,9 @@ export default function SettingsPage() {
   } = usePreferencesStore();
   const [prefsNotice, setPrefsNotice] = useState<string>('');
   const prefsNoticeTimerRef = useRef<number | null>(null);
+  // 配图默认值同步到服务端绑定配置失败时的提示（本机偏好已保存）
+  const [illustrationSyncError, setIllustrationSyncError] = useState<string | null>(null);
+  const illustrationSyncSeqRef = useRef(0);
 
   const flashPrefsNotice = useCallback((text: string) => {
     setPrefsNotice(text);
@@ -842,12 +848,7 @@ export default function SettingsPage() {
   // 第一层：默认能力模型分配草稿
   const [llmBindDraft, setLlmBindDraft] = useState({ provider_id: '', model: '' });
   const [embBindDraft, setEmbBindDraft] = useState({ provider_id: '', model: '' });
-  const [imgBindDraft, setImgBindDraft] = useState({
-    provider_id: '',
-    model: '',
-    default_size: 'landscape_16_9',
-    remove_watermark: true,
-  });
+  const [imgBindDraft, setImgBindDraft] = useState({ provider_id: '', model: '' });
   const [bindTesting, setBindTesting] = useState<Record<ModelCapability, boolean>>({
     llm: false,
     embedding: false,
@@ -906,13 +907,17 @@ export default function SettingsPage() {
 
   const [agents, setAgents] = useState<AgentModel[]>([]);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
-  const [templateCount, setTemplateCount] = useState<number>(0);
+  const [agentsLoading, setAgentsLoading] = useState(false);
+  const [agentsLoadError, setAgentsLoadError] = useState<string | null>(null);
 
   const [rbacRoles, setRbacRoles] = useState<RbacRole[]>([]);
   const [rbacPermissions, setRbacPermissions] = useState<RbacPermission[]>([]);
   const [rbacUsers, setRbacUsers] = useState<RbacUser[]>([]);
   const [selectedRoleId, setSelectedRoleId] = useState<string>('');
   const [rbacLoading, setRbacLoading] = useState(false);
+  // 角色/权限/用户列表加载失败信息（与操作反馈 rbacMessage 分开，避免把加载失败显示成空列表）
+  const [rbacLoadError, setRbacLoadError] = useState<string | null>(null);
+  const [rbacIniting, setRbacIniting] = useState(false);
   const [rbacMessage, setRbacMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [expandedCategories, setExpandedCategories] = useState<Set<string>>(new Set());
   const categoriesInitializedRef = useRef(false);
@@ -920,6 +925,7 @@ export default function SettingsPage() {
   const [userSearch, setUserSearch] = useState('');
   const [userSaving, setUserSaving] = useState(false);
   const [userDialogError, setUserDialogError] = useState('');
+  const [userDialogNotice, setUserDialogNotice] = useState('');
   const [showCreateUserDialog, setShowCreateUserDialog] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
@@ -1159,11 +1165,6 @@ export default function SettingsPage() {
           setImgBindDraft({
             provider_id: nextBindings.image.provider_id || '',
             model: nextBindings.image.model || '',
-            default_size: String(nextBindings.image.config?.default_size || 'landscape_16_9'),
-            remove_watermark:
-              typeof nextBindings.image.config?.remove_watermark === 'boolean'
-                ? nextBindings.image.config.remove_watermark
-                : true,
           });
         }
 
@@ -1241,15 +1242,17 @@ export default function SettingsPage() {
   };
 
   const loadData = useCallback(async (forceSync = false) => {
+    if (canManageAgents) {
+      setAgentsLoading(true);
+    }
     try {
-      const [, skillsRes, usageRes, agentsRes, templatesRes] = await Promise.allSettled([
+      const [, skillsRes, usageRes, agentsRes] = await Promise.allSettled([
         canManageLlm
           ? loadModelHub({ forceSyncBindings: forceSync, syncEditorDraft: forceSync })
           : Promise.resolve(),
         canManageAgents ? skillApi.list() : Promise.resolve(null),
         canViewUsage ? llmApi.getUsage() : Promise.resolve(null),
         canManageAgents ? llmApi.listAgentModels() : Promise.resolve(null),
-        formatApi.listTemplates(),
       ]);
 
       if (skillsRes.status === 'fulfilled' && skillsRes.value) {
@@ -1268,33 +1271,52 @@ export default function SettingsPage() {
         }));
         setAgents(loadedAgents);
       }
-      if (templatesRes.status === 'fulfilled') {
-        const loadedTemplates = templatesRes.value.data?.templates;
-        if (Array.isArray(loadedTemplates)) {
-          setTemplateCount(loadedTemplates.length);
-        }
+      if (canManageAgents) {
+        const agentsFailure =
+          agentsRes.status === 'rejected'
+            ? getApiErrorMessage(agentsRes.reason, '加载智能体列表失败')
+            : skillsRes.status === 'rejected'
+              ? getApiErrorMessage(skillsRes.reason, '加载技能列表失败')
+              : null;
+        setAgentsLoadError(agentsFailure);
       }
     } catch (e) {
       console.error('加载配置失败', e);
+    } finally {
+      if (canManageAgents) {
+        setAgentsLoading(false);
+      }
     }
   }, [canManageLlm, canManageAgents, canViewUsage, loadModelHub]);
 
   const refreshAgentsAndSkills = useCallback(async () => {
     if (!canManageAgents) return;
-    const [agentsRes, skillsRes] = await Promise.allSettled([
-      llmApi.listAgentModels(),
-      skillApi.list(),
-    ]);
-    if (agentsRes.status === 'fulfilled') {
-      setAgents(
-        (agentsRes.value.data.agents || []).map((a) => ({
-          ...a,
-          provider_id: a.provider_id || '',
-        })),
+    setAgentsLoading(true);
+    try {
+      const [agentsRes, skillsRes] = await Promise.allSettled([
+        llmApi.listAgentModels(),
+        skillApi.list(),
+      ]);
+      if (agentsRes.status === 'fulfilled') {
+        setAgents(
+          (agentsRes.value.data.agents || []).map((a) => ({
+            ...a,
+            provider_id: a.provider_id || '',
+          })),
+        );
+      }
+      if (skillsRes.status === 'fulfilled') {
+        setSkills(skillsRes.value.data?.skills || []);
+      }
+      setAgentsLoadError(
+        agentsRes.status === 'rejected'
+          ? getApiErrorMessage(agentsRes.reason, '加载智能体列表失败')
+          : skillsRes.status === 'rejected'
+            ? getApiErrorMessage(skillsRes.reason, '加载技能列表失败')
+            : null,
       );
-    }
-    if (skillsRes.status === 'fulfilled') {
-      setSkills(skillsRes.value.data?.skills || []);
+    } finally {
+      setAgentsLoading(false);
     }
   }, [canManageAgents]);
 
@@ -1352,11 +1374,9 @@ export default function SettingsPage() {
       } else {
         errors.push(getApiErrorMessage(usersRes.reason, '加载用户列表失败'));
       }
-      if (errors.length > 0) {
-        setRbacMessage({ type: 'error', text: errors[0] });
-      }
+      setRbacLoadError(errors[0] || null);
     } catch (e: unknown) {
-      setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '加载用户与权限数据失败') });
+      setRbacLoadError(getApiErrorMessage(e, '加载用户与权限数据失败'));
     } finally {
       setRbacLoading(false);
     }
@@ -1465,18 +1485,43 @@ export default function SettingsPage() {
     return savedHeaders !== draftHeaders;
   };
 
+  // 默认模型卡片：草稿与已保存绑定（hubBindings）不一致即视为未保存
+  const bindingDrafts: Record<ModelCapability, { provider_id: string; model: string }> = {
+    llm: llmBindDraft,
+    embedding: embBindDraft,
+    image: imgBindDraft,
+  };
+  const isBindingDraftDirty = (cap: ModelCapability): boolean => {
+    const draft = bindingDrafts[cap];
+    const saved = hubBindings[cap];
+    return draft.provider_id !== (saved.provider_id || '') || draft.model !== (saved.model || '');
+  };
+  const hasDirtyBindingDraft = (): boolean =>
+    (['llm', 'embedding', 'image'] as ModelCapability[]).some(isBindingDraftDirty);
+
+  const resetBindingDrafts = () => {
+    setLlmBindDraft({ provider_id: hubBindings.llm.provider_id || '', model: hubBindings.llm.model || '' });
+    setEmbBindDraft({
+      provider_id: hubBindings.embedding.provider_id || '',
+      model: hubBindings.embedding.model || '',
+    });
+    setImgBindDraft({ provider_id: hubBindings.image.provider_id || '', model: hubBindings.image.model || '' });
+    setBindFeedback({ llm: null, embedding: null, image: null });
+  };
+
   const handleSelectTab = (tab: SettingsTab) => {
     if (tab === activeTab) return;
     if (
       (activeTab === 'agents' && agentsDirty) ||
       (activeTab === 'templates' && templatesDirty) ||
-      (activeTab === 'llm' && isProviderEditorDirty())
+      (activeTab === 'llm' && (isProviderEditorDirty() || hasDirtyBindingDraft()))
     ) {
       const ok = window.confirm('当前页面有尚未保存的修改，切换页签将丢失未保存内容，确定继续吗？');
       if (!ok) return;
     }
     if (activeTab === 'agents') setAgentsDirty(false);
     if (activeTab === 'templates') setTemplatesDirty(false);
+    if (activeTab === 'llm' && hasDirtyBindingDraft()) resetBindingDrafts();
     setActiveTab(tab);
     if (tab === 'agents') {
       setAgentsInitialView('agents');
@@ -1905,8 +1950,8 @@ export default function SettingsPage() {
       setQuickStartFeedback({
         type: 'success',
         text: chosenLlm
-          ? `已启用「${targetProvider.name}」并自动设为默认对话模型（${chosenLlm}）${autoBoundEmb ? `，同时已就绪知识库检索模型（${autoBoundEmb}）` : ''}，现在就可以开始写标书了！`
-          : `已保存「${targetProvider.name}」密钥，请在下方选择要使用的对话模型。`,
+          ? `已启用「${targetProvider.name}」，默认对话模型：${chosenLlm}${autoBoundEmb ? `；默认检索模型：${autoBoundEmb}` : ''}`
+          : `已保存「${targetProvider.name}」密钥，请在下方选择对话模型。`,
       });
     } catch (e: unknown) {
       setQuickStartFeedback({
@@ -2021,10 +2066,10 @@ export default function SettingsPage() {
         } else if (cap === 'embedding') {
           message =
             data.dimension !== undefined
-              ? `知识库检索测试成功（向量维度 ${data.dimension}）`
-              : (data.message || '知识库检索模型测试成功');
+              ? `检索测试成功（向量维度 ${data.dimension}）`
+              : (data.message || '检索模型测试成功');
         } else if (cap === 'image') {
-          message = data.message || '生图测试成功';
+          message = data.message || '配图测试成功';
         }
         const imagePreviewUrl =
           cap === 'image'
@@ -2077,14 +2122,15 @@ export default function SettingsPage() {
     setBindSaving((prev) => ({ ...prev, [cap]: true }));
     setBindFeedback((prev) => ({ ...prev, [cap]: null }));
     try {
+      // 配图尺寸与去水印只在「运行参数设置」中维护，这里随绑定一并写入当前偏好值
       const payload =
         cap === 'image'
           ? {
               provider_id: providerId,
               model: rawModel.trim(),
               config: {
-                default_size: imgBindDraft.default_size,
-                remove_watermark: imgBindDraft.remove_watermark,
+                default_size: defaultIllustrationSize || 'landscape_16_9',
+                remove_watermark: defaultRemoveWatermark,
               },
             }
           : {
@@ -2099,18 +2145,8 @@ export default function SettingsPage() {
         }));
         return;
       }
-      if (cap === 'image') {
-        updatePreferences({
-          defaultIllustrationSize: imgBindDraft.default_size,
-          defaultRemoveWatermark: imgBindDraft.remove_watermark,
-        });
-      }
-      // 仅局部同步当前保存的能力绑定，绝不冲掉另外两张卡片尚未保存的草稿
+      // 仅局部同步当前保存的能力绑定，绝不冲掉另外两张卡片尚未保存的草稿；保存结果由卡片状态徽标体现
       await loadModelHub({ syncBindingCap: cap, syncEditorDraft: false });
-      setBindFeedback((prev) => ({
-        ...prev,
-        [cap]: { success: true, message: '默认分配已保存并立即生效' },
-      }));
     } catch (e: unknown) {
       setBindFeedback((prev) => ({
         ...prev,
@@ -2146,9 +2182,7 @@ export default function SettingsPage() {
       await loadModelHub({ selectProviderId: activeProvider.id, syncEditorDraft: false });
       setProviderFeedback({
         type: 'success',
-        text: nextEnabled
-          ? `已启用「${activeProvider.name}」，其可用模型已同步至上方分配列表`
-          : `已停用「${activeProvider.name}」，上方可用模型列表已同步更新`,
+        text: nextEnabled ? `已启用「${activeProvider.name}」` : `已停用「${activeProvider.name}」`,
       });
     } catch (e: unknown) {
       // 失败回滚
@@ -2158,7 +2192,7 @@ export default function SettingsPage() {
       );
       setProviderFeedback({
         type: 'error',
-        text: getApiErrorMessage(e, '更新供应商启用状态失败'),
+        text: getApiErrorMessage(e, '更新平台启用状态失败'),
       });
     } finally {
       setProviderTogglingEnabled(false);
@@ -2264,7 +2298,7 @@ export default function SettingsPage() {
     setProviderFeedback(null);
     const activeProvider = hubProviders.find((p) => p.id === selectedProviderId) || null;
     if (providerDraft.capabilities.length === 0) {
-      setProviderFeedback({ type: 'error', text: '请至少勾选一项支持的能力（对话 / 知识库检索 / AI 配图）' });
+      setProviderFeedback({ type: 'error', text: '请至少勾选一项支持的能力（对话 / 检索 / 配图）' });
       return;
     }
     if ((isCreatingProvider || !activeProvider?.is_builtin) && !providerDraft.name.trim()) {
@@ -2325,8 +2359,8 @@ export default function SettingsPage() {
           type: 'success',
           text:
             savedCount > 0
-              ? `自定义平台已创建并保存 ${savedCount} 个模型，可在上方「默认能力模型分配」中直接选用。`
-              : '自定义平台已创建！可点击下方「拉取并分类模型」或手动添加模型。',
+              ? `自定义平台已创建，已保存 ${savedCount} 个模型`
+              : '自定义平台已创建，可点击「拉取并分类模型」或手动添加模型',
         });
       } else if (activeProvider) {
         const payload: UpdateModelProviderRequest = {
@@ -2444,7 +2478,7 @@ export default function SettingsPage() {
         });
         setProviderFetchFeedback({
           type: 'success',
-          text: `已拉取 ${totalCount} 个模型${latencyText}：对话 ${models.llm.length} · 知识库检索 ${models.embedding.length} · 配图 ${models.image.length}（点击「创建自定义平台」一并保存）`,
+          text: `已拉取 ${totalCount} 个模型${latencyText}：对话 ${models.llm.length} · 检索 ${models.embedding.length} · 配图 ${models.image.length}（点击「创建自定义平台」一并保存）`,
         });
       } else {
         // 用户填写了新 API Key 且未单独保存时，拉取成功后自动顺手持久化新密钥，避免随后点「设为默认」却没有密钥的陷阱
@@ -2468,7 +2502,7 @@ export default function SettingsPage() {
         });
         setProviderFetchFeedback({
           type: 'success',
-          text: `${keyAutoSaved ? '已自动保存新密钥并拉取' : '已拉取'} ${totalCount} 个模型${latencyText}：对话 ${models.llm.length} · 知识库检索 ${models.embedding.length} · 配图 ${models.image.length}`,
+          text: `${keyAutoSaved ? '已自动保存新密钥并拉取' : '已拉取'} ${totalCount} 个模型${latencyText}：对话 ${models.llm.length} · 检索 ${models.embedding.length} · 配图 ${models.image.length}`,
         });
       }
     } catch (e: unknown) {
@@ -2497,7 +2531,7 @@ export default function SettingsPage() {
       setNewCustomModelInput('');
       setProviderFetchFeedback({
         type: 'success',
-        text: `已添加模型「${trimmed}」到${CAPABILITY_META[providerModelTab].shortLabel}分类（创建供应商时一并保存）`,
+        text: `已添加模型「${trimmed}」到${CAPABILITY_META[providerModelTab].shortLabel}分类（创建平台时一并保存）`,
       });
       return;
     }
@@ -2559,13 +2593,13 @@ export default function SettingsPage() {
     const activeProvider = hubProviders.find((p) => p.id === selectedProviderId);
     if (!activeProvider) return;
     if (!activeProvider.enabled) {
-      setProviderFetchFeedback({ type: 'error', text: '该供应商已停用，请先启用并保存后再设为默认' });
+      setProviderFetchFeedback({ type: 'error', text: '该平台已停用，请先启用后再设为默认' });
       return;
     }
     if (!activeProvider.capabilities.includes(cap)) {
       setProviderFetchFeedback({
         type: 'error',
-        text: `请先在上方勾选「${CAPABILITY_META[cap].label}」并保存供应商，再设为默认`,
+        text: `请先在「支持的能力」中勾选「${CAPABILITY_META[cap].label}」并保存平台配置，再设为默认`,
       });
       return;
     }
@@ -2579,8 +2613,8 @@ export default function SettingsPage() {
               provider_id: activeProvider.id,
               model: modelId,
               config: {
-                default_size: imgBindDraft.default_size || 'landscape_16_9',
-                remove_watermark: imgBindDraft.remove_watermark,
+                default_size: defaultIllustrationSize || 'landscape_16_9',
+                remove_watermark: defaultRemoveWatermark,
               },
             }
           : {
@@ -2698,6 +2732,7 @@ export default function SettingsPage() {
     setEditUserRoleIds([]);
     setConfirmUnbindFeishuId('');
     setUserDialogError('');
+    setUserDialogNotice('');
   }, []);
 
   useEffect(() => {
@@ -2749,13 +2784,16 @@ export default function SettingsPage() {
 
   const handleUpdateUser = async () => {
     const name = editUserName.trim();
-    const email = editUserEmail.trim();
     if (!editingUserId) return;
+    // 飞书未同步邮箱的账号使用 @feishu.local 占位邮箱，弹窗里显示为空；留空保存时沿用原占位值
+    const editingTarget = rbacUsers.find((u) => u.id === editingUserId);
+    const placeholderEmail = isFeishuPlaceholderEmail(editingTarget?.email) ? editingTarget!.email : '';
+    const email = editUserEmail.trim() || placeholderEmail;
     if (!name) {
       setUserDialogError('请输入用户姓名');
       return;
     }
-    if (!email || !EMAIL_FORMAT_REGEX.test(email)) {
+    if (email !== placeholderEmail && (!email || !EMAIL_FORMAT_REGEX.test(email))) {
       setUserDialogError('请输入格式有效的邮箱地址');
       return;
     }
@@ -2813,10 +2851,12 @@ export default function SettingsPage() {
     if (userActionBusyId) return;
     setUserActionBusyId(target.id);
     setUserDialogError('');
+    setUserDialogNotice('');
     try {
       await rbacApi.unbindUserIdentity(target.id, 'feishu');
       setConfirmUnbindFeishuId('');
-      setRbacMessage({ type: 'success', text: `已解除「${target.name}」的飞书登录绑定并吊销旧会话` });
+      // 编辑弹窗仍处于打开状态，结果提示放在弹窗内，避免落在遮罩下方
+      setUserDialogNotice(`已解除「${target.name}」的飞书登录绑定并强制下线`);
       void loadRbacData();
     } catch (e: unknown) {
       setUserDialogError(getApiErrorMessage(e, '解绑飞书身份失败'));
@@ -2841,12 +2881,16 @@ export default function SettingsPage() {
   };
 
   const handleInitRbac = async () => {
+    if (rbacIniting) return;
+    setRbacIniting(true);
     try {
       await rbacApi.initRbac();
       setRbacMessage({ type: 'success', text: '默认角色与权限初始化成功' });
-      void loadRbacData();
+      await loadRbacData();
     } catch (e: unknown) {
       setRbacMessage({ type: 'error', text: getApiErrorMessage(e, '初始化失败') });
+    } finally {
+      setRbacIniting(false);
     }
   };
 
@@ -2910,7 +2954,6 @@ export default function SettingsPage() {
     }) => {
       const { cap } = opts;
       const allGroups = buildAvailableModelGroups(cap);
-      const totalAvailableCount = allGroups.reduce((acc, g) => acc + g.items.length, 0);
 
       const activeProvider = hubProviders.find((p) => p.id === opts.providerId) || null;
       const hasMeaningfulSelection = Boolean(
@@ -2930,14 +2973,22 @@ export default function SettingsPage() {
         return opts.modelValue ? `${pName} · ${opts.modelValue}（当前）` : `${pName}（当前）`;
       })();
 
+      const isDraftDirty = isBindingDraftDirty(cap);
+
+      // 状态徽标按已保存的绑定计算；草稿未保存时优先提示「未保存」，避免把下拉里的选择误当成已生效
       const statusBadge = (() => {
-        if (!activeProvider || (cap !== 'image' && !opts.modelValue)) {
-          return { text: cap === 'llm' ? '待配置（必填）' : '未配置（可选）', cls: 'bm-badge bm-badge-neutral' };
+        if (isDraftDirty) {
+          return { text: '未保存', cls: 'bm-badge bm-badge-warning' };
         }
-        if (!activeProvider.enabled) {
+        const savedBinding = hubBindings[cap];
+        const savedProvider = hubProviders.find((p) => p.id === savedBinding.provider_id) || null;
+        if (!savedProvider || (cap !== 'image' && !savedBinding.model)) {
+          return { text: '未配置', cls: 'bm-badge bm-badge-neutral' };
+        }
+        if (!savedProvider.enabled) {
           return { text: '平台已停用', cls: 'bm-badge bm-badge-danger' };
         }
-        if (activeProvider.configured) {
+        if (savedProvider.configured) {
           return { text: '已就绪', cls: 'bm-badge bm-badge-success' };
         }
         return { text: '待填写密钥', cls: 'bm-badge bm-badge-warning' };
@@ -3025,19 +3076,14 @@ export default function SettingsPage() {
             <div
               style={{
                 display: 'flex',
-                justifyContent: 'space-between',
                 alignItems: 'center',
                 minHeight: '22px',
                 marginBottom: '6px',
-                gap: '8px',
               }}
             >
               <label className="bm-label" style={{ marginBottom: 0, fontSize: '12px' }}>
                 可用模型
               </label>
-              {totalAvailableCount > 0 && (
-                <span className="bm-badge bm-badge-neutral">{totalAvailableCount} 个可选</span>
-              )}
             </div>
 
             <SearchableModelSelect
@@ -3089,8 +3135,8 @@ export default function SettingsPage() {
               <button
                 type="button"
                 onClick={() => void handleSaveBinding(cap)}
-                disabled={savingCap || testingCap}
-                className="bm-btn bm-btn-primary"
+                disabled={savingCap || testingCap || !isDraftDirty}
+                className={`bm-btn ${isDraftDirty ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
                 style={{ flex: 1 }}
               >
                 {savingCap ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : <Save size={13} />}
@@ -3115,7 +3161,7 @@ export default function SettingsPage() {
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <img
                       src={feedback.imagePreviewUrl}
-                      alt="测试生图预览"
+                      alt="测试配图预览"
                       style={{
                         width: '96px',
                         height: '64px',
@@ -3125,7 +3171,7 @@ export default function SettingsPage() {
                         background: 'var(--color-surface)',
                       }}
                     />
-                    <span style={{ fontSize: '12px' }}>生图通道正常，已返回测试样图</span>
+                    <span style={{ fontSize: '12px' }}>配图通道正常，已返回测试样图</span>
                   </div>
                 )}
               </div>
@@ -3220,14 +3266,9 @@ export default function SettingsPage() {
                 >
                   <Sparkles size={17} />
                 </div>
-                <div>
-                  <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: 'var(--color-text)' }}>
-                    快速开始：只需配置 1 个对话模型即可开始写标书
-                  </h3>
-                  <p style={{ margin: '3px 0 0', fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                    企业知识库检索与 AI 配图均为可选功能，后续按需开启即可。选择常用平台并粘贴 API Key，系统将自动拉取模型并完成默认配置。
-                  </p>
-                </div>
+                <h3 style={{ margin: '7px 0 0', fontSize: '15px', fontWeight: 700, color: 'var(--color-text)' }}>
+                  快速开始：只需配置 1 个对话模型即可开始写标书
+                </h3>
               </div>
               <button
                 type="button"
@@ -3281,7 +3322,7 @@ export default function SettingsPage() {
                       </span>
                       {p.id === 'siliconflow' && (
                         <span className="bm-badge bm-badge-primary" style={{ height: '18px', fontSize: '10.5px' }}>
-                          一站式推荐
+                          推荐
                         </span>
                       )}
                     </div>
@@ -3310,7 +3351,7 @@ export default function SettingsPage() {
                   }}
                   placeholder={
                     activeQuickStartProvider.has_api_key
-                      ? `已保存密钥 (${activeQuickStartProvider.api_key_masked || '******'})，直接点右侧按钮即可启用`
+                      ? `已保存密钥 (${activeQuickStartProvider.api_key_masked || '******'})，可直接启用`
                       : `粘贴「${activeQuickStartProvider.name}」的 API Key（sk-...）`
                   }
                   aria-label="快速配置 API Key"
@@ -3394,24 +3435,11 @@ export default function SettingsPage() {
         {/* 第一层：默认能力模型分配（3 列严格等高对齐纯白卡片） */}
         <section>
           <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
-              <h3 className="bm-section-title">
-                <Layers size={15} color="var(--color-primary)" />
-                <span>默认能力模型分配</span>
-              </h3>
-              <span className="bm-section-meta">对话模型必填，知识库检索与 AI 配图按需选用</span>
-            </div>
+            <h3 className="bm-section-title">
+              <Layers size={15} color="var(--color-primary)" />
+              <span>默认模型</span>
+            </h3>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              {canViewUsage && (
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('usage')}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
-                >
-                  <BarChart3 size={12} />
-                  <span>查看调用与用量统计</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => void loadModelHub({ forceSyncBindings: false, syncEditorDraft: false })}
@@ -3434,8 +3462,8 @@ export default function SettingsPage() {
           >
             {renderBindingCard({
               cap: 'llm',
-              title: '对话大模型',
-              subtitle: '招标解读、大纲、正文与合规审查',
+              title: CAPABILITY_META.llm.label,
+              subtitle: '招标解读、目录、正文与合规审查',
               icon: <Cpu size={16} color="var(--color-primary)" />,
               accentBg: 'var(--color-primary-light)',
               accentBorder: 'var(--color-primary-border)',
@@ -3451,25 +3479,21 @@ export default function SettingsPage() {
                     style={{ padding: '0 8px', color: 'var(--color-primary)' }}
                   >
                     <Bot size={12} />
-                    <span>智能体模型配置</span>
+                    <span>按智能体指定模型</span>
                     <ArrowRight size={11} />
                   </button>
                 </div>
-              ) : (
-                <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                  写标书必备核心能力
-                </span>
-              ),
+              ) : null,
             })}
 
             {renderBindingCard({
               cap: 'embedding',
-              title: '知识库资料检索（可选）',
-              subtitle: '用于企业知识库资料检索与匹配',
+              title: `${CAPABILITY_META.embedding.label}（可选）`,
+              subtitle: '企业知识库资料检索与匹配',
               icon: <Database size={16} color="var(--color-success)" />,
               accentBg: 'var(--color-success-light)',
               accentBorder: 'var(--color-success-border)',
-              testLabel: '测试检索模型',
+              testLabel: '测试检索',
               providerId: embBindDraft.provider_id,
               modelValue: embBindDraft.model,
               middleExtra: canAccessKnowledge ? (
@@ -3485,66 +3509,32 @@ export default function SettingsPage() {
                     <ArrowRight size={11} />
                   </button>
                 </div>
-              ) : (
-                <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                  使用企业知识库时按需配置
-                </span>
-              ),
+              ) : null,
             })}
 
             {renderBindingCard({
               cap: 'image',
-              title: 'AI 自动配图（可选）',
-              subtitle: '正文章节自动插图与预览生图',
+              title: `${CAPABILITY_META.image.label}（可选）`,
+              subtitle: '正文章节 AI 配图',
               icon: <ImageIcon size={16} color="var(--color-text-body)" />,
               accentBg: 'var(--color-surface-muted)',
               accentBorder: 'var(--color-border)',
-              testLabel: '测试生图',
+              testLabel: '测试配图',
               providerId: imgBindDraft.provider_id,
               modelValue: imgBindDraft.model,
+              // 配图尺寸与去水印只在「运行参数设置」中维护，这里仅提供跳转
               middleExtra: (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: '10px',
-                    width: '100%',
-                  }}
-                >
-                  <select
-                    aria-label="默认配图尺寸"
-                    value={imgBindDraft.default_size}
-                    onChange={(e) => setImgBindDraft((prev) => ({ ...prev, default_size: e.target.value }))}
-                    className="bm-select bm-select-sm"
-                    style={{ flex: 1, minWidth: 0 }}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('preferences')}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ padding: '0 8px', color: 'var(--color-primary)' }}
                   >
-                    {IMAGE_SIZE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                  <label
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      cursor: 'pointer',
-                      fontSize: '12px',
-                      color: 'var(--color-text-body)',
-                      whiteSpace: 'nowrap',
-                      flexShrink: 0,
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={imgBindDraft.remove_watermark}
-                      onChange={(e) => setImgBindDraft((prev) => ({ ...prev, remove_watermark: e.target.checked }))}
-                      style={{ width: '14px', height: '14px', cursor: 'pointer' }}
-                    />
-                    自动去水印
-                  </label>
+                    <SlidersHorizontal size={12} />
+                    <span>配图尺寸与去水印</span>
+                    <ArrowRight size={11} />
+                  </button>
                 </div>
               ),
             })}
@@ -3554,13 +3544,10 @@ export default function SettingsPage() {
         {/* 第二层：模型供应商管理（左右分栏） */}
         <section ref={providerPoolSectionRef}>
           <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
-              <h3 className="bm-section-title">
-                <KeyRound size={15} color="var(--color-primary)" />
-                <span>模型平台与密钥管理</span>
-              </h3>
-              <span className="bm-section-meta">内置主流平台仅需粘贴 API Key 即可使用，也可接入自定义中转站</span>
-            </div>
+            <h3 className="bm-section-title">
+              <KeyRound size={15} color="var(--color-primary)" />
+              <span>模型平台与密钥管理</span>
+            </h3>
           </div>
 
           <div
@@ -3575,8 +3562,7 @@ export default function SettingsPage() {
             <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
               <div className="bm-card-header" style={{ marginBottom: '12px' }}>
                 <span className="bm-section-title" style={{ fontSize: '14px' }}>
-                  <span>供应商列表</span>
-                  <span className="bm-tab-count">{hubProviders.length}</span>
+                  <span>平台列表</span>
                 </span>
                 <button
                   type="button"
@@ -3584,7 +3570,7 @@ export default function SettingsPage() {
                   className="bm-btn bm-btn-soft bm-btn-sm"
                 >
                   <Plus size={13} />
-                  <span>新增供应商</span>
+                  <span>新增平台</span>
                 </button>
               </div>
 
@@ -3616,7 +3602,16 @@ export default function SettingsPage() {
                   return (
                     <div
                       key={p.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-current={isSelected ? 'true' : undefined}
                       onClick={() => handleSelectProviderInPool(p.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectProviderInPool(p.id);
+                        }
+                      }}
                       style={{
                         padding: isMobile ? '8px 10px' : '10px 12px',
                         borderRadius: 'var(--radius-md)',
@@ -3663,7 +3658,9 @@ export default function SettingsPage() {
                             </span>
                           ) : (
                             <span
-                              title="未配置 Key"
+                              role="img"
+                              aria-label="未配置密钥"
+                              title="未配置密钥"
                               style={{
                                 width: '8px',
                                 height: '8px',
@@ -3706,9 +3703,9 @@ export default function SettingsPage() {
                     </div>
                   );
                 })}
-                {hubProviders.length === 0 && !hubLoading && (
+                {hubProviders.length === 0 && (hubLoading || !hubError) && (
                   <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12px' }}>
-                    暂无供应商数据，请刷新或点击右上角「新增供应商」
+                    {hubLoading ? '正在加载平台...' : '暂无平台，可点击「新增平台」添加'}
                   </div>
                 )}
               </div>
@@ -3718,7 +3715,7 @@ export default function SettingsPage() {
             <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
               {!isCreatingProvider && !selectedProvider ? (
                 <div className="bm-empty" style={{ padding: '56px 20px', fontSize: '13px' }}>
-                  请从左侧选择一个供应商进行配置，或点击「新增供应商」
+                  {hubLoading ? '正在加载平台...' : '请选择一个平台进行配置，或点击「新增平台」'}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -3746,7 +3743,7 @@ export default function SettingsPage() {
                         >
                           <div>
                             <label className="bm-label" style={{ fontSize: '12px' }}>
-                              自定义供应商名称
+                              自定义平台名称
                             </label>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                               <ProviderIcon providerId="custom" isBuiltin={false} size={28} />
@@ -3762,7 +3759,7 @@ export default function SettingsPage() {
                           </div>
                           <div>
                             <label className="bm-label" style={{ fontSize: '12px' }}>
-                              供应商标识 ID（可选）
+                              平台标识 ID（可选）
                             </label>
                             <input
                               type="text"
@@ -3792,7 +3789,7 @@ export default function SettingsPage() {
                         <div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
                             <label className="bm-label" style={{ fontSize: '12px', marginBottom: 0 }}>
-                              供应商名称
+                              平台名称
                             </label>
                             <span className="bm-badge bm-badge-neutral">自定义</span>
                           </div>
@@ -3820,7 +3817,6 @@ export default function SettingsPage() {
                               <h4 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
                                 {selectedProvider.name}
                               </h4>
-                              <span className="bm-badge bm-badge-neutral">内置平台</span>
                               {BUILTIN_PROVIDER_GUIDES[selectedProvider.id]?.keyUrl && (
                                 <button
                                   type="button"
@@ -3835,53 +3831,45 @@ export default function SettingsPage() {
                                 </button>
                               )}
                             </div>
-                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
-                              {!selectedProvider.enabled
-                                ? '该平台当前已停用，重新启用后方可在上方默认模型中选用'
-                                : selectedProvider.configured
-                                  ? '已就绪，可在上方默认模型中选用'
+                            {(!selectedProvider.enabled || !selectedProvider.configured) && (
+                              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
+                                {!selectedProvider.enabled
+                                  ? '已停用，启用后才能在默认模型中选用'
                                   : BUILTIN_PROVIDER_GUIDES[selectedProvider.id]?.tagline ||
                                     (typeof selectedProvider.extra?.description === 'string' && selectedProvider.extra.description) ||
                                     '粘贴 API Key 并点击「保存并测试」即可启用'}
-                            </div>
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                      <label
+                      {/* 已有平台切换后立即生效（不随下方「保存」提交），因此用开关样式而非状态标签 */}
+                      <div
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
-                          gap: '6px',
-                          cursor: providerTogglingEnabled ? 'wait' : 'pointer',
+                          gap: '8px',
                           fontSize: '12px',
+                          color: 'var(--color-text-body)',
                           height: 'var(--control-height-sm)',
-                          padding: '0 10px',
-                          borderRadius: 'var(--radius-sm)',
-                          border: `1px solid ${
-                            providerDraft.enabled ? 'var(--color-success-border)' : 'var(--color-border)'
-                          }`,
-                          background: providerDraft.enabled
-                            ? 'var(--color-success-light)'
-                            : 'var(--color-surface-subtle)',
-                          color: providerDraft.enabled
-                            ? 'var(--color-success)'
-                            : 'var(--color-text-secondary)',
-                          fontWeight: 500,
-                          opacity: providerTogglingEnabled ? 0.7 : 1,
                         }}
                       >
-                        <input
-                          type="checkbox"
-                          checked={providerDraft.enabled}
+                        <span>{providerTogglingEnabled ? '更新中...' : '启用此平台'}</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={providerDraft.enabled}
+                          aria-label="启用此平台"
                           disabled={providerTogglingEnabled}
-                          onChange={(e) => void handleToggleProviderEnabled(e.target.checked)}
-                          style={{ width: '14px', height: '14px', cursor: providerTogglingEnabled ? 'wait' : 'pointer' }}
-                        />
-                        {providerTogglingEnabled ? '更新中...' : providerDraft.enabled ? '已启用' : '已停用'}
-                      </label>
+                          onClick={() => void handleToggleProviderEnabled(!providerDraft.enabled)}
+                          className={`bm-switch${providerDraft.enabled ? ' is-checked' : ''}`}
+                        >
+                          <span className="bm-switch-thumb" />
+                        </button>
+                      </div>
 
                       {isCreatingProvider && (
                         <button
@@ -3976,7 +3964,8 @@ export default function SettingsPage() {
                           <button
                             type="button"
                             onClick={() => setShowProviderApiKey((prev) => !prev)}
-                            title={showProviderApiKey ? '隐藏密钥' : '显示输入'}
+                            aria-label={showProviderApiKey ? '隐藏密钥' : '显示密钥'}
+                            title={showProviderApiKey ? '隐藏密钥' : '显示密钥'}
                             className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                             style={{
                               position: 'absolute',
@@ -3991,72 +3980,62 @@ export default function SettingsPage() {
                           </button>
                         </div>
 
-                        {/* API Key 下方单行状态与操作栏 */}
-                        <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            marginTop: '6px',
-                            minHeight: '22px',
-                            gap: '8px',
-                          }}
-                        >
-                          {!isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key ? (
-                            <>
-                              <span className="bm-badge bm-badge-success">
-                                已配置 {selectedProvider.api_key_masked ? `(${selectedProvider.api_key_masked})` : ''}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setProviderDraft((prev) => ({ ...prev, api_key: '', clear_api_key: true }))
-                                }
-                                style={{
-                                  fontSize: '12px',
-                                  color: 'var(--color-danger)',
-                                  background: 'none',
-                                  border: 'none',
-                                  cursor: 'pointer',
-                                  padding: 0,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                清空密钥
-                              </button>
-                            </>
-                          ) : providerDraft.clear_api_key ? (
-                            <>
-                              <span className="bm-badge bm-badge-warning">保存后将清空已保存密钥</span>
-                              <button
-                                type="button"
-                                onClick={() => setProviderDraft((prev) => ({ ...prev, clear_api_key: false }))}
-                                style={{
-                                  fontSize: '12px',
-                                  color: 'var(--color-primary)',
-                                  background: 'none',
-                                  border: 'none',
-                                  cursor: 'pointer',
-                                  padding: 0,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                撤销
-                              </button>
-                            </>
-                          ) : (
-                            <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-                              同一平台下的对话、知识库检索与 AI 配图共用此密钥
-                            </span>
-                          )}
-                        </div>
+                        {/* API Key 下方操作栏：已保存密钥状态由占位文案说明，这里只放清空/撤销 */}
+                        {!isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key ? (
+                          <div style={{ marginTop: '6px', minHeight: '22px', display: 'flex', alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProviderDraft((prev) => ({ ...prev, api_key: '', clear_api_key: true }))
+                              }
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-danger)',
+                                background: 'none',
+                                border: 'none',
+                                cursor: 'pointer',
+                                padding: 0,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              清空密钥
+                            </button>
+                          </div>
+                        ) : providerDraft.clear_api_key ? (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              marginTop: '6px',
+                              minHeight: '22px',
+                              gap: '8px',
+                            }}
+                          >
+                            <span className="bm-badge bm-badge-warning">保存后将清空已保存密钥</span>
+                            <button
+                              type="button"
+                              onClick={() => setProviderDraft((prev) => ({ ...prev, clear_api_key: false }))}
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--color-primary)',
+                                background: 'none',
+                                border: 'none',
+                                cursor: 'pointer',
+                                padding: 0,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              撤销
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
                     );
 
                     const renderApiBaseField = () => (
                       <div>
                         <label className="bm-label" style={{ fontSize: '12px' }}>
-                          接口地址（原 API Base URL）
+                          接口地址（Base URL）
                         </label>
                         <input
                           type="text"
@@ -4195,7 +4174,7 @@ export default function SettingsPage() {
                                 })
                               }
                               disabled={providerSaving || providerTesting || Boolean(customIdError)}
-                              className="bm-btn bm-btn-primary"
+                              className={`bm-btn ${isCreatingProvider || isProviderEditorDirty() ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
                             >
                               {providerSaving || (isBuiltinView && providerTesting) ? (
                                 <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
@@ -4314,11 +4293,7 @@ export default function SettingsPage() {
                             }}
                           >
                             <SlidersHorizontal size={13} color="var(--color-primary)" />
-                            <span>
-                              {isBuiltinView
-                                ? '高级接口设置（内置平台已预配，一般无需修改）'
-                                : '高级接口设置（接口协议与自定义请求头，一般无需修改）'}
-                            </span>
+                            <span>高级接口设置</span>
                             {activeHeaderCount > 0 && (
                               <span className="bm-badge bm-badge-primary" style={{ height: '19px', fontSize: '11px' }}>
                                 自定义请求头 {activeHeaderCount} 项
@@ -4414,6 +4389,7 @@ export default function SettingsPage() {
                                 <button
                                   type="button"
                                   onClick={() => setCustomHeadersExpanded((prev) => !prev)}
+                                  aria-expanded={customHeadersExpanded}
                                   style={{
                                     display: 'inline-flex',
                                     alignItems: 'center',
@@ -4428,7 +4404,7 @@ export default function SettingsPage() {
                                   }}
                                 >
                                   {customHeadersExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                                  <span>自定义请求头（可选）</span>
+                                  <span>自定义请求头</span>
                                 </button>
 
                                 <button
@@ -4486,6 +4462,7 @@ export default function SettingsPage() {
                                         <button
                                           type="button"
                                           onClick={() => handleRemoveCustomHeaderRow(entry.id)}
+                                          aria-label="移除该请求头"
                                           title="移除该请求头"
                                           className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                                           style={{
@@ -4531,11 +4508,14 @@ export default function SettingsPage() {
                       <div className="bm-toolbar">
                         <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                           <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                            可用模型清单管理（对话 {llmCount} · 知识库检索 {embCount} · 配图 {imgCount}）
+                            可用模型
                           </div>
-                          <div className="bm-section-meta" style={{ marginTop: '2px' }}>
-                            一键拉取该平台可用模型并自动分类，也可手动补充模型名称
-                          </div>
+                          {/* 展开后分类按钮上已有各类数量，这里只在折叠时显示摘要 */}
+                          {!isModelsPanelOpen && (
+                            <div className="bm-section-meta" style={{ marginTop: '2px' }}>
+                              对话 {llmCount} · 检索 {embCount} · 配图 {imgCount}
+                            </div>
+                          )}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                           <button
@@ -4557,6 +4537,7 @@ export default function SettingsPage() {
                             <button
                               type="button"
                               onClick={() => setShowProviderModelsPanel((prev) => !prev)}
+                              aria-expanded={isModelsPanelOpen}
                               className="bm-btn bm-btn-secondary bm-btn-sm"
                             >
                               {isModelsPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -4569,7 +4550,7 @@ export default function SettingsPage() {
                       {providerFetchFeedback && (
                         <div
                           className={`bm-callout ${
-                            providerFetchFeedback.type === 'success' ? 'bm-callout-info' : 'bm-callout-danger'
+                            providerFetchFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
                           }`}
                           style={{ padding: '8px 12px', fontSize: '12px' }}
                         >
@@ -4755,6 +4736,7 @@ export default function SettingsPage() {
                                   <button
                                     type="button"
                                     title="从列表移除"
+                                    aria-label={`从列表移除 ${modelId}`}
                                     onClick={() => void handleRemoveModelFromProvider(providerModelTab, modelId)}
                                     disabled={mutatingModelList}
                                     className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
@@ -4832,7 +4814,6 @@ export default function SettingsPage() {
             : [];
           const totalCalls =
             tokenUsage?.overview?.total_calls ?? llmStats.requests + embStats.requests + imgStats.requests;
-          const totalTokensCombined = llmStats.total_tokens + embStats.total_tokens;
 
           const llmModelsCount = allModels.filter((m) => m.capability === 'llm').length;
           const embModelsCount = allModels.filter((m) => m.capability === 'embedding').length;
@@ -4855,9 +4836,9 @@ export default function SettingsPage() {
 
           const usageCapTabs: Array<{ id: 'all' | ModelCapability; label: string; count: number }> = [
             { id: 'all', label: '全部模型', count: allModels.length },
-            { id: 'llm', label: '对话写作模型', count: llmModelsCount },
-            { id: 'embedding', label: '知识库检索模型', count: embModelsCount },
-            { id: 'image', label: 'AI 配图模型', count: imgModelsCount },
+            { id: 'llm', label: CAPABILITY_META.llm.label, count: llmModelsCount },
+            { id: 'embedding', label: CAPABILITY_META.embedding.label, count: embModelsCount },
+            { id: 'image', label: CAPABILITY_META.image.label, count: imgModelsCount },
           ];
 
           return (
@@ -4911,12 +4892,7 @@ export default function SettingsPage() {
                           type="button"
                           onClick={() => void handleResetTokenUsage()}
                           disabled={usageResetting}
-                          className="bm-btn bm-btn-sm"
-                          style={{
-                            background: '#dc2626',
-                            color: '#ffffff',
-                            borderColor: '#dc2626',
-                          }}
+                          className="bm-btn bm-btn-danger bm-btn-sm"
                         >
                           {usageResetting ? (
                             <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
@@ -4940,7 +4916,7 @@ export default function SettingsPage() {
                         onClick={() => setConfirmResetUsage(true)}
                         disabled={usageResetting || totalCalls === 0}
                         className="bm-btn bm-btn-secondary bm-btn-sm"
-                        title={totalCalls === 0 ? '当前无统计数据可清空' : '清零所有模型调用累计记录'}
+                        title={totalCalls === 0 ? '当前无统计数据可清空' : undefined}
                       >
                         <Trash2 size={13} />
                         <span>清空统计</span>
@@ -4949,70 +4925,49 @@ export default function SettingsPage() {
                   </div>
                 </div>
 
-                <div className="bm-head-meta">
-                  <span
-                    style={{
-                      fontSize: '11.5px',
-                      padding: '2px 8px',
-                      borderRadius: '999px',
-                      background: 'var(--color-surface-subtle)',
-                      border: '1px solid var(--color-border)',
-                      color: 'var(--color-text-secondary)',
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
-                  >
-                    累计调用 {totalCalls.toLocaleString()} 次
-                  </span>
-                  <span
-                    style={{
-                      fontSize: '11.5px',
-                      padding: '2px 8px',
-                      borderRadius: '999px',
-                      background: CAPABILITY_META.llm.bg,
-                      border: `1px solid ${CAPABILITY_META.llm.border}`,
-                      color: CAPABILITY_META.llm.color,
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
-                  >
-                    语言+向量 {totalTokensCombined.toLocaleString()} Tokens
-                  </span>
-                  <span
-                    style={{
-                      fontSize: '11.5px',
-                      padding: '2px 8px',
-                      borderRadius: '999px',
-                      background: CAPABILITY_META.image.bg,
-                      border: `1px solid ${CAPABILITY_META.image.border}`,
-                      color: CAPABILITY_META.image.color,
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
-                  >
-                    AI 生图 {imgStats.images_generated.toLocaleString()} 张
-                  </span>
-                </div>
-
-                <div
-                  style={{
-                    fontSize: '12px',
-                    color: 'var(--color-text-muted)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '12px',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span>
-                    按大语言模型（Tokens）、向量模型（文本段数 / Tokens）、AI 生图（张数 / 尺寸）独立计量，本地持久化保存
-                  </span>
-                  {tokenUsage?.since_at && (
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontVariantNumeric: 'tabular-nums' }}>
-                      <Clock size={12} />
-                      统计起始：{formatUsageTime(tokenUsage.since_at)}
+                {tokenUsage && (
+                  <div className="bm-head-meta">
+                    <span
+                      style={{
+                        fontSize: '11.5px',
+                        padding: '2px 8px',
+                        borderRadius: '999px',
+                        background: 'var(--color-surface-subtle)',
+                        border: '1px solid var(--color-border)',
+                        color: 'var(--color-text-secondary)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      累计调用 {totalCalls.toLocaleString()} 次
                     </span>
-                  )}
-                </div>
+                    {tokenUsage.since_at && (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          fontSize: '12px',
+                          color: 'var(--color-text-muted)',
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        <Clock size={12} />
+                        统计起始：{formatUsageTime(tokenUsage.since_at)}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
+              {/* 尚未拿到统计数据时区分加载中与加载失败，不把它们显示成全 0 */}
+              {!tokenUsage ? (
+                usageLoading ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> 正在加载用量统计...
+                  </div>
+                ) : null
+              ) : (
+              <>
               {/* 第一层：三大能力分类卡片（大语言 / 向量 / AI 生图） */}
               <div
                 style={{
@@ -5046,19 +5001,7 @@ export default function SettingsPage() {
                       }}
                     >
                       <Bot size={15} />
-                      <span>大语言模型 (LLM)</span>
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '11px',
-                        padding: '2px 7px',
-                        borderRadius: '999px',
-                        background: CAPABILITY_META.llm.bg,
-                        color: CAPABILITY_META.llm.color,
-                        fontWeight: 600,
-                      }}
-                    >
-                      单位：Tokens / 次
+                      <span>{CAPABILITY_META.llm.label}</span>
                     </span>
                   </div>
 
@@ -5113,13 +5056,13 @@ export default function SettingsPage() {
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输入阅读 (Prompt)</div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输入 (Prompt)</div>
                       <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                         {llmStats.prompt_tokens.toLocaleString()} Tokens
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>生成输出 (Completion)</div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输出 (Completion)</div>
                       <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                         {llmStats.completion_tokens.toLocaleString()} Tokens
                       </div>
@@ -5157,19 +5100,7 @@ export default function SettingsPage() {
                       }}
                     >
                       <Database size={15} />
-                      <span>知识库检索模型</span>
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '11px',
-                        padding: '2px 7px',
-                        borderRadius: '999px',
-                        background: CAPABILITY_META.embedding.bg,
-                        color: CAPABILITY_META.embedding.color,
-                        fontWeight: 600,
-                      }}
-                    >
-                      单位：Tokens / 段
+                      <span>{CAPABILITY_META.embedding.label}</span>
                     </span>
                   </div>
 
@@ -5263,19 +5194,7 @@ export default function SettingsPage() {
                       }}
                     >
                       <ImageIcon size={15} />
-                      <span>AI 生图模型 (文生图)</span>
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '11px',
-                        padding: '2px 7px',
-                        borderRadius: '999px',
-                        background: CAPABILITY_META.image.bg,
-                        color: CAPABILITY_META.image.color,
-                        fontWeight: 600,
-                      }}
-                    >
-                      单位：张 / 分辨率
+                      <span>{CAPABILITY_META.image.label}</span>
                     </span>
                   </div>
 
@@ -5313,7 +5232,7 @@ export default function SettingsPage() {
                     }}
                   >
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>生图调用</div>
+                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>配图调用</div>
                       <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                         {imgStats.requests.toLocaleString()} 次
                       </div>
@@ -5333,14 +5252,14 @@ export default function SettingsPage() {
                           wordBreak: 'break-word',
                         }}
                       >
-                        {imgSizesText || '暂无生图记录'}
+                        {imgSizesText || '暂无配图记录'}
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* 第二层：按具体模型与供应商明细 */}
+              {/* 第二层：按具体模型与平台明细 */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div
                   style={{
@@ -5352,19 +5271,13 @@ export default function SettingsPage() {
                   }}
                 >
                   <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                    按模型与供应商明细
+                    按模型与平台明细
                   </div>
                   <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      padding: '3px',
-                      borderRadius: 'var(--radius-md)',
-                      background: 'var(--color-surface-subtle)',
-                      border: '1px solid var(--color-border)',
-                      flexWrap: 'wrap',
-                    }}
+                    className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
+                    role="tablist"
+                    aria-label="按模型类型筛选"
+                    style={isMobile ? { maxWidth: '100%' } : undefined}
                   >
                     {usageCapTabs.map((tab) => {
                       const active = usageCapabilityFilter === tab.id;
@@ -5372,21 +5285,13 @@ export default function SettingsPage() {
                         <button
                           key={tab.id}
                           type="button"
+                          role="tab"
+                          aria-selected={active}
                           onClick={() => setUsageCapabilityFilter(tab.id)}
-                          style={{
-                            padding: '4px 10px',
-                            borderRadius: 'calc(var(--radius-md) - 2px)',
-                            border: 'none',
-                            cursor: 'pointer',
-                            fontSize: '12px',
-                            fontWeight: active ? 600 : 500,
-                            background: active ? 'var(--color-surface)' : 'transparent',
-                            color: active ? 'var(--color-primary)' : 'var(--color-text-secondary)',
-                            boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
-                            transition: 'all 0.15s ease',
-                          }}
+                          className={`bm-segmented-item${active ? ' is-active' : ''}`}
                         >
-                          {tab.label} ({tab.count})
+                          <span>{tab.label}</span>
+                          <span className="bm-tab-count">{tab.count}</span>
                         </button>
                       );
                     })}
@@ -5420,12 +5325,12 @@ export default function SettingsPage() {
                             textAlign: 'left',
                           }}
                         >
-                          <th style={{ padding: '9px 12px', fontWeight: 600, whiteSpace: 'nowrap' }}>模型名称 / 供应商</th>
+                          <th style={{ padding: '9px 12px', fontWeight: 600, whiteSpace: 'nowrap' }}>模型名称 / 平台</th>
                           <th style={{ padding: '9px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>类型</th>
                           <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>调用次数</th>
                           <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>输入 / 处理量</th>
                           <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>输出 / 产出量</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>累计总量 (含单位)</th>
+                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>累计总量</th>
                           <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>平均耗时</th>
                           <th style={{ padding: '9px 12px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>最近调用</th>
                         </tr>
@@ -5506,7 +5411,7 @@ export default function SettingsPage() {
                                   </div>
                                 )}
                                 {item.capability === 'image' && (
-                                  <span style={{ color: 'var(--color-text-muted)' }}>按张计费</span>
+                                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                                 )}
                               </td>
                               <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -5517,21 +5422,16 @@ export default function SettingsPage() {
                                   <span style={{ color: 'var(--color-text-muted)' }}>—</span>
                                 )}
                                 {item.capability === 'image' && (
-                                  <div>
-                                    <div>{item.images_generated.toLocaleString()} 张</div>
-                                    {sizeSummary && (
-                                      <div
-                                        style={{
-                                          fontSize: '11px',
-                                          color: 'var(--color-text-muted)',
-                                          maxWidth: '180px',
-                                          whiteSpace: 'normal',
-                                          marginLeft: 'auto',
-                                        }}
-                                      >
-                                        {sizeSummary}
-                                      </div>
-                                    )}
+                                  <div
+                                    style={{
+                                      fontSize: '11px',
+                                      color: 'var(--color-text-muted)',
+                                      maxWidth: '180px',
+                                      whiteSpace: 'normal',
+                                      marginLeft: 'auto',
+                                    }}
+                                  >
+                                    {sizeSummary || '—'}
                                   </div>
                                 )}
                               </td>
@@ -5590,9 +5490,7 @@ export default function SettingsPage() {
                       fontSize: '12.5px',
                     }}
                   >
-                    {allModels.length === 0
-                      ? '暂无模型调用记录。执行招标解读、知识库检索、正文生成、AI 配图或模型测试后将自动分类累计。'
-                      : '当前筛选类型下暂无调用记录。'}
+                    {allModels.length === 0 ? '暂无模型调用记录' : '当前筛选类型下暂无调用记录'}
                   </div>
                 )}
               </div>
@@ -5647,8 +5545,8 @@ export default function SettingsPage() {
                         >
                           <th style={{ padding: '7px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>时间</th>
                           <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>类型</th>
-                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>供应商 / 模型</th>
-                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>用量明细 (含单位)</th>
+                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>平台 / 模型</th>
+                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>用量明细</th>
                           <th style={{ padding: '7px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>耗时</th>
                         </tr>
                       </thead>
@@ -5753,9 +5651,52 @@ export default function SettingsPage() {
                   </div>
                 </details>
               )}
+              </>
+              )}
             </section>
           );
   };
+
+  // 用户管理 / 权限管理两个页签共用：列表加载失败（带重试）与操作结果提示
+  const renderRbacNotices = () => (
+    <>
+      {rbacLoadError && !rbacLoading && (
+        <div
+          className="bm-callout bm-callout-danger"
+          style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
+            <AlertCircle size={15} style={{ flexShrink: 0 }} /> {rbacLoadError}
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadRbacData()}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {rbacMessage && (
+        <div
+          className={`bm-callout ${rbacMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+          style={{ alignItems: 'center', justifyContent: 'space-between' }}
+        >
+          <span>{rbacMessage.text}</span>
+          <button
+            type="button"
+            onClick={() => setRbacMessage(null)}
+            aria-label="关闭提示"
+            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+            style={{ width: '24px', height: '24px' }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </>
+  );
 
   const renderRbacTab = () => {
     const isAdminSelected = Boolean(
@@ -5768,31 +5709,11 @@ export default function SettingsPage() {
       ? selectedRole.description ||
         (isAdminSelected ? SYSTEM_ROLE_META.admin.description : SYSTEM_ROLE_META.member.description)
       : '';
+    const canInitRoles = rbacRoles.length === 0 && !rbacLoading && !rbacLoadError;
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-        {rbacLoading && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-            <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> 正在加载权限配置...
-          </div>
-        )}
-
-        {rbacMessage && (
-          <div
-            className={`bm-callout ${rbacMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-            style={{ alignItems: 'center', justifyContent: 'space-between' }}
-          >
-            <span>{rbacMessage.text}</span>
-            <button
-              type="button"
-              onClick={() => setRbacMessage(null)}
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              style={{ width: '24px', height: '24px' }}
-            >
-              <X size={14} />
-            </button>
-          </div>
-        )}
+        {renderRbacNotices()}
 
         <div
           style={{
@@ -5805,13 +5726,9 @@ export default function SettingsPage() {
           <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
             <div className="bm-card-header" style={{ marginBottom: '10px' }}>
               <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                <span>系统内置角色</span>
-                <span className="bm-tab-count">{rbacRoles.length}</span>
+                <span>角色</span>
               </h4>
             </div>
-            <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '0 0 10px', lineHeight: 1.5 }}>
-              系统固定采用「管理员 + 普通成员」双角色模型，简洁清晰。
-            </p>
             <div
               style={
                 isMobile
@@ -5833,13 +5750,19 @@ export default function SettingsPage() {
                   (u.roles || []).some((r) => r.id === role.id),
                 ).length;
                 const roleLabel = role.display_name || getRoleDisplayLabel(role.name);
-                const roleDesc =
-                  role.description ||
-                  (isRoleAdmin ? SYSTEM_ROLE_META.admin.description : SYSTEM_ROLE_META.member.description);
                 return (
                   <div
                     key={role.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-current={isSelected ? 'true' : undefined}
                     onClick={() => setSelectedRoleId(role.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedRoleId(role.id);
+                      }
+                    }}
                     style={{
                       padding: isMobile ? '9px 11px' : '11px 12px',
                       borderRadius: 'var(--radius-md)',
@@ -5872,37 +5795,36 @@ export default function SettingsPage() {
                         {roleMemberCount} 人
                       </span>
                     </div>
-                    <div
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-text-secondary)',
-                        marginTop: '4px',
-                        lineHeight: 1.45,
-                      }}
-                    >
-                      {roleDesc}
-                    </div>
                     <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
                       {isRoleAdmin ? '拥有全部系统权限' : `已开启 ${(role.permissions || []).length} 项权限`}
                     </div>
                   </div>
                 );
               })}
-              {rbacRoles.length === 0 && (
+              {rbacRoles.length === 0 && rbacLoading && (
+                <div className="bm-empty" style={{ padding: '24px 12px', width: '100%', fontSize: '13px' }}>
+                  正在加载角色...
+                </div>
+              )}
+              {/* 仅在加载成功且确实没有角色时才提供初始化入口 */}
+              {canInitRoles && (
                 <div className="bm-empty" style={{ padding: '24px 12px', width: '100%' }}>
                   <div style={{ fontSize: '13px', marginBottom: '10px' }}>暂无角色</div>
                   <button
                     type="button"
-                    onClick={handleInitRbac}
+                    onClick={() => void handleInitRbac()}
+                    disabled={rbacIniting}
                     className="bm-btn bm-btn-primary bm-btn-sm"
                   >
-                    初始化默认角色
+                    {rbacIniting ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                    <span>{rbacIniting ? '初始化中...' : '初始化默认角色'}</span>
                   </button>
                 </div>
               )}
             </div>
           </div>
 
+          {rbacRoles.length > 0 && (
           <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
             {selectedRole ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -5918,38 +5840,24 @@ export default function SettingsPage() {
                   }}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: 'var(--color-text)' }}>
-                        {selectedRoleDisplayName}
-                      </h3>
-                      <span className={`bm-badge ${isAdminSelected ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
-                        系统内置角色
-                      </span>
-                    </div>
+                    <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: 'var(--color-text)' }}>
+                      {selectedRoleDisplayName}
+                    </h3>
                     <p style={{ margin: '6px 0 0', fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
                       {selectedRoleDescription}
                     </p>
                   </div>
-                  <span className="bm-badge bm-badge-neutral" style={{ flexShrink: 0 }}>
-                    {isAdminSelected
-                      ? `全部 ${rbacPermissions.length} 项权限`
-                      : `已勾选 ${(selectedRole.permissions || []).length} / ${rbacPermissions.length} 项`}
-                  </span>
                 </div>
 
                 {isAdminSelected ? (
                   <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                     <Shield size={15} style={{ flexShrink: 0 }} />
-                    <span>
-                      管理员默认拥有全站所有权限（含全部项目、知识库维护、资讯管理与成员配置），权限保持全开以防误锁；如需按需调整普通成员的功能边界，请切换左侧「普通成员」。
-                    </span>
+                    <span>管理员固定拥有全部权限，不可调整</span>
                   </div>
                 ) : (
                   <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
                     <Shield size={15} style={{ flexShrink: 0 }} />
-                    <span>
-                      勾选或取消下方权限将立即生效。默认仅开放个人项目编标、检索引用知识库及浏览采集共享资讯，确保公共资料与团队数据安全。
-                    </span>
+                    <span>勾选或取消立即生效</span>
                   </div>
                 )}
 
@@ -5973,10 +5881,22 @@ export default function SettingsPage() {
                           ? perms.length
                           : perms.filter((p) => selectedRolePermissionIds.has(p.id)).length;
                         const allSelected = perms.length > 0 && assignedCount === perms.length;
+                        const isCategoryOpen = expandedCategories.has(category);
                         return (
                           <div key={category}>
                             <div
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={isCategoryOpen}
                               onClick={() => toggleCategory(category)}
+                              onKeyDown={(e) => {
+                                // 只响应折叠头自身的按键，避免与内部「全选本组」按钮冲突
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  toggleCategory(category);
+                                }
+                              }}
                               style={{
                                 padding: '10px 12px',
                                 background: isAdminCategory ? '#f0f7ff' : 'var(--color-surface-subtle)',
@@ -5993,16 +5913,9 @@ export default function SettingsPage() {
                               }}
                             >
                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                                {expandedCategories.has(category) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                                {isCategoryOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                                 <div style={{ minWidth: 0 }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                    <span>{catMeta.label}</span>
-                                    {isAdminCategory && (
-                                      <span className="bm-badge bm-badge-primary" style={{ height: '18px', fontSize: '10.5px' }}>
-                                        管理中心
-                                      </span>
-                                    )}
-                                  </div>
+                                  <div>{catMeta.label}</div>
                                   {catMeta.description && (
                                     <div style={{ fontSize: '11.5px', fontWeight: 400, color: 'var(--color-text-secondary)', marginTop: '1px' }}>
                                       {catMeta.description}
@@ -6030,7 +5943,7 @@ export default function SettingsPage() {
                                 </span>
                               </div>
                             </div>
-                            {expandedCategories.has(category) && (
+                            {isCategoryOpen && (
                               <div
                                 style={{
                                   padding: isMobile ? '10px 12px' : '10px 14px 12px 26px',
@@ -6104,9 +6017,9 @@ export default function SettingsPage() {
                           </div>
                         );
                       })}
-                    {Object.keys(permissionsByCategory).length === 0 && (
+                    {Object.keys(permissionsByCategory).length === 0 && (rbacLoading || !rbacLoadError) && (
                       <div className="bm-empty" style={{ padding: '20px', fontSize: '13px' }}>
-                        暂无权限数据
+                        {rbacLoading ? '正在加载权限...' : '暂无权限数据'}
                       </div>
                     )}
                   </div>
@@ -6126,7 +6039,6 @@ export default function SettingsPage() {
                     <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
                       <Users size={14} color="var(--color-primary)" />
                       <span>当前属于「{selectedRoleDisplayName}」的成员</span>
-                      <span className="bm-tab-count">{selectedRoleUsers.length}</span>
                     </h4>
                     <button
                       type="button"
@@ -6174,7 +6086,7 @@ export default function SettingsPage() {
                         fontSize: '13px',
                       }}
                     >
-                      暂无该角色成员，可在「用户管理」中新建成员或编辑成员切换角色
+                      暂无该角色成员
                     </div>
                   )}
                 </div>
@@ -6182,10 +6094,11 @@ export default function SettingsPage() {
             ) : (
               <div className="bm-empty" style={{ padding: '56px 20px' }}>
                 <Shield size={36} color="var(--color-border-strong)" style={{ marginBottom: '10px' }} />
-                <div style={{ fontSize: '14px', fontWeight: 500 }}>请从左侧选择一个角色查看详情</div>
+                <div style={{ fontSize: '14px', fontWeight: 500 }}>请选择一个角色查看详情</div>
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
     );
@@ -6213,9 +6126,7 @@ export default function SettingsPage() {
           <label className="bm-label" style={{ marginBottom: 0 }}>
             账号角色
           </label>
-          <span className="bm-section-meta">
-            {lockSelfAdmin ? '当前登录管理员不可降级为普通成员' : '二选一，默认分配普通成员'}
-          </span>
+          {lockSelfAdmin && <span className="bm-section-meta">当前登录管理员不可降级为普通成员</span>}
         </div>
         {userDialogRoles.length > 0 ? (
           <div
@@ -6272,21 +6183,14 @@ export default function SettingsPage() {
                   <span style={{ minWidth: 0, flex: 1 }}>
                     <span
                       style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
+                        display: 'block',
                         fontSize: '13px',
                         fontWeight: 600,
                         color: checked ? 'var(--color-primary-hover)' : 'var(--color-text)',
                         lineHeight: 1.35,
                       }}
                     >
-                      <span>{roleLabel}</span>
-                      {!isRoleAdmin && (
-                        <span className="bm-badge bm-badge-neutral" style={{ height: '17px', fontSize: '10px', padding: '0 5px' }}>
-                          推荐默认
-                        </span>
-                      )}
+                      {roleLabel}
                     </span>
                     <span
                       style={{
@@ -6352,31 +6256,13 @@ export default function SettingsPage() {
           return nameHit || emailHit || roleHit;
         })
       : rbacUsers;
+    const editingHasPlaceholderEmail = isFeishuPlaceholderEmail(
+      rbacUsers.find((u) => u.id === editingUserId)?.email,
+    );
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-        {rbacLoading && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-            <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> 正在加载用户与角色数据...
-          </div>
-        )}
-
-        {rbacMessage && (
-          <div
-            className={`bm-callout ${rbacMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-            style={{ alignItems: 'center', justifyContent: 'space-between' }}
-          >
-            <span>{rbacMessage.text}</span>
-            <button
-              type="button"
-              onClick={() => setRbacMessage(null)}
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              style={{ width: '24px', height: '24px' }}
-            >
-              <X size={14} />
-            </button>
-          </div>
-        )}
+        {renderRbacNotices()}
 
         <section className="bm-card bm-card-pad">
           <div className="bm-card-header">
@@ -6384,11 +6270,12 @@ export default function SettingsPage() {
               <h3 className="bm-section-title">
                 <Users size={16} color="var(--color-primary)" />
                 <span>用户管理</span>
-                <span className="bm-tab-count">{rbacUsers.length}</span>
+                {rbacUsers.length > 0 && (
+                  <span className="bm-tab-count">
+                    {keyword ? `${filteredUsers.length} / ${rbacUsers.length}` : rbacUsers.length}
+                  </span>
+                )}
               </h3>
-              <p className="bm-section-meta" style={{ marginTop: '3px' }}>
-                管理团队成员账号及所属权限角色，角色权限范围可在「权限管理」中维护
-              </p>
             </div>
             <div
               style={{
@@ -6453,9 +6340,11 @@ export default function SettingsPage() {
           </div>
 
           {rbacUsers.length === 0 ? (
-            <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
-              暂无用户数据
-            </div>
+            rbacLoading || !rbacLoadError ? (
+              <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
+                {rbacLoading ? '正在加载用户...' : '暂无用户数据'}
+              </div>
+            ) : null
           ) : filteredUsers.length === 0 ? (
             <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
               未找到匹配「{userSearch}」的用户
@@ -6478,7 +6367,7 @@ export default function SettingsPage() {
                     const isActive = user.is_active !== false;
                     const isSelf = currentUser?.id === user.id;
                     const hasFeishu = (user.auth_providers || []).includes('feishu');
-                    const isPlaceholderEmail = (user.email || '').endsWith('@feishu.local');
+                    const isPlaceholderEmail = isFeishuPlaceholderEmail(user.email);
                     const isBusy = userActionBusyId === user.id;
                     return (
                       <tr key={user.id} style={{ opacity: isActive ? 1 : 0.65 }}>
@@ -6548,11 +6437,13 @@ export default function SettingsPage() {
                               onClick={() => {
                                 setEditingUserId(user.id);
                                 setEditUserName(user.name);
-                                setEditUserEmail(user.email);
+                                // 飞书占位邮箱不展示给用户，留空保存时沿用原值
+                                setEditUserEmail(isPlaceholderEmail ? '' : user.email);
                                 setEditUserPassword('');
                                 setShowEditUserPassword(false);
                                 setConfirmUnbindFeishuId('');
                                 setUserDialogError('');
+                                setUserDialogNotice('');
                                 setEditUserRoleIds(resolveSingleRoleIdsForUser(user));
                               }}
                               className="bm-btn bm-btn-secondary bm-btn-sm"
@@ -6563,8 +6454,8 @@ export default function SettingsPage() {
                               type="button"
                               disabled={isBusy || isSelf}
                               onClick={() => void handleToggleUserActive(user)}
-                              className={`bm-btn bm-btn-sm ${isActive ? 'bm-btn-secondary' : 'bm-btn-primary'}`}
-                              title={isSelf ? '不能停用当前登录账号' : isActive ? '停用该账号' : '恢复该账号登录权限'}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                              title={isSelf ? '不能停用当前登录账号' : undefined}
                             >
                               {isActive ? '停用' : '启用'}
                             </button>
@@ -6576,7 +6467,7 @@ export default function SettingsPage() {
                                   onClick={() => handleDeleteUser(user.id)}
                                   className="bm-btn bm-btn-danger bm-btn-sm"
                                 >
-                                  确认
+                                  {isBusy ? '删除中...' : '确认删除'}
                                 </button>
                                 <button
                                   type="button"
@@ -6792,6 +6683,12 @@ export default function SettingsPage() {
                   <span>{userDialogError}</span>
                 </div>
               )}
+              {userDialogNotice && (
+                <div className="bm-callout bm-callout-success" style={{ marginBottom: '14px', fontSize: '12.5px', padding: '9px 12px' }}>
+                  <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
+                  <span>{userDialogNotice}</span>
+                </div>
+              )}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
                 <div>
                   <label className="bm-label">姓名</label>
@@ -6814,6 +6711,7 @@ export default function SettingsPage() {
                       setEditUserEmail(e.target.value);
                       if (userDialogError) setUserDialogError('');
                     }}
+                    placeholder={editingHasPlaceholderEmail ? '飞书账号未同步邮箱，可留空' : undefined}
                     className="bm-input"
                   />
                 </div>
@@ -6910,7 +6808,7 @@ export default function SettingsPage() {
                       </div>
                       {confirmingUnbind && (
                         <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', lineHeight: 1.45 }}>
-                          解绑后将立即吊销该用户的飞书登录会话，确定继续吗？
+                          解绑后该用户的飞书登录将被强制下线，确定继续吗？
                         </div>
                       )}
                     </div>
@@ -6941,7 +6839,9 @@ export default function SettingsPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={userSaving || !editUserName.trim() || !editUserEmail.trim()}
+                  disabled={
+                    userSaving || !editUserName.trim() || (!editUserEmail.trim() && !editingHasPlaceholderEmail)
+                  }
                   className="bm-btn bm-btn-primary"
                 >
                   {userSaving ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
@@ -7081,7 +6981,6 @@ export default function SettingsPage() {
                   />
                   本地单机模式
                 </span>
-                {connDraftMode === 'local' && <span className="bm-badge bm-badge-primary">已选</span>}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
                 数据存在本电脑 · 打开即用无需登录
@@ -7126,7 +7025,6 @@ export default function SettingsPage() {
                   />
                   远程团队服务器
                 </span>
-                {connDraftMode === 'remote' && <span className="bm-badge bm-badge-primary">已选</span>}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
                 共享项目数据 · 账号登录与角色权限
@@ -7167,7 +7065,7 @@ export default function SettingsPage() {
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
                 <div>
-                  <label className="bm-label">本地服务端口（可选）</label>
+                  <label className="bm-label">本地服务端口</label>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     <input
                       type="number"
@@ -7181,8 +7079,8 @@ export default function SettingsPage() {
                     />
                     <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                       {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0'
-                        ? `将使用固定端口 ${connDraftLocalPort.trim()}（修改后点击下方「保存并生效」重启）`
-                        : `默认自动分配空闲端口（当前运行端口：${activeListenPort}）`}
+                        ? '修改后点击「保存并生效」重启本地服务'
+                        : '留空自动分配空闲端口'}
                     </span>
                   </div>
                 </div>
@@ -7224,7 +7122,7 @@ export default function SettingsPage() {
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
                         {connDraftAllowLan
-                          ? `保存后同局域网同事可通过浏览器打开右侧局域网网址（端口 ${connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort}）`
+                          ? '保存后同一局域网同事可通过「浏览器访问地址」中的局域网网址访问'
                           : '仅本电脑使用，局域网内其他设备无法访问'}
                       </div>
                     </div>
@@ -7304,7 +7202,7 @@ export default function SettingsPage() {
 
           {connFeedback && (
             <div
-              className={`bm-callout ${connFeedback.type === 'success' ? 'bm-callout-info' : 'bm-callout-danger'}`}
+              className={`bm-callout ${connFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
               style={{ marginBottom: '14px', fontSize: '12px', padding: '9px 12px' }}
             >
               <span>{connFeedback.text}</span>
@@ -7400,42 +7298,6 @@ export default function SettingsPage() {
 
             <div
               style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '8px',
-                padding: '10px 12px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                borderRadius: 'var(--radius-md)',
-              }}
-            >
-              <span style={{ color: 'var(--color-text-secondary)' }}>登录与权限机制</span>
-              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                {authRequired ? '需账号密码登录 · 启用角色与权限' : '免登录直通工作台'}
-              </span>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '8px',
-                padding: '10px 12px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                borderRadius: 'var(--radius-md)',
-              }}
-            >
-              <span style={{ color: 'var(--color-text-secondary)' }}>数据库引擎</span>
-              <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{effectiveDbLabel}</span>
-            </div>
-
-            <div
-              style={{
                 padding: '10px 12px',
                 background: 'var(--color-surface-subtle)',
                 border: '1px solid var(--color-border)',
@@ -7478,8 +7340,8 @@ export default function SettingsPage() {
                       {isExternalLocalBackend
                         ? '由外部服务决定'
                         : connActiveAllowLan
-                          ? `允许局域网同事访问（端口 ${activeListenPort}）`
-                          : `仅本电脑使用（端口 ${activeListenPort}）`}
+                          ? '允许局域网同事访问'
+                          : '仅本电脑使用'}
                     </span>
                   </span>
                 </div>
@@ -7495,21 +7357,9 @@ export default function SettingsPage() {
                     gap: '8px',
                   }}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '8px',
-                    }}
-                  >
-                    <span style={{ color: 'var(--color-text-secondary)', fontSize: '12px' }}>
-                      浏览器访问地址
-                    </span>
-                    <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                      {connActiveAllowLan ? '支持本机及局域网浏览器访问' : '仅本机浏览器可访问'}
-                    </span>
-                  </div>
+                  <span style={{ color: 'var(--color-text-secondary)', fontSize: '12px' }}>
+                    浏览器访问地址
+                  </span>
 
                   {[
                     { label: '本机', url: localBrowserUrl },
@@ -7630,8 +7480,8 @@ export default function SettingsPage() {
     const genModeOptions: Array<{ value: DefaultGenMode; label: string; desc: string }> = [
       {
         value: 'A',
-        label: '结合企业知识库 + 大纲编写（推荐）',
-        desc: '优先引用企业知识库素材，按招标大纲撰写。',
+        label: '结合企业知识库 + 目录编写（推荐）',
+        desc: '优先引用企业知识库素材，按标书目录撰写。',
       },
       {
         value: 'B',
@@ -7640,8 +7490,8 @@ export default function SettingsPage() {
       },
       {
         value: 'C',
-        label: '按招标要求与大纲编写（无需知识库）',
-        desc: '无企业知识库时，按招标要求与大纲撰写。',
+        label: '按招标要求与目录编写（无需知识库）',
+        desc: '无企业知识库时，按招标要求与标书目录撰写。',
       },
       {
         value: 'D',
@@ -7669,45 +7519,67 @@ export default function SettingsPage() {
       flashPrefsNotice('已自动保存生效');
     };
 
-    const handleResetPrefs = () => {
-      resetPreferences();
-      flashPrefsNotice('已恢复默认推荐值');
+    // 配图尺寸与去水印的唯一设置入口：本机偏好即时保存，再同步到服务端配图模型绑定配置；同步失败需明确提示
+    const syncIllustrationToBinding = (nextSize: string, nextRemoveWatermark: boolean, successNotice: string) => {
+      if (!canManageLlm || !hubBindings.image.provider_id) {
+        setIllustrationSyncError(null);
+        flashPrefsNotice(successNotice);
+        return;
+      }
+      const seq = ++illustrationSyncSeqRef.current;
+      setIllustrationSyncError(null);
+      llmApi
+        .updateModelBinding('image', {
+          provider_id: hubBindings.image.provider_id,
+          model: hubBindings.image.model || '',
+          config: {
+            default_size: nextSize,
+            remove_watermark: nextRemoveWatermark,
+          },
+        })
+        .then((res) => {
+          if (seq !== illustrationSyncSeqRef.current) return;
+          if (res.data?.success === false) {
+            throw new Error(res.data.error || '同步失败');
+          }
+          setHubBindings((prev) => ({
+            ...prev,
+            image: {
+              ...prev.image,
+              config: {
+                ...(prev.image.config || {}),
+                default_size: nextSize,
+                remove_watermark: nextRemoveWatermark,
+              },
+            },
+          }));
+          flashPrefsNotice(successNotice);
+        })
+        .catch((e: unknown) => {
+          if (seq !== illustrationSyncSeqRef.current) return;
+          setIllustrationSyncError(
+            `已在本机保存，但同步到配图模型配置失败：${formatModelErrorMessage(e, '同步失败')}`,
+          );
+        });
     };
 
     const applyIllustrationSync = (patch: { defaultIllustrationSize?: string; defaultRemoveWatermark?: boolean }) => {
-      applyPatch(patch);
-      const nextSize = patch.defaultIllustrationSize ?? defaultIllustrationSize;
-      const nextRemoveWatermark = patch.defaultRemoveWatermark ?? defaultRemoveWatermark;
-      setImgBindDraft((prev) => ({
-        ...prev,
-        default_size: nextSize,
-        remove_watermark: nextRemoveWatermark,
-      }));
-      if (canManageLlm && hubBindings.image.provider_id) {
-        void llmApi
-          .updateModelBinding('image', {
-            provider_id: hubBindings.image.provider_id,
-            model: hubBindings.image.model || '',
-            config: {
-              default_size: nextSize,
-              remove_watermark: nextRemoveWatermark,
-            },
-          })
-          .then(() => {
-            setHubBindings((prev) => ({
-              ...prev,
-              image: {
-                ...prev.image,
-                config: {
-                  ...(prev.image.config || {}),
-                  default_size: nextSize,
-                  remove_watermark: nextRemoveWatermark,
-                },
-              },
-            }));
-          })
-          .catch(() => undefined);
-      }
+      updatePreferences(patch);
+      syncIllustrationToBinding(
+        patch.defaultIllustrationSize ?? defaultIllustrationSize,
+        patch.defaultRemoveWatermark ?? defaultRemoveWatermark,
+        '已自动保存生效',
+      );
+    };
+
+    const handleResetPrefs = () => {
+      resetPreferences();
+      const resetState = usePreferencesStore.getState();
+      syncIllustrationToBinding(
+        resetState.defaultIllustrationSize,
+        resetState.defaultRemoveWatermark,
+        '已恢复默认推荐值',
+      );
     };
 
     const selectedGenModeMeta =
@@ -7736,16 +7608,13 @@ export default function SettingsPage() {
               </button>
             </div>
           </div>
-          <div className="bm-head-meta">
-            <span className="bm-badge bm-badge-success" style={{ fontSize: '11px' }}>
-              <CheckCircle2 size={11} /> 自动保存生效
-            </span>
-            {prefsNotice && (
-              <span className="bm-badge bm-badge-primary" style={{ fontSize: '11px' }}>
+          {prefsNotice && (
+            <div className="bm-head-meta" role="status">
+              <span className="bm-badge bm-badge-success" style={{ fontSize: '11px' }}>
                 <Check size={11} /> {prefsNotice}
               </span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         {/* 分组 1：标书生成与任务并行策略 */}
@@ -7824,7 +7693,7 @@ export default function SettingsPage() {
                 <option value={5}>5 路并行</option>
               </select>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                智能流水线多任务环节的最大并发路数。
+                智能流水线中多个任务的最大并发路数。
               </div>
             </div>
           </div>
@@ -7903,15 +7772,28 @@ export default function SettingsPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <ImageIcon size={16} color="var(--color-primary)" />
               <h3 className="bm-section-title" style={{ margin: 0 }}>
-                2. AI 自动配图默认设置
+                2. AI 配图默认设置
               </h3>
             </div>
-            {canManageLlm && (
-              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                默认配图尺寸与去水印设置已与「模型配置 → AI 自动配图」自动联动同步
-              </span>
-            )}
           </div>
+
+          {illustrationSyncError && (
+            <div
+              className="bm-callout bm-callout-danger"
+              style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', margin: 0 }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
+                <AlertCircle size={15} style={{ flexShrink: 0 }} /> {illustrationSyncError}
+              </span>
+              <button
+                type="button"
+                onClick={() => applyIllustrationSync({})}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                重试同步
+              </button>
+            </div>
+          )}
 
           <div
             style={{
@@ -7930,7 +7812,7 @@ export default function SettingsPage() {
                 默认开启章节自动配图
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
-                写标时默认自动配图，关闭可节省生图额度。
+                写标时默认自动配图，关闭可节省配图额度。
               </div>
             </div>
             <button
@@ -7979,9 +7861,6 @@ export default function SettingsPage() {
                   </option>
                 ))}
               </select>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                正文插图默认尺寸比例，推荐横版 16:9（修改后全局同步生效）。
-              </div>
             </div>
 
             <div
@@ -8001,7 +7880,7 @@ export default function SettingsPage() {
                   自动去水印
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
-                  生图时自动请求无水印版本（修改后全局同步生效）。
+                  配图时请求无水印版本。
                 </div>
               </div>
               <button
@@ -8147,7 +8026,8 @@ export default function SettingsPage() {
                       key={preset.value}
                       type="button"
                       onClick={() => applyPatch({ defaultAiPickThreshold: preset.value })}
-                      className={`bm-btn bm-btn-sm ${isSelected ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
+                      aria-pressed={isSelected}
+                      className={`bm-btn bm-btn-sm ${isSelected ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
                       style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
                     >
                       {preset.label}
@@ -8165,22 +8045,18 @@ export default function SettingsPage() {
     );
   };
 
-  const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode; count?: number }> = [
-    ...(canManageLlm
-      ? [{ key: 'llm' as SettingsTab, label: '模型配置', icon: <Cpu size={14} />, count: hubProviders.length || undefined }]
-      : []),
+  const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode }> = [
+    ...(canManageLlm ? [{ key: 'llm' as SettingsTab, label: '模型配置', icon: <Cpu size={14} /> }] : []),
     ...(canViewUsage
       ? [{ key: 'usage' as SettingsTab, label: '调用与用量统计', icon: <BarChart3 size={14} /> }]
       : []),
     { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
-    { key: 'templates', label: '样式模板', icon: <BookOpen size={14} />, count: templateCount || undefined },
-    ...(canManageAgents
-      ? [{ key: 'agents' as SettingsTab, label: '智能体模型配置', icon: <Bot size={14} />, count: agents.length || undefined }]
-      : []),
+    { key: 'templates', label: '样式模板', icon: <BookOpen size={14} /> },
+    ...(canManageAgents ? [{ key: 'agents' as SettingsTab, label: '智能体', icon: <Bot size={14} /> }] : []),
     ...(canManageRbac
       ? [
-          { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} />, count: rbacUsers.length || undefined },
-          { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} />, count: rbacRoles.length || undefined },
+          { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} /> },
+          { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} /> },
         ]
       : []),
     ...(isElectron
@@ -8188,18 +8064,11 @@ export default function SettingsPage() {
       : []),
   ];
 
-  const hasAdminSettingTabs = canManageLlm || canViewUsage || canManageAgents || canManageRbac;
-
   return (
     <div className="bm-page">
       <div className="bm-page-header">
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">平台设置</h2>
-          <p className="bm-page-subtitle">
-            {hasAdminSettingTabs
-              ? '管理模型密钥、用量统计、运行参数、样式模板、智能体与 Skill 及成员权限'
-              : '设置个人运行参数与浏览全站排版样式模板'}
-          </p>
         </div>
       </div>
 
@@ -8222,30 +8091,26 @@ export default function SettingsPage() {
       >
         {tabs.map((tab) => {
           const isActive = activeTab === tab.key;
-          const tabTips: Record<SettingsTab, string> = {
-            llm: '配置 AI 供应商、密钥及默认对话/检索/配图模型。',
-            usage: '查看大语言模型、向量检索与 AI 生图的调用次数、Token 与张数统计。',
-            agents: '配置各智能体的模型路由、上下文窗口、记忆轮数、提示词及绑定的 Skill。',
-            preferences: '设置并发速度、编写模式、配图与标讯采集默认值。',
-            templates: '管理标书导出与 Word 排版共用的版式样式模板，支持查看内置规范与自定义配置。',
-            connection: '切换单机或远程团队服务，管理局域网访问。',
-            users: '管理团队账号与启停状态。',
-            rbac: '配置角色权限范围。',
-          };
-          return (
-            <Tooltip key={tab.key} title={tab.label} content={tabTips[tab.key]}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => handleSelectTab(tab.key)}
-                className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
-              >
-                {tab.icon}
-                <span>{tab.label}</span>
-                {typeof tab.count === 'number' && <span className="bm-tab-count">{tab.count}</span>}
-              </button>
+          const tabButton = (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => handleSelectTab(tab.key)}
+              className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
+            >
+              {tab.icon}
+              <span>{tab.label}</span>
+            </button>
+          );
+          // 仅「服务连接」名称不够直观，保留一句说明
+          return tab.key === 'connection' ? (
+            <Tooltip key={tab.key} title={tab.label} content="切换单机或远程团队服务，管理局域网访问。">
+              {tabButton}
             </Tooltip>
+          ) : (
+            tabButton
           );
         })}
       </div>
@@ -8256,6 +8121,8 @@ export default function SettingsPage() {
         <AgentSkillSettingsPanel
           agents={agents}
           skills={skills}
+          loading={agentsLoading}
+          loadError={agentsLoadError}
           hubProviders={hubProviders}
           defaultLlmProviderId={hubBindings.llm.provider_id}
           defaultLlmModel={hubBindings.llm.model}
@@ -8272,7 +8139,6 @@ export default function SettingsPage() {
       {activeTab === 'templates' && (
         <StyleTemplateSettingsPanel
           initialTemplate={searchParams.get('template') || undefined}
-          onTemplateCountChange={setTemplateCount}
           onDirtyChange={setTemplatesDirty}
         />
       )}

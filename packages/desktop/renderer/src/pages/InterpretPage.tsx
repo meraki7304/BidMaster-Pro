@@ -63,7 +63,6 @@ import { useTaskStore } from '../stores/taskStore';
 import { useResponsive } from '../hooks/useResponsive';
 import { hasPermission } from '../utils/permissions';
 import StepHeader from '../components/common/StepHeader';
-import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 
 type Step = 'upload' | 'parse' | 'interpret' | 'done';
@@ -106,9 +105,12 @@ interface PollInitialSnapshot {
 const STEP_CONFIG: Array<{ key: Step; label: string; icon: typeof Upload }> = [
   { key: 'upload', label: '上传文件', icon: Upload },
   { key: 'parse', label: '解析文件', icon: FileText },
-  { key: 'interpret', label: 'AI解读', icon: FileSearch },
+  { key: 'interpret', label: 'AI 解读', icon: FileSearch },
   { key: 'done', label: '完成', icon: CheckCircle2 },
 ];
+
+// 与上传控件 accept 保持一致；拖拽进来的文件也按此校验
+const INTERPRET_UPLOAD_EXTS = ['.pdf', '.docx', '.doc', '.wps', '.txt', '.md'];
 
 const DOC_METADATA_LABELS: Record<string, string> = {
   file_name: '文件名',
@@ -261,6 +263,35 @@ function formatFileSize(bytes: number): string {
 function formatScore(val: number): string {
   if (!Number.isFinite(val)) return '0';
   return Number.isInteger(val) ? String(val) : String(Math.round(val * 100) / 100);
+}
+
+// 原文摘录与上方摘要去掉空白和标点后几乎逐字相同时不再重复展示，只在原文有额外信息时显示
+function isNearDuplicateText(a?: string | null, b?: string | null): boolean {
+  const normalize = (t?: string | null) => (t || '').replace(/[\s\p{P}\p{S}]/gu, '');
+  const x = normalize(a);
+  const y = normalize(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const [shorter, longer] = x.length <= y.length ? [x, y] : [y, x];
+  if (shorter.length / longer.length < 0.8) return false;
+  if (longer.includes(shorter)) return true;
+  // 长度接近时按双字片段重合度判断（≥ 85% 视为同一段话）
+  const bigrams = (t: string) => {
+    const counts = new Map<string, number>();
+    for (let i = 0; i < t.length - 1; i += 1) {
+      const g = t.slice(i, i + 2);
+      counts.set(g, (counts.get(g) || 0) + 1);
+    }
+    return counts;
+  };
+  const gx = bigrams(x);
+  const gy = bigrams(y);
+  let overlap = 0;
+  gx.forEach((cnt, g) => {
+    overlap += Math.min(cnt, gy.get(g) || 0);
+  });
+  const total = Math.max(1, x.length - 1 + (y.length - 1));
+  return (2 * overlap) / total >= 0.85;
 }
 
 function stripInternalKeys(dims: unknown): Record<string, unknown> | null {
@@ -1247,6 +1278,7 @@ export default function InterpretPage() {
   });
   const [expandedRiskKeys, setExpandedRiskKeys] = useState<Record<string, boolean>>({});
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const [kpLoading, setKpLoading] = useState(false);
   const [mandatoryLoading, setMandatoryLoading] = useState(false);
   const [matrixLoading, setMatrixLoading] = useState(false);
@@ -1269,6 +1301,7 @@ export default function InterpretPage() {
     content: string;
     metadata: Record<string, unknown>;
   } | null>(null);
+  const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
 
   const pollCancelRef = useRef(false);
@@ -1334,6 +1367,7 @@ export default function InterpretPage() {
     setDeletingDocId(null);
     setReplaceInterpret(false);
     setPreviewDoc(null);
+    setPreviewLoadingId(null);
     setError('');
     setRestoreError('');
     setNotices([]);
@@ -1663,7 +1697,7 @@ export default function InterpretPage() {
       if (body === null || projectSeqRef.current !== reqSeq) return;
       void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body.success === false) {
-        setError(body.error || '重点提炼失败');
+        setError(body.error || '提炼要点失败');
         if (Array.isArray(body.warnings) && body.warnings.length > 0) {
           setNotices(body.warnings);
         }
@@ -1714,7 +1748,7 @@ export default function InterpretPage() {
       if (body === null || projectSeqRef.current !== reqSeq) return;
       void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body.success === false) {
-        setError(body.error || '构建评分矩阵失败');
+        setError(body.error || '提取评分细则表失败');
         return;
       }
       const nextSm = normalizeScoringMatrix(body.data);
@@ -1750,7 +1784,7 @@ export default function InterpretPage() {
       if (body === null || projectSeqRef.current !== reqSeq) return;
       void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body.success === false) {
-        setError(body.error || '风险扫描失败');
+        setError(body.error || '深度扫描控标风险失败');
         return;
       }
       const nextRf = normalizeRiskFlags(body.data);
@@ -1785,7 +1819,7 @@ export default function InterpretPage() {
       if (body === null || projectSeqRef.current !== reqSeq) return;
       void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (body?.success === false) {
-        setError(body.error || '全书 ★/▲ 深度扫描核验失败');
+        setError(body.error || '深度扫描废标红线失败');
         return;
       }
       const payload =
@@ -1951,12 +1985,12 @@ export default function InterpretPage() {
           if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
             const fallbackMsg =
               taskType === 'interpret_key_points'
-                ? '重点提炼失败'
+                ? '提炼要点失败'
                 : taskType === 'interpret_scoring_matrix'
-                  ? '重构评分矩阵失败'
+                  ? '提取评分细则表失败'
                   : taskType === 'interpret_risk_alert'
-                    ? '全书深度风险扫描失败'
-                    : '全书 ★/▲ 深度扫描核验失败';
+                    ? '深度扫描控标风险失败'
+                    : '深度扫描废标红线失败';
             setError(getApiErrorMessage(e, fallbackMsg));
           }
         } finally {
@@ -2497,7 +2531,7 @@ export default function InterpretPage() {
         });
         const snapshot = body.already_running
           ? getReconnectSnapshot(body.task_id)
-          : { progress: 0, message: '已提交重点提炼任务，正在启动...', immediate: false };
+          : { progress: 0, message: '已提交提炼要点任务，正在启动...', immediate: false };
         const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
           | {
               success?: boolean;
@@ -2512,7 +2546,7 @@ export default function InterpretPage() {
       await applyKeyPointsCompletion(reqProjectId, reqSeq, body);
     } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
-        setError(getApiErrorMessage(e, '重点提炼失败'));
+        setError(getApiErrorMessage(e, '提炼要点失败'));
       }
     } finally {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
@@ -2543,7 +2577,7 @@ export default function InterpretPage() {
         });
         const snapshot = body.already_running
           ? getReconnectSnapshot(body.task_id)
-          : { progress: 0, message: '已提交评分矩阵重构任务，正在启动...', immediate: false };
+          : { progress: 0, message: '已提交提取评分细则表任务，正在启动...', immediate: false };
         const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
           | {
               success?: boolean;
@@ -2558,7 +2592,7 @@ export default function InterpretPage() {
       await applyScoringMatrixCompletion(reqProjectId, reqSeq, body);
     } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
-        setError(getApiErrorMessage(e, '重构评分矩阵失败'));
+        setError(getApiErrorMessage(e, '提取评分细则表失败'));
       }
     } finally {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
@@ -2589,7 +2623,7 @@ export default function InterpretPage() {
         });
         const snapshot = body.already_running
           ? getReconnectSnapshot(body.task_id)
-          : { progress: 0, message: '已提交全书深度风险扫描任务，正在启动...', immediate: false };
+          : { progress: 0, message: '已提交深度扫描控标风险任务，正在启动...', immediate: false };
         const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
           | {
               success?: boolean;
@@ -2604,7 +2638,7 @@ export default function InterpretPage() {
       await applyRiskAlertCompletion(reqProjectId, reqSeq, body);
     } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
-        setError(getApiErrorMessage(e, '全书深度风险扫描失败'));
+        setError(getApiErrorMessage(e, '深度扫描控标风险失败'));
       }
     } finally {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
@@ -2644,7 +2678,7 @@ export default function InterpretPage() {
         });
         const snapshot = body.already_running
           ? getReconnectSnapshot(body.task_id)
-          : { progress: 0, message: '已提交全书 ★/▲ 深度扫描任务，正在启动...', immediate: false };
+          : { progress: 0, message: '已提交深度扫描废标红线任务，正在启动...', immediate: false };
         const result = (await pollTask(body.task_id, reqSeq, snapshot)) as
           | {
               success?: boolean;
@@ -2659,7 +2693,7 @@ export default function InterpretPage() {
       await applyMandatoryCompletion(reqProjectId, reqSeq, body);
     } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
-        setError(getApiErrorMessage(e, '全书 ★/▲ 深度扫描核验失败'));
+        setError(getApiErrorMessage(e, '深度扫描废标红线失败'));
       }
     } finally {
       if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
@@ -2782,8 +2816,38 @@ export default function InterpretPage() {
     }
   };
 
+  // 加入待上传列表：拦截不支持的格式，按文件名 + 大小去重
+  const addPendingFiles = (incoming: File[]) => {
+    if (incoming.length === 0) return;
+    const rejected = incoming.filter(
+      (f) => !INTERPRET_UPLOAD_EXTS.some((ext) => f.name.toLowerCase().endsWith(ext)),
+    );
+    const accepted = incoming.filter((f) => !rejected.includes(f));
+    if (accepted.length > 0) {
+      setFiles((prev) => {
+        const seen = new Set(prev.map((f) => `${f.name}::${f.size}`));
+        const next = [...prev];
+        for (const f of accepted) {
+          const key = `${f.name}::${f.size}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            next.push(f);
+          }
+        }
+        return next;
+      });
+    }
+    setError(
+      rejected.length > 0
+        ? `不支持的文件格式：${rejected.map((f) => f.name).join('、')}（仅支持 PDF / Word / WPS / TXT / Markdown）`
+        : '',
+    );
+  };
+
   const handlePreviewDoc = async (docId: string, docName: string) => {
+    if (previewLoadingId) return;
     const reqSeq = projectSeqRef.current;
+    setPreviewLoadingId(docId);
     try {
       const res = await interpretApi.getDocument(docId);
       if (projectSeqRef.current !== reqSeq) return;
@@ -2793,12 +2857,49 @@ export default function InterpretPage() {
         content: data.parsed_content || '（文件尚未解析，请先执行解析步骤）',
         metadata: data.doc_metadata || {},
       });
-    } catch {
+    } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq) {
-        setPreviewDoc({ name: docName, content: '加载失败', metadata: {} });
+        setPreviewDoc({
+          name: docName,
+          content: `加载失败：${getApiErrorMessage(e, '无法读取文件内容')}`,
+          metadata: {},
+        });
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq) {
+        setPreviewLoadingId(null);
       }
     }
   };
+
+  // 预览弹层支持 Esc 关闭
+  useEffect(() => {
+    if (!previewDoc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewDoc(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewDoc]);
+
+  // 导出菜单：点击菜单外部或按 Esc 关闭
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowExportMenu(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showExportMenu]);
 
   const toggleSection = (key: string) => {
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -2852,7 +2953,6 @@ export default function InterpretPage() {
             return false;
           }
           return matchesSearch(kw, [
-            item.id,
             item.marker,
             item.module,
             item.content,
@@ -2865,19 +2965,19 @@ export default function InterpretPage() {
 
     const disqualification_clauses = showDisq
       ? effectiveMandatory.disqualification_clauses.filter((item) =>
-          matchesSearch(kw, [item.id, item.content, item.clause_no, item.consequence, item.severity]),
+          matchesSearch(kw, [item.content, item.clause_no, item.consequence, item.severity]),
         )
       : [];
 
     const hard_qualifications = showQuals
       ? effectiveMandatory.hard_qualifications.filter((item) =>
-          matchesSearch(kw, [item.id, item.type, item.content, item.clause_no, item.evidence_required]),
+          matchesSearch(kw, [item.type, item.content, item.clause_no, item.evidence_required]),
         )
       : [];
 
     const commercial_redlines = showComm
       ? effectiveMandatory.commercial_redlines.filter((item) =>
-          matchesSearch(kw, [item.id, item.topic, item.value, item.detail, item.clause_no]),
+          matchesSearch(kw, [item.topic, item.value, item.detail, item.clause_no]),
         )
       : [];
 
@@ -2916,7 +3016,6 @@ export default function InterpretPage() {
         return false;
       }
       return matchesSearch(kw, [
-        item.id,
         item.clause_no,
         item.module,
         item.requirement,
@@ -2943,7 +3042,6 @@ export default function InterpretPage() {
     const qualification_redlines = keyPoints.qualification_redlines.filter((item) => {
       if (kpEvidenceOnly && !item.evidence_required?.trim()) return false;
       return matchesSearch(kw, [
-        item.id,
         item.clause_no,
         item.category,
         item.requirement,
@@ -2955,7 +3053,6 @@ export default function InterpretPage() {
     const scoring_points = keyPoints.scoring_points.filter((item) => {
       if (kpEvidenceOnly && !item.evidence_or_focus?.trim()) return false;
       return matchesSearch(kw, [
-        item.id,
         item.clause_no,
         item.category,
         item.item,
@@ -2968,13 +3065,12 @@ export default function InterpretPage() {
 
     const commercial_contract = keyPoints.commercial_contract.filter((item) => {
       if (kpEvidenceOnly) return false;
-      return matchesSearch(kw, [item.id, item.clause_no, item.topic, item.value, item.detail]);
+      return matchesSearch(kw, [item.clause_no, item.topic, item.value, item.detail]);
     });
 
     const submission_format = keyPoints.submission_format.filter((item) => {
       if (kpEvidenceOnly) return false;
       return matchesSearch(kw, [
-        item.id,
         item.clause_no,
         item.topic,
         item.requirement,
@@ -2985,7 +3081,6 @@ export default function InterpretPage() {
     const risk_clarification = keyPoints.risk_clarification.filter((item) => {
       if (kpEvidenceOnly) return false;
       return matchesSearch(kw, [
-        item.id,
         item.clause_no,
         item.category,
         item.severity,
@@ -3048,48 +3143,29 @@ export default function InterpretPage() {
 
   const stepIndex = STEP_CONFIG.findIndex((s) => s.key === currentStep);
 
-  // 顶部 6 张核心 KPI 指标（优先使用 keyPoints.summary，旧项目自动回退）
-  const kpiMetrics = useMemo(() => {
-    const s = keyPoints?.summary;
-    const matrixCount = effectiveScoringMatrix?.rows.length || 0;
-    const matrixScore = effectiveScoringMatrix?.total_score || 0;
-    const riskHighFallback =
-      (effectiveRiskData?.by_severity?.critical || 0) + (effectiveRiskData?.by_severity?.high || 0);
-
-    const commercialCount = keyPoints
-      ? keyPoints.commercial_contract.length
-      : effectiveMandatory
-        ? effectiveMandatory.commercial_redlines.length
-        : 0;
-    const submissionCount = keyPoints ? keyPoints.submission_format.length : 0;
-    const riskTotalCount = effectiveRiskData
-      ? effectiveRiskData.total_risks ?? effectiveRiskData.risks?.length ?? 0
-      : keyPoints
-        ? keyPoints.risk_clarification.length
-        : 0;
-
+  // 结果总览徽标计数：与各标签页同源（effective* 数据），避免重新提取或深度扫描后头部与标签页数字对不上
+  const overviewCounts = useMemo(() => {
+    const riskList = effectiveRiskData?.risks || [];
     return {
-      totalPoints: s ? s.total_points : null,
-      starCount: s ? s.star_mandatory_count : effectiveMandatory ? effectiveMandatory.starCount : null,
-      triangleCount: s ? s.triangle_important_count : effectiveMandatory ? effectiveMandatory.triangleCount : null,
-      disqCount: s
-        ? s.disqualification_count
-        : effectiveMandatory
-          ? effectiveMandatory.disqualification_clauses.length
-          : null,
-      qualTotalCount: keyPoints
-        ? keyPoints.qualification_redlines.length
-        : effectiveMandatory
-          ? effectiveMandatory.hard_qualifications.length
-          : null,
-      scoringCount: s ? s.scoring_items_count : matrixCount,
-      scoringTotal: s ? s.total_score : matrixScore,
-      highRiskCount: s ? s.high_risk_count : riskHighFallback,
-      commercialCount,
-      submissionCount,
-      riskTotalCount,
+      mandatory: effectiveMandatory
+        ? {
+            star: effectiveMandatory.starCount,
+            triangle: effectiveMandatory.triangleCount,
+            disqualification: effectiveMandatory.disqualification_clauses.length,
+          }
+        : null,
+      scoring: effectiveScoringMatrix
+        ? { count: effectiveScoringMatrix.rows.length, total: effectiveScoringMatrix.total_score || 0 }
+        : null,
+      risk: effectiveRiskData
+        ? {
+            severe:
+              (effectiveRiskData.by_severity?.critical || 0) + (effectiveRiskData.by_severity?.high || 0),
+            total: riskList.length,
+          }
+        : null,
     };
-  }, [keyPoints, effectiveMandatory, effectiveScoringMatrix, effectiveRiskData]);
+  }, [effectiveMandatory, effectiveScoringMatrix, effectiveRiskData]);
 
   const renderValue = (value: unknown): React.ReactNode => {
     if (value === null || value === undefined) {
@@ -3517,7 +3593,7 @@ export default function InterpretPage() {
             ) : (
               <Sparkles size={16} />
             )}
-            <span>{kpLoading ? '正在提炼 6 大类要点...' : '立即提炼 6 大类要点'}</span>
+            <span>{kpLoading ? '正在提炼要点...' : '提炼要点'}</span>
           </button>
         </div>
       );
@@ -3641,7 +3717,7 @@ export default function InterpretPage() {
                   ) : (
                     <RefreshCw size={13} />
                   )}
-                  <span>{kpLoading ? '提炼中...' : '重新提炼要点'}</span>
+                  <span>{kpLoading ? '正在提炼要点...' : '重新提炼要点'}</span>
                 </button>
               </Tooltip>
             </div>
@@ -3830,7 +3906,7 @@ export default function InterpretPage() {
                                 isStar ? 'bm-badge-danger' : isTriangle ? 'bm-badge-warning' : 'bm-badge-neutral'
                               }`}
                             >
-                              {isStar ? '★ 废标项' : isTriangle ? '▲ 重要项' : '一般参数'}
+                              {isStar ? '★ 强制' : isTriangle ? '▲ 重要' : '一般参数'}
                             </span>
                           </Tooltip>
                           {item.clause_no && (
@@ -3869,7 +3945,7 @@ export default function InterpretPage() {
                         <div>{item.requirement}</div>
                         {item.source_quote &&
                           item.source_quote.trim() &&
-                          item.source_quote.trim() !== item.requirement.trim() && (
+                          !isNearDuplicateText(item.source_quote, item.requirement) && (
                             <div
                               style={{
                                 marginTop: '6px',
@@ -3920,11 +3996,22 @@ export default function InterpretPage() {
                   { key: 'all' as TechParamLevelFilter, label: '全部' },
                   {
                     key: 'star' as TechParamLevelFilter,
-                    label: `★ 废标 (${keyPoints.summary.star_mandatory_count})`,
+                    label: `★ 强制 (${
+                      keyPoints.mandatory_technical.filter(
+                        (it) => it.level === 'star' || Boolean(it.marker?.includes('★')),
+                      ).length
+                    })`,
                   },
                   {
                     key: 'triangle' as TechParamLevelFilter,
-                    label: `▲ 重要 (${keyPoints.summary.triangle_important_count})`,
+                    label: `▲ 重要 (${
+                      keyPoints.mandatory_technical.filter(
+                        (it) =>
+                          it.level !== 'star' &&
+                          !it.marker?.includes('★') &&
+                          (it.level === 'triangle' || Boolean(it.marker?.includes('▲'))),
+                      ).length
+                    })`,
                   },
                 ]
               ).map((lv) => {
@@ -4458,18 +4545,6 @@ export default function InterpretPage() {
                         条款：{item.clause_no}
                       </span>
                     )}
-                    {item.id && (
-                      <span
-                        style={{
-                          fontSize: '12px',
-                          color: 'var(--color-text-muted)',
-                          marginLeft: 'auto',
-                          fontFamily: 'var(--font-mono)',
-                        }}
-                      >
-                        {item.id}
-                      </span>
-                    )}
                   </div>
 
                   {item.clause_content && (
@@ -4526,7 +4601,6 @@ export default function InterpretPage() {
 
   const renderMandatoryTab = () => {
     const view = effectiveMandatory;
-    const isDeepScanned = Boolean(mandatoryData && view?.source === 'deep_scan');
     const isFiltered =
       mandatorySearch.trim() !== '' ||
       mandatoryMarkerFilter !== 'all' ||
@@ -4550,61 +4624,6 @@ export default function InterpretPage() {
 
     return (
       <div>
-        {/* 顶部操作栏 */}
-        <div
-          className="bm-head"
-          style={{
-            marginBottom: '16px',
-            padding: '12px 14px',
-            background: 'var(--color-surface-subtle)',
-            borderRadius: '10px',
-            border: '1px solid var(--color-border)',
-          }}
-        >
-          <div className="bm-head-row">
-            <div className="bm-head-title">
-              <span className="bm-section-title" style={{ fontSize: '14px' }}>
-                <Shield size={16} color="var(--color-warning)" />
-                <span>废标红线与实质性要求核验</span>
-              </span>
-            </div>
-
-            <div className="bm-head-actions">
-              <Tooltip
-                content="逐段检索招标书全文中的 ★/▲、废标及无效标表述并复核，避免遗漏隐藏红线。"
-              >
-                <button
-                  type="button"
-                  onClick={handleExtractMandatory}
-                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-                  className="bm-btn bm-btn-sm bm-btn-soft"
-                >
-                  {mandatoryLoading ? (
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  ) : (
-                    <Shield size={14} />
-                  )}
-                  <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书深度扫描隐藏红线'}</span>
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-
-          <div className="bm-head-meta">
-            {view && (
-              <>
-                <span className={`bm-badge ${isDeepScanned ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
-                  {isDeepScanned ? '已深度扫描全文' : '来自常规解读'}
-                </span>
-                <span className="bm-section-meta">
-                  共 {view.totalCount} 项
-                  {!isDeepScanned ? ' · 可执行全文扫描防止漏看隐藏红线' : ''}
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
         {!view ? (
           <div
             className="bm-empty"
@@ -4641,7 +4660,7 @@ export default function InterpretPage() {
               ) : (
                 <Sparkles size={14} />
               )}
-              <span>{mandatoryLoading ? '正在全书扫描核验...' : '全书 ★/▲ 深度扫描核验'}</span>
+              <span>{mandatoryLoading ? '正在深度扫描废标红线...' : '深度扫描废标红线'}</span>
             </button>
           </div>
         ) : (
@@ -4672,7 +4691,7 @@ export default function InterpretPage() {
                     type="text"
                     value={mandatorySearch}
                     onChange={(e) => setMandatorySearch(e.target.value)}
-                    placeholder="搜编号、条款号、★/▲ 参数要求、废标条款、资格门槛或商务限额..."
+                    placeholder="搜条款号、★/▲ 参数要求、废标条款、资格门槛或商务限额..."
                     className="bm-input bm-input-sm"
                     style={{
                       background: 'var(--color-surface)',
@@ -4762,6 +4781,24 @@ export default function InterpretPage() {
                       重置 ({filteredMandatory.totalMatches})
                     </button>
                   )}
+
+                  <Tooltip
+                    content="逐段检索招标书全文中的 ★/▲、废标及无效标表述并复核，避免遗漏隐藏红线。"
+                  >
+                    <button
+                      type="button"
+                      onClick={handleExtractMandatory}
+                      disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                      className="bm-btn bm-btn-sm bm-btn-soft"
+                    >
+                      {mandatoryLoading ? (
+                        <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <Shield size={14} />
+                      )}
+                      <span>{mandatoryLoading ? '正在深度扫描废标红线...' : '深度扫描废标红线'}</span>
+                    </button>
+                  </Tooltip>
                 </div>
               </div>
             </div>
@@ -4819,6 +4856,7 @@ export default function InterpretPage() {
                 >
                   <button
                     type="button"
+                    aria-expanded={!isCollapsed}
                     onClick={() =>
                       setCollapsedMandatoryBlocks((prev) => ({ ...prev, params: !isCollapsed }))
                     }
@@ -4900,7 +4938,6 @@ export default function InterpretPage() {
                   <table className="bm-table" style={isMobile ? { minWidth: '660px' } : undefined}>
                     <thead>
                       <tr>
-                        <th style={{ width: '96px' }}>编号</th>
                         <th style={{ width: '108px' }}>级别标记</th>
                         <th style={{ width: '136px' }}>模块分类</th>
                         <th>具体参数要求</th>
@@ -4917,18 +4954,7 @@ export default function InterpretPage() {
                               : 'transparent';
                         return (
                           <tr key={`${item.id}-${idx}`}>
-                            <td
-                              style={{
-                                verticalAlign: 'top',
-                                fontFamily: 'var(--font-mono)',
-                                fontSize: '12px',
-                                color: 'var(--color-text-secondary)',
-                                borderLeft: `3px solid ${leftAccent}`,
-                              }}
-                            >
-                              {item.id}
-                            </td>
-                            <td style={{ verticalAlign: 'top' }}>
+                            <td style={{ verticalAlign: 'top', borderLeft: `3px solid ${leftAccent}` }}>
                               {item.kind === 'star' ? (
                                 <span className="bm-badge bm-badge-danger">★ 强制</span>
                               ) : item.kind === 'triangle' ? (
@@ -4961,7 +4987,7 @@ export default function InterpretPage() {
                               }}
                             >
                               <div>{item.content}</div>
-                              {item.source_quote && item.source_quote.trim() !== item.content.trim() && (
+                              {item.source_quote?.trim() && !isNearDuplicateText(item.source_quote, item.content) && (
                                 <div
                                   style={{
                                     marginTop: '8px',
@@ -5038,6 +5064,7 @@ export default function InterpretPage() {
               <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
                 <button
                   type="button"
+                  aria-expanded={!isCollapsed}
                   onClick={() =>
                     setCollapsedMandatoryBlocks((prev) => ({ ...prev, disqualification: !isCollapsed }))
                   }
@@ -5099,16 +5126,6 @@ export default function InterpretPage() {
                           flexWrap: 'wrap',
                         }}
                       >
-                        <span
-                          style={{
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: '12px',
-                            color: 'var(--color-text-secondary)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {item.id}
-                        </span>
                         <span className={`bm-badge ${item.isCritical ? 'bm-badge-danger' : 'bm-badge-warning'}`}>
                           {item.isCritical ? '致命废标' : '警告风险'}
                         </span>
@@ -5151,6 +5168,7 @@ export default function InterpretPage() {
               <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
                 <button
                   type="button"
+                  aria-expanded={!isCollapsed}
                   onClick={() =>
                     setCollapsedMandatoryBlocks((prev) => ({ ...prev, qualifications: !isCollapsed }))
                   }
@@ -5228,15 +5246,17 @@ export default function InterpretPage() {
                           <span className="bm-badge bm-badge-primary">{item.type}</span>
                           {item.is_disqualification && <span className="bm-badge bm-badge-danger">废标红线</span>}
                         </div>
-                        <span
-                          style={{
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: '12px',
-                            color: 'var(--color-text-secondary)',
-                          }}
-                        >
-                          {item.clause_no ? `${item.id} · ${item.clause_no}` : item.id}
-                        </span>
+                        {item.clause_no && (
+                          <span
+                            style={{
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: '12px',
+                              color: 'var(--color-text-secondary)',
+                            }}
+                          >
+                            {item.clause_no}
+                          </span>
+                        )}
                       </div>
                       <div style={{ color: 'var(--color-text)', lineHeight: 1.6 }}>{item.content}</div>
                       {item.evidence_required && (
@@ -5280,6 +5300,7 @@ export default function InterpretPage() {
               <section className="bm-card" style={{ overflow: 'hidden', marginBottom: '14px' }}>
                 <button
                   type="button"
+                  aria-expanded={!isCollapsed}
                   onClick={() =>
                     setCollapsedMandatoryBlocks((prev) => ({ ...prev, commercial: !isCollapsed }))
                   }
@@ -5332,7 +5353,7 @@ export default function InterpretPage() {
                   <table className="bm-table" style={isMobile ? { minWidth: '660px' } : undefined}>
                     <thead>
                       <tr>
-                        <th style={{ width: '116px' }}>编号 / 条款</th>
+                        <th style={{ width: '116px' }}>条款号</th>
                         <th style={{ width: '185px' }}>商务主题</th>
                         <th style={{ width: '220px' }}>核心指标 / 限额</th>
                         <th>具体规则说明</th>
@@ -5350,12 +5371,7 @@ export default function InterpretPage() {
                               borderLeft: `3px solid ${item.is_redline ? 'var(--color-danger)' : 'transparent'}`,
                             }}
                           >
-                            <div>{item.id}</div>
-                            {item.clause_no && (
-                              <div style={{ color: 'var(--color-text-muted)', marginTop: '2px' }}>
-                                {item.clause_no}
-                              </div>
-                            )}
+                            {item.clause_no || '-'}
                           </td>
                           <td style={{ verticalAlign: 'top' }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
@@ -5419,57 +5435,6 @@ export default function InterpretPage() {
 
     return (
       <div>
-        <div
-          className="bm-head"
-          style={{
-            marginBottom: '16px',
-            padding: '12px 14px',
-            background: 'var(--color-surface-subtle)',
-            borderRadius: '10px',
-            border: '1px solid var(--color-border)',
-          }}
-        >
-          <div className="bm-head-row">
-            <div className="bm-head-title">
-              <span className="bm-section-title" style={{ fontSize: '14px' }}>
-                <BarChart3 size={16} color="var(--color-success)" />
-                <span>评分细则与权重分布</span>
-              </span>
-            </div>
-
-            <div className="bm-head-actions">
-              <Tooltip
-                content="重新精读评标办法章节，核准各项分值、满分条件与建议应答章节。"
-              >
-                <button
-                  type="button"
-                  onClick={handleBuildScoringMatrix}
-                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-                  className="bm-btn bm-btn-sm bm-btn-soft"
-                >
-                  {matrixLoading ? (
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  ) : (
-                    <RefreshCw size={14} />
-                  )}
-                  <span>{matrixLoading ? '正在重新提取...' : '重新提取评分表'}</span>
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-
-          <div className="bm-head-meta">
-            {matrix && (
-              <span
-                className="bm-badge bm-badge-success"
-                style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}
-              >
-                总分 {formatScore(matrix.total_score)} 分 · 共 {matrix.rows.length} 项
-              </span>
-            )}
-          </div>
-        </div>
-
         {!matrix ? (
           <div
             className="bm-empty"
@@ -5498,11 +5463,31 @@ export default function InterpretPage() {
               ) : (
                 <Sparkles size={14} />
               )}
-              <span>立即提取评分细则表</span>
+              <span>{matrixLoading ? '正在提取评分细则表...' : '提取评分细则表'}</span>
             </button>
           </div>
         ) : (
           <>
+            <div className="bm-filter-bar" style={{ justifyContent: 'flex-end', marginBottom: '12px' }}>
+              <Tooltip
+                content="重新精读评标办法章节，核准各项分值、满分条件与建议应答章节。"
+              >
+                <button
+                  type="button"
+                  onClick={handleBuildScoringMatrix}
+                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                  className="bm-btn bm-btn-sm bm-btn-soft"
+                >
+                  {matrixLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <RefreshCw size={14} />
+                  )}
+                  <span>{matrixLoading ? '正在提取评分细则表...' : '重新提取评分细则表'}</span>
+                </button>
+              </Tooltip>
+            </div>
+
             {/* 分值构成条 */}
             {categoryEntries.length > 0 && (
               <div className="bm-card bm-card-pad-sm" style={{ marginBottom: '16px' }}>
@@ -5512,10 +5497,9 @@ export default function InterpretPage() {
                     fontWeight: 600,
                     color: 'var(--color-text-secondary)',
                     marginBottom: '10px',
-                    fontVariantNumeric: 'tabular-nums',
                   }}
                 >
-                  分值构成分布（总计 {formatScore(matrix.total_score)} 分）
+                  分值构成
                 </div>
                 <div
                   style={{
@@ -5729,7 +5713,6 @@ export default function InterpretPage() {
 
   const renderRiskAlertTab = () => {
     const riskData = effectiveRiskData;
-    const isDerivedOnly = !riskFlags && Boolean(riskData);
     const allRisks = riskData?.risks || [];
     const filteredRisks =
       severityFilter === 'all'
@@ -5748,58 +5731,6 @@ export default function InterpretPage() {
 
     return (
       <div>
-        <div
-          className="bm-head"
-          style={{
-            marginBottom: '16px',
-            padding: '12px 14px',
-            background: 'var(--color-surface-subtle)',
-            borderRadius: '10px',
-            border: '1px solid var(--color-border)',
-          }}
-        >
-          <div className="bm-head-row">
-            <div className="bm-head-title">
-              <span className="bm-section-title" style={{ fontSize: '14px' }}>
-                <ShieldAlert size={16} color="var(--color-danger)" />
-                <span>控标排他风险与澄清建议</span>
-              </span>
-            </div>
-
-            <div className="bm-head-actions">
-              <Tooltip
-                content="排查排他性指标、苛刻商务条款与高主观分，输出法规依据与澄清建议。"
-              >
-                <button
-                  type="button"
-                  onClick={handleRiskAlert}
-                  disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
-                  className="bm-btn bm-btn-sm bm-btn-soft"
-                >
-                  {riskLoading ? (
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  ) : (
-                    <Shield size={14} />
-                  )}
-                  <span>{riskLoading ? '正在全书深度扫描...' : '深度扫描排他与控标风险'}</span>
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-
-          <div className="bm-head-meta">
-            {riskData && (
-              <>
-                <span className={overallMeta.badgeClass}>综合等级：{overallMeta.label}</span>
-                <span className="bm-section-meta">
-                  共识别 {riskData.total_risks ?? allRisks.length} 条风险
-                  {isDerivedOnly ? ' · 可深度扫描补充法规依据与质疑要点' : ''}
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
         {!riskData ? (
           <div
             className="bm-empty"
@@ -5812,7 +5743,7 @@ export default function InterpretPage() {
           >
             <Shield size={32} color="var(--color-text-muted)" style={{ marginBottom: '10px' }} />
             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              暂未执行深度风险扫描
+              尚未深度扫描控标风险
             </div>
             <p
               style={{
@@ -5836,13 +5767,16 @@ export default function InterpretPage() {
               ) : (
                 <ShieldAlert size={14} />
               )}
-              <span>立即执行深度风险扫描</span>
+              <span>{riskLoading ? '正在深度扫描控标风险...' : '深度扫描控标风险'}</span>
             </button>
           </div>
         ) : (
           <>
-            {/* 紧凑单行风险等级筛选条（避免与顶部摘要栏双排 KPI 对撞） */}
-            <div className="bm-filter-bar" style={{ marginBottom: '14px', maxWidth: '100%' }}>
+            {/* 紧凑单行风险等级筛选条，右侧为综合等级与深度扫描入口 */}
+            <div
+              className="bm-filter-bar"
+              style={{ marginBottom: '14px', maxWidth: '100%', justifyContent: 'space-between' }}
+            >
               <div
                 className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
                 role="tablist"
@@ -5900,6 +5834,27 @@ export default function InterpretPage() {
                   );
                 })}
               </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span className={overallMeta.badgeClass}>综合等级：{overallMeta.label}</span>
+                <Tooltip
+                  content="排查排他性指标、苛刻商务条款与高主观分，输出法规依据与澄清建议。"
+                >
+                  <button
+                    type="button"
+                    onClick={handleRiskAlert}
+                    disabled={loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading}
+                    className="bm-btn bm-btn-sm bm-btn-soft"
+                  >
+                    {riskLoading ? (
+                      <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                    ) : (
+                      <Shield size={14} />
+                    )}
+                    <span>{riskLoading ? '正在深度扫描控标风险...' : '深度扫描控标风险'}</span>
+                  </button>
+                </Tooltip>
+              </div>
             </div>
 
             {/* 总体应对建议（超过 2 条时默认折叠，避免文字墙） */}
@@ -5946,7 +5901,7 @@ export default function InterpretPage() {
               </details>
             )}
 
-            {/* 风险条款详情卡片列表（高风险默认展开，中/低风险默认展示摘要按需展开） */}
+            {/* 风险条款详情卡片列表（致命/高风险默认展开，中/低风险默认展示摘要按需展开） */}
             {filteredRisks.length === 0 ? (
               <div
                 className="bm-empty"
@@ -5981,7 +5936,9 @@ export default function InterpretPage() {
                   const locationText = risk.location || risk.clause_no || '';
                   const suggestionText = risk.suggestion || risk.action_suggestion || '';
                   const isExpanded =
-                    riskKey in expandedRiskKeys ? Boolean(expandedRiskKeys[riskKey]) : sevKey === 'high';
+                    riskKey in expandedRiskKeys
+                      ? Boolean(expandedRiskKeys[riskKey])
+                      : sevKey === 'critical' || sevKey === 'high';
                   const hasDetailBlocks = Boolean(
                     clauseText || risk.legal_basis || suggestionText || risk.negotiation_points,
                   );
@@ -6014,23 +5971,34 @@ export default function InterpretPage() {
                             {risk.title || catLabel}
                           </span>
                         </div>
-                        <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                        <div
+                          style={{
+                            marginLeft: 'auto',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            minWidth: 0,
+                            maxWidth: '100%',
+                          }}
+                        >
                           {locationText && (
                             <span
                               className="bm-badge bm-badge-neutral"
-                              style={{ fontFamily: 'var(--font-mono)' }}
+                              style={{ fontFamily: 'var(--font-mono)', minWidth: 0 }}
+                              title={locationText}
                             >
-                              {locationText}
+                              <span className="bm-badge-text">{locationText}</span>
                             </span>
                           )}
                           {hasDetailBlocks && (
                             <button
                               type="button"
+                              aria-expanded={isExpanded}
                               onClick={() =>
                                 setExpandedRiskKeys((prev) => ({ ...prev, [riskKey]: !isExpanded }))
                               }
                               className="bm-btn bm-btn-ghost bm-btn-sm"
-                              style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                              style={{ height: '24px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
                             >
                               {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                               <span>{isExpanded ? '收起详情' : '原文与建议'}</span>
@@ -6141,6 +6109,69 @@ export default function InterpretPage() {
     );
   };
 
+  // 任务提示与错误：结果页渲染在头部进度条位置，其余步骤渲染在卡片底部，保证操作后能立即看到
+  const renderFeedback = (placement: 'top' | 'bottom') => {
+    if (notices.length === 0 && !error) return null;
+    const spacing: React.CSSProperties =
+      placement === 'top' ? { marginBottom: '16px' } : { marginTop: '16px' };
+    return (
+      <>
+        {notices.length > 0 && (
+          <div
+            className="bm-callout bm-callout-warning"
+            style={{ ...spacing, flexDirection: 'column', gap: '4px' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+              <AlertCircle size={15} />
+              <span>提示（{notices.length}）</span>
+            </div>
+            {notices.map((n, i) => (
+              <div key={i} style={{ paddingLeft: '21px', fontSize: '13px' }}>
+                {n}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {error && (
+          <div
+            className="bm-callout bm-callout-danger"
+            role="alert"
+            style={{
+              ...spacing,
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flex: '1 1 260px' }}>
+              <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                {error}
+                {isLlmConfigErrorMessage(error) && !canManageLlm
+                  ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
+                  : ''}
+              </span>
+            </div>
+            {isLlmConfigErrorMessage(error) && canManageLlm && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=llm')}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+                style={{ flexShrink: 0 }}
+              >
+                <Settings size={13} />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
+          </div>
+        )}
+      </>
+    );
+  };
+
   const renderDoneWorkbench = () => {
     const anyBusy = loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading;
     if (!interpretResult && !anyBusy) return null;
@@ -6209,52 +6240,42 @@ export default function InterpretPage() {
       );
     }
 
+    // 标签页不再挂计数：数量统一看头部徽标与各页筛选条，避免多处数字对不上
     const tabs: Array<{
       key: ResultTab;
       label: string;
       desc: string;
       icon: React.ReactNode;
-      badge?: string | number;
     }> = [
       {
         key: 'key_points',
         label: '核心要点清单',
         desc: '技术参数、资格红线、评分、商务、递交与风险 6 大类清单',
         icon: <ListChecks size={15} />,
-        badge: keyPoints ? keyPoints.summary.total_points : '待提炼',
       },
       {
         key: 'mandatory',
         label: '废标红线核验',
         desc: '汇总不可偏离的 ★/▲ 参数、废标条款、资格与商务底线',
         icon: <Shield size={15} />,
-        badge:
-          effectiveMandatory && effectiveMandatory.totalCount > 0
-            ? effectiveMandatory.totalCount
-            : mandatoryData
-              ? 0
-              : '待扫描',
       },
       {
         key: 'scoring_matrix',
         label: '评分细则表',
         desc: '分值占比、拿满分标准与建议应答章节',
         icon: <BarChart3 size={15} />,
-        badge: effectiveScoringMatrix ? `${effectiveScoringMatrix.rows.length}项` : 0,
       },
       {
         key: 'risk_alert',
         label: '风险与澄清建议',
         desc: '排查排他性指标与苛刻条款，提供应对与澄清建议',
         icon: <ShieldAlert size={15} />,
-        badge: effectiveRiskData ? effectiveRiskData.total_risks ?? effectiveRiskData.risks?.length ?? 0 : 0,
       },
       {
         key: 'dimensions',
         label: '项目基础信息',
         desc: '项目概况、时间节点、保证金、开标要求与联系人台账',
         icon: <BookOpen size={15} />,
-        badge: dimensionCount,
       },
     ];
 
@@ -6304,11 +6325,13 @@ export default function InterpretPage() {
                 </button>
               </Tooltip>
 
-              <div style={{ position: 'relative' }}>
+              <div ref={exportMenuRef} style={{ position: 'relative' }}>
                 <button
                   type="button"
                   onClick={() => setShowExportMenu((prev) => !prev)}
                   disabled={exportingFormat !== null}
+                  aria-haspopup="menu"
+                  aria-expanded={showExportMenu}
                   className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   {exportingFormat !== null ? (
@@ -6335,6 +6358,7 @@ export default function InterpretPage() {
                     )}
                     <div
                       className="bm-popover"
+                      role="menu"
                       style={
                         isMobile
                           ? {
@@ -6364,9 +6388,10 @@ export default function InterpretPage() {
                           void handleExport('html');
                         }}
                         className="bm-menu-item"
+                        role="menuitem"
                       >
                         <Download size={13} />
-                        <span>网页报告 (.html，可打印PDF)</span>
+                        <span>网页报告（.html，可打印为 PDF）</span>
                       </button>
                       <button
                         type="button"
@@ -6375,9 +6400,10 @@ export default function InterpretPage() {
                           void handleExport('markdown');
                         }}
                         className="bm-menu-item"
+                        role="menuitem"
                       >
                         <FileText size={13} />
-                        <span>纯文本报告 (.md)</span>
+                        <span>纯文本报告（.md）</span>
                       </button>
                     </div>
                   </>
@@ -6387,41 +6413,44 @@ export default function InterpretPage() {
           </div>
 
           <div className="bm-head-meta">
-            <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-              {visibleDocuments.length > 0 ? `已解析 ${visibleDocuments.length} 份文件` : '已完成解读'}
-              {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
-            </span>
-            <button
-              type="button"
-              onClick={() => setActiveTab('mandatory')}
-              className={`bm-badge ${
-                (kpiMetrics.starCount ?? 0) > 0 || (kpiMetrics.disqCount ?? 0) > 0
-                  ? 'bm-badge-danger'
-                  : 'bm-badge-neutral'
-              }`}
-              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
-              title="点击切换到废标红线核验"
-            >
-              ★ {kpiMetrics.starCount ?? 0} / ▲ {kpiMetrics.triangleCount ?? 0} · 红线 {kpiMetrics.disqCount ?? 0}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('scoring_matrix')}
-              className="bm-badge bm-badge-success"
-              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
-              title="点击切换到评分细则表"
-            >
-              评分 {kpiMetrics.scoringCount}项 / {formatScore(kpiMetrics.scoringTotal)}分
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('risk_alert')}
-              className={`bm-badge ${kpiMetrics.highRiskCount > 0 ? 'bm-badge-warning' : 'bm-badge-neutral'}`}
-              style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
-              title="点击切换到风险与澄清建议"
-            >
-              高风险 {kpiMetrics.highRiskCount} / 共{kpiMetrics.riskTotalCount}条
-            </button>
+            {overviewCounts.mandatory && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('mandatory')}
+                className={`bm-badge ${
+                  overviewCounts.mandatory.star > 0 || overviewCounts.mandatory.disqualification > 0
+                    ? 'bm-badge-danger'
+                    : 'bm-badge-neutral'
+                }`}
+                style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+                title="查看废标红线核验"
+              >
+                ★ 强制 {overviewCounts.mandatory.star} · ▲ 重要 {overviewCounts.mandatory.triangle} · 废标红线{' '}
+                {overviewCounts.mandatory.disqualification}
+              </button>
+            )}
+            {overviewCounts.scoring && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('scoring_matrix')}
+                className="bm-badge bm-badge-success"
+                style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+                title="查看评分细则表"
+              >
+                评分 {overviewCounts.scoring.count} 项 · {formatScore(overviewCounts.scoring.total)} 分
+              </button>
+            )}
+            {overviewCounts.risk && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('risk_alert')}
+                className={`bm-badge ${overviewCounts.risk.severe > 0 ? 'bm-badge-warning' : 'bm-badge-neutral'}`}
+                style={{ cursor: 'pointer', border: 'none', fontVariantNumeric: 'tabular-nums' }}
+                title="查看风险与澄清建议"
+              >
+                致命/高风险 {overviewCounts.risk.severe} · 共 {overviewCounts.risk.total} 条
+              </button>
+            )}
           </div>
         </div>
 
@@ -6453,13 +6482,13 @@ export default function InterpretPage() {
                 <span>
                   {taskInfo.message ||
                     (kpLoading
-                      ? '正在提炼核心要点清单...'
+                      ? '正在提炼要点...'
                       : matrixLoading
-                        ? '正在重新提取评分细则表...'
+                        ? '正在提取评分细则表...'
                         : riskLoading
-                          ? '正在深度扫描排他与控标风险...'
+                          ? '正在深度扫描控标风险...'
                           : mandatoryLoading
-                            ? '正在全书扫描隐藏废标红线...'
+                            ? '正在深度扫描废标红线...'
                             : '正在重新执行全量深度解读...')}
                 </span>
               </span>
@@ -6498,6 +6527,8 @@ export default function InterpretPage() {
           </div>
         )}
 
+        {renderFeedback('top')}
+
         {/* 全工作台主视图标签页 */}
         <div style={{ marginBottom: '14px', maxWidth: '100%' }}>
           <div
@@ -6524,7 +6555,6 @@ export default function InterpretPage() {
                   >
                     {tab.icon}
                     <span>{tab.label}</span>
-                    {tab.badge !== undefined && <span className="bm-tab-count">{tab.badge}</span>}
                   </button>
                 </Tooltip>
               );
@@ -6542,6 +6572,13 @@ export default function InterpretPage() {
     );
   };
 
+  // 与 renderDoneWorkbench 的主视图分支条件一致：此时提示与错误改在结果页头部展示
+  const resultWorkbenchActive =
+    currentStep === 'done' &&
+    !restoring &&
+    !restoreError &&
+    (loading || kpLoading || mandatoryLoading || matrixLoading || riskLoading || Boolean(interpretResult?.success));
+
   if (!selectedProjectId) {
     return (
       <div className="bm-page">
@@ -6549,14 +6586,13 @@ export default function InterpretPage() {
           <StepHeader
             step={1}
             title="招标解读"
+            helpKey="interpret"
             subtitle="提取实质性红线、评分细则与风险要点"
             color="#2563eb"
             nextPath="/generate"
             nextLabel="下一步：投标生成"
           />
         </div>
-
-        <PageHelpGuide id="interpret-help-guide" moduleKey="interpret" />
 
         <div className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
           <AlertCircle size={32} color="var(--color-warning)" style={{ marginBottom: '12px' }} />
@@ -6592,14 +6628,13 @@ export default function InterpretPage() {
         <StepHeader
           step={1}
           title="招标解读"
+          helpKey="interpret"
           subtitle="提取实质性红线、评分细则与风险要点"
           color="#2563eb"
           nextPath="/generate"
           nextLabel="下一步：投标生成"
         />
       </div>
-
-      <PageHelpGuide id="interpret-help-guide" moduleKey="interpret" />
 
       {llmReady === false && !llmGuideDismissed && (
         <div
@@ -6644,7 +6679,7 @@ export default function InterpretPage() {
         </div>
       )}
 
-      {/* 未进入完成结果页时才显示上传/解析/AI解读子步骤条，避免完成页导航堆叠 */}
+      {/* 未进入完成结果页时才显示上传/解析/AI 解读子步骤条，避免完成页导航堆叠 */}
       {currentStep !== 'done' && (
         <div className="bm-toolbar">
           <div
@@ -6694,12 +6729,6 @@ export default function InterpretPage() {
             })}
           </div>
 
-          {visibleDocuments.length > 0 && (
-            <span className="bm-section-meta" style={{ fontVariantNumeric: 'tabular-nums' }}>
-              已关联 {visibleDocuments.length} 份招标文档
-              {parseResult?.text_length ? ` · ${parseResult.text_length.toLocaleString()} 字` : ''}
-            </span>
-          )}
         </div>
       )}
 
@@ -6814,6 +6843,9 @@ export default function InterpretPage() {
           currentStep === 'upload' && (
             <>
               <div
+                role="button"
+                tabIndex={0}
+                aria-label="选择招标文件上传"
                 style={{
                   border: `1.5px dashed ${dragOver ? 'var(--color-primary)' : 'var(--color-border-strong)'}`,
                   borderRadius: 'var(--radius-lg)',
@@ -6824,6 +6856,12 @@ export default function InterpretPage() {
                   transition: 'all var(--transition-fast)',
                 }}
                 onClick={() => document.getElementById('file-input')?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    document.getElementById('file-input')?.click();
+                  }
+                }}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setDragOver(true);
@@ -6832,8 +6870,7 @@ export default function InterpretPage() {
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOver(false);
-                  const newFiles = Array.from(e.dataTransfer.files);
-                  setFiles((prev) => [...prev, ...newFiles]);
+                  addPendingFiles(Array.from(e.dataTransfer.files));
                 }}
               >
                 <div
@@ -6855,7 +6892,7 @@ export default function InterpretPage() {
                   点击或拖拽上传招标文件
                 </p>
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '6px' }}>
-                  支持 PDF / Word / TXT，可多选上传
+                  支持 PDF / Word / WPS / TXT / Markdown，可多选上传
                 </p>
                 <input
                   id="file-input"
@@ -6864,8 +6901,7 @@ export default function InterpretPage() {
                   multiple
                   style={{ display: 'none' }}
                   onChange={(e) => {
-                    const newFiles = Array.from(e.target.files || []);
-                    setFiles((prev) => [...prev, ...newFiles]);
+                    addPendingFiles(Array.from(e.target.files || []));
                     e.target.value = '';
                   }}
                 />
@@ -6947,7 +6983,7 @@ export default function InterpretPage() {
                         <Sparkles size={15} />
                       )}
                       <span>
-                        {loading ? '正在上传并解读...' : `上传并一键 AI 解读（${files.length} 个文件）`}
+                        {loading ? '正在上传并解读...' : `上传并一键 AI 解读（${files.length} 份文件）`}
                       </span>
                     </button>
                     <button
@@ -6979,7 +7015,7 @@ export default function InterpretPage() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <CheckCircle2 size={15} color="var(--color-success)" />
                       <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                        已上传 {visibleDocuments.length} 个文件
+                        已上传 {visibleDocuments.length} 份文件
                       </span>
                     </div>
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -7126,11 +7162,16 @@ export default function InterpretPage() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => handlePreviewDoc(d.id, d.file_name)}
+                      onClick={() => void handlePreviewDoc(d.id, d.file_name)}
+                      disabled={previewLoadingId !== null}
                       className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
-                      <Eye size={13} />
-                      <span>预览</span>
+                      {previewLoadingId === d.id ? (
+                        <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <Eye size={13} />
+                      )}
+                      <span>{previewLoadingId === d.id ? '加载中...' : '预览'}</span>
                     </button>
                     {confirmDeleteDocId === d.id ? (
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
@@ -7307,7 +7348,7 @@ export default function InterpretPage() {
                     className="bm-btn bm-btn-secondary"
                   >
                     <ChevronLeft size={14} />
-                    <span>重新上传</span>
+                    <span>增补/重传文件</span>
                   </button>
                   <button
                     type="button"
@@ -7352,7 +7393,7 @@ export default function InterpretPage() {
                     className="bm-btn bm-btn-secondary"
                   >
                     <ChevronLeft size={14} />
-                    <span>继续上传</span>
+                    <span>增补/重传文件</span>
                   </button>
                   <button
                     type="button"
@@ -7378,16 +7419,6 @@ export default function InterpretPage() {
 
         {!restoring && !restoreError && currentStep === 'interpret' && (
           <>
-            {parseResult && (
-              <div className="bm-callout bm-callout-success" style={{ marginBottom: '16px' }}>
-                <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-                <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                  解析完成：{parseResult.text_length?.toLocaleString()} 字 · {parseResult.tables_count} 表格 ·{' '}
-                  {parseResult.sections_count} 章节
-                </span>
-              </div>
-            )}
-
             {(() => {
               const parsedDocs = visibleDocuments.filter((d) => d.parsed);
               return (
@@ -7410,7 +7441,7 @@ export default function InterpretPage() {
                       userSelect: 'none',
                     }}
                   >
-                    已解析招标文件（共 {parsedDocs.length} 份 · 点击展开/收起预览）
+                    已解析招标文件（{parsedDocs.length} 份）
                   </summary>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '10px' }}>
                     {parsedDocs.map((d) => (
@@ -7441,11 +7472,16 @@ export default function InterpretPage() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => handlePreviewDoc(d.id, d.file_name)}
+                          onClick={() => void handlePreviewDoc(d.id, d.file_name)}
+                          disabled={previewLoadingId !== null}
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
-                          <Eye size={13} />
-                          <span>查看内容</span>
+                          {previewLoadingId === d.id ? (
+                            <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                          ) : (
+                            <Eye size={13} />
+                          )}
+                          <span>{previewLoadingId === d.id ? '加载中...' : '预览'}</span>
                         </button>
                         {confirmDeleteDocId === d.id ? (
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
@@ -7548,14 +7584,8 @@ export default function InterpretPage() {
               </div>
             ) : (
               <div className="bm-empty" style={{ padding: '28px 20px' }}>
-                <FileSearch size={30} color="var(--color-primary)" style={{ marginBottom: '10px' }} />
-                <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '14px' }}>
-                  文件已解析，可开始全量 AI 解读
-                </p>
+                <FileSearch size={30} color="var(--color-primary)" style={{ marginBottom: '14px' }} />
                 {hasInterpretResult && (
-                <Tooltip
-                  content="默认与已有结果合并；更换全新招标书时勾选以清空旧数据。"
-                >
                   <label
                     style={{
                       display: 'inline-flex',
@@ -7576,7 +7606,6 @@ export default function InterpretPage() {
                     />
                     <span>清空上次解读记录并重新分析（更换新招标文件时勾选）</span>
                   </label>
-                </Tooltip>
                 )}
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                   <button
@@ -7613,61 +7642,14 @@ export default function InterpretPage() {
 
         {!restoring && !restoreError && currentStep === 'done' && renderDoneWorkbench()}
 
-        {notices.length > 0 && (
-          <div
-            className="bm-callout bm-callout-warning"
-            style={{ marginTop: '16px', flexDirection: 'column', gap: '4px' }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
-              <AlertCircle size={15} />
-              <span>提示（{notices.length}）</span>
-            </div>
-            {notices.map((n, i) => (
-              <div key={i} style={{ paddingLeft: '21px', fontSize: '13px' }}>
-                {n}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {error && (
-          <div
-            className="bm-callout bm-callout-danger"
-            style={{
-              marginTop: '16px',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '10px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flex: '1 1 260px' }}>
-              <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>
-                {error}
-                {isLlmConfigErrorMessage(error) && !canManageLlm
-                  ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
-                  : ''}
-              </span>
-            </div>
-            {isLlmConfigErrorMessage(error) && canManageLlm && (
-              <button
-                type="button"
-                onClick={() => navigate('/settings?tab=llm')}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-                style={{ flexShrink: 0 }}
-              >
-                <Settings size={13} />
-                <span>前往配置 AI 模型</span>
-                <ArrowRight size={13} />
-              </button>
-            )}
-          </div>
-        )}
+        {!resultWorkbenchActive && renderFeedback('bottom')}
       </div>
 
       {previewDoc && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`预览：${previewDoc.name}`}
           style={{
             position: 'fixed',
             inset: 0,

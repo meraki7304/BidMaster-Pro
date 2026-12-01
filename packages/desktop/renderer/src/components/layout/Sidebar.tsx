@@ -57,6 +57,7 @@ const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
   doc_revision: '/format',
 
   kb_upload: '/knowledge',
+  kb_reindex: '/knowledge',
 
   news_crawl: '/news',
   news_ai_pick: '/news',
@@ -129,7 +130,7 @@ const pipelineSteps = [
 ];
 
 const standaloneTools = [
-  { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '本地标书对比 / 站内项目体检' },
+  { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '外部标书对比 / 站内项目体检' },
   { path: '/format', icon: Wand2, label: 'Word 排版', desc: '本地文档排版 / 格式检查' },
 ];
 
@@ -398,19 +399,6 @@ export default function Sidebar() {
               >
                 BidMaster Pro
               </h1>
-              <p
-                style={{
-                  fontSize: '11px',
-                  color: 'var(--color-text-muted)',
-                  lineHeight: 1.25,
-                  marginTop: '1px',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                全流程智能招投标平台
-              </p>
             </div>
           )}
         </div>
@@ -577,22 +565,6 @@ export default function Sidebar() {
                     </span>
                     {navTask ? (
                       renderProgressPill(navTask, step.color, isActive ? '#ffffff' : step.tint)
-                    ) : isActive ? (
-                      <span
-                        style={{
-                          fontSize: '11px',
-                          lineHeight: 1,
-                          padding: '3px 6px',
-                          borderRadius: '999px',
-                          background: '#ffffff',
-                          color: step.color,
-                          border: `1px solid ${step.color}30`,
-                          fontWeight: 600,
-                          flexShrink: 0,
-                        }}
-                      >
-                        进行中
-                      </span>
                     ) : isLocked ? (
                       <span
                         style={{
@@ -789,69 +761,8 @@ export default function Sidebar() {
       </div>
       </div>
 
-      {/* Footer: Collapse/Expand control (Desktop) + Version */}
-      {!isMobile ? (
-        isCollapsed ? (
-          <div
-            style={{
-              padding: '8px 10px',
-              borderTop: '1px solid var(--color-surface-muted)',
-              display: 'flex',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}
-          >
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              aria-label="展开导航栏"
-              title="展开导航栏"
-              className="bm-sidebar-toggle-btn"
-              style={{
-                width: '40px',
-                height: '34px',
-                borderColor: 'var(--color-border)',
-                background: 'var(--color-surface-subtle)',
-              }}
-            >
-              <PanelLeftOpen size={16} />
-            </button>
-          </div>
-        ) : (
-          <div
-            style={{
-              borderTop: '1px solid var(--color-surface-muted)',
-              flexShrink: 0,
-            }}
-          >
-            <div style={{ padding: '6px 10px 4px' }}>
-              <button
-                type="button"
-                onClick={toggleSidebar}
-                className="bm-menu-item"
-                style={{
-                  padding: '6px 10px',
-                  fontSize: '12px',
-                  color: 'var(--color-text-secondary)',
-                }}
-              >
-                <PanelLeftClose size={14} style={{ flexShrink: 0 }} />
-                <span>收起导航栏</span>
-              </button>
-            </div>
-            <div
-              style={{
-                padding: '4px 16px 8px',
-                fontSize: '11px',
-                color: 'var(--color-text-muted)',
-                textAlign: 'center',
-              }}
-            >
-              BidMaster Pro v0.1.0
-            </div>
-          </div>
-        )
-      ) : (
+      {/* 底部版本号（收起导航栏的按钮在顶部） */}
+      {(isMobile || !isCollapsed) && (
         <div
           style={{
             padding: '8px 16px',

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import html
 import re
 from html.parser import HTMLParser
 
@@ -19,6 +20,25 @@ _CHROME_LINE = re.compile(
     re.IGNORECASE,
 )
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "head"}
+
+# 标题等单行字段里的源站内联标签（如搜索高亮 <em style='color:#FF2626'>），只匹配形如标签的片段，避免误删「金额<100万」这类文本
+_INLINE_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
+# 源站详情页工具栏：整行只由「收藏 / 打印 / 转载 / 分享 / 字小 / 字大+」等按钮文字组成
+_PAGE_TOOLBAR_LINE = re.compile(r"^(?:(?:收藏|打印|转载|分享|字小|字大|字号)[+＋\-－]?\s*)+$")
+# 工具栏后紧跟的页签标题，单独出现时可能是正文小标题，因此只在紧随工具栏时剔除
+_TOOLBAR_TAB_TITLES = {"基本信息"}
+# 源站登录引导、报名入口等整行杂项
+_PAGE_CHROME_LINE = re.compile(
+    r"^(我要报名|查看项目详细信息|招标文件下载|登录\s*/\s*注册|"
+    r"免登录浏览次数已用完.*|点击加入供采通.*)$"
+)
+# 源站插入的「推荐合作供应商」广告块：从标题行起，到报名/下载入口行为止整块剔除
+_AD_BLOCK_START = re.compile(r"^本项目采购产品推荐合作供应商")
+_AD_BLOCK_END = {"招标文件下载", "我要报名"}
+_AD_BLOCK_MAX_LINES = 80
+# 源站对游客脱敏的字段值，如「项目名称：******[查看]」
+_MASKED_VALUE = re.compile(r"\s*\*{2,}\s*\[查看\]")
+_FIELD_LABEL_ONLY = re.compile(r"^[^：:]{1,20}[：:]$")
 _BREAK_TAGS = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "tr", "br"}
 _SPAN_LIMIT = 10
 
@@ -131,6 +151,83 @@ def present_text(text: str | None) -> str:
             continue
         lines.append(line)
     while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
+def clean_inline_text(text: str | None) -> str:
+    """清洗标题等单行字段：反转义 HTML 实体、去掉源站高亮等内联标签并合并空白。"""
+    raw = html.unescape(text or "")
+    raw = _INLINE_TAG_RE.sub("", raw)
+    return " ".join(raw.split())
+
+
+_MASK_ONLY = re.compile(r"^[\s*＊]*$")
+
+
+def clean_masked_field(text: str | None) -> str:
+    """清洗采购人、代理机构等单行字段：去掉源站脱敏占位（如「******[查看]」）；只剩星号时视为未披露。"""
+    value = _MASKED_VALUE.sub("", clean_inline_text(text)).strip()
+    return "" if _MASK_ONLY.match(value) else value
+
+
+def strip_page_noise(text: str | None) -> str:
+    """剔除公告正文里混入的源站页面杂项与「******[查看]」脱敏占位。
+
+    只删除整行杂项和脱敏占位，其余行原样保留；没有命中任何杂项时返回原文。
+    """
+    if not text:
+        return ""
+    source_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept: list[str] = []
+    removed = False
+    after_toolbar = False
+    idx = 0
+    while idx < len(source_lines):
+        line = source_lines[idx]
+        idx += 1
+        stripped = line.strip()
+        if not stripped:
+            kept.append("")
+            continue
+        if _AD_BLOCK_START.match(stripped):
+            removed = True
+            # 在有限行数内找到块尾才整块跳过，找不到时只删除标题行，避免误删正文
+            for probe in range(idx, min(len(source_lines), idx + _AD_BLOCK_MAX_LINES)):
+                if source_lines[probe].strip() in _AD_BLOCK_END:
+                    idx = probe
+                    break
+            continue
+        if _PAGE_TOOLBAR_LINE.match(stripped):
+            removed = after_toolbar = True
+            continue
+        if after_toolbar and stripped in _TOOLBAR_TAB_TITLES:
+            removed = True
+            after_toolbar = False
+            continue
+        after_toolbar = False
+        if _PAGE_CHROME_LINE.match(stripped):
+            removed = True
+            continue
+        if "[查看]" in stripped:
+            unmasked = _MASKED_VALUE.sub("", line)
+            if unmasked != line:
+                removed = True
+                unmasked = unmasked.rstrip()
+                if not unmasked.strip() or _FIELD_LABEL_ONLY.match(unmasked.strip()):
+                    continue
+                line = unmasked
+        kept.append(line)
+    if not removed:
+        return text
+
+    # 删除杂项后合并连续空行
+    lines: list[str] = []
+    for line in kept:
+        if not line.strip() and (not lines or not lines[-1].strip()):
+            continue
+        lines.append(line)
+    while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines)
 

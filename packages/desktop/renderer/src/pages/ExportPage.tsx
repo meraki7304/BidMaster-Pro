@@ -53,8 +53,7 @@ import { useResponsive } from '../hooks/useResponsive';
 import { hasPermission } from '../utils/permissions';
 import { getProjectWorkflowState } from '../utils/workflow';
 import StepHeader from '../components/common/StepHeader';
-import PageHelpGuide from '../components/common/PageHelpGuide';
-import Tooltip from '../components/common/Tooltip';
+import Tooltip, { InfoTip } from '../components/common/Tooltip';
 
 const DEFAULT_TEMPLATE_NAME = '通用标准标书';
 const BUILTIN_TEMPLATE_NAMES = ['通用标准标书', '政府采购标书', '工程建设标书', '技术标暗标', '信息化现代标书'];
@@ -94,6 +93,8 @@ interface ReadyExportDownloadState {
   exportType: 'docx' | 'pdf' | 'package';
   filename: string;
   fromBackground?: boolean;
+  /** 已触发浏览器下载的文件大小（KB），下载入口据此就地显示结果，不再另起成功条 */
+  downloadedKb?: number;
 }
 
 interface ExportProjectSnapshot {
@@ -178,7 +179,7 @@ export default function ExportPage() {
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
   const [templatesLoading, setTemplatesLoading] = useState(false);
   const [exportTemplate, setExportTemplate] = useState<string>(DEFAULT_TEMPLATE_NAME);
-  const [templateSyncMsg, setTemplateSyncMsg] = useState<string>('');
+  const [templateSaveError, setTemplateSaveError] = useState<string>('');
   const [exportingType, setExportingType] = useState<'docx' | 'pdf' | 'zip' | null>(null);
   const [markingCompleted, setMarkingCompleted] = useState(false);
   const [exportMsg, setExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -567,13 +568,17 @@ export default function ExportPage() {
         a.click();
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 3000);
-        const okMsg = {
-          type: 'success' as const,
-          text: `《${a.download}》已开始下载（${(blob.size / 1024).toFixed(0)} KB）`,
-        };
-        patchProjectSnapshot(reqProjectId, { exportMsg: okMsg });
+        const downloadedKb = Math.max(1, Math.round(blob.size / 1024));
+        const snapReady = useTaskStore
+          .getState()
+          .getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(reqProjectId))?.readyExportDownload;
+        if (snapReady && snapReady.taskId === taskId) {
+          patchProjectSnapshot(reqProjectId, { readyExportDownload: { ...snapReady, downloadedKb } });
+        }
         if (mountedRef.current && selectedProjectIdRef.current === reqProjectId) {
-          setExportMsg(okMsg);
+          setReadyExportDownload((prev) =>
+            prev && prev.taskId === taskId ? { ...prev, downloadedKb } : prev,
+          );
         }
       } catch (e) {
         const errMsg = { type: 'error' as const, text: getApiErrorMessage(e, '下载导出文件失败，文件可能已过期，请重新导出') };
@@ -765,22 +770,16 @@ export default function ExportPage() {
               filename,
               fromBackground: !autoDownloadOnFinish,
             };
-            const okMsg = {
-              type: 'success' as const,
-              text: autoDownloadOnFinish
-                ? `《${filename}》已就绪，正在下载...`
-                : `上次导出的《${filename}》已在后台生成，点击下方按钮下载。`,
-            };
             patchProjectSnapshot(reqProjectId, {
               exportingType: null,
               exportTaskProgress: null,
               readyExportDownload: readyInfo,
-              exportMsg: okMsg,
+              exportMsg: null,
             });
             setExportingType(null);
             setExportTaskProgress(null);
             setReadyExportDownload(readyInfo);
-            setExportMsg(okMsg);
+            setExportMsg(null);
             void useAppStore.getState().refreshProjects().catch(() => undefined);
             if (autoDownloadOnFinish && isSameProjectContext(reqProjectId, reqSeq)) {
               void downloadExportTaskFile(reqProjectId, taskId, filename, resolvedExportType);
@@ -1041,7 +1040,7 @@ export default function ExportPage() {
     setReadyExportDownload(snap?.readyExportDownload ?? null);
     setExportMsg(snap?.exportMsg ?? null);
     setMarkingCompleted(Boolean(snap?.markingCompleted));
-    setTemplateSyncMsg('');
+    setTemplateSaveError('');
     setFormatChecking(Boolean(snap?.formatChecking));
     setFormatCheckProgress(snap?.formatCheckProgress ?? null);
     setFormatCheckResult(snap?.formatCheckResult ?? null);
@@ -1311,20 +1310,7 @@ export default function ExportPage() {
     const reqProjectId = selectedProjectId;
     setSelectedProfileId(nextProfileId);
     setAllowExpiredCerts(false);
-    const prof = companyProfiles.find((p) => p.id === nextProfileId);
-    const defaultProf = companyProfiles.find((p) => p.is_default) || null;
-    await persistProjectBinding(
-      reqProjectId,
-      reqSeq,
-      nextProfileId,
-      enableWatermark,
-      watermarkText,
-      prof
-        ? `已绑定投标主体「${prof.name}」`
-        : defaultProf
-          ? `已切换为跟随默认企业档案「${defaultProf.name}」`
-          : '已清除显式企业档案绑定',
-    );
+    await persistProjectBinding(reqProjectId, reqSeq, nextProfileId, enableWatermark, watermarkText);
   };
 
   const handleToggleWatermark = async (nextEnabled: boolean) => {
@@ -1332,16 +1318,7 @@ export default function ExportPage() {
     const reqSeq = projectSeqRef.current;
     const reqProjectId = selectedProjectId;
     setEnableWatermark(nextEnabled);
-    await persistProjectBinding(
-      reqProjectId,
-      reqSeq,
-      selectedProfileId,
-      nextEnabled,
-      watermarkText,
-      nextEnabled
-        ? '已开启证照原件防盗用动态水印（仅作用于导出副本）'
-        : '已关闭证照动态水印（将直接嵌入原件清晰图）',
-    );
+    await persistProjectBinding(reqProjectId, reqSeq, selectedProfileId, nextEnabled, watermarkText);
   };
 
   const handleSaveWatermarkText = async (overrideText?: string) => {
@@ -1359,7 +1336,8 @@ export default function ExportPage() {
     );
   };
 
-  const handleApplyProfileToCover = async () => {
+  // source 标明从哪张卡片触发，回填结果只在该卡片内提示一次
+  const handleApplyProfileToCover = async (source: 'binding' | 'cover') => {
     if (!selectedProjectId) return;
     const profile =
       companyProfiles.find((p) => p.id === selectedProfileId) ||
@@ -1391,18 +1369,24 @@ export default function ExportPage() {
       }
       const okMsg = {
         type: 'success' as const,
-        text: `已一键将「${profile.name}」的投标人名称、法定代表人及授权代表回填并保存至封面配置。`,
+        text: `已将「${profile.name}」的投标人名称、法定代表人和授权代表回填到封面并保存`,
       };
-      patchProjectSnapshot(reqProjectId, { coverSaving: false, coverMsg: okMsg });
-      setCoverMsg(okMsg);
-      setBindingMsg(okMsg);
+      patchProjectSnapshot(reqProjectId, { coverSaving: false, coverMsg: source === 'cover' ? okMsg : null });
+      if (source === 'cover') {
+        setCoverMsg(okMsg);
+      } else {
+        setBindingMsg(okMsg);
+      }
     } catch (e) {
       const errMsg = { type: 'error' as const, text: getApiErrorMessage(e, '一键回填并保存封面失败') };
-      patchProjectSnapshot(reqProjectId, { coverSaving: false, coverMsg: errMsg });
+      patchProjectSnapshot(reqProjectId, { coverSaving: false, coverMsg: source === 'cover' ? errMsg : null });
       if (isSameProjectContext(reqProjectId, reqSeq)) {
         setCoverDirty(true);
-        setCoverMsg(errMsg);
-        setBindingMsg(errMsg);
+        if (source === 'cover') {
+          setCoverMsg(errMsg);
+        } else {
+          setBindingMsg(errMsg);
+        }
       }
     } finally {
       patchProjectSnapshot(reqProjectId, { coverSaving: false });
@@ -1418,17 +1402,20 @@ export default function ExportPage() {
     setExportTemplate(nextTpl);
     setAllowExpiredCerts(false);
     setExportMsg(null);
-    setTemplateSyncMsg('');
+    setTemplateSaveError('');
     if (reqProjectId) {
       patchProjectSnapshot(reqProjectId, { exportMsg: null });
     }
     if (!reqProjectId) return;
     try {
       await formatApi.saveProjectExportTemplate(reqProjectId, nextTpl);
-      if (!isSameProjectContext(reqProjectId, reqSeq)) return;
-      setTemplateSyncMsg(`已保存至项目默认模板：${nextTpl === 'none' ? '不排版（原始内容）' : nextTpl}`);
-    } catch {
-      // 模板同步失败不阻断前端选择
+    } catch (e) {
+      // 保存失败不阻断本次导出选择，但要告知下次进入会恢复为原样式模板
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        setTemplateSaveError(
+          `未能保存为项目默认样式模板（${getApiErrorMessage(e, '请稍后重试')}），本次导出仍按当前选择执行，下次进入会恢复原样式模板。`,
+        );
+      }
     }
   };
 
@@ -1698,15 +1685,11 @@ export default function ExportPage() {
     setExportMsg(null);
     try {
       await projectApi.updateStatus(reqProjectId, 'completed');
-      const okMsg = { type: 'success' as const, text: '项目已标记为「已完成」，三步投标流程已闭环。' };
-      patchProjectSnapshot(reqProjectId, { markingCompleted: false, exportMsg: okMsg });
+      patchProjectSnapshot(reqProjectId, { markingCompleted: false, exportMsg: null });
       try {
         await useAppStore.getState().refreshProjects();
       } catch {
         // 忽略项目状态刷新异常
-      }
-      if (isSameProjectContext(reqProjectId, reqSeq)) {
-        setExportMsg(okMsg);
       }
     } catch (e) {
       const errMsg = { type: 'error' as const, text: getApiErrorMessage(e, '标记项目完成失败') };
@@ -1801,7 +1784,7 @@ export default function ExportPage() {
       tag: '自定义',
       desc: t.description && !t.description.startsWith('自定义模板:')
         ? t.description
-        : '自定义排版样式模板',
+        : '自定义样式模板',
     })),
     {
       value: 'none',
@@ -1817,27 +1800,19 @@ export default function ExportPage() {
         <StepHeader
           step={3}
           title="标书导出"
+          helpKey="export"
           subtitle="核对章节进度，套用模板导出 Word / PDF / 压缩包"
           color="#0f766e"
         />
       </div>
 
-      <PageHelpGuide moduleKey="export" />
-
       {/* Section A: 章节完成度核对 */}
       <section aria-label="章节完成度核对" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
         <div className="bm-card-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title">
-              <BookOpen size={16} color="var(--color-primary)" />
-              <span>一、章节完成度核对</span>
-            </h3>
-            {selectedProjectId && totalChapters > 0 && (
-              <span className={`bm-badge ${completionPct === 100 ? 'bm-badge-success' : 'bm-badge-primary'}`}>
-                完成度 {completionPct}%
-              </span>
-            )}
-          </div>
+          <h3 className="bm-section-title">
+            <BookOpen size={16} color="var(--color-primary)" />
+            <span>一、章节完成度核对</span>
+          </h3>
 
           <div className="bm-filter-bar">
             {selectedProjectId && (
@@ -1939,119 +1914,31 @@ export default function ExportPage() {
                 <span style={{ color: 'var(--color-text-secondary)' }}>
                   累计正文 <strong style={{ color: 'var(--color-text)' }}>{totalWords.toLocaleString()}</strong> 字
                 </span>
-                <span
-                  style={{
-                    color: pendingCount > 0 ? 'var(--color-warning-hover)' : 'var(--color-success)',
-                    fontWeight: 600,
-                  }}
-                >
-                  {pendingCount > 0 ? `待完成 ${pendingCount} 章` : '全部章节已就绪'}
-                </span>
               </div>
               {generatedCount > 0 && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    onClick={() => handleExportProjectFile('docx')}
-                    disabled={exportDisabled}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
-                    title={
-                      expiredCertBlocked
-                        ? '正文引用了已过期证照，请先在下方确认或更新后再导出'
-                        : needsRiskConfirm && !ackRiskBeforeExport
-                          ? '废标自查存在待确认风险，请先在下方勾选确认后再导出'
-                          : `按当前样式「${exportTemplate}」快速导出 Word 正式标书`
-                    }
-                  >
-                    {exportingType === 'docx' ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : (
-                      <Download size={13} />
-                    )}
-                    <span>{exportingType === 'docx' ? '导出 Word 中...' : '快捷导出 Word'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleExportProjectFile('pdf')}
-                    disabled={exportDisabled}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                    title={
-                      expiredCertBlocked
-                        ? '正文引用了已过期证照，请先在下方确认或更新后再导出'
-                        : needsRiskConfirm && !ackRiskBeforeExport
-                          ? '废标自查存在待确认风险，请先在下方勾选确认后再导出'
-                          : `按当前样式「${exportTemplate}」快速导出 PDF 定稿`
-                    }
-                  >
-                    {exportingType === 'pdf' ? (
-                      <Loader2 size={13} className="animate-spin" />
-                    ) : (
-                      <FileText size={13} />
-                    )}
-                    <span>{exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF'}</span>
-                  </button>
-                  {(expiredCertBlocked || (needsRiskConfirm && !ackRiskBeforeExport)) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        document.getElementById('export-delivery-section')?.scrollIntoView({ behavior: 'smooth' });
-                      }}
-                      className="bm-badge bm-badge-warning"
-                      style={{ cursor: 'pointer', border: 'none' }}
-                    >
-                      <AlertTriangle size={11} />
-                      <span>待下方确认风险项</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
                     onClick={() => setShowChapterDetails((prev) => !prev)}
+                    aria-expanded={showChapterDetails}
                     className="bm-btn bm-btn-secondary bm-btn-sm"
-                    style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
                   >
                     {showChapterDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span>{showChapterDetails ? '收起章节明细' : `展开章节明细 (${totalChapters}章)`}</span>
+                    <span>{showChapterDetails ? '收起章节明细' : `展开章节明细（${totalChapters} 章）`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      document.getElementById('export-delivery-section')?.scrollIntoView({ behavior: 'smooth' });
+                    }}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <Download size={13} />
+                    <span>去导出</span>
                   </button>
                 </div>
               )}
             </div>
-
-            {readyExportDownload && readyExportDownload.projectId === selectedProjectId && !exportingType && (
-              <div
-                className="bm-callout bm-callout-success"
-                style={{
-                  marginBottom: '12px',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '10px',
-                  padding: '8px 12px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
-                  <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
-                  <span style={{ overflowWrap: 'anywhere' }}>
-                    《{readyExportDownload.filename}》已生成就绪
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={downloadingReadyFile}
-                  onClick={() =>
-                    void downloadExportTaskFile(
-                      readyExportDownload.projectId,
-                      readyExportDownload.taskId,
-                      readyExportDownload.filename,
-                      readyExportDownload.exportType,
-                    )
-                  }
-                  className="bm-btn bm-btn-primary bm-btn-sm"
-                >
-                  <Download size={13} />
-                  <span>{downloadingReadyFile ? '正在下载...' : '立即下载'}</span>
-                </button>
-              </div>
-            )}
 
             {generatedCount === 0 ? (
               <div
@@ -2062,7 +1949,7 @@ export default function ExportPage() {
                   <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: '2px' }} />
                   <div>
                     <div style={{ fontSize: '13.5px', fontWeight: 600, marginBottom: '2px' }}>
-                      {totalChapters === 0 ? '当前项目尚未创建大纲或章节' : '当前项目尚未生成任何章节正文'}
+                      {totalChapters === 0 ? '当前项目尚未创建目录或章节' : '当前项目尚未生成任何章节正文'}
                     </div>
                     <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
                       请先前往「投标生成」生成至少 1 个章节正文后再导出。
@@ -2092,7 +1979,7 @@ export default function ExportPage() {
                   >
                     <AlertTriangle size={14} style={{ flexShrink: 0 }} />
                     <span>
-                      还有 {pendingCount} 章待生成，当前导出仅包含已生成的 {generatedCount} 章（点击右上角「展开章节明细」可逐章核对）。
+                      还有 {pendingCount} 章待生成，当前导出仅包含已生成的 {generatedCount} 章。
                     </span>
                   </div>
                 )}
@@ -2163,10 +2050,10 @@ export default function ExportPage() {
         )}
       </section>
 
-      {/* Section A1.5: 企业档案绑定与证照防盗用水印 */}
+      {/* Section A1.5: 企业档案绑定与证照防盗用水印（暗标模式下收起为一行说明） */}
       {selectedProjectId && (
         <section aria-label="企业档案绑定与证照防盗用水印" className="bm-card bm-card-pad">
-          <div className="bm-head" style={{ marginBottom: '12px' }}>
+          <div className="bm-head" style={{ marginBottom: exportTemplate === '技术标暗标' ? 0 : '12px' }}>
             <div className="bm-head-row">
               <div className="bm-head-title">
                 <h3 className="bm-section-title">
@@ -2174,66 +2061,48 @@ export default function ExportPage() {
                   <span>二、企业档案与防盗用水印</span>
                 </h3>
               </div>
-              <div className="bm-head-actions">
-                <button
-                  type="button"
-                  onClick={() => void loadCompanyBinding(selectedProjectId, projectSeqRef.current)}
-                  disabled={profilesLoading}
-                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                >
-                  <RefreshCw size={12} />
-                  <span>{profilesLoading ? '刷新中...' : '刷新档案'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  <Building2 size={12} />
-                  <span>{canWriteCompany ? '维护企业档案' : '查看企业档案'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  <Upload size={12} />
-                  <span>{canWriteCompany ? '去上传证照' : '查看证照库'}</span>
-                </button>
-              </div>
+              {exportTemplate !== '技术标暗标' && (
+                <div className="bm-head-actions">
+                  <button
+                    type="button"
+                    onClick={() => void loadCompanyBinding(selectedProjectId, projectSeqRef.current)}
+                    disabled={profilesLoading}
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                  >
+                    <RefreshCw size={12} />
+                    <span>{profilesLoading ? '刷新中...' : '刷新档案'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <Building2 size={12} />
+                    <span>{canWriteCompany ? '维护企业档案' : '查看企业档案'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <Upload size={12} />
+                    <span>{canWriteCompany ? '去上传证照' : '查看资质证照库'}</span>
+                  </button>
+                </div>
+              )}
             </div>
             <div className="bm-head-meta">
               {exportTemplate === '技术标暗标' ? (
-                <span className="bm-badge bm-badge-warning">
-                  <EyeOff size={12} />
-                  <span>暗标模式自动屏蔽企业信息与证照</span>
-                </span>
-              ) : selectedProfile ? (
-                <span className="bm-badge bm-badge-success" title={`已绑定：${selectedProfile.name}`}>
-                  <span className="bm-badge-text">
-                    已绑定：{selectedProfile.name}
-                    {typeof selectedProfile.asset_count === 'number' ? ` · ${selectedProfile.asset_count} 份证照` : ''}
-                  </span>
-                </span>
+                <span className="bm-section-meta">暗标模式不使用企业档案与水印</span>
               ) : (
-                <span className="bm-badge bm-badge-neutral">未绑定企业档案</span>
-              )}
-              {bindingDirty && exportTemplate !== '技术标暗标' && (
-                <span className="bm-badge bm-badge-warning">水印未保存</span>
+                bindingDirty && <span className="bm-badge bm-badge-warning">水印文案未保存</span>
               )}
             </div>
           </div>
 
-          {exportTemplate === '技术标暗标' ? (
-            <div className="bm-callout bm-callout-warning" style={{ padding: '10px 12px' }}>
-              <EyeOff size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>
-                已选用「技术标暗标」：导出时将强制屏蔽全部企业信息自动填充项与证照扫描件（0 张证照嵌入），并自动关闭封面与水印，避免盲评阶段因泄露投标人信息导致废标。
-              </span>
-            </div>
-          ) : (
+          {exportTemplate !== '技术标暗标' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              {/* 企业主体档案选择 + 一键回填封面 */}
+              {/* 企业档案选择 + 一键回填封面 */}
               <div
                 style={{
                   padding: '12px 14px',
@@ -2261,7 +2130,7 @@ export default function ExportPage() {
                     htmlFor="export-company-profile-select"
                     style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)', whiteSpace: 'nowrap' }}
                   >
-                    投标主体档案
+                    企业档案
                   </label>
                   {companyProfiles.length > 0 ? (
                     <select
@@ -2325,7 +2194,7 @@ export default function ExportPage() {
                     >
                       <button
                         type="button"
-                        onClick={() => void handleApplyProfileToCover()}
+                        onClick={() => void handleApplyProfileToCover('binding')}
                         disabled={coverSaving || coverLoading}
                         className="bm-btn bm-btn-primary bm-btn-sm"
                       >
@@ -2338,7 +2207,7 @@ export default function ExportPage() {
                       onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
                       className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
-                      <span>查看证照库</span>
+                      <span>查看资质证照库</span>
                     </button>
                   </div>
                 )}
@@ -2356,7 +2225,7 @@ export default function ExportPage() {
                   gap: '10px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                   <label
                     style={{
                       display: 'inline-flex',
@@ -2378,13 +2247,11 @@ export default function ExportPage() {
                     />
                     <Stamp size={14} color="var(--color-primary)" />
                     <span>证照原件动态防盗用水印</span>
-                    <span className={`bm-badge ${enableWatermark ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
-                      {enableWatermark ? '已开启' : '已关闭'}
-                    </span>
                   </label>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                    仅导出时在临时副本的证照扫描件上叠加半透明斜向水印，绝不修改证照库原图
-                  </span>
+                  <InfoTip
+                    title="证照防盗用水印"
+                    content="仅在导出时给临时副本中的证照扫描件叠加半透明斜向水印，不修改资质证照库里的原图。"
+                  />
                 </div>
 
                 {enableWatermark && (
@@ -2457,7 +2324,7 @@ export default function ExportPage() {
                   {showCoverForm && selectedProfile && (
                     <button
                       type="button"
-                      onClick={() => void handleApplyProfileToCover()}
+                      onClick={() => void handleApplyProfileToCover('cover')}
                       disabled={coverSaving || coverLoading}
                       className="bm-btn bm-btn-soft bm-btn-sm"
                     >
@@ -2479,6 +2346,7 @@ export default function ExportPage() {
                   <button
                     type="button"
                     onClick={() => setShowCoverForm((prev) => !prev)}
+                    aria-expanded={showCoverForm}
                     className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     {showCoverForm ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -2489,7 +2357,7 @@ export default function ExportPage() {
             </div>
             <div className="bm-head-meta">
               {exportTemplate === '技术标暗标' ? (
-                <span className="bm-badge bm-badge-warning">暗标模式自动省略封面与作者信息</span>
+                <span className="bm-section-meta">暗标模式不使用封面</span>
               ) : (
                 <span className="bm-section-meta" style={{ fontSize: '12px' }}>
                   投标人：{coverConfig.bidder_name || '未填写'} · 版本：{coverConfig.copy_type || '正本'}
@@ -2502,14 +2370,7 @@ export default function ExportPage() {
             </div>
           </div>
 
-          {exportTemplate === '技术标暗标' ? (
-            <div className="bm-callout bm-callout-warning" style={{ marginTop: '10px', padding: '8px 12px' }}>
-              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-              <span>
-                已选用「技术标暗标」：导出将自动省略封面、页眉页脚、页码及文档作者信息，无需填写封面。
-              </span>
-            </div>
-          ) : showCoverForm ? (
+          {exportTemplate !== '技术标暗标' && showCoverForm ? (
           <div
             style={{
               display: 'grid',
@@ -2620,17 +2481,17 @@ export default function ExportPage() {
         </section>
       )}
 
-      {/* Section B: 版式模板选择与导出操作 */}
+      {/* Section B: 样式模板选择与导出操作 */}
       <section
         id="export-delivery-section"
-        aria-label="版式模板选择与导出操作"
+        aria-label="样式模板选择与导出操作"
         className="bm-card bm-card-pad"
         style={{ minWidth: 0, maxWidth: '100%' }}
       >
         <div className="bm-card-header" style={{ marginBottom: '8px' }}>
           <h3 className="bm-section-title">
             <Download size={16} color="var(--color-primary)" />
-            <span>四、选择排版样式与导出</span>
+            <span>四、选择样式模板与导出</span>
           </h3>
           <div className="bm-filter-bar">
             {isProjectCompleted && (
@@ -2674,7 +2535,7 @@ export default function ExportPage() {
           </div>
         </div>
 
-        {/* 版式模板紧凑摘要条（默认收起多卡片网格，让首屏直接呈现导出按钮） */}
+        {/* 样式模板紧凑摘要条（默认收起多卡片网格，让首屏直接呈现导出按钮） */}
         {(() => {
           const activeOpt =
             templateOptions.find((o) => o.value === exportTemplate) || templateOptions[0];
@@ -2694,7 +2555,7 @@ export default function ExportPage() {
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
-                  <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>当前排版样式：</span>
+                  <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>当前样式模板：</span>
                   <strong style={{ fontSize: '13.5px', color: 'var(--color-primary)' }}>
                     {activeOpt?.title || exportTemplate}
                   </strong>
@@ -2707,9 +2568,6 @@ export default function ExportPage() {
                     <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                       {activeOpt.desc}
                     </span>
-                  )}
-                  {templateSyncMsg && (
-                    <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{templateSyncMsg}</span>
                   )}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flexShrink: 0 }}>
@@ -2740,21 +2598,29 @@ export default function ExportPage() {
                   <button
                     type="button"
                     onClick={() => setShowTemplateGrid((prev) => !prev)}
+                    aria-expanded={showTemplateGrid}
                     className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     {showTemplateGrid ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     <span>
-                      {showTemplateGrid ? '收起模板列表' : `更换排版样式 (${templateOptions.length}款)`}
+                      {showTemplateGrid ? '收起模板列表' : `更换样式模板（${templateOptions.length} 款）`}
                     </span>
                   </button>
                 </div>
               </div>
 
+              {templateSaveError && (
+                <div className="bm-callout bm-callout-danger" style={{ marginTop: '10px', padding: '8px 12px' }}>
+                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <span>{templateSaveError}</span>
+                </div>
+              )}
+
               {showTemplateGrid && (
                 <>
                 <div
                   role="radiogroup"
-                  aria-label="排版样式模板"
+                  aria-label="样式模板"
                   style={{
                     marginTop: '10px',
                     display: 'grid',
@@ -2829,28 +2695,6 @@ export default function ExportPage() {
                       </button>
                     );
                   })}
-                </div>
-                <div
-                  style={{
-                    marginTop: '10px',
-                    padding: '9px 12px',
-                    borderRadius: '8px',
-                    background: 'var(--color-primary-light)',
-                    border: '1px solid var(--color-primary-border)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    flexWrap: 'wrap',
-                    fontSize: '12px',
-                    color: 'var(--color-text-body)',
-                  }}
-                >
-                  <span>
-                    {canManageTemplates
-                      ? '需要调整字体、字号、行距、页边距或新建企业专属样式模板？可点击上方「管理 / 修改样式模板」前往统一维护。'
-                      : '想查看各样式模板的字体、字号、行距与页边距规范？可点击上方「查看样式参数」预览（新增或修改请联系管理员）。'}
-                  </span>
                 </div>
                 </>
               )}
@@ -2948,6 +2792,7 @@ export default function ExportPage() {
                   onClick={() => setFormatCheckResult(null)}
                   className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                   title="收起预检结果"
+                  aria-label="收起预检结果"
                 >
                   <X size={13} />
                 </button>
@@ -3011,6 +2856,17 @@ export default function ExportPage() {
                 </table>
               </div>
             )}
+            {(() => {
+              // 表格最多列出 30 条，其余明确告知未列出，避免误以为问题只有这些
+              const listed = Math.min(30, formatCheckResult.issues.length);
+              const hiddenCount =
+                Math.max(formatCheckResult.total_issues, formatCheckResult.issues.length) - listed;
+              return listed > 0 && hiddenCount > 0 ? (
+                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                  另有 {hiddenCount} 处未列出
+                </div>
+              ) : null;
+            })()}
           </div>
         )}
 
@@ -3029,12 +2885,14 @@ export default function ExportPage() {
           const refCertSlots = Array.isArray(r?.referenced_cert_slots) ? r.referenced_cert_slots : [];
           const hasBlockingExpired = Boolean(r && !r.is_dark_bid && r.has_blocking_expired_certs);
 
-          const statusBadge = readinessLoading
+          // 暗标模式下的防护说明只在下方说明条里讲一次，状态徽标仅在有泄密风险时出现；
+          // 未绑定企业档案时不能显示"已就绪"
+          const statusBadge: { cls: string; text: string } | null = readinessLoading
             ? { cls: 'bm-badge-primary', text: '正在核验...' }
             : isDarkBidSelected
               ? literalLeaks.length > 0
                 ? { cls: 'bm-badge-danger', text: `检测到 ${literalLeaks.length} 处暗标泄密风险` }
-                : { cls: 'bm-badge-warning', text: '暗标防护已生效' }
+                : null
               : hasBlockingExpired
                 ? { cls: 'bm-badge-danger', text: '证照已过期 · 正式导出已拦截' }
                 : missingFields.length > 0 || missingCerts.length > 0 || expiredCerts.length > 0
@@ -3042,7 +2900,9 @@ export default function ExportPage() {
                   : expiringSoonCerts.length > 0
                     ? { cls: 'bm-badge-warning', text: `${expiringSoonCerts.length} 份证照即将到期` }
                     : r
-                      ? { cls: 'bm-badge-success', text: '企业资料与证照已就绪' }
+                      ? r.profile_id
+                        ? { cls: 'bm-badge-success', text: '企业资料与证照已就绪' }
+                        : { cls: 'bm-badge-neutral', text: '未绑定企业档案' }
                       : { cls: 'bm-badge-neutral', text: '待核验' };
 
           return (
@@ -3079,7 +2939,7 @@ export default function ExportPage() {
                   <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                     导出前企业资料与证照核验
                   </span>
-                  <span className={`bm-badge ${statusBadge.cls}`}>{statusBadge.text}</span>
+                  {statusBadge && <span className={`bm-badge ${statusBadge.cls}`}>{statusBadge.text}</span>}
                 </div>
                 <button
                   type="button"
@@ -3106,8 +2966,8 @@ export default function ExportPage() {
                   <div className="bm-callout bm-callout-warning" style={{ padding: '9px 12px' }}>
                     <EyeOff size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
                     <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
-                      <strong>技术标暗标防护已开启：</strong>
-                      导出时自动省略封面、页眉页脚与文档作者，并拦截全部企业信息自动填充项与证照原件贴图（保证 0 张证照嵌入）。
+                      <strong>暗标模式：</strong>
+                      导出时自动省略封面、页眉页脚、页码与文档作者，不填充企业信息、不嵌入证照，也不加水印。
                       {darkBidGuard && (darkBidGuard.blocked_placeholder_count > 0 || darkBidGuard.blocked_cert_count > 0) && (
                         <span>
                           {' '}本次正文共检测到 <strong>{darkBidGuard.blocked_placeholder_count}</strong> 处企业信息填充项、
@@ -3176,7 +3036,7 @@ export default function ExportPage() {
                           onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
-                          <span>{canWriteCompany ? '前往证照库管理' : '查看证照库'}</span>
+                          <span>{canWriteCompany ? '管理资质证照库' : '查看资质证照库'}</span>
                           <ArrowRight size={12} />
                         </button>
                       </div>
@@ -3431,7 +3291,7 @@ export default function ExportPage() {
                           <span>
                             {canWriteCompany
                               ? `缺少 ${missingCerts.length} 项正文引用的证照原件（点击即可直达对应证照项上传）`
-                              : `缺少 ${missingCerts.length} 项正文引用的证照原件（请联系管理员在证照库中补充上传）`}
+                              : `缺少 ${missingCerts.length} 项正文引用的证照原件（请联系管理员在资质证照库中补充上传）`}
                           </span>
                         </div>
                         <button
@@ -3511,19 +3371,19 @@ export default function ExportPage() {
                         <span>
                           {r.profile_id ? (
                             <>
-                              当前企业主体：<strong>{r.profile_name || selectedProfile?.name || '已绑定'}</strong>
+                              企业档案：<strong>{r.profile_name || selectedProfile?.name || '已绑定'}</strong>
                               {refPlaceholders.length > 0 || refCertSlots.length > 0 ? (
                                 <>
-                                  {' '}· 已核验正文引用的 <strong>{refPlaceholders.length}</strong> 项企业字段与{' '}
-                                  <strong>{refCertSlots.length}</strong> 项证照原件，导出时将自动填充与贴图
+                                  {' '}· 正文引用的 <strong>{refPlaceholders.length}</strong> 项企业字段与{' '}
+                                  <strong>{refCertSlots.length}</strong> 项证照原件将在导出时自动填充与贴图
                                   {enableWatermark ? '（含防盗用水印）' : ''}。
                                 </>
                               ) : (
-                                <> · 正文暂未引用企业信息项或证照贴图位，封面与基础版式已就绪。</>
+                                <> · 正文暂未引用企业信息项或证照。</>
                               )}
                             </>
                           ) : (
-                            <>当前未绑定企业档案，正文未检测到待填充的企业信息项或证照贴图位。</>
+                            <>正文未引用企业信息项或证照，无需绑定企业档案即可导出。</>
                           )}
                         </span>
                       </div>
@@ -3534,7 +3394,7 @@ export default function ExportPage() {
           );
         })()}
 
-        {/* 投递门禁风险提示 */}
+        {/* 合规审查门禁风险提示 */}
         {needsRiskConfirm && (
           <div
             className="bm-callout bm-callout-warning"
@@ -3543,7 +3403,7 @@ export default function ExportPage() {
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', width: '100%' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
                 <AlertTriangle size={16} />
-                <span>投递门禁提醒：当前项目废标自查尚未全部通过，直接投递存在废标风险</span>
+                <span>合规审查未通过：废标自查尚有未通过项，直接投递存在废标风险</span>
               </div>
               <button
                 type="button"
@@ -3592,7 +3452,7 @@ export default function ExportPage() {
           <div className="bm-callout bm-callout-success" style={{ marginBottom: '14px', alignItems: 'center' }}>
             <CheckCircle2 size={15} />
             <span>
-              投递自查已就绪（全部自动检查通过）
+              合规审查已通过
               {selfcheckGate.manualConfirmRequired > 0
                 ? `，另有 ${selfcheckGate.manualConfirmRequired} 项线下盖章/密封项请在投递前人工核对`
                 : ''}
@@ -3694,7 +3554,7 @@ export default function ExportPage() {
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '4px' }}>
                 <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>定稿 PDF 文档</span>
-                <span className="bm-badge bm-badge-neutral">带大纲书签</span>
+                <span className="bm-badge bm-badge-neutral">带目录书签</span>
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
                 锁定版心与字体，适合平台直传
@@ -3818,9 +3678,11 @@ export default function ExportPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: isMobile ? '1 1 100%' : '1 1 240px', minWidth: 0 }}>
               <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
               <span style={{ overflowWrap: 'anywhere' }}>
-                {readyExportDownload.fromBackground
-                  ? `上次导出的《${readyExportDownload.filename}》已在后台生成完成`
-                  : `《${readyExportDownload.filename}》导出已就绪`}
+                {typeof readyExportDownload.downloadedKb === 'number'
+                  ? `《${readyExportDownload.filename}》已开始下载（${readyExportDownload.downloadedKb} KB）`
+                  : readyExportDownload.fromBackground
+                    ? `上次导出的《${readyExportDownload.filename}》已在后台生成完成`
+                    : `《${readyExportDownload.filename}》已生成`}
               </span>
             </div>
             <button
@@ -3837,13 +3699,13 @@ export default function ExportPage() {
               className="bm-btn bm-btn-primary bm-btn-sm"
               style={{ flexShrink: 0 }}
             >
-              <Download size={13} />
+              {downloadingReadyFile ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
               <span>
                 {downloadingReadyFile
                   ? '正在下载...'
-                  : readyExportDownload.fromBackground
-                    ? '点击立即下载'
-                    : '再次下载文件'}
+                  : typeof readyExportDownload.downloadedKb === 'number'
+                    ? '重新下载'
+                    : '下载文件'}
               </span>
             </button>
           </div>
@@ -3863,40 +3725,42 @@ export default function ExportPage() {
           </div>
         )}
 
-        {/* 交标前合规体检轻量底栏（并入导出卡片内，避免额外独立卡片） */}
-        <div
-          style={{
-            marginTop: '16px',
-            paddingTop: '12px',
-            borderTop: '1px dashed var(--color-border)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
-            <ShieldCheck size={15} color="var(--color-warning)" style={{ flexShrink: 0 }} />
-            <span>交标前建议体检：核查强制参数响应、废标红线与跨章一致性（若自查存在高风险项，导出前需人工确认）</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              if (selectedProjectId) {
-                setCurrentProject(selectedProjectId);
-                navigate(`/check?mode=project&projectId=${encodeURIComponent(selectedProjectId)}`);
-              } else {
-                navigate('/check?mode=project');
-              }
+        {/* 合规审查入口底栏：上方已有门禁提醒或审查已通过提示时不再重复 */}
+        {!needsRiskConfirm && !(selfcheckGate.loaded && selfcheckGate.canSubmit === true) && (
+          <div
+            style={{
+              marginTop: '16px',
+              paddingTop: '12px',
+              borderTop: '1px dashed var(--color-border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
             }}
-            className="bm-btn bm-btn-ghost bm-btn-sm"
-            style={{ color: 'var(--color-primary)', flexShrink: 0 }}
           >
-            <span>审查本项目标书</span>
-            <ArrowRight size={13} />
-          </button>
-        </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
+              <ShieldCheck size={15} color="var(--color-warning)" style={{ flexShrink: 0 }} />
+              <span>建议导出前先做合规审查（全面体检），存在高风险项时导出前需人工确认</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedProjectId) {
+                  setCurrentProject(selectedProjectId);
+                  navigate(`/check?mode=project&projectId=${encodeURIComponent(selectedProjectId)}`);
+                } else {
+                  navigate('/check?mode=project');
+                }
+              }}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              style={{ color: 'var(--color-primary)', flexShrink: 0 }}
+            >
+              <span>前往合规审查</span>
+              <ArrowRight size={13} />
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );

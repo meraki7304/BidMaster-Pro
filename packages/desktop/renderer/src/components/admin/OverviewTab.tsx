@@ -37,6 +37,22 @@ interface OverviewTabProps {
   onJumpTab: (tab: AdminConsoleTabKey, opts?: { subTab?: string; projectId?: string }) => void;
 }
 
+// 可点击的卡片/行：补齐键盘操作（Enter / 空格）与按钮语义；不可点击时不附加任何交互属性
+function clickableProps(onActivate?: () => void) {
+  if (!onActivate) return {};
+  return {
+    role: 'button' as const,
+    tabIndex: 0,
+    onClick: onActivate,
+    onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onActivate();
+      }
+    },
+  };
+}
+
 const RANGE_OPTIONS: Array<{ value: AdminOverviewRange; label: string }> = [
   { value: '7d', label: '近 7 天' },
   { value: '30d', label: '近 30 天' },
@@ -57,6 +73,8 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
   const canJumpUsage = hasPermission(user, ADMIN_PERMISSIONS.USAGE_READ, authRequired);
   const canJumpProjects = hasPermission(user, ADMIN_PERMISSIONS.PROJECTS_READ, authRequired);
   const canJumpMembers = hasPermission(user, ADMIN_PERMISSIONS.MEMBERS_READ, authRequired);
+  // 本地单机只有一个使用者，成员活跃度、成员排行这类团队指标没有意义
+  const isTeamMode = authRequired;
 
   const loadOverview = useCallback(async (targetRange: AdminOverviewRange) => {
     setLoading(true);
@@ -86,7 +104,7 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
     secondaryValue: p.projects_created || 0,
     cost: p.cost,
     projects_created: p.projects_created,
-    active_users: p.active_users,
+    active_users: isTeamMode ? p.active_users : undefined,
   }));
 
   return (
@@ -143,31 +161,35 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
         </div>
       ) : (
         <>
-          {/* 6 Crisp KPI Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3.5">
-            <div
-              className={`bm-kpi-card bm-kpi-accent-primary${canJumpMembers ? ' is-interactive' : ''}`}
-              onClick={canJumpMembers ? () => onJumpTab('members') : undefined}
-            >
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">活跃 / 总成员</span>
-                <span className="bm-kpi-icon" style={{ background: '#eff6ff', color: '#2563eb' }}>
-                  <Users size={15} />
-                </span>
+          {/* KPI 卡：手机上两列排布 */}
+          <div
+            className={`grid grid-cols-2 lg:grid-cols-3 ${isTeamMode ? '2xl:grid-cols-6' : '2xl:grid-cols-5'} gap-3.5`}
+          >
+            {isTeamMode && (
+              <div
+                className={`bm-kpi-card bm-kpi-accent-primary${canJumpMembers ? ' is-interactive' : ''}`}
+                {...clickableProps(canJumpMembers ? () => onJumpTab('members') : undefined)}
+              >
+                <div className="bm-kpi-head">
+                  <span className="bm-kpi-label">活跃 / 总成员</span>
+                  <span className="bm-kpi-icon" style={{ background: '#eff6ff', color: '#2563eb' }}>
+                    <Users size={15} />
+                  </span>
+                </div>
+                <div className="bm-kpi-value">
+                  {formatExactNumber(membersActive)}
+                  <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-muted)' }}>
+                    {' '}
+                    / {formatExactNumber(membersTotal)}
+                  </span>
+                </div>
+                <div className="bm-kpi-meta">区间内有编写或调用行为</div>
               </div>
-              <div className="bm-kpi-value">
-                {formatExactNumber(membersActive)}
-                <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-muted)' }}>
-                  {' '}
-                  / {formatExactNumber(membersTotal)}
-                </span>
-              </div>
-              <div className="bm-kpi-meta">区间内有编写或调用行为</div>
-            </div>
+            )}
 
             <div
               className={`bm-kpi-card bm-kpi-accent-success${canJumpProjects ? ' is-interactive' : ''}`}
-              onClick={canJumpProjects ? () => onJumpTab('projects') : undefined}
+              {...clickableProps(canJumpProjects ? () => onJumpTab('projects') : undefined)}
             >
               <div className="bm-kpi-head">
                 <span className="bm-kpi-label">进行中 / 总项目</span>
@@ -182,15 +204,14 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
                   / {formatExactNumber(kpi?.projects_total)}
                 </span>
               </div>
-              <div className="bm-kpi-meta">团队在编与历史标书总计</div>
             </div>
 
             <div
               className={`bm-kpi-card bm-kpi-accent-primary${canJumpProjects ? ' is-interactive' : ''}`}
-              onClick={canJumpProjects ? () => onJumpTab('projects') : undefined}
+              {...clickableProps(canJumpProjects ? () => onJumpTab('projects') : undefined)}
             >
               <div className="bm-kpi-head">
-                <span className="bm-kpi-label">本期新增 / 完结</span>
+                <span className="bm-kpi-label">本期新增项目</span>
                 <span className="bm-kpi-icon" style={{ background: '#f0f9ff', color: '#0284c7' }}>
                   <CheckCircle2 size={15} />
                 </span>
@@ -207,12 +228,11 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
                 </span>
               </div>
               <div className="bm-kpi-value">{formatWords(kpi?.words_total)}</div>
-              <div className="bm-kpi-meta">全团队已生成标书正文字数</div>
             </div>
 
             <div
               className={`bm-kpi-card bm-kpi-accent-warning${canJumpUsage ? ' is-interactive' : ''}`}
-              onClick={canJumpUsage ? () => onJumpTab('usage') : undefined}
+              {...clickableProps(canJumpUsage ? () => onJumpTab('usage') : undefined)}
             >
               <div className="bm-kpi-head">
                 <span className="bm-kpi-label">Token 总消耗</span>
@@ -221,12 +241,11 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
                 </span>
               </div>
               <div className="bm-kpi-value">{formatCompactNumber(kpi?.tokens_total)}</div>
-              <div className="bm-kpi-meta">含解读、撰写、审查等全部环节</div>
             </div>
 
             <div
               className={`bm-kpi-card bm-kpi-accent-success${canJumpUsage ? ' is-interactive' : ''}`}
-              onClick={canJumpUsage ? () => onJumpTab('usage') : undefined}
+              {...clickableProps(canJumpUsage ? () => onJumpTab('usage') : undefined)}
             >
               <div className="bm-kpi-head">
                 <span className="bm-kpi-label">参考总费用</span>
@@ -237,13 +256,11 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
               <div className="bm-kpi-value" style={{ color: kpi?.cost_total != null ? '#0f766e' : 'var(--color-text-secondary)' }}>
                 {formatCost(kpi?.cost_total, '未配置单价')}
               </div>
-              <div className="bm-kpi-meta">
-                {kpi?.cost_total == null
-                  ? '可在「Token 用量」配置模型单价'
-                  : (kpi?.unpriced_tokens || 0) > 0
-                    ? `按当前单价折算 · 含 ${formatCompactNumber(kpi?.unpriced_tokens)} 未定价`
-                    : '按当前配置单价实时折算'}
-              </div>
+              {kpi?.cost_total == null ? (
+                <div className="bm-kpi-meta">可在「Token 用量」配置模型单价</div>
+              ) : (kpi?.unpriced_tokens || 0) > 0 ? (
+                <div className="bm-kpi-meta">另有 {formatCompactNumber(kpi?.unpriced_tokens)} Token 未定价</div>
+              ) : null}
             </div>
           </div>
 
@@ -315,36 +332,38 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
             }}
           >
             {/* Top 5 Members */}
-            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <Users size={15} color="var(--color-primary)" />
-                  <span>成员产出与消耗排行 Top 5</span>
-                </h3>
-                {canJumpMembers && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpTab('members')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ color: 'var(--color-primary)' }}
-                  >
-                    <span>团队成员</span>
-                    <ArrowRight size={12} />
-                  </button>
-                )}
-              </div>
-              <HorizontalShareBars
-                emptyText="当前周期暂无成员产出记录"
-                items={(data?.top_members || []).map((m, idx) => ({
-                  key: m.user_id || String(idx),
-                  label: m.name || '未命名成员',
-                  sublabel: `${m.projects} 项目 · ${formatWords(m.words)}`,
-                  value: m.tokens || 0,
-                  displayValue: `${formatCompactNumber(m.tokens)} Token`,
-                  secondaryValue: m.cost != null ? formatCost(m.cost) : undefined,
-                }))}
-              />
-            </section>
+            {isTeamMode && (
+              <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
+                <div className="bm-card-header">
+                  <h3 className="bm-section-title">
+                    <Users size={15} color="var(--color-primary)" />
+                    <span>成员产出与消耗排行 Top 5</span>
+                  </h3>
+                  {canJumpMembers && (
+                    <button
+                      type="button"
+                      onClick={() => onJumpTab('members')}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ color: 'var(--color-primary)' }}
+                    >
+                      <span>团队成员</span>
+                      <ArrowRight size={12} />
+                    </button>
+                  )}
+                </div>
+                <HorizontalShareBars
+                  emptyText="当前周期暂无成员产出记录"
+                  items={(data?.top_members || []).map((m, idx) => ({
+                    key: m.user_id || String(idx),
+                    label: m.name || '未命名成员',
+                    sublabel: `${m.projects} 项目 · ${formatWords(m.words)}`,
+                    value: m.tokens || 0,
+                    displayValue: `${formatCompactNumber(m.tokens)} Token`,
+                    secondaryValue: m.cost != null ? formatCost(m.cost) : undefined,
+                  }))}
+                />
+              </section>
+            )}
 
             {/* Upcoming 7-Day Deadlines */}
             <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
@@ -394,11 +413,11 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
                     return (
                       <div
                         key={item.project_id}
-                        onClick={
+                        {...clickableProps(
                           canJumpProjects
                             ? () => onJumpTab('projects', { projectId: item.project_id })
-                            : undefined
-                        }
+                            : undefined,
+                        )}
                         style={{
                           display: 'flex',
                           alignItems: 'center',

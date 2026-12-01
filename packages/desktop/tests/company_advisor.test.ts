@@ -532,6 +532,13 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
     assert.strictEqual(formatExpiryMeta('expired', '2026-11-20', -10).badgeClass, 'bm-badge-danger');
     assert.strictEqual(formatExpiryMeta('expiring_soon', '2026-12-15', 15).label, '剩余 15 天');
     assert.strictEqual(formatExpiryMeta('permanent', '').label, '长期有效');
+    // 留空表示未填写有效期，不等同于长期有效
+    assert.deepStrictEqual(computeExpiryStatusFromDate('', fixedNow), {
+      status: 'unset',
+      daysRemaining: null,
+    });
+    assert.strictEqual(formatExpiryMeta(undefined, '').label, '未填有效期');
+    assert.strictEqual(formatExpiryMeta('unset', '').badgeClass, 'bm-badge-warning');
   });
 
   it('validateCustomSlotKey 与 buildCertTag 符合后端命名契约', () => {

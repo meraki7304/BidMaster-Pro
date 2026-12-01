@@ -92,7 +92,7 @@ describe('getProjectWorkflowState & getProjectDisplayStatus', () => {
     const wf = getProjectWorkflowState(p);
     assert.strictEqual(wf.getStep(1).completed, true);
     assert.strictEqual(wf.getStep(2).unlocked, true);
-    assert.strictEqual(wf.getStep(2).statusLabel, '待编排大纲');
+    assert.strictEqual(wf.getStep(2).statusLabel, '待编排目录');
     assert.strictEqual(wf.getStep(3).unlocked, false);
     assert.strictEqual(wf.recommendedPath, '/generate');
     assert.strictEqual(getProjectDisplayStatus(p).label, '已解读');

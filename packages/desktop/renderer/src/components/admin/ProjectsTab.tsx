@@ -9,7 +9,6 @@ import {
   BookOpen,
   Building2,
   CalendarClock,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -23,7 +22,6 @@ import {
   ShieldCheck,
   Trash2,
   UserX,
-  X,
 } from 'lucide-react';
 import {
   adminApi,
@@ -40,6 +38,7 @@ import { ADMIN_PERMISSIONS, hasPermission } from '../../utils/permissions';
 import { getProjectWorkflowState } from '../../utils/workflow';
 import AdminDrawer from './AdminDrawer';
 import AdminModal from './AdminModal';
+import AdminFeedbackCallout, { type AdminFeedback } from './AdminFeedbackCallout';
 import { HorizontalShareBars } from './AdminCharts';
 import {
   countInProgressProjects,
@@ -67,7 +66,7 @@ const STATUS_FILTER_OPTIONS = [
   { value: 'interpreting', label: '解读中' },
   { value: 'analyzing', label: '分析中' },
   { value: 'interpreted', label: '已解读' },
-  { value: 'outlining', label: '大纲编排' },
+  { value: 'outlining', label: '目录编排' },
   { value: 'generating', label: '生成中' },
   { value: 'generated', label: '已生成' },
   { value: 'checking', label: '审查中' },
@@ -112,7 +111,9 @@ export default function ProjectsTab({
   const [summary, setSummary] = useState<AdminProjectListSummary>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // 页面级提示只用于抽屉关闭后的结果（如删除成功）；抽屉/弹窗内的操作结果显示在各自内部，避免被遮罩挡住
+  const [feedback, setFeedback] = useState<AdminFeedback | null>(null);
+  const [drawerFeedback, setDrawerFeedback] = useState<AdminFeedback | null>(null);
 
   // Filters
   const [query, setQuery] = useState('');
@@ -145,6 +146,7 @@ export default function ProjectsTab({
   const [transferNewOwnerId, setTransferNewOwnerId] = useState('');
   const [transferReason, setTransferReason] = useState('');
   const [transferBusy, setTransferBusy] = useState(false);
+  const [transferError, setTransferError] = useState('');
 
   // Archive / restore busy
   const [archivingBusy, setArchivingBusy] = useState(false);
@@ -153,6 +155,7 @@ export default function ProjectsTab({
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -298,16 +301,17 @@ export default function ProjectsTab({
   const handleConfirmTransfer = async () => {
     if (!detailData || !transferNewOwnerId || transferBusy) return;
     setTransferBusy(true);
-    setFeedback(null);
+    setTransferError('');
+    setDrawerFeedback(null);
     try {
       await adminApi.transferProject(detailData.id, {
         new_owner_id: transferNewOwnerId,
         reason: transferReason.trim() || undefined,
       });
       const targetUser = ownerOptions.find((o) => o.id === transferNewOwnerId);
-      setFeedback({
+      setDrawerFeedback({
         type: 'success',
-        text: `项目「${detailData.name}」负责人已变更为 ${targetUser?.name || transferNewOwnerId}`,
+        text: `负责人已变更为 ${targetUser?.name || transferNewOwnerId}`,
       });
       setTransferModalOpen(false);
       setTransferNewOwnerId('');
@@ -315,7 +319,7 @@ export default function ProjectsTab({
       void loadProjects();
       void openProjectDrawer(detailData.id);
     } catch (e) {
-      setFeedback({ type: 'error', text: getApiErrorMessage(e, '变更负责人失败') });
+      setTransferError(getApiErrorMessage(e, '变更负责人失败'));
     } finally {
       setTransferBusy(false);
     }
@@ -324,19 +328,19 @@ export default function ProjectsTab({
   const handleToggleArchive = async () => {
     if (!detailData || archivingBusy) return;
     setArchivingBusy(true);
-    setFeedback(null);
+    setDrawerFeedback(null);
     try {
       if (detailData.status === 'archived') {
         await adminApi.restoreProject(detailData.id);
-        setFeedback({ type: 'success', text: `项目「${detailData.name}」已恢复` });
+        setDrawerFeedback({ type: 'success', text: '项目已恢复' });
       } else {
         await adminApi.archiveProject(detailData.id);
-        setFeedback({ type: 'success', text: `项目「${detailData.name}」已归档` });
+        setDrawerFeedback({ type: 'success', text: '项目已归档' });
       }
       void loadProjects();
       void openProjectDrawer(detailData.id);
     } catch (e) {
-      setFeedback({ type: 'error', text: getApiErrorMessage(e, '更新项目归档状态失败') });
+      setDrawerFeedback({ type: 'error', text: getApiErrorMessage(e, '更新项目归档状态失败') });
     } finally {
       setArchivingBusy(false);
     }
@@ -345,6 +349,7 @@ export default function ProjectsTab({
   const handleConfirmDelete = async () => {
     if (!detailData || deleteConfirmInput.trim() !== detailData.name || deleteBusy) return;
     setDeleteBusy(true);
+    setDeleteError('');
     setFeedback(null);
     try {
       const deletedId = detailData.id;
@@ -353,14 +358,19 @@ export default function ProjectsTab({
       setFeedback({ type: 'success', text: `项目「${detailData.name}」已删除` });
       setDeleteModalOpen(false);
       setDeleteConfirmInput('');
-      setDetailProjectId(null);
+      closeDrawer();
       setDetailData(null);
       void loadProjects();
     } catch (e) {
-      setFeedback({ type: 'error', text: getApiErrorMessage(e, '删除项目失败') });
+      setDeleteError(getApiErrorMessage(e, '删除项目失败'));
     } finally {
       setDeleteBusy(false);
     }
+  };
+
+  const closeDrawer = () => {
+    setDetailProjectId(null);
+    setDrawerFeedback(null);
   };
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -368,26 +378,7 @@ export default function ProjectsTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      {/* Feedback Banner */}
-      {feedback && (
-        <div
-          className={`bm-callout ${feedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-          style={{ alignItems: 'center', justifyContent: 'space-between' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            {feedback.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
-            <span>{feedback.text}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-            style={{ width: '24px', height: '24px' }}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
+      {feedback && <AdminFeedbackCallout feedback={feedback} onClose={() => setFeedback(null)} />}
 
       {/* Main Clean Single-Table Card */}
       <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -739,7 +730,7 @@ export default function ProjectsTab({
           }}
         >
           <span>
-            共 {formatExactNumber(total)} 个项目 · 第 {page} / {totalPages} 页
+            第 {page} / {totalPages} 页
           </span>
           <div style={{ display: 'flex', gap: '6px' }}>
             <button
@@ -772,7 +763,12 @@ export default function ProjectsTab({
             : '正在加载项目透视详情...'
         }
         width="720px"
-        onClose={() => setDetailProjectId(null)}
+        onClose={closeDrawer}
+        notice={
+          drawerFeedback ? (
+            <AdminFeedbackCallout feedback={drawerFeedback} onClose={() => setDrawerFeedback(null)} />
+          ) : undefined
+        }
         headerExtra={
           detailData ? (
             <button
@@ -796,6 +792,7 @@ export default function ProjectsTab({
                       onClick={() => {
                         setTransferNewOwnerId('');
                         setTransferReason('');
+                        setTransferError('');
                         setTransferModalOpen(true);
                       }}
                       className="bm-btn bm-btn-secondary bm-btn-sm"
@@ -816,6 +813,7 @@ export default function ProjectsTab({
                       type="button"
                       onClick={() => {
                         setDeleteConfirmInput('');
+                        setDeleteError('');
                         setDeleteModalOpen(true);
                       }}
                       className="bm-btn bm-btn-danger bm-btn-sm"
@@ -826,7 +824,7 @@ export default function ProjectsTab({
                   </>
                 )}
               </div>
-              <button type="button" onClick={() => setDetailProjectId(null)} className="bm-btn bm-btn-secondary bm-btn-sm">
+              <button type="button" onClick={closeDrawer} className="bm-btn bm-btn-secondary bm-btn-sm">
                 关闭
               </button>
             </>
@@ -841,8 +839,14 @@ export default function ProjectsTab({
           <div className="bm-callout bm-callout-danger">{detailError}</div>
         ) : detailData ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            {/* Top 3 Compact Metrics */}
-            <div className="bm-kpi-grid bm-kpi-grid-3">
+            {/* 顶部指标：合规风险只在下方「最新合规风险评估」里展示一次 */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
+                gap: '12px',
+              }}
+            >
               <div className="bm-kpi-card bm-kpi-accent-primary">
                 <div className="bm-kpi-label">标书编写进度</div>
                 <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
@@ -860,27 +864,6 @@ export default function ProjectsTab({
                 <div className="bm-kpi-meta">
                   {detailData.cost != null ? `参考费用 ${formatCost(detailData.cost)}` : '未配置单价'} ·{' '}
                   {formatExactNumber(detailData.llm_calls)} 次调用
-                </div>
-              </div>
-              <div
-                className={`bm-kpi-card ${
-                  detailCheck?.risk_level === 'high'
-                    ? 'bm-kpi-accent-danger'
-                    : detailCheck?.risk_level === 'medium'
-                      ? 'bm-kpi-accent-warning'
-                      : detailCheck?.risk_level === 'low'
-                        ? 'bm-kpi-accent-success'
-                        : 'bm-kpi-accent-neutral'
-                }`}
-              >
-                <div className="bm-kpi-label">合规风险评估</div>
-                <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-                  {detailCheck ? getRiskLevelMeta(detailCheck.risk_level).label : '未审查'}
-                </div>
-                <div className="bm-kpi-meta">
-                  {detailCheck && typeof detailCheck.composite_score === 'number'
-                    ? `风险分 ${Math.round(detailCheck.composite_score)} / 100`
-                    : '尚未执行合规风险评估'}
                 </div>
               </div>
             </div>
@@ -987,7 +970,6 @@ export default function ProjectsTab({
                   <span>章节进度与正文只读预览</span>
                   <span className="bm-tab-count">{(detailData.chapters || []).length}</span>
                 </h4>
-                <span className="bm-section-meta">点击已编写章节即可在线展开预览</span>
               </div>
 
               {(detailData.chapters || []).length === 0 ? (
@@ -1001,7 +983,7 @@ export default function ProjectsTab({
                     textAlign: 'center',
                   }}
                 >
-                  该项目尚未生成标书大纲章节
+                  该项目尚未生成标书目录
                 </div>
               ) : (
                 <div
@@ -1027,13 +1009,16 @@ export default function ProjectsTab({
                             idx < (detailData.chapters || []).length - 1 ? '1px solid var(--color-border)' : 'none',
                         }}
                       >
-                        <div
-                          onClick={
-                            canPreview
-                              ? () => void handleToggleChapterPreview(detailData.id, ch.id)
-                              : undefined
-                          }
+                        <button
+                          type="button"
+                          disabled={!canPreview}
+                          aria-expanded={canPreview ? isExpanded : undefined}
+                          onClick={() => void handleToggleChapterPreview(detailData.id, ch.id)}
                           style={{
+                            width: '100%',
+                            border: 'none',
+                            font: 'inherit',
+                            textAlign: 'left',
                             padding: '9px 12px',
                             display: 'flex',
                             alignItems: 'center',
@@ -1043,7 +1028,7 @@ export default function ProjectsTab({
                             background: isExpanded ? 'var(--color-primary-light)' : 'var(--color-surface)',
                           }}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flex: 1 }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flex: 1 }}>
                             <span style={{ color: 'var(--color-text-muted)', flexShrink: 0, display: 'inline-flex' }}>
                               {canPreview ? (
                                 isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />
@@ -1064,16 +1049,16 @@ export default function ProjectsTab({
                             >
                               {ch.title}
                             </span>
-                          </div>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                          </span>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
                             <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
                               {formatWords(ch.word_count)}
                             </span>
                             <span className={`bm-badge bm-badge-${chMeta.tone}`} style={{ height: '19px', fontSize: '11px' }}>
                               {chMeta.label}
                             </span>
-                          </div>
-                        </div>
+                          </span>
+                        </button>
 
                         {isExpanded && (
                           <div
@@ -1154,7 +1139,7 @@ export default function ProjectsTab({
                     </span>
                     {typeof detailCheck.composite_score === 'number' && (
                       <span>
-                        综合风险分：<strong>{Math.round(detailCheck.composite_score)}</strong> / 100（越高风险越大）
+                        综合风险分：<strong>{Math.round(detailCheck.composite_score)}</strong> / 100
                       </span>
                     )}
                     {typeof detailCheck.coverage === 'number' && (
@@ -1210,7 +1195,7 @@ export default function ProjectsTab({
                   const tok = s.total_tokens ?? s.tokens ?? 0;
                   return {
                     key: s.scene,
-                    label: s.label || getSceneLabel(s.scene),
+                    label: getSceneLabel(s.scene, s.label),
                     sublabel: `${formatExactNumber(s.calls)} 次`,
                     value: tok,
                     displayValue: `${formatCompactNumber(tok)} Token`,
@@ -1282,6 +1267,13 @@ export default function ProjectsTab({
               className="bm-input"
             />
           </div>
+
+          {transferError && (
+            <div className="bm-callout bm-callout-danger">
+              <AlertCircle size={15} style={{ flexShrink: 0 }} />
+              <span>{transferError}</span>
+            </div>
+          )}
         </div>
       </AdminModal>
 
@@ -1316,7 +1308,7 @@ export default function ProjectsTab({
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <div className="bm-callout bm-callout-danger" style={{ fontSize: '12.5px' }}>
             <div className="flex-1 leading-relaxed">
-              即将永久删除项目 <strong>「{detailData?.name}」</strong>（负责人 {detailData?.owner?.name || '未知'}，共 {detailData?.chapters_total ?? 0} 章 / {formatWords(detailData?.words_total)}）。此操作不可撤销并记入操作日志。
+              即将永久删除项目 <strong>「{detailData?.name}」</strong>（负责人 {detailData?.owner?.name || '未知'}，共 {detailData?.chapters_total ?? 0} 章 / {formatWords(detailData?.words_total)}），删除记录会写入操作日志。
             </div>
           </div>
           <div>
@@ -1332,6 +1324,13 @@ export default function ProjectsTab({
               autoFocus
             />
           </div>
+
+          {deleteError && (
+            <div className="bm-callout bm-callout-danger">
+              <AlertCircle size={15} style={{ flexShrink: 0 }} />
+              <span>{deleteError}</span>
+            </div>
+          )}
         </div>
       </AdminModal>
     </div>

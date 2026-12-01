@@ -24,7 +24,6 @@ import { getProjectDisplayStatus, getProjectWorkflowState } from '../../utils/wo
 import { hasPermission } from '../../utils/permissions';
 import {
   authApi,
-  formatDbType,
   getApiBase,
   getApiErrorMessage,
   getValidStoredToken,
@@ -159,7 +158,6 @@ export default function Header() {
     token,
     logout,
     authRequired,
-    dbType,
     toggleMobileSidebar,
   } = useAppStore();
   const canSwitchScope = canReadAllProjects(user, authRequired);
@@ -173,7 +171,7 @@ export default function Header() {
 
   const isCheckProjectMode = currentPath === '/check' && searchParams.get('mode') === 'project';
   const isProjectRequiredPage = Boolean(meta) || isCheckProjectMode;
-  const showProjectSelector = currentPath === '/dashboard' || isProjectRequiredPage;
+  const showProjectSelector = isProjectRequiredPage;
 
   const [showProjectMenu, setShowProjectMenu] = useState(false);
   const [showQuickCreate, setShowQuickCreate] = useState(false);
@@ -188,7 +186,6 @@ export default function Header() {
   const showWindowControls = shouldShowCustomWindowControls();
   const headerRef = useRef<HTMLElement>(null);
   const lastRefreshContextKeyRef = useRef<string>('');
-  const dbLabel = formatDbType(dbType);
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const currentStatus = currentProject ? getProjectDisplayStatus(currentProject) : null;
@@ -755,6 +752,7 @@ export default function Header() {
                         onClick={handleManualRefreshProjects}
                         disabled={projectsLoading}
                         title="刷新项目列表"
+                        aria-label="刷新项目列表"
                         className="bm-btn bm-btn-secondary bm-btn-sm bm-btn-icon"
                       >
                         <RefreshCw
@@ -958,6 +956,9 @@ export default function Header() {
                                           ? '1px solid #bfdbfe'
                                           : '1px solid var(--color-border)',
                                         flexShrink: 0,
+                                        maxWidth: '104px',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
                                         whiteSpace: 'nowrap',
                                       }}
                                     >
@@ -1125,57 +1126,7 @@ export default function Header() {
           height: '100%',
         }}
       >
-        {isElectron && (
-          <>
-            <button
-              type="button"
-              onClick={() => {
-                setShowProjectMenu(false);
-                setShowUserMenu(false);
-                navigate('/settings?tab=connection');
-              }}
-              title={
-                authRequired
-                  ? `当前为团队服务端模式（${dbLabel} · ${getApiBase()}），点击管理服务连接`
-                  : `当前为本地单机免登录模式（${dbLabel}），点击管理服务连接或切换远程团队服务器`
-              }
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                height: '32px',
-                padding: '0 11px',
-                borderRadius: 'var(--radius-pill)',
-                fontSize: '12px',
-                fontWeight: 600,
-                cursor: 'pointer',
-                border: authRequired
-                  ? '1px solid var(--color-primary-border)'
-                  : '1px solid var(--color-success-border)',
-                background: authRequired ? 'var(--color-primary-light)' : 'var(--color-success-light)',
-                color: authRequired ? 'var(--color-primary-hover)' : 'var(--color-success-hover)',
-                whiteSpace: 'nowrap',
-                transition: 'all var(--transition-fast)',
-              }}
-            >
-              <span
-                style={{
-                  width: '6px',
-                  height: '6px',
-                  borderRadius: '50%',
-                  background: authRequired ? 'var(--color-primary)' : 'var(--color-success)',
-                }}
-              />
-              {authRequired ? <Server size={13} /> : <Laptop size={13} />}
-              <span>{authRequired ? '团队服务端' : '本地单机'}</span>
-            </button>
-
-            <span
-              aria-hidden="true"
-              style={{ width: '1px', height: '18px', background: 'var(--color-border)' }}
-            />
-          </>
-        )}
+        {/* 连接模式不在顶栏常驻展示：用户菜单里已显示当前模式，并提供「服务连接」入口 */}
 
         {/* User Menu */}
         <div style={{ position: 'relative' }}>

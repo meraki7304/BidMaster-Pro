@@ -14,11 +14,16 @@ async def search_all_knowledge(query: str, top_k: int = 5) -> list[dict]:
     无知识库/检索失败时返回空列表，由调用方决定降级策略。
     """
     try:
+        from chromadb.errors import InvalidArgumentError
+        from sqlalchemy import select
+
         from core.rag_engine.vector_store import VectorStore
         from core.rag_engine.embedder import Embedder
         from core.rag_engine.retriever import HybridRetriever
         from core.settings import get_settings, normalize_embedding_protocol
+        from services.database import async_session
         from services.model_hub import DEFAULT_EMBEDDING_API_BASE, DEFAULT_EMBEDDING_MODEL, resolve_capability
+        from services.models import KnowledgeBase
 
         emb_cfg = resolve_capability("embedding")
         if not emb_cfg.configured:
@@ -38,11 +43,17 @@ async def search_all_knowledge(query: str, top_k: int = 5) -> list[dict]:
             "custom_headers": emb_cfg.custom_headers,
         })
         retriever = HybridRetriever(vector_store=vector_store, embedder=embedder)
+        # 只查数据库指向的正式索引，不读取正在构建或尚未清理的备用集合。
+        async with async_session()() as db:
+            collection_names = (await db.scalars(select(KnowledgeBase.collection_name))).all()
         results: list[dict] = []
-        for collection_name in vector_store.list_collections():
-            results.extend(
-                await retriever.retrieve(query, collection_name, top_k=top_k)
-            )
+        for collection_name in filter(None, collection_names):
+            try:
+                results.extend(await retriever.retrieve(query, collection_name, top_k=top_k))
+            except InvalidArgumentError as exc:
+                if "expecting embedding with dimension" not in str(exc).lower():
+                    raise
+                logger.warning("跳过待重建的知识库索引 %s: %s", collection_name, exc)
         results.sort(key=lambda r: r.get("score", 0), reverse=True)
         return results[:top_k]
     except Exception as e:

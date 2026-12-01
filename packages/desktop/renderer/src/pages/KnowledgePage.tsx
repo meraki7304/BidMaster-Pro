@@ -15,10 +15,8 @@ import {
   AlertTriangle,
   Loader2,
   RefreshCw,
-  Database,
   ArrowRight,
   FolderOpen,
-  Settings,
   X,
   Lock,
   ChevronDown,
@@ -51,7 +49,6 @@ import { useTaskStore } from '../stores/taskStore';
 import { hasPermission } from '../utils/permissions';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
-import Tooltip from '../components/common/Tooltip';
 import CompanyProfilePanel from '../components/company/CompanyProfilePanel';
 import CompanyAssetsPanel from '../components/company/CompanyAssetsPanel';
 import { useResponsive } from '../hooks/useResponsive';
@@ -94,6 +91,21 @@ function patchKnowledgeUploadSnapshot(
     const typedPrev = prev as KnowledgeUploadSnapshot;
     return typeof updater === 'function' ? updater(typedPrev) : { ...typedPrev, ...updater };
   });
+}
+
+interface KbReindexState {
+  kbId: string;
+  /** 发起请求尚未返回时为空串，此时只用于禁用入口，不轮询 */
+  taskId: string;
+  progress: number;
+  message: string;
+  cancelAllowed: boolean;
+}
+
+interface KbReindexNotice {
+  kbId: string;
+  kind: 'success' | 'error';
+  text: string;
 }
 
 interface KbDocumentItem {
@@ -357,6 +369,10 @@ export default function KnowledgePage() {
 
   const [embeddingConfig, setEmbeddingConfig] = useState<EmbeddingConfigResponse | null>(null);
 
+  const [reindexState, setReindexState] = useState<KbReindexState | null>(null);
+  const [reindexConfirmKbId, setReindexConfirmKbId] = useState<string>('');
+  const [reindexNotice, setReindexNotice] = useState<KbReindexNotice | null>(null);
+
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newKbName, setNewKbName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -438,10 +454,6 @@ export default function KnowledgePage() {
   }, [canUploadKb]);
 
   const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId) || null;
-  const totalChunks = useMemo(
-    () => knowledgeBases.reduce((sum, kb) => sum + (kb.doc_count || 0), 0),
-    [knowledgeBases],
-  );
   const filteredKnowledgeBases = useMemo(() => {
     const keyword = kbFilter.trim().toLowerCase();
     if (!keyword) return knowledgeBases;
@@ -449,6 +461,18 @@ export default function KnowledgePage() {
   }, [knowledgeBases, kbFilter]);
 
   const needsEmbeddingKey = embeddingConfig !== null && !embeddingConfig.has_api_key;
+  const currentEmbeddingModel = embeddingConfig?.model || '';
+  const reindexingSelectedKb = Boolean(selectedKb && reindexState?.kbId === selectedKb.id);
+  const reindexPct = Math.max(2, Math.min(99, Math.round((reindexState?.progress ?? 0) * 100)));
+  const selectedKbIndexStale = Boolean(
+    selectedKb &&
+      selectedKb.doc_count > 0 &&
+      selectedKb.embedding_model &&
+      currentEmbeddingModel &&
+      selectedKb.embedding_model !== currentEmbeddingModel,
+  );
+  const uploadBlocked = uploading || reindexingSelectedKb || selectedKbIndexStale;
+  const reindexStartBlocked = Boolean(reindexState || uploading || needsEmbeddingKey || deletingId || deletingDocName);
 
   const loadKnowledgeBases = useCallback(async (preferredId?: string) => {
     setListLoading(true);
@@ -536,7 +560,7 @@ export default function KnowledgePage() {
   }, []);
 
   const handleDeleteKbDocument = async (kbId: string, docName: string) => {
-    if (!canDeleteKb || !kbId || !docName || deletingDocName) return;
+    if (!canDeleteKb || !kbId || !docName || deletingDocName || reindexState?.kbId === kbId) return;
     setDeletingDocName(docName);
     setKbDocsError(null);
     try {
@@ -566,6 +590,7 @@ export default function KnowledgePage() {
     }
   };
 
+  const selectedKbCollection = selectedKb?.collection_name;
   useEffect(() => {
     setDeleteDocConfirmName('');
     if (selectedKbId) {
@@ -574,7 +599,7 @@ export default function KnowledgePage() {
       setKbDocuments([]);
       setKbDocsError(null);
     }
-  }, [selectedKbId, loadKbDocuments]);
+  }, [selectedKbId, selectedKbCollection, loadKbDocuments]);
 
   // 当后台上传使当前选中知识库段落数变化时，自动刷新已收录文档清单
   const selectedKbLatestDocCount = selectedKbId ? uploadSnapshot?.latestDocCountByKb?.[selectedKbId] : undefined;
@@ -592,6 +617,127 @@ export default function KnowledgePage() {
       // Embedding 配置接口不可用时不阻塞知识库浏览
     }
   }, []);
+
+  // 重新进入页面时接回仍在后台运行的索引重建任务
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await tasksApi.list({ task_types: ['kb_reindex'], projectless_only: true });
+        const activeTask = res.data?.active_task;
+        const kbId = typeof activeTask?.meta?.kb_id === 'string' ? activeTask.meta.kb_id : '';
+        if (cancelled || !activeTask?.task_id || !kbId) return;
+        setReindexState((prev) => prev ?? {
+          kbId,
+          taskId: activeTask.task_id,
+          progress: activeTask.progress ?? 0.02,
+          message: activeTask.progress_message || '正在重建知识库索引...',
+          cancelAllowed: activeTask.cancel_allowed !== false,
+        });
+      } catch {
+        // 忽略任务探测异常
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 轮询索引重建进度，结束后刷新知识库列表并给出结果
+  const reindexTaskId = reindexState?.taskId || '';
+  const reindexKbId = reindexState?.kbId || '';
+  useEffect(() => {
+    if (!reindexTaskId) return;
+    let stopped = false;
+    let timer: number | undefined;
+    let consecutiveErrors = 0;
+
+    const finish = (kind: KbReindexNotice['kind'], text: string) => {
+      useTaskStore.getState().markTaskConsumed(reindexTaskId);
+      setReindexState(null);
+      setReindexNotice({ kbId: reindexKbId, kind, text });
+      void loadKnowledgeBases();
+    };
+
+    const tick = async () => {
+      try {
+        const { data: task } = await tasksApi.get(reindexTaskId);
+        if (stopped) return;
+        consecutiveErrors = 0;
+        if (task.status === 'pending' || task.status === 'running') {
+          setReindexState((prev) =>
+            prev && prev.taskId === reindexTaskId
+              ? {
+                  ...prev,
+                  progress: typeof task.progress === 'number' ? task.progress : prev.progress,
+                  message: task.progress_message || prev.message,
+                  cancelAllowed: task.cancel_allowed !== false,
+                }
+              : prev,
+          );
+          timer = window.setTimeout(() => void tick(), 1000);
+          return;
+        }
+        if (task.status === 'completed') {
+          const result = (task.result || {}) as { chunks_reindexed?: number; embedding_model?: string };
+          finish(
+            'success',
+            `索引重建完成：${result.chunks_reindexed ?? 0} 段资料已改用「${result.embedding_model || '当前检索模型'}」检索。`,
+          );
+        } else if (task.status === 'cancelled') {
+          finish('error', '已取消索引重建，原索引保持不变。');
+        } else {
+          finish('error', `索引重建未完成：${task.error || '未知错误'}`);
+        }
+      } catch (err: unknown) {
+        if (stopped) return;
+        consecutiveErrors += 1;
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 401 || status === 403 || status === 404 || consecutiveErrors >= 5) {
+          finish('error', getApiErrorMessage(err, '无法获取索引重建进度，请稍后刷新页面查看结果'));
+          return;
+        }
+        timer = window.setTimeout(() => void tick(), 1500);
+      }
+    };
+
+    void tick();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [reindexTaskId, reindexKbId, loadKnowledgeBases]);
+
+  const handleStartReindex = async (kbId: string) => {
+    if (!canUploadKb || reindexStartBlocked) return;
+    setReindexConfirmKbId('');
+    setReindexNotice(null);
+    setReindexState({ kbId, taskId: '', progress: 0.02, message: '正在提交索引重建任务...', cancelAllowed: false });
+    try {
+      const res = await knowledgeApi.reindex(kbId);
+      const taskId = res.data.task_id;
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'kb_reindex',
+        status: 'running',
+        progress: 0.02,
+        progress_message: '正在重建知识库索引...',
+        project_id: null,
+        meta: { kb_id: kbId },
+      });
+      setReindexState({ kbId, taskId, progress: 0.02, message: '正在读取已收录资料...', cancelAllowed: true });
+    } catch (err: unknown) {
+      setReindexState(null);
+      setReindexNotice({ kbId, kind: 'error', text: getApiErrorMessage(err, '发起索引重建失败') });
+    }
+  };
+
+  const handleCancelReindex = () => {
+    if (!reindexTaskId || !reindexState?.cancelAllowed) return;
+    setReindexState((prev) => (prev ? { ...prev, message: '正在取消重建...' } : prev));
+    // 取消请求失败时任务仍在运行，轮询会继续如实展示进度或最终结果
+    void tasksApi.cancel(reindexTaskId).catch(() => undefined);
+  };
 
   useEffect(() => {
     const preferredKbId = useTaskStore
@@ -749,17 +895,17 @@ export default function KnowledgePage() {
       setShowCreateForm(false);
       setSuggestKbNotice(
         canUploadKb
-          ? `归类助手已为您定位到推荐知识库「${matched.name}」，可直接拖拽文档入库。`
-          : `归类助手已为您定位到企业知识库「${matched.name}」，可直接浏览与检索资料。`,
+          ? `AI 助手已定位到推荐知识库「${matched.name}」，可直接拖拽文档入库。`
+          : `AI 助手已定位到知识库「${matched.name}」，可直接浏览与检索资料。`,
       );
     } else if (canCreateKb) {
       setKbSidebarCollapsed(false);
       setShowCreateForm(true);
       setNewKbName(suggest);
       setCreateError(null);
-      setSuggestKbNotice(`归类助手建议新建知识库「${suggest}」，已在左侧为您预填名称，确认创建后即可上传文档。`);
+      setSuggestKbNotice(`AI 助手建议新建知识库「${suggest}」，已预填名称，确认创建后即可上传文档。`);
     } else {
-      setSuggestKbNotice(`暂未找到名为「${suggest}」的企业知识库，如需新增请联系管理员维护。`);
+      setSuggestKbNotice(`暂未找到名为「${suggest}」的知识库，如需新增请联系管理员。`);
     }
   }, [activeTab, kbListLoaded, parsedQuery.suggestKb, knowledgeBases, canCreateKb, canUploadKb]);
 
@@ -821,7 +967,7 @@ export default function KnowledgePage() {
   };
 
   const handleDeleteKb = async (kbId: string) => {
-    if (!canDeleteKb) return;
+    if (!canDeleteKb || reindexState?.kbId === kbId) return;
     setDeletingId(kbId);
     setListError(null);
     try {
@@ -858,7 +1004,7 @@ export default function KnowledgePage() {
   }, []);
 
   const processUploadFiles = async (files: FileList | File[]) => {
-    if (!canUploadKb || !selectedKb) return;
+    if (!canUploadKb || !selectedKb || uploadBlocked) return;
     const currentSnap = useTaskStore
       .getState()
       .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
@@ -1028,7 +1174,7 @@ export default function KnowledgePage() {
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (uploading) {
+    if (uploadBlocked) {
       e.target.value = '';
       return;
     }
@@ -1043,7 +1189,7 @@ export default function KnowledgePage() {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-    if (!selectedKb || uploading) return;
+    if (!selectedKb || uploadBlocked) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       void processUploadFiles(e.dataTransfer.files);
     }
@@ -1076,71 +1222,11 @@ export default function KnowledgePage() {
       <div className="bm-page-header">
         <div className="bm-page-header-main">
           <h2 className="bm-page-title">知识库</h2>
-          <p className="bm-page-subtitle">
-            统一管理参考文档库、企业基础档案与资质证照库，拿不准存放位置可随时点击右下角悬浮助手一键判定
-          </p>
+          <p className="bm-page-subtitle">拿不准资料该放哪里，可以问 AI 助手</p>
         </div>
 
-        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap', gap: '8px' }}>
-          {activeTab === 'kb' ? (
-            <>
-              <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                共 {knowledgeBases.length} 个知识库 · {totalChunks} 段资料
-              </span>
-              <span
-                className={`bm-badge ${
-                  needsEmbeddingKey
-                    ? 'bm-badge-warning'
-                    : embeddingConfig
-                      ? 'bm-badge-success'
-                      : 'bm-badge-neutral'
-                }`}
-                title={embeddingConfig?.model ? `当前检索模型：${embeddingConfig.model}` : '未检测到检索模型配置'}
-                style={{ maxWidth: isMobile ? '100%' : '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
-              >
-                <Database size={12} style={{ flexShrink: 0 }} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {embeddingConfig
-                    ? needsEmbeddingKey
-                      ? '检索模型待填密钥'
-                      : `检索模型已就绪${embeddingConfig.model ? ` · ${embeddingConfig.model}` : ''}`
-                    : '未配置检索模型'}
-                </span>
-              </span>
-              {canManageLlm && (
-                <Tooltip
-                  title="配置资料检索模型"
-                  content="前往「平台设置 → 模型配置」配置检索模型与密钥"
-                >
-                  <button
-                    type="button"
-                    onClick={() => navigate('/settings?tab=llm')}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                  >
-                    <Settings size={13} />
-                    <span>配置资料检索模型</span>
-                  </button>
-                </Tooltip>
-              )}
-            </>
-          ) : (
-            <>
-              <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                {companyProfiles.length} 份企业档案 · {totalCompanyAssets} 份证照原件
-              </span>
-              {totalExpiredAssets > 0 && (
-                <button
-                  type="button"
-                  onClick={() => handleTabChange('assets')}
-                  className="bm-badge bm-badge-danger"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <AlertTriangle size={11} />
-                  <span>{totalExpiredAssets} 份证照已过期</span>
-                </button>
-              )}
-            </>
-          )}
+        <div className="bm-page-header-actions">
+          <PageHelpGuide moduleKey="knowledge" />
         </div>
       </div>
 
@@ -1249,16 +1335,8 @@ export default function KnowledgePage() {
       {activeTab === 'kb' && (
         <>
           {/* 渐进式披露：本页操作步骤指引 */}
-          <PageHelpGuide id="knowledge-help-guide" moduleKey="knowledge" />
 
-          {isKbReadOnly && (
-            <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
-              <BookOpen size={15} style={{ flexShrink: 0 }} />
-              <span>
-                企业共享知识库：您可在此检索参考资料，编写标书时系统也会自动检索引用（资料维护由管理员负责）。
-              </span>
-            </div>
-          )}
+          {isKbReadOnly && <div className="bm-section-meta">只读，如需修改请联系管理员</div>}
 
           {suggestKbNotice && (
             <div
@@ -1274,6 +1352,7 @@ export default function KnowledgePage() {
                 onClick={() => setSuggestKbNotice(null)}
                 className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                 style={{ width: '24px', height: '24px' }}
+                aria-label="关闭提示"
               >
                 <X size={13} />
               </button>
@@ -1333,7 +1412,6 @@ export default function KnowledgePage() {
                 <div className="bm-card-header" style={{ marginBottom: '12px' }}>
                   <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
                     <span>知识库列表</span>
-                    <span className="bm-tab-count">{knowledgeBases.length}</span>
                   </h3>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <button
@@ -1344,6 +1422,7 @@ export default function KnowledgePage() {
                       }}
                       disabled={listLoading}
                       title="刷新列表"
+                      aria-label="刷新知识库列表"
                       className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                     >
                       <RefreshCw size={13} style={listLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
@@ -1365,7 +1444,8 @@ export default function KnowledgePage() {
                       <button
                         type="button"
                         onClick={() => setKbSidebarCollapsed(true)}
-                        title="收起左侧列表，扩大右侧操作区"
+                        title="收起知识库列表"
+                        aria-label="收起知识库列表"
                         className={isMobile ? 'bm-btn bm-btn-ghost bm-btn-sm' : 'bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon'}
                       >
                         <PanelLeftClose size={14} />
@@ -1402,7 +1482,7 @@ export default function KnowledgePage() {
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>新建企业知识库</span>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>新建知识库</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -1411,6 +1491,7 @@ export default function KnowledgePage() {
                   }}
                   className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                   style={{ width: '24px', height: '24px' }}
+                  aria-label="取消新建知识库"
                 >
                   <X size={13} />
                 </button>
@@ -1485,12 +1566,12 @@ export default function KnowledgePage() {
             <div className="bm-empty" style={{ padding: '28px 12px' }}>
               <FolderOpen size={32} color="var(--color-border-strong)" style={{ marginBottom: '10px' }} />
               <div style={{ fontWeight: 600, color: 'var(--color-text-body)', marginBottom: '4px', fontSize: '14px' }}>
-                暂无企业知识库
+                暂无知识库
               </div>
               <div style={{ fontSize: '12px', marginBottom: canCreateKb ? '14px' : 0 }}>
                 {canCreateKb
                   ? '创建第一个知识库并上传企业资质或历史标书'
-                  : '管理员尚未建立企业知识库，建立后您可在此检索参考资料'}
+                  : '管理员尚未建立知识库，建立后可在此检索参考资料'}
               </div>
               {canCreateKb && (
                 <button
@@ -1517,7 +1598,18 @@ export default function KnowledgePage() {
                 return (
                   <div
                     key={kb.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSelected}
                     onClick={() => handleSelectKb(kb.id)}
+                    onKeyDown={(e) => {
+                      // 内部删除按钮自身处理键盘事件，只响应列表项本身
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectKb(kb.id);
+                      }
+                    }}
                     style={{
                       padding: '11px 12px',
                       borderRadius: 'var(--radius-md)',
@@ -1552,11 +1644,13 @@ export default function KnowledgePage() {
                       {canDeleteKb && !confirmingDelete && (
                         <button
                           type="button"
+                          disabled={reindexState?.kbId === kb.id}
                           onClick={(e) => {
                             e.stopPropagation();
                             setDeleteConfirmId(kb.id);
                           }}
                           title="删除知识库"
+                          aria-label={`删除知识库「${kb.name}」`}
                           className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                           style={{ width: '24px', height: '24px', flexShrink: 0 }}
                         >
@@ -1603,11 +1697,11 @@ export default function KnowledgePage() {
                           <button
                             type="button"
                             onClick={() => void handleDeleteKb(kb.id)}
-                            disabled={isDeleting}
+                            disabled={isDeleting || reindexState?.kbId === kb.id}
                             className="bm-btn bm-btn-danger bm-btn-sm"
                             style={{ height: '26px', padding: '0 8px' }}
                           >
-                            {isDeleting ? '删除中' : '确认'}
+                            {isDeleting ? '删除中' : '确认删除'}
                           </button>
                           <button
                             type="button"
@@ -1681,20 +1775,29 @@ export default function KnowledgePage() {
                       {selectedKb.name}
                     </h3>
                   )}
-                  <span className="bm-badge bm-badge-success">已收录 {selectedKb.doc_count} 段资料</span>
                 </div>
-                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                  创建时间：{formatDateTime(selectedKb.created_at)}
-                </div>
+                {selectedKb.embedding_model && (
+                  <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
+                    索引模型：{selectedKb.embedding_model}
+                  </div>
+                )}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', maxWidth: '100%' }}>
-                <span
-                  className={`bm-badge ${currentProject ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                  style={{ maxWidth: isMobile ? '100%' : '200px' }}
-                  title={currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}
-                >
-                  <span className="bm-badge-text">{currentProject ? `当前项目：${currentProject.name}` : '未选择项目'}</span>
-                </span>
+                {canUploadKb && (
+                  <button
+                    type="button"
+                    disabled={reindexStartBlocked}
+                    onClick={() => {
+                      setReindexNotice(null);
+                      setReindexConfirmKbId(selectedKb.id);
+                    }}
+                    title="更换检索模型后，用当前模型重新计算已收录资料的向量，无需重新上传文档"
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <RefreshCw size={13} />
+                    <span>重建索引</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!generateStepAccess.unlocked}
@@ -1710,6 +1813,127 @@ export default function KnowledgePage() {
                 </button>
               </div>
             </section>
+
+            {/* 索引重建：进度 / 二次确认 / 结果 / 索引模型与当前检索模型不一致的提醒，同一时间只显示一项 */}
+            {reindexingSelectedKb && reindexState ? (
+              <div className="bm-callout bm-callout-info" style={{ alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+                <Loader2 size={16} style={{ flexShrink: 0, animation: 'spin 1s linear infinite' }} />
+                <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', fontWeight: 600 }}>
+                    <span style={{ minWidth: 0, wordBreak: 'break-word' }}>{reindexState.message}</span>
+                    <span style={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                      {reindexPct}%
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label="索引重建进度"
+                    aria-valuenow={reindexPct}
+                    style={{
+                      marginTop: '8px',
+                      height: '6px',
+                      borderRadius: '999px',
+                      background: 'var(--color-border)',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${reindexPct}%`,
+                        height: '100%',
+                        background: 'var(--color-primary)',
+                        transition: 'width 260ms ease',
+                      }}
+                    />
+                  </div>
+                  <div style={{ marginTop: '6px', fontSize: '12px' }}>
+                    重建期间该知识库暂停上传与删除；切换到新索引之前，原索引不受影响。
+                  </div>
+                </div>
+                {reindexState.taskId && (
+                  <button
+                    type="button"
+                    onClick={handleCancelReindex}
+                    disabled={!reindexState.cancelAllowed}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                    style={{ flexShrink: 0 }}
+                  >
+                    取消重建
+                  </button>
+                )}
+              </div>
+            ) : reindexConfirmKbId === selectedKb.id ? (
+              <div
+                className="bm-callout bm-callout-warning"
+                style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: '1 1 320px', minWidth: 0 }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div>
+                    <strong>确认重建索引？</strong>
+                    {selectedKb.doc_count > 0
+                      ? `将用当前检索模型${currentEmbeddingModel ? `「${currentEmbeddingModel}」` : ''}重新计算 ${selectedKb.doc_count} 段资料的向量，无需重新上传文档。此操作会消耗模型额度，耗时取决于资料量。`
+                      : '该知识库没有资料，将重新创建空索引，不消耗模型额度。'}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartReindex(selectedKb.id)}
+                    disabled={reindexStartBlocked}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
+                  >
+                    确认重建
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReindexConfirmKbId('')}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            ) : reindexNotice && reindexNotice.kbId === selectedKb.id ? (
+              <div
+                role="status"
+                className={`bm-callout ${reindexNotice.kind === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+                style={{ alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', minWidth: 0 }}>
+                  {reindexNotice.kind === 'success' ? (
+                    <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  ) : (
+                    <XCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  )}
+                  <span style={{ wordBreak: 'break-word' }}>{reindexNotice.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReindexNotice(null)}
+                  title="关闭提示"
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  style={{ flexShrink: 0 }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            ) : selectedKbIndexStale ? (
+              <div
+                className="bm-callout bm-callout-warning"
+                style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: '1 1 320px', minWidth: 0 }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div>
+                    <strong>索引模型与当前检索模型不一致：</strong>
+                    该知识库的索引由「{selectedKb.embedding_model}」建立，当前检索模型为「{currentEmbeddingModel}」，
+                    继续使用会检索报错或结果不准。
+                    {canUploadKb ? '请先重建索引再上传，无需重新上传已有文档。' : '请联系管理员重建索引。'}
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {/* a) 文档上传入库卡片（仅具备上传权限的管理员可见） */}
             {canUploadKb && (
@@ -1729,56 +1953,14 @@ export default function KnowledgePage() {
                       清空记录
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => {
-                      if (!uploading) fileInputRef.current?.click();
-                    }}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
-                  >
-                    {uploading ? (
-                      <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                    ) : (
-                      <Upload size={13} />
-                    )}
-                    <span>{uploading ? '入库处理中...' : '选择文件上传'}</span>
-                  </button>
                 </div>
               </div>
 
-              <div
-                style={{
-                  marginBottom: '12px',
-                  padding: '9px 12px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '8px',
-                  fontSize: '12px',
-                  lineHeight: 1.55,
-                  color: 'var(--color-text-secondary)',
-                }}
-              >
-                <div style={{ flex: '1 1 320px', minWidth: 0 }}>
-                  <div>
-                    <strong style={{ color: 'var(--color-text)' }}>仅传可提取文字的非涉密/脱敏文档</strong>
-                    （历史标书、技术方案、产品白皮书、业绩台账），入库后供 AI 写作语义检索。
-                  </div>
-                  <div style={{ marginTop: '2px' }}>
-                    <strong style={{ color: 'var(--color-warning-hover)' }}>请勿传此处：</strong>
-                    财务审计报告、营业执照、身份证等盖章扫描件及隐私原件（纯图片扫描 PDF 无法提取文字，且本区内容会参与 AI 检索）。
-                  </div>
-                </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '10px' }}>
                 <button
                   type="button"
                   onClick={() => setSearchParams({ tab: 'assets' })}
                   className="bm-btn bm-btn-soft bm-btn-sm"
-                  style={{ flexShrink: 0 }}
                 >
                   <FileImage size={12} />
                   <span>证照/审计扫描件去「资质证照库」上传</span>
@@ -1796,13 +1978,25 @@ export default function KnowledgePage() {
               />
 
               <div
+                role="button"
+                tabIndex={uploadBlocked ? -1 : 0}
+                aria-disabled={uploadBlocked}
+                aria-label="选择要上传的文档"
+                title={reindexingSelectedKb ? '索引重建期间暂停上传' : selectedKbIndexStale ? '请先重建索引' : undefined}
                 onClick={() => {
-                  if (!uploading) fileInputRef.current?.click();
+                  if (!uploadBlocked) fileInputRef.current?.click();
+                }}
+                onKeyDown={(e) => {
+                  if (uploadBlocked) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
                 }}
                 onDragOver={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  if (!uploading) setIsDragging(true);
+                  if (!uploadBlocked) setIsDragging(true);
                 }}
                 onDragLeave={(e) => {
                   e.preventDefault();
@@ -1816,9 +2010,9 @@ export default function KnowledgePage() {
                   padding: '24px 20px',
                   textAlign: 'center',
                   background: isDragging ? 'var(--color-primary-light)' : 'var(--color-surface-subtle)',
-                  cursor: uploading ? 'not-allowed' : 'pointer',
+                  cursor: uploadBlocked ? 'not-allowed' : 'pointer',
                   transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                  opacity: uploading ? 0.75 : 1,
+                  opacity: uploadBlocked ? 0.75 : 1,
                 }}
               >
                 {uploading ? (
@@ -1898,6 +2092,9 @@ export default function KnowledgePage() {
                     </div>
                     <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
                       支持可复制文字的 PDF / Word (.docx, .doc) / TXT / Markdown / HTML 批量导入（同名文件重传自动覆盖更新）
+                    </div>
+                    <div style={{ fontSize: '12px', color: 'var(--color-warning-hover)', marginTop: '2px' }}>
+                      内容会参与 AI 检索，请勿上传涉密文件或身份证、执照等隐私原件
                     </div>
                   </>
                 )}
@@ -2101,7 +2298,7 @@ export default function KnowledgePage() {
                     <FileText size={15} color="var(--color-primary)" />
                     <span>已收录文档清单</span>
                   </h3>
-                  <span className="bm-tab-count">{kbDocuments.length}</span>
+                  {kbDocuments.length > 0 && <span className="bm-tab-count">{kbDocuments.length}</span>}
                 </div>
                 <button
                   type="button"
@@ -2148,7 +2345,7 @@ export default function KnowledgePage() {
                   }}
                 >
                   {selectedKb.doc_count > 0
-                    ? `当前知识库已收录 ${selectedKb.doc_count} 段资料（历史导入未记录独立文件名）`
+                    ? '历史导入的资料未记录文件名，无法按文件列出'
                     : canUploadKb
                       ? '暂无已收录文档，请在上方上传企业资质、历史标书或产品手册'
                       : '当前知识库暂未上传资料，请联系管理员补充文档'}
@@ -2192,7 +2389,7 @@ export default function KnowledgePage() {
                                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                                     <button
                                       type="button"
-                                      disabled={Boolean(deletingDocName)}
+                                      disabled={Boolean(deletingDocName) || reindexingSelectedKb}
                                       onClick={() => void handleDeleteKbDocument(selectedKb.id, doc.doc_name)}
                                       className="bm-btn bm-btn-danger bm-btn-sm"
                                       style={{ height: '24px', padding: '0 8px' }}
@@ -2212,7 +2409,7 @@ export default function KnowledgePage() {
                                 ) : (
                                   <button
                                     type="button"
-                                    disabled={Boolean(deletingDocName)}
+                                    disabled={Boolean(deletingDocName) || reindexingSelectedKb}
                                     onClick={() => setDeleteDocConfirmName(doc.doc_name)}
                                     className="bm-btn bm-btn-ghost bm-btn-sm"
                                     style={{ height: '24px', padding: '0 8px', color: 'var(--color-danger)' }}
@@ -2242,16 +2439,14 @@ export default function KnowledgePage() {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <h3 className="bm-section-title">
                     <Search size={15} color="var(--color-primary)" />
-                    <span>{canUploadKb ? '资料检索效果测试（可选验证）' : '知识库内容检索'}</span>
+                    <span>{canUploadKb ? '检索测试' : '知识库内容检索'}</span>
                   </h3>
-                  {!showSearchTest && searchResults !== null && (
-                    <span className="bm-badge bm-badge-neutral">上次命中 {searchResults.length} 段</span>
-                  )}
                 </div>
                 {canUploadKb && (
                   <button
                     type="button"
                     onClick={() => setShowSearchTest((prev) => !prev)}
+                    aria-expanded={showSearchTest}
                     className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     {showSearchTest ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -2495,21 +2690,18 @@ export default function KnowledgePage() {
           <section className="bm-card bm-empty" style={{ padding: isMobile ? '36px 16px' : '64px 24px' }}>
             <BookOpen size={40} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
             <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              {canCreateKb
-                ? isMobile
-                  ? '请先在上方选择或新建一个企业知识库'
-                  : '请先在左侧选择或新建一个企业知识库'
-                : knowledgeBases.length > 0
-                  ? isMobile
-                    ? '请在上方选择一个企业知识库'
-                    : '请在左侧选择一个企业知识库'
-                  : '企业知识库暂未建立'}
+              {knowledgeBases.length > 0
+                ? '请选择一个知识库'
+                : canCreateKb
+                  ? '新建一个知识库，上传文字版资料'
+                  : '知识库暂未建立'}
             </div>
-            <div style={{ fontSize: '13px', marginBottom: canCreateKb ? '18px' : 0, maxWidth: '520px', lineHeight: 1.6 }}>
-              {canCreateKb
-                ? '① 新建或选中一个参考文档库 → ② 拖入可提取文字的 Word / PDF / TXT 自动入库；若要上传财务审计报告、营业执照或身份证等盖章扫描件，请切至「资质证照库」本地保密上传。'
-                : '管理员上传企业资质、业绩与技术方案后，您可在此检索并在编标时自动引用'}
-            </div>
+            {!canCreateKb && knowledgeBases.length === 0 && (
+              <div style={{ fontSize: '13px', maxWidth: '520px', lineHeight: 1.6 }}>
+                管理员上传资料后，可在此检索并在编标时自动引用
+              </div>
+            )}
+            {canCreateKb && <div style={{ height: '12px' }} />}
             {canCreateKb && (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <button
@@ -2521,7 +2713,7 @@ export default function KnowledgePage() {
                   className="bm-btn bm-btn-primary"
                 >
                   <Plus size={15} />
-                  <span>立即新建知识库</span>
+                  <span>新建知识库</span>
                 </button>
                 <button
                   type="button"

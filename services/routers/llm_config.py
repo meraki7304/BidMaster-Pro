@@ -25,6 +25,7 @@ from core.usage_tracker import clear_usage_stats, get_usage_report
 from services.audit import record_audit, record_audit_detached
 from services.database import async_session, get_db, is_db_ready
 from services.llm_factory import (
+    resolve_agent_text,
     AGENT_KEYS,
     DEFAULT_AGENT_SPECS,
     MAX_CONTEXT_WINDOW,
@@ -143,8 +144,8 @@ def _serialize_agent_model(
 
     return {
         "name": agent_name,
-        "display_name": (cfg.get("display_name") or "").strip() or default["display_name"],
-        "description": (cfg.get("description") or "").strip() or default["description"],
+        "display_name": resolve_agent_text(cfg.get("display_name"), default["display_name"]),
+        "description": resolve_agent_text(cfg.get("description"), default["description"]),
         "provider_id": str(cfg.get("provider_id") or "").strip(),
         "model": str(cfg.get("model") or "").strip(),
         "temperature": temperature,
@@ -308,7 +309,7 @@ async def update_agent_model(
             await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
         ).scalar_one_or_none()
         if provider is None:
-            raise HTTPException(status_code=400, detail=f"指定的供应商不存在: {pid}")
+            raise HTTPException(status_code=400, detail=f"指定的平台不存在: {pid}")
 
     if config.model is not None:
         model_val = config.model.strip()
@@ -316,14 +317,14 @@ async def update_agent_model(
         model_val = str(existing_cfg.get("model") or "").strip()
 
     if config.display_name is not None:
-        display_name = config.display_name.strip() or default_spec["display_name"]
+        display_name = resolve_agent_text(config.display_name, default_spec["display_name"])
     else:
-        display_name = str(existing_cfg.get("display_name") or "").strip() or default_spec["display_name"]
+        display_name = resolve_agent_text(existing_cfg.get("display_name"), default_spec["display_name"])
 
     if config.description is not None:
-        description = config.description.strip() or default_spec["description"]
+        description = resolve_agent_text(config.description, default_spec["description"])
     else:
-        description = str(existing_cfg.get("description") or "").strip() or default_spec["description"]
+        description = resolve_agent_text(existing_cfg.get("description"), default_spec["description"])
 
     if config.enabled is not None:
         enabled_val = bool(config.enabled)
@@ -534,9 +535,9 @@ EMBEDDING_PRESETS: list[dict[str, Any]] = [
 ]
 
 _CAPABILITY_LABELS: dict[str, str] = {
-    "llm": "对话大模型",
-    "embedding": "知识库向量",
-    "image": "AI 配图",
+    "llm": "对话模型",
+    "embedding": "检索模型",
+    "image": "配图模型",
 }
 
 _EMBEDDING_KEYWORDS = ("embed", "bge", "gte", "jina", "m3e", "e5", "nomic-embed")
@@ -1071,17 +1072,17 @@ async def create_model_provider(
     await _ensure_hub_seeded(db)
     name = (req.name or "").strip()
     if not name:
-        raise HTTPException(status_code=400, detail="供应商名称不能为空")
+        raise HTTPException(status_code=400, detail="平台名称不能为空")
 
     if req.id is not None and req.id.strip():
         pid = req.id.strip().lower()
         if not _PROVIDER_ID_RE.match(pid):
             raise HTTPException(
                 status_code=400,
-                detail="供应商标识仅支持小写字母、数字、连字符(-)与下划线(_)，且须以字母或数字开头",
+                detail="平台标识仅支持小写字母、数字、连字符(-)与下划线(_)，且须以字母或数字开头",
             )
         if pid in _RESERVED_PROVIDER_IDS:
-            raise HTTPException(status_code=400, detail=f"供应商标识「{pid}」为系统保留字，请更换其他标识")
+            raise HTTPException(status_code=400, detail=f"平台标识「{pid}」为系统保留字，请更换其他标识")
     else:
         pid = f"custom-{uuid.uuid4().hex[:8]}"
 
@@ -1089,7 +1090,7 @@ async def create_model_provider(
         await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
     ).scalar_one_or_none()
     if exists is not None:
-        raise HTTPException(status_code=400, detail=f"供应商标识「{pid}」已存在，请更换其他标识")
+        raise HTTPException(status_code=400, detail=f"平台标识「{pid}」已存在，请更换其他标识")
 
     caps = normalize_capabilities(req.capabilities) or ["llm"]
     llm_proto = normalize_llm_protocol(req.llm_protocol)
@@ -1341,12 +1342,12 @@ async def update_model_provider(
         await db.execute(select(ModelProvider).where(ModelProvider.id == provider_id))
     ).scalar_one_or_none()
     if provider is None:
-        raise HTTPException(status_code=404, detail="供应商不存在")
+        raise HTTPException(status_code=404, detail="平台不存在")
 
     if req.name is not None:
         cleaned_name = req.name.strip()
         if not cleaned_name:
-            raise HTTPException(status_code=400, detail="供应商名称不能为空")
+            raise HTTPException(status_code=400, detail="平台名称不能为空")
         provider.name = cleaned_name
 
     if req.api_base is not None:
@@ -1366,7 +1367,7 @@ async def update_model_provider(
     if req.capabilities is not None:
         caps = normalize_capabilities(req.capabilities)
         if not caps:
-            raise HTTPException(status_code=400, detail="请至少为供应商选择一项能力")
+            raise HTTPException(status_code=400, detail="请至少为平台选择一项能力")
         provider.capabilities = caps
 
     if req.models is not None:
@@ -1423,12 +1424,12 @@ async def delete_model_provider(
         await db.execute(select(ModelProvider).where(ModelProvider.id == provider_id))
     ).scalar_one_or_none()
     if provider is None:
-        raise HTTPException(status_code=404, detail="供应商不存在")
+        raise HTTPException(status_code=404, detail="平台不存在")
 
     if provider.is_builtin:
         raise HTTPException(
             status_code=400,
-            detail="内置供应商不可删除，如需停用请关闭启用开关",
+            detail="内置平台不可删除，如需停用请关闭启用开关",
         )
 
     used_bindings = (
@@ -1440,7 +1441,7 @@ async def delete_model_provider(
         )
         raise HTTPException(
             status_code=400,
-            detail=f"该供应商正被默认「{labels}」绑定使用，请先切换默认绑定后再删除",
+            detail=f"该平台正被默认「{labels}」绑定使用，请先切换默认绑定后再删除",
         )
 
     agent_rows = (await db.execute(select(AgentConfig))).scalars().all()
@@ -1452,7 +1453,7 @@ async def delete_model_provider(
     if referencing_agents:
         raise HTTPException(
             status_code=400,
-            detail=f"该供应商正被 Agent「{'、'.join(referencing_agents)}」引用，请先切换或清空对应 Agent 的供应商配置后再删除",
+            detail=f"该平台正被智能体「{'、'.join(referencing_agents)}」引用，请先切换或清空对应智能体的平台配置后再删除",
         )
 
     provider_name = provider.name or ""
@@ -1485,7 +1486,7 @@ async def fetch_provider_models(
         await db.execute(select(ModelProvider).where(ModelProvider.id == provider_id))
     ).scalar_one_or_none()
     if provider is None:
-        raise HTTPException(status_code=404, detail="供应商不存在")
+        raise HTTPException(status_code=404, detail="平台不存在")
 
     current_models = normalize_models_dict(provider.models)
     req_base = (req.api_base or "").strip()
@@ -1572,21 +1573,21 @@ async def update_model_binding(
     await _ensure_hub_seeded(db)
     pid = (req.provider_id or "").strip()
     if not pid:
-        raise HTTPException(status_code=400, detail="请选择模型供应商")
+        raise HTTPException(status_code=400, detail="请选择模型平台")
 
     provider = (
         await db.execute(select(ModelProvider).where(ModelProvider.id == pid))
     ).scalar_one_or_none()
     if provider is None:
-        raise HTTPException(status_code=400, detail=f"指定的供应商不存在: {pid}")
+        raise HTTPException(status_code=400, detail=f"指定的平台不存在: {pid}")
     if not provider.enabled:
-        raise HTTPException(status_code=400, detail=f"供应商「{provider.name}」已停用，请先启用后再绑定")
+        raise HTTPException(status_code=400, detail=f"平台「{provider.name}」已停用，请先启用后再绑定")
 
     caps = normalize_capabilities(provider.capabilities)
     if cap not in caps:
         raise HTTPException(
             status_code=400,
-            detail=f"供应商「{provider.name}」未启用「{_CAPABILITY_LABELS.get(cap, cap)}」能力",
+            detail=f"平台「{provider.name}」未启用「{_CAPABILITY_LABELS.get(cap, cap)}」能力",
         )
 
     model = (req.model or "").strip()

@@ -52,6 +52,7 @@ from services.news.catalog import (
 )
 from services.news.extractor import SPAN_CHOICES, build_structured_notice
 from services.news.guard import GLOBAL_BREAKER, is_browser_available
+from services.news.html_cleaner import clean_inline_text, clean_masked_field, strip_page_noise
 from services.news.identity import content_id
 
 logger = logging.getLogger(__name__)
@@ -457,13 +458,14 @@ def _serialize_notice(row: CrawlResult, include_full_content: bool = False) -> d
     file_urls = row.file_urls if isinstance(row.file_urls, list) else []
     extra_meta = row.extra_meta if isinstance(row.extra_meta, dict) else {}
     has_annex = bool(file_urls or extra_meta.get("annex_names"))
-    full_content = row.content or ""
+    # 历史标讯入库时未清洗，输出前用与入库相同的规则去掉源站高亮标签与页面杂项（不改库）
+    full_content = strip_page_noise(row.content)
 
     data: dict[str, Any] = {
         "id": str(row.id),
         "task_id": str(row.task_id),
         "content_id": row.content_id or "",
-        "title": row.title or "",
+        "title": clean_inline_text(row.title),
         "url": row.url or "",
         "source": row.source or "",
         "source_id": row.source_id or "custom",
@@ -476,8 +478,8 @@ def _serialize_notice(row: CrawlResult, include_full_content: bool = False) -> d
         "budget": row.budget,
         "budget_label": row.budget_label,
         "tender_end_time": row.tender_end_time,
-        "purchaser": row.purchaser,
-        "agency": row.agency,
+        "purchaser": clean_masked_field(row.purchaser) or None,
+        "agency": clean_masked_field(row.agency) or None,
         "purchase_method": row.purchase_method,
         "winning_bidder": row.winning_bidder,
         "winning_amount": row.winning_amount,
@@ -599,7 +601,7 @@ async def _save_crawl_results(db: AsyncSession, task_id: str, items: list[dict[s
 
 def _render_notice_markdown(row: CrawlResult) -> str:
     lines: list[str] = [
-        f"# {row.title}",
+        f"# {clean_inline_text(row.title)}",
         "",
         "## 项目与公告概览",
         "",
@@ -614,8 +616,8 @@ def _render_notice_markdown(row: CrawlResult) -> str:
         ("所属地区", row.area or "全国"),
         ("发布日期", row.pub_date or "-"),
         ("项目编号", row.project_code or "-"),
-        ("采购人 / 招标人", row.purchaser or "-"),
-        ("代理机构", row.agency or "-"),
+        ("采购人 / 招标人", clean_masked_field(row.purchaser) or "-"),
+        ("代理机构", clean_masked_field(row.agency) or "-"),
         ("采购方式", row.purchase_method or "-"),
         (
             "预算 / 控制价",
@@ -652,7 +654,7 @@ def _render_notice_markdown(row: CrawlResult) -> str:
         for u in file_urls:
             lines.append(f"- {u}")
 
-    lines.extend(["", "## 公告正文", "", (row.content or "").strip() or "（无正文内容）", ""])
+    lines.extend(["", "## 公告正文", "", strip_page_noise(row.content).strip() or "（无正文内容）", ""])
     return "\n".join(lines)
 
 
@@ -1298,7 +1300,7 @@ async def _do_monitor_semantic_filter(
                 "id": str(r.id),
                 "title": r.title or "",
                 "url": r.url or "",
-                "purchaser": r.purchaser or "",
+                "purchaser": clean_masked_field(r.purchaser),
                 "budget": r.budget or "",
                 "area": r.area or "全国",
                 "content": r.content or "",
@@ -1574,7 +1576,7 @@ async def semantic_filter_results(
                 "id": str(r.id),
                 "title": r.title or "",
                 "url": r.url or "",
-                "purchaser": r.purchaser or "",
+                "purchaser": clean_masked_field(r.purchaser),
                 "budget": r.budget or "",
                 "area": r.area or "全国",
                 "content": r.content or "",
@@ -1687,7 +1689,7 @@ async def list_task_results(
         "results": [
             {
                 **_serialize_notice(r, include_full_content=False),
-                "content": r.content[:200] if r.content else "",
+                "content": strip_page_noise(r.content)[:200],
             }
             for r in items
         ],
@@ -1738,16 +1740,26 @@ async def get_today_hot(
     )
     biz_count = biz_count_result.scalar() or 0
 
+    # total 按当前分类过滤；all_count 为今日入库总数，供「全部」计数使用
+    if category in ("hot", "business"):
+        all_count_result = await db.execute(
+            select(func.count(CrawlResult.id)).where(and_(*base_conditions))
+        )
+        all_count = all_count_result.scalar() or 0
+    else:
+        all_count = total
+
     return {
         "date": date.today().isoformat(),
         "total": total,
+        "all_count": all_count,
         "hot_count": hot_count,
         "business_count": biz_count,
         "category": category,
         "items": [
             {
                 **_serialize_notice(r, include_full_content=False),
-                "content": r.content[:300] if r.content else "",
+                "content": strip_page_noise(r.content)[:300],
             }
             for r in items
         ],
@@ -3063,7 +3075,7 @@ def _build_notices_excel_bytes(rows: list[CrawlResult]) -> io.BytesIO:
 
         row_values = [
             idx,
-            _excel_safe(r.title or ""),
+            _excel_safe(clean_inline_text(r.title)),
             _excel_safe(r.notice_type or "招标公告"),
             _excel_safe(r.biz_net or ""),
             _excel_safe(r.source or ""),
@@ -3072,8 +3084,8 @@ def _build_notices_excel_bytes(rows: list[CrawlResult]) -> io.BytesIO:
             _excel_safe(r.tender_end_time or ""),
             _excel_safe(r.budget or ""),
             budget_wan if budget_wan is not None else "",
-            _excel_safe(r.purchaser or ""),
-            _excel_safe(r.agency or ""),
+            _excel_safe(clean_masked_field(r.purchaser)),
+            _excel_safe(clean_masked_field(r.agency)),
             _excel_safe(r.project_code or ""),
             _excel_safe(r.purchase_method or ""),
             _excel_safe(contacts_str),
@@ -3194,7 +3206,7 @@ async def _do_ai_pick_task(
                 "id": str(r.id),
                 "title": r.title or "",
                 "url": r.url or "",
-                "purchaser": r.purchaser or "",
+                "purchaser": clean_masked_field(r.purchaser),
                 "budget": r.budget or "",
                 "area": r.area or "全国",
                 "content": r.content or "",
@@ -3338,7 +3350,7 @@ async def ai_pick_notices(
             "id": str(r.id),
             "title": r.title or "",
             "url": r.url or "",
-            "purchaser": r.purchaser or "",
+            "purchaser": clean_masked_field(r.purchaser),
             "budget": r.budget or "",
             "area": r.area or "全国",
             "content": r.content or "",
@@ -3626,7 +3638,7 @@ async def _convert_notice_to_project_impl(
             row = await _load_notice_with_access(op_db, notice_id_key, user_actor)  # type: ignore[arg-type]
             notice_id_str = str(row.id)
             if task is not None:
-                task.meta["notice_title"] = row.title or ""
+                task.meta["notice_title"] = clean_inline_text(row.title)
 
             # 1. 幂等防重：检查当前用户下是否已存在由同一条标讯创建的项目
             existing_projects = (
@@ -3676,7 +3688,7 @@ async def _convert_notice_to_project_impl(
             requested_name = body.project_name if body is not None else None
             download_attachments = body.download_attachments if body is not None else True
 
-            proj_name = ((requested_name or row.title or "").strip()[:180]) or "未命名招标项目"
+            proj_name = ((requested_name or clean_inline_text(row.title)).strip()[:180]) or "未命名招标项目"
             project = Project(
                 name=proj_name,
                 status=ProjectStatus.CREATED.value,

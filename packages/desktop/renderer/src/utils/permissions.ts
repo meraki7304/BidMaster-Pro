@@ -156,13 +156,13 @@ export const PERMISSION_CATEGORY_META: Record<string, PermissionCategoryMeta> = 
   news: {
     key: 'news',
     label: '资讯与商机监控',
-    description: '共享招投标资讯与定时监控任务的删除管理',
+    description: '共享标讯与监控任务的删除管理',
     order: 3,
   },
   knowledge: {
     key: 'knowledge',
     label: '企业知识库',
-    description: '企业共享知识库的创建、文档上传、检索引用与删除',
+    description: '参考文档库的创建、文档上传、检索引用与删除',
     order: 4,
   },
   company: {
@@ -173,14 +173,14 @@ export const PERMISSION_CATEGORY_META: Record<string, PermissionCategoryMeta> = 
   },
   format: {
     key: 'format',
-    label: 'Word 排版模板',
-    description: '自定义标书排版样式模板的新建、编辑与删除',
+    label: '样式模板',
+    description: '自定义样式模板的新建、编辑与删除',
     order: 6,
   },
   settings: {
     key: 'settings',
     label: '平台系统设置',
-    description: '模型供应商密钥与单价配置、智能体与 Skill 配置、成员账号与权限管理',
+    description: '模型平台密钥与单价配置、智能体与技能配置、成员账号与权限管理',
     order: 7,
   },
 };
@@ -279,7 +279,6 @@ export type AdminConsoleTabKey = 'overview' | 'projects' | 'usage' | 'members';
 export interface AdminConsoleTabSpec {
   key: AdminConsoleTabKey;
   label: string;
-  description: string;
   requiredAnyPermissions: readonly AdminPermissionCode[];
 }
 
@@ -287,25 +286,21 @@ export const ADMIN_CONSOLE_TABS: readonly AdminConsoleTabSpec[] = [
   {
     key: 'overview',
     label: '数据总览',
-    description: '团队核心指标、消耗与立项趋势、阶段分布、成员产出排行与近期截标提醒',
     requiredAnyPermissions: [ADMIN_PERMISSIONS.CONSOLE_VIEW],
   },
   {
     key: 'projects',
     label: '全部项目',
-    description: '查看全团队标书项目、招标摘要、章节正文只读预览、合规风险与负责人管理',
     requiredAnyPermissions: [ADMIN_PERMISSIONS.PROJECTS_READ],
   },
   {
     key: 'usage',
     label: 'Token 用量',
-    description: '按成员/项目/业务环节/模型统计 Token 与参考费用、模型单价配置及 CSV 对账单',
     requiredAnyPermissions: [ADMIN_PERMISSIONS.USAGE_READ],
   },
   {
     key: 'members',
     label: '成员与日志',
-    description: '团队成员产出画像、在线会话管理与关键操作审计日志',
     requiredAnyPermissions: [
       ADMIN_PERMISSIONS.MEMBERS_READ,
       ADMIN_PERMISSIONS.SESSIONS_MANAGE,

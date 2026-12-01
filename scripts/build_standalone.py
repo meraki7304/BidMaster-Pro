@@ -3,7 +3,7 @@
 BidMaster Pro 全内置单机桌面安装包一键构建总控脚本。
 
 串联完整 5 步交付链路：
-  Step 1: 环境自检与自动补齐（venv Python / PyInstaller / Node & npm / 多尺寸桌面图标）
+  Step 1: 环境自检与自动补齐（.venv Python / PyInstaller / Node & npm / 多尺寸桌面图标）
   Step 2: 编译内置 FastAPI 单机后端（scripts/build_backend.py）
   Step 3: 内置后端真实启动冒烟测试（随机空闲端口 + 隔离 userData + SQLite /api/health）
   Step 4: 编译前端并构建 Electron 安装包（NSIS 安装向导或免安装 --dir 目录）
@@ -97,14 +97,14 @@ def compute_path_size_bytes(target: Path) -> int:
 
 
 def resolve_python_executable(repo_root: Path = REPO_ROOT) -> Path:
-    """优先返回仓库 ./venv 内的 Python，否则回退当前 sys.executable。"""
-    candidates = [
-        repo_root / "venv" / "Scripts" / "python.exe",
-        repo_root / "venv" / "bin" / "python",
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    """优先返回仓库 ./.venv 内的 Python，否则回退当前 sys.executable。"""
+    candidate = (
+        repo_root / ".venv" / "Scripts" / "python.exe"
+        if sys.platform == "win32"
+        else repo_root / ".venv" / "bin" / "python"
+    )
+    if candidate.is_file():
+        return candidate
     return Path(sys.executable)
 
 

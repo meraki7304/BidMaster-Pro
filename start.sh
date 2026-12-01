@@ -40,7 +40,7 @@ append_path_if_missing() {
     fi
 }
 
-# 补齐 macOS 常见工具目录（避免 Finder 双击 .command 或非交互 shell 找不到 Homebrew / Node / Python）
+# 补齐 macOS 常见工具目录（避免非交互 shell 找不到 Homebrew / Node / Python）
 setup_macos_path() {
     local path_candidates=(
         "/opt/homebrew/bin"
@@ -81,12 +81,10 @@ is_python_312_plus() {
 }
 
 find_python() {
-    # 1. 优先尊重用户显式指定的 PYTHON_BIN
+    # 仅在 .venv 不存在时用于创建 .venv，不会修改系统 Python 环境
     if [ -n "${PYTHON_BIN:-}" ]; then
         local explicit_py="$PYTHON_BIN"
-        if [ ! -x "$explicit_py" ]; then
-            explicit_py="$(command -v "$PYTHON_BIN" 2>/dev/null || true)"
-        fi
+        [ -x "$explicit_py" ] || explicit_py="$(command -v "$PYTHON_BIN" 2>/dev/null || true)"
         if is_python_312_plus "$explicit_py"; then
             printf '%s\n' "$explicit_py"
             return 0
@@ -94,59 +92,14 @@ find_python() {
         return 2
     fi
 
-    # 2. 按当前 PATH 查找满足 >= 3.12 的解释器（跳过 macOS 系统自带 3.9）
     local cmd resolved
-    for cmd in python3 python python3.14 python3.13 python3.12; do
+    for cmd in python3 python3.13 python3.12 python; do
         resolved="$(command -v "$cmd" 2>/dev/null || true)"
         if is_python_312_plus "$resolved"; then
             printf '%s\n' "$resolved"
             return 0
         fi
     done
-
-    # 3. 检查 macOS 常见安装路径（Homebrew / ~/.local/bin / pyenv / python.org）
-    local abs_candidates=(
-        "$HOME/.local/bin/python3"
-        "$HOME/.local/bin/python3.14"
-        "$HOME/.local/bin/python3.13"
-        "$HOME/.local/bin/python3.12"
-        "$HOME/.pyenv/shims/python3"
-        "/opt/homebrew/bin/python3"
-        "/opt/homebrew/bin/python3.14"
-        "/opt/homebrew/bin/python3.13"
-        "/opt/homebrew/bin/python3.12"
-        "/opt/homebrew/opt/python@3.14/bin/python3.14"
-        "/opt/homebrew/opt/python@3.13/bin/python3.13"
-        "/opt/homebrew/opt/python@3.12/bin/python3.12"
-        "/usr/local/bin/python3"
-        "/usr/local/bin/python3.14"
-        "/usr/local/bin/python3.13"
-        "/usr/local/bin/python3.12"
-        "/usr/local/opt/python@3.14/bin/python3.14"
-        "/usr/local/opt/python@3.13/bin/python3.13"
-        "/usr/local/opt/python@3.12/bin/python3.12"
-        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
-        "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3"
-        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3"
-        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"
-    )
-    local candidate
-    for candidate in "${abs_candidates[@]}"; do
-        if is_python_312_plus "$candidate"; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-
-    # 4. 兜底检查本地已由 uv 安装的 Python 3.12+（不触发联网下载）
-    if command -v uv >/dev/null 2>&1; then
-        local uv_py=""
-        uv_py="$(uv python find --no-python-downloads '>=3.12' 2>/dev/null || true)"
-        if is_python_312_plus "$uv_py"; then
-            printf '%s\n' "$uv_py"
-            return 0
-        fi
-    fi
 
     return 1
 }
@@ -158,16 +111,20 @@ echo "  BidMaster Pro 开发端全栈启动（服务端后台 + 桌面客户端�
 echo "============================================================"
 echo ""
 
-# 检查虚拟环境（避免误用从 Windows 拷贝过来的 venv）
-if [ -f "venv/Scripts/activate.bat" ] && [ ! -f "venv/bin/activate" ]; then
-    echo "[X] 检测到当前 venv 为 Windows 虚拟环境，无法在 macOS 上直接使用"
-    echo "    请先执行 rm -rf venv 后重新运行本脚本"
+VENV_DIR="$PROJECT_DIR/.venv"
+VENV_PYTHON="$VENV_DIR/bin/python"
+
+# 检查虚拟环境（避免误用从 Windows 拷贝过来的 .venv）
+if [ -f "$VENV_DIR/Scripts/activate.bat" ] && [ ! -x "$VENV_PYTHON" ]; then
+    echo "[X] 检测到当前 .venv 为 Windows 虚拟环境，无法在 macOS 上直接使用"
+    echo "    请先执行 rm -rf .venv 后重新运行本脚本"
     pause_if_needed
     exit 1
 fi
 
-if [ ! -f "venv/bin/activate" ]; then
-    echo "[!] 虚拟环境不存在，正在创建..."
+# 已有 .venv 直接复用，不存在才创建（不影响系统 Python 环境）
+if [ ! -x "$VENV_PYTHON" ]; then
+    echo "[!] 虚拟环境 .venv 不存在，正在创建..."
     FOUND_PYTHON=""
     FIND_RC=0
     FOUND_PYTHON="$(find_python)" || FIND_RC=$?
@@ -183,8 +140,8 @@ if [ ! -f "venv/bin/activate" ]; then
         exit 1
     fi
 
-    echo "[*] 使用 Python 解释器: $FOUND_PYTHON"
-    if ! "$FOUND_PYTHON" -m venv venv; then
+    echo "[*] 使用 Python 解释器创建 .venv: $FOUND_PYTHON"
+    if ! "$FOUND_PYTHON" -m venv "$VENV_DIR"; then
         echo "[X] 创建虚拟环境失败"
         pause_if_needed
         exit 1
@@ -192,28 +149,30 @@ if [ ! -f "venv/bin/activate" ]; then
     echo "[√] 虚拟环境创建成功"
 fi
 
-# 激活虚拟环境
-# shellcheck disable=SC1091
-source "venv/bin/activate"
+# 激活虚拟环境（后续命令仍显式使用 .venv/bin/python，确保不影响系统环境）
+if [ -f "$VENV_DIR/bin/activate" ]; then
+    # shellcheck disable=SC1091
+    source "$VENV_DIR/bin/activate"
+fi
 
-if ! is_python_312_plus "$PROJECT_DIR/venv/bin/python"; then
-    echo "[X] 当前虚拟环境 venv/bin/python 不可用或版本低于 3.12"
-    echo "    请先执行 rm -rf venv 后重新运行本脚本"
+if ! is_python_312_plus "$VENV_PYTHON"; then
+    echo "[X] 当前虚拟环境 .venv/bin/python 不可用或版本低于 3.12"
+    echo "    请先执行 rm -rf .venv 后重新运行本脚本"
     pause_if_needed
     exit 1
 fi
 
-# 检查基础 Python 依赖（包含 SQLite 所需的 aiosqlite）
+# 检查基础 Python 依赖（仅在 .venv 内检查与安装，包含 SQLite 所需的 aiosqlite）
 echo "[*] 检查 Python 核心依赖..."
-if ! python -c "import fastapi, uvicorn, sqlalchemy, pydantic, litellm, aiosqlite" >/dev/null 2>&1; then
-    echo "[!] 依赖未完整安装，正在安装..."
+if ! "$VENV_PYTHON" -c "import fastapi, uvicorn, sqlalchemy, pydantic, litellm, aiosqlite" >/dev/null 2>&1; then
+    echo "[!] 依赖未完整安装，正在安装到 .venv..."
     INSTALL_RC=0
-    if python -m pip --version >/dev/null 2>&1; then
-        python -m pip install -e . || INSTALL_RC=$?
+    if "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
+        "$VENV_PYTHON" -m pip install -e . || INSTALL_RC=$?
     elif command -v uv >/dev/null 2>&1; then
-        uv pip install --python "$PROJECT_DIR/venv/bin/python" -e . || INSTALL_RC=$?
+        uv pip install --python "$VENV_PYTHON" -e . || INSTALL_RC=$?
     else
-        echo "[X] 当前虚拟环境缺少 pip，请先执行 rm -rf venv 后重新运行"
+        echo "[X] 当前虚拟环境 .venv 缺少 pip，请先执行 rm -rf .venv 后重新运行"
         pause_if_needed
         exit 1
     fi
@@ -228,7 +187,7 @@ echo "[√] Python 核心依赖已安装"
 # 本地单机开发使用内置默认配置，不强制从 .env.example 创建 .env
 echo ""
 EXIT_CODE=0
-python start.py "$@" || EXIT_CODE=$?
+"$VENV_PYTHON" start.py "$@" || EXIT_CODE=$?
 
 if [ "$EXIT_CODE" -ne 0 ]; then
     echo ""

@@ -545,7 +545,7 @@ class BackendManager {
   /**
    * 按优先级查找本地后端可执行文件或仓库 Python 解释器。
    * 1) 打包内置可执行文件 resources/backend/bidmaster-server(.exe)
-   * 2) 仓库根下的 venv / BMP_PYTHON_PATH / 系统 python（需存在 services/main.py）
+   * 2) 仓库根下的 .venv / BMP_PYTHON_PATH / 系统 python（需存在 services/main.py）
    * @param {number} localPort
    * @param {string | { allowLanAccess?: boolean, host?: string }} [listenHostOrOptions]
    */
@@ -586,7 +586,7 @@ class BackendManager {
 
       const venvPython = path.join(
         this.repoRoot,
-        'venv',
+        '.venv',
         process.platform === 'win32' ? path.join('Scripts', 'python.exe') : path.join('bin', 'python')
       );
       if (fs.existsSync(venvPython)) {

@@ -218,13 +218,13 @@ git clone <repository-url>
 cd BidMaster-Pro
 
 # 2. 创建并激活虚拟环境，安装后端依赖
-python -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e .
 
 # 3. 启动开发全栈（默认同时启动本地 SQLite FastAPI + Vite + Electron）
 python start.py
-# Windows：可直接双击 start.bat（自动校验 Python 3.12+ 并创建 venv）
+# Windows：可直接双击 start.bat（自动校验 Python 3.12+ 并创建 .venv）
 # macOS：  终端执行 ./start.sh，或在访达中直接双击 start.command
 #          若下载压缩包后无执行权限，可先运行：chmod +x start.sh start.command
 # 仅浏览器调试 Web 端：python start.py --web-only  （或 ./start.sh --web-only）

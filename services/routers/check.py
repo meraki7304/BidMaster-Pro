@@ -744,6 +744,7 @@ async def _run_full_check_background(
     tender_filename: str | None = None,
 ) -> dict[str, Any]:
     """异步执行 15 项全面检查，单项完成后即刻短事务提交（释放 SQLite WAL 写锁），末段汇总自查/风评与预警。"""
+    from core.llm_gateway.gateway import is_fatal_llm_error
     from services.check.skills.risk_score_skill import RiskScoreSkill
     from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
 
@@ -753,6 +754,10 @@ async def _run_full_check_background(
     all_results: dict[str, dict[str, Any]] = {}
     in_memory_reports: dict[str, dict[str, Any]] = {}
     total = len(FULL_CHECK_TYPES)
+    attempted_count = 0
+    succeeded_count = 0
+    first_error: str | None = None
+    fatal_error: str | None = None
 
     async with async_session()() as bg_db:
         for idx, ct in enumerate(FULL_CHECK_TYPES, 1):
@@ -773,6 +778,7 @@ async def _run_full_check_background(
                     }
                     continue
 
+                attempted_count += 1
                 params = build_skill_params(ct, tender_text, bid_text, analysis_ctx)
                 ctx = SkillContext(
                     project_id=project_id or "",
@@ -787,6 +793,7 @@ async def _run_full_check_background(
                     "error": result.error,
                 }
                 if result.success and isinstance(result.data, dict):
+                    succeeded_count += 1
                     norm_key = normalize_check_type(ct).value
                     if project_id:
                         saved = await save_check_report(bg_db, project_id, ct, result.data)
@@ -800,10 +807,47 @@ async def _run_full_check_background(
                         }
                     else:
                         in_memory_reports[norm_key] = result.data
+                elif not result.success:
+                    err_str = str(result.error or "检查子项执行失败")
+                    if first_error is None:
+                        first_error = err_str
+                    if is_fatal_llm_error(err_str):
+                        fatal_error = err_str
+                        logger.warning("全面检查触发致命模型配置/鉴权错误，提前终止剩余子项: %s", err_str)
+                        break
             except Exception as exc:
                 logger.warning("全面检查子项 %s 异常: %s", ct, exc)
                 await bg_db.rollback()
-                all_results[ct] = {"success": False, "data": None, "error": str(exc)}
+                err_str = str(exc)
+                all_results[ct] = {"success": False, "data": None, "error": err_str}
+                if first_error is None:
+                    first_error = err_str
+                if is_fatal_llm_error(exc):
+                    fatal_error = err_str
+                    logger.warning("全面检查子项 %s 触发致命模型错误，提前终止剩余子项: %s", ct, err_str)
+                    break
+
+        if attempted_count > 0 and succeeded_count == 0:
+            err_msg = fatal_error or first_error or "全面检查全部子项执行失败，请检查模型配置后重试"
+            task.progress = 1.0
+            task.progress_message = f"全面检查失败：{err_msg}"
+            fail_payload: dict[str, Any] = {
+                "success": False,
+                "error": err_msg,
+                "data": all_results,
+                "has_critical": False,
+                "selfcheck": {},
+                "risk_score": {},
+                "report_id": None,
+            }
+            if source == "upload":
+                fail_payload.update({
+                    "source": "upload",
+                    "project_id": project_id or None,
+                    "bid_filename": bid_filename,
+                    "tender_filename": tender_filename,
+                })
+            return fail_payload
 
         # 聚合最新报告执行自查清单与风险评分（纯内存确定性计算，不占写锁）
         task.progress = round(total / (total + 2), 3)
@@ -858,11 +902,19 @@ async def _run_full_check_background(
             or risk_score_data.get("risk_level") == "high"
         )
 
+        summary_report_id: str | None = None
         if project_id:
             if selfcheck_data:
-                await save_check_report(bg_db, project_id, CheckType.SELFCHECK, selfcheck_data)
+                saved_sc = await save_check_report(bg_db, project_id, CheckType.SELFCHECK, selfcheck_data)
+                summary_report_id = str(saved_sc.id)
             if risk_score_data:
-                await save_check_report(bg_db, project_id, CheckType.RISK_SCORE, risk_score_data)
+                saved_rs = await save_check_report(bg_db, project_id, CheckType.RISK_SCORE, risk_score_data)
+                summary_report_id = str(saved_rs.id)
+            if summary_report_id is None:
+                for rep_entry in in_memory_reports.values():
+                    if isinstance(rep_entry, dict) and rep_entry.get("id"):
+                        summary_report_id = str(rep_entry["id"])
+                        break
 
             proj = (
                 await bg_db.execute(select(Project).where(Project.id == project_id))
@@ -895,6 +947,7 @@ async def _run_full_check_background(
         "has_critical": has_critical,
         "selfcheck": selfcheck_data,
         "risk_score": risk_score_data,
+        "report_id": summary_report_id,
     }
     if source == "upload":
         payload.update({
@@ -1450,6 +1503,57 @@ def _parse_word_file_for_check(tmp_path: str) -> str:
     return _format_legacy_text_for_check(parsed.text)
 
 
+def _parse_pdf_file_for_check(tmp_path: str) -> str:
+    """在工作线程中解析 PDF，复用 PdfParser 并把加密/损坏文件转为清晰中文 ValueError。"""
+    from core.doc_engine.parsers.pdf_parser import PdfParser, strip_page_anchors
+
+    try:
+        import pymupdf
+
+        try:
+            probe = pymupdf.open(tmp_path)
+        except Exception as exc:
+            raise ValueError("无法解析 PDF 文件，文件可能已损坏或格式无效，请检查后重新上传") from exc
+        try:
+            if getattr(probe, "needs_pass", False):
+                raise ValueError("该 PDF 文件已加密，无法自动解析，请先解除密码保护后重新上传")
+        finally:
+            probe.close()
+    except ImportError:
+        pass
+
+    try:
+        parsed = PdfParser().parse(tmp_path)
+        cleaned = strip_page_anchors(parsed.text or "")
+        if cleaned.strip():
+            return cleaned
+    except ImportError:
+        pass
+    except Exception as exc:
+        low = str(exc or "").lower()
+        if any(k in low for k in ("password", "encrypt", "decrypt", "crypt")):
+            raise ValueError("该 PDF 文件已加密，无法自动解析，请先解除密码保护后重新上传") from exc
+        logger.warning("pdfplumber 解析 PDF 失败，尝试 PyMuPDF 回退: %s", exc)
+
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(tmp_path)
+        try:
+            if getattr(doc, "needs_pass", False):
+                raise ValueError("该 PDF 文件已加密，无法自动解析，请先解除密码保护后重新上传")
+            texts = [page.get_text() for page in doc]
+            return "\n\n".join(t for t in texts if t and t.strip())
+        finally:
+            doc.close()
+    except ValueError:
+        raise
+    except ImportError as exc:
+        raise ValueError("PDF 解析失败：服务端未安装 pdfplumber/PyMuPDF") from exc
+    except Exception as exc:
+        raise ValueError("无法解析 PDF 文件，文件可能已损坏或格式无效，请检查后重新上传") from exc
+
+
 async def _parse_uploaded_file(file: UploadFile) -> str:
     suffix = os.path.splitext(file.filename or "")[1].lower()
     content_bytes = await file.read()
@@ -1491,43 +1595,22 @@ async def _parse_uploaded_file(file: UploadFile) -> str:
                 tmp.write(content_bytes)
                 tmp_path = tmp.name
 
-            try:
-                import pdfplumber
-
-                texts = []
-                with pdfplumber.open(tmp_path) as pdf:
-                    for page in pdf.pages:
-                        page_text = page.extract_text()
-                        if page_text:
-                            texts.append(page_text)
-                if not texts:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
-                    )
-                return strip_leaked_selfcheck("\n\n".join(texts))
-            except ImportError:
-                pass
-
-            try:
-                import pymupdf
-
-                doc = pymupdf.open(tmp_path)
-                texts = [page.get_text() for page in doc]
-                doc.close()
-                if not any(t.strip() for t in texts):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
-                    )
-                return strip_leaked_selfcheck("\n\n".join(texts))
-            except ImportError:
-                pass
-
+            raw_text = await asyncio.to_thread(_parse_pdf_file_for_check, tmp_path)
+            if not raw_text.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="PDF 未提取到文本，疑似扫描件/图片版，请转换为文字版后重试",
+                )
+            return strip_leaked_selfcheck(raw_text)
+        except HTTPException:
+            raise
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except Exception as e:
             raise HTTPException(
                 status_code=400,
-                detail="PDF 解析失败：服务端未安装 pdfplumber/PyMuPDF",
-            )
+                detail=f"PDF 文件解析失败：{e}",
+            ) from e
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)

@@ -71,6 +71,19 @@ async def list_projects(
     workflow_map = await _build_projects_workflow(db, project_ids)
     activity_map = await _build_projects_last_activity(db, projects)
 
+    owner_ids = {str(p.user_id) for p in projects if p.user_id is not None}
+    owner_map: dict[str, tuple[str, str]] = {}
+    if owner_ids:
+        owner_rows = (
+            await db.execute(
+                select(User.id, User.name, User.email).where(User.id.in_(owner_ids))
+            )
+        ).all()
+        owner_map = {
+            str(uid): (str(uname or ""), str(uemail or ""))
+            for uid, uname, uemail in owner_rows
+        }
+
     projects.sort(
         key=lambda p: (
             activity_map.get(str(p.id)) or p.updated_at or p.created_at or datetime.min,
@@ -82,12 +95,16 @@ async def list_projects(
     items = []
     for p in projects:
         pid = str(p.id)
+        uid_str = str(p.user_id) if p.user_id is not None else None
+        owner_name, owner_email = owner_map.get(uid_str or "", ("", ""))
         last_dt = activity_map.get(pid) or p.updated_at or p.created_at
         items.append(
             {
                 "id": pid,
                 "name": p.name,
-                "user_id": str(p.user_id) if p.user_id is not None else None,
+                "user_id": uid_str,
+                "owner_name": owner_name,
+                "owner_email": owner_email,
                 "status": status_str(p.status),
                 "created_at": p.created_at.isoformat() if p.created_at else None,
                 "updated_at": last_dt.isoformat() if last_dt else None,
@@ -163,10 +180,27 @@ async def get_project(
     workflow_map = await _build_projects_workflow(db, [pid])
     activity_map = await _build_projects_last_activity(db, [project])
     last_dt = activity_map.get(pid) or project.updated_at or project.created_at
+    owner_name = ""
+    owner_email = ""
+    if project.user_id is not None:
+        if str(project.user_id) == str(current_user.id):
+            owner_name = current_user.name or ""
+            owner_email = current_user.email or ""
+        else:
+            owner_row = (
+                await db.execute(
+                    select(User.name, User.email).where(User.id == project.user_id)
+                )
+            ).first()
+            if owner_row is not None:
+                owner_name = str(owner_row[0] or "")
+                owner_email = str(owner_row[1] or "")
     return {
         "id": pid,
         "name": project.name,
         "user_id": str(project.user_id) if project.user_id is not None else None,
+        "owner_name": owner_name,
+        "owner_email": owner_email,
         "status": status_str(project.status),
         "config": project.config,
         "created_at": project.created_at.isoformat() if project.created_at else None,

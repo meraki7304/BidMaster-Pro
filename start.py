@@ -165,11 +165,11 @@ def resolve_launch_mode(args: argparse.Namespace) -> LaunchMode:
 
 
 def check_python_version() -> bool:
-    """检查 Python 版本"""
+    """检查 Python 版本（需 >= 3.12，与 pyproject.toml 对齐）"""
     version = sys.version_info
-    if version.major < 3 or (version.major == 3 and version.minor < 11):
-        print(f"❌ Python 版本过低: {version.major}.{version.minor}")
-        print("   需要 Python 3.11+")
+    if version < (3, 12):
+        print(f"❌ Python 版本过低: {version.major}.{version.minor}.{version.micro}")
+        print("   需要 Python 3.12+（与 pyproject.toml requires-python 一致）")
         return False
     print(f"✅ Python 版本: {version.major}.{version.minor}.{version.micro}")
     return True
@@ -444,6 +444,8 @@ def check_dependencies(db_mode: str) -> bool:
     ]
     if db_mode == "sqlite":
         required.append(("aiosqlite", "aiosqlite"))
+    elif db_mode == "postgresql":
+        required.append(("asyncpg", "asyncpg"))
 
     missing = []
     for module, name in required:
@@ -496,7 +498,26 @@ def check_desktop_environment(
         print("❌ 未检测到 npm（npm 命令不可用），请检查 Node.js 安装")
         return False
 
-    print(f"✅ Node.js 可用: {node_bin}")
+    node_version_raw = ""
+    try:
+        ver_res = subprocess.run(
+            [node_bin, "-v"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if ver_res.returncode == 0:
+            node_version_raw = (ver_res.stdout or "").strip()
+    except Exception:
+        pass
+
+    print(f"✅ Node.js 可用: {node_bin}" + (f" ({node_version_raw})" if node_version_raw else ""))
+    m_ver = re.match(r"^v?(\d+)", node_version_raw)
+    if m_ver and int(m_ver.group(1)) < 26:
+        print(
+            f"⚠️ 当前 Node.js 版本为 {node_version_raw}，桌面端推荐 Node.js 26+（见 packages/desktop/package.json）；"
+            "若后续安装或编译报错请升级 Node.js。"
+        )
     print(f"✅ npm 可用: {npm_bin}")
 
     node_modules = desktop_dir / "node_modules"
@@ -1183,14 +1204,10 @@ def main(argv: list[str] | None = None) -> int:
             sys.exit(1)
         env_values = load_env_file_values(env_path)
 
-        print()
-        db_resolution = resolve_database_runtime(
-            args.db,
-            env_values,
-        )
+        target_db_mode = resolve_db_mode(args.db)
 
         print()
-        if not check_dependencies(db_resolution.db_mode):
+        if not check_dependencies(target_db_mode):
             if args.dry_run:
                 print("⚠️ [dry-run] 检测到缺少 Python 依赖（实际启动时将提示安装）")
             else:
@@ -1205,6 +1222,12 @@ def main(argv: list[str] | None = None) -> int:
                         sys.exit(1)
                 else:
                     sys.exit(1)
+
+        print()
+        db_resolution = resolve_database_runtime(
+            args.db,
+            env_values,
+        )
 
         print()
         if db_resolution.db_mode == "sqlite":

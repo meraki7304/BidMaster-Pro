@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, Notification } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { fileURLToPath } = require('url');
 const {
   BackendManager,
   computeBrowserUrls,
@@ -316,8 +317,15 @@ function registerIpcHandlers() {
     if (!/^https?:\/\//i.test(url)) {
       return { success: false, error: '仅支持打开 http/https 链接' };
     }
-    await shell.openExternal(url);
-    return { success: true };
+    try {
+      await shell.openExternal(url);
+      return { success: true };
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : '打开外部链接失败',
+      };
+    }
   });
 
   ipcMain.handle('notification:show', async (_event, payload) => {
@@ -368,6 +376,37 @@ function resolveWindowIcon() {
   return undefined;
 }
 
+function isAllowedAppNavigationUrl(targetUrl) {
+  if (!targetUrl || typeof targetUrl !== 'string') return false;
+  if (!app.isPackaged) {
+    const vitePortNum = Number(process.env.BMP_VITE_PORT);
+    const vitePort =
+      Number.isInteger(vitePortNum) && vitePortNum >= 1 && vitePortNum <= 65535 ? vitePortNum : 5173;
+    return (
+      targetUrl.startsWith(`http://localhost:${vitePort}`) ||
+      targetUrl.startsWith(`http://127.0.0.1:${vitePort}`)
+    );
+  }
+  const distRoot = path.resolve(__dirname, '../dist');
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'file:') return false;
+    const resolved = path.resolve(fileURLToPath(parsed));
+    return resolved === distRoot || resolved.startsWith(distRoot + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+function focusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 function createWindow() {
   const isMac = process.platform === 'darwin';
   const windowIcon = resolveWindowIcon();
@@ -395,9 +434,24 @@ function createWindow() {
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
-      shell.openExternal(url).catch(() => {});
+      shell.openExternal(url).catch((err) => {
+        console.warn('[desktop] 打开外部链接失败:', err);
+      });
     }
     return { action: 'deny' };
+  });
+
+  // 拦截主窗口外部跳转与拖拽文件导航，防止无边框窗口跳出应用后无法返回
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (isAllowedAppNavigationUrl(targetUrl)) {
+      return;
+    }
+    event.preventDefault();
+    if (/^https?:\/\//i.test(targetUrl)) {
+      shell.openExternal(targetUrl).catch((err) => {
+        console.warn('[desktop] 拦截导航后打开外部链接失败:', err);
+      });
+    }
   });
 
   if (!app.isPackaged) {
@@ -415,67 +469,92 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(async () => {
-  registerIpcHandlers();
-
-  const config = loadDesktopConfig();
-  if (config.mode === 'local') {
-    if (process.env.BMP_NO_AUTO_BACKEND !== '1') {
-      // 在创建窗口前完成毫秒级本地端口分配/预检（默认随机空闲端口，完全避开 8000 Docker 服务端），
-      // 确保 preload 注入的 __BMP_API_BASE__ 第一时间指向真实的本地 SQLite 端口，避免首屏误打到 Docker 触发 401
-      let resolvedTarget = null;
-      try {
-        resolvedTarget = await backendManager.resolveLocalTarget(config.localPort, config.listenHost);
-      } catch (err) {
-        console.warn('[backend] 启动前本地端口预检失败，回退默认端口:', err);
-      }
-      backendManager
-        .ensureStarted(config.localPort, {
-          allowLanAccess: config.allowLanAccess,
-          resolvedTarget,
-        })
-        .catch((err) => {
-          console.error('[backend] 本地后端自动启动失败:', err);
-        });
-    } else {
-      const externalPort = getExternalBackendPortFromEnv() || (config.localPort > 0 ? config.localPort : 8000);
-      backendManager.configuredPort = config.localPort;
-      backendManager.port = externalPort;
-      backendManager.host = config.listenHost;
-      backendManager.allowLanAccess = config.allowLanAccess;
-      backendManager.portFallbackReason = (process.env.BMP_PORT_FALLBACK_REASON || '').trim() || null;
-      backendManager.apiBase = `http://127.0.0.1:${externalPort}/api`;
-      backendManager.webDistDir = backendManager.resolveWebDistDir();
+backendManager.onStatusChange((status) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('backend:status-change', status);
+    } catch {
+      // 忽略窗口销毁期间的推送异常
     }
-  } else if (config.mode === 'remote') {
-    backendManager.switchToRemote(config.effectiveApiBase).catch(() => {});
-  }
-
-  createWindow();
-});
-
-app.on('before-quit', (event) => {
-  if (backendManager.hasManagedProcess() && !isQuitting) {
-    event.preventDefault();
-    isQuitting = true;
-    backendManager.stop().finally(() => {
-      app.quit();
-    });
   }
 });
 
-app.on('will-quit', () => {
-  backendManager.stopSync();
-});
+// 单实例锁：二次双击图标时直接聚焦已有主窗口并退出新实例，防止同时拉起双后端锁死本地 SQLite
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      focusMainWindow();
+    } else if (app.isReady()) {
+      createWindow();
+    }
+  });
 
-app.on('activate', () => {
-  if (mainWindow === null) {
+  app.whenReady().then(async () => {
+    registerIpcHandlers();
+
+    const config = loadDesktopConfig();
+    if (config.mode === 'local') {
+      if (process.env.BMP_NO_AUTO_BACKEND !== '1') {
+        // 在创建窗口前完成毫秒级本地端口分配/预检（默认随机空闲端口，完全避开 8000 Docker 服务端），
+        // 确保 preload 注入的 __BMP_API_BASE__ 第一时间指向真实的本地 SQLite 端口，避免首屏误打到 Docker 触发 401
+        let resolvedTarget = null;
+        try {
+          resolvedTarget = await backendManager.resolveLocalTarget(config.localPort, config.listenHost);
+        } catch (err) {
+          console.warn('[backend] 启动前本地端口预检失败，回退默认端口:', err);
+        }
+        backendManager
+          .ensureStarted(config.localPort, {
+            allowLanAccess: config.allowLanAccess,
+            resolvedTarget,
+          })
+          .catch((err) => {
+            console.error('[backend] 本地后端自动启动失败:', err);
+          });
+      } else {
+        const externalPort = getExternalBackendPortFromEnv() || (config.localPort > 0 ? config.localPort : 8000);
+        backendManager.configuredPort = config.localPort;
+        backendManager.port = externalPort;
+        backendManager.host = config.listenHost;
+        backendManager.allowLanAccess = config.allowLanAccess;
+        backendManager.portFallbackReason = (process.env.BMP_PORT_FALLBACK_REASON || '').trim() || null;
+        backendManager.apiBase = `http://127.0.0.1:${externalPort}/api`;
+        backendManager.webDistDir = backendManager.resolveWebDistDir();
+      }
+    } else if (config.mode === 'remote') {
+      backendManager.switchToRemote(config.effectiveApiBase).catch(() => {});
+    }
+
     createWindow();
-  }
-});
+  });
+
+  app.on('before-quit', (event) => {
+    if (backendManager.hasManagedProcess() && !isQuitting) {
+      event.preventDefault();
+      isQuitting = true;
+      backendManager.stop().finally(() => {
+        app.quit();
+      });
+    }
+  });
+
+  app.on('will-quit', () => {
+    backendManager.stopSync();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+
+  app.on('activate', () => {
+    if (mainWindow === null) {
+      createWindow();
+    }
+  });
+}

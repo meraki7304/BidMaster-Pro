@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import delete as sa_delete, func, select
+from sqlalchemy import delete as sa_delete, func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import get_settings
@@ -29,6 +30,25 @@ from services.models import (
 )
 
 logger = logging.getLogger(__name__)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+async def _bind_default_member_role(db: AsyncSession, user_id: str) -> list[dict]:
+    """当用户未显式绑定任何有效角色时，自动兜底绑定内置普通成员(member)角色。"""
+    member_role = (
+        await db.execute(select(RBACRole).where(RBACRole.name == UserRole.MEMBER.value))
+    ).scalar_one_or_none()
+    if member_role is None:
+        return []
+    db.add(RBACUserRole(user_id=user_id, role_id=member_role.id))
+    await db.flush()
+    return [
+        {
+            "id": str(member_role.id),
+            "name": member_role.name,
+            "display_name": member_role.display_name,
+        }
+    ]
 
 # 用户/角色/权限管理属管理面能力，统一要求 settings.rbac 权限
 # （admin 角色持有全部权限，普通角色默认不含）
@@ -78,51 +98,30 @@ class PermissionCheck(BaseModel):
 DEFAULT_PERMISSIONS = {
     "project": [
         ("project.create", "创建项目"),
-        ("project.read", "查看项目"),
         ("project.update", "更新项目"),
         ("project.delete", "删除项目"),
     ],
-    "interpret": [
-        ("interpret.upload", "上传招标文件"),
-        ("interpret.parse", "解析招标文件"),
-        ("interpret.view", "查看解读结果"),
-    ],
-    "generate": [
-        ("generate.outline", "生成大纲"),
-        ("generate.content", "生成正文"),
-        ("generate.review", "审核内容"),
-    ],
-    "check": [
-        ("check.run", "执行检查"),
-        ("check.export", "导出检查结果"),
-        ("check.report", "生成检查报告"),
-    ],
-    "format": [
-        ("format.run", "执行格式化"),
-        ("format.template", "管理模板"),
-        ("format.config", "配置格式化"),
-    ],
     "news": [
-        ("news.monitor", "监控资讯"),
-        ("news.view", "查看资讯"),
-        ("news.manage", "管理资讯"),
+        ("news.manage", "管理与删除共享资讯"),
     ],
     "knowledge": [
         ("knowledge.create", "创建知识库"),
         ("knowledge.upload", "上传知识文档"),
-        ("knowledge.search", "搜索知识库"),
-        ("knowledge.delete", "删除知识库"),
+        ("knowledge.search", "检索引用知识库"),
+        ("knowledge.delete", "删除知识库与文档"),
     ],
     "company": [
-        ("company.read", "查看企业档案与证照"),
+        ("company.read", "查看与引用企业档案及证照"),
         ("company.write", "维护企业档案与证照"),
         ("company.sensitive", "查看与维护敏感身份信息"),
     ],
+    "format": [
+        ("format.template", "管理排版样式模板"),
+    ],
     "settings": [
-        ("settings.view", "查看设置"),
-        ("settings.llm", "配置LLM"),
-        ("settings.agent", "配置Agent"),
-        ("settings.rbac", "管理权限"),
+        ("settings.llm", "配置模型与单价"),
+        ("settings.agent", "配置智能体与Skill"),
+        ("settings.rbac", "管理成员与权限"),
     ],
     "admin": [
         ("admin.console.view", "进入管理中心与数据总览"),
@@ -135,53 +134,50 @@ DEFAULT_PERMISSIONS = {
     ],
 }
 
-# 已下线废弃的管理中心权限码，启动 seed 时幂等清理对应角色关联与权限定义
+# 已下线废弃的权限码（原管理中心 3 码 + 冗余工序/虚设 15 码），启动 seed 时幂等清理对应角色关联与权限定义
 _DEPRECATED_PERMISSION_CODES: tuple[str, ...] = (
     "admin.quota.manage",
     "admin.resources.read",
     "admin.resources.manage",
+    "project.read",
+    "interpret.upload",
+    "interpret.parse",
+    "interpret.view",
+    "generate.outline",
+    "generate.content",
+    "generate.review",
+    "check.run",
+    "check.export",
+    "check.report",
+    "format.run",
+    "format.config",
+    "news.monitor",
+    "news.view",
+    "settings.view",
+)
+
+# 存量旧版内置角色名，启动 seed 时幂等收敛至 member
+_LEGACY_ROLE_NAMES: tuple[str, ...] = (
+    "project_manager",
+    "writer",
+    "reviewer",
 )
 
 DEFAULT_ROLES = {
     "admin": {
         "display_name": "管理员",
+        "description": "系统管理员，可查看与修改全部项目，管理公共资料库、资讯中心与系统配置",
         "is_system": True,
         "permissions": "ALL",
     },
-    "project_manager": {
-        "display_name": "项目经理",
-        "is_system": False,
-        "excluded": [
-            "settings.rbac",
-            "settings.agent",
-            "admin.projects.manage",
-            "admin.usage.read",
-            "admin.sessions.manage",
-            "admin.audit.read",
-        ],
-    },
-    "writer": {
-        "display_name": "撰写员",
-        "is_system": False,
+    "member": {
+        "display_name": "普通成员",
+        "description": "独立创建与编写个人标书项目，共享查看采集资讯，检索引用企业公开资料库",
+        "is_system": True,
         "permissions": [
-            "project.create", "project.read", "project.update",
-            "interpret.upload", "interpret.parse", "interpret.view",
-            "generate.outline", "generate.content", "generate.review",
-            "check.run", "check.export",
-            "format.run",
+            "project.create",
+            "project.update",
             "knowledge.search",
-            "company.read",
-        ],
-    },
-    "reviewer": {
-        "display_name": "审核员",
-        "is_system": False,
-        "permissions": [
-            "project.read",
-            "interpret.view",
-            "generate.review",
-            "check.run", "check.export", "check.report",
-            "format.run",
             "company.read",
         ],
     },
@@ -492,9 +488,7 @@ async def remove_permission(
 
 _PRIMARY_ROLE_PRIORITY = (
     UserRole.ADMIN.value,
-    UserRole.PROJECT_MANAGER.value,
-    UserRole.WRITER.value,
-    UserRole.REVIEWER.value,
+    UserRole.MEMBER.value,
 )
 
 
@@ -503,7 +497,7 @@ def _derive_primary_role(role_names: list[str]) -> str:
     for candidate in _PRIMARY_ROLE_PRIORITY:
         if candidate in normalized:
             return candidate
-    return UserRole.WRITER.value
+    return UserRole.MEMBER.value
 
 
 async def _sync_primary_user_role(db: AsyncSession, user: User) -> str:
@@ -654,6 +648,8 @@ async def create_user(
     name = data.name.strip()
     if not email or not name:
         raise HTTPException(status_code=400, detail="姓名和邮箱不能为空")
+    if not _EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="邮箱格式不正确，请输入有效的电子邮箱地址")
 
     existing = await db.execute(
         select(User).where(func.lower(User.email) == email.lower())
@@ -678,8 +674,11 @@ async def create_user(
     if data.role_ids is not None:
         bound_roles = await _sync_user_roles(db, str(user.id), data.role_ids)
     elif data.role_name:
+        normalized_role_name = str(data.role_name).strip().lower()
+        if normalized_role_name in _LEGACY_ROLE_NAMES:
+            normalized_role_name = UserRole.MEMBER.value
         role_result = await db.execute(
-            select(RBACRole).where(RBACRole.name == data.role_name)
+            select(RBACRole).where(RBACRole.name == normalized_role_name)
         )
         role = role_result.scalar_one_or_none()
         if role:
@@ -690,6 +689,9 @@ async def create_user(
                 "name": role.name,
                 "display_name": role.display_name,
             })
+
+    if not bound_roles:
+        bound_roles = await _bind_default_member_role(db, str(user.id))
 
     await _sync_primary_user_role(db, user)
     await db.flush()
@@ -776,6 +778,8 @@ async def update_user(
         cleaned_email = data.email.strip()
         if not cleaned_email:
             raise HTTPException(status_code=400, detail="邮箱不能为空")
+        if not _EMAIL_RE.match(cleaned_email):
+            raise HTTPException(status_code=400, detail="邮箱格式不正确，请输入有效的电子邮箱地址")
         existing = await db.execute(
             select(User).where(func.lower(User.email) == cleaned_email.lower(), User.id != user.id)
         )
@@ -794,6 +798,8 @@ async def update_user(
     bound_roles: list[dict] | None = None
     if data.role_ids is not None:
         bound_roles = await _sync_user_roles(db, str(user.id), data.role_ids)
+        if not bound_roles:
+            bound_roles = await _bind_default_member_role(db, str(user.id))
         await _sync_primary_user_role(db, user)
 
     revoked_sessions = 0
@@ -879,7 +885,7 @@ async def delete_user(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("settings.rbac")),
 ):
-    from services.models import CrawlResult, MonitoringTask, Notification, Project
+    from services.models import MonitoringTask, Notification, Project
 
     result = await db.execute(
         select(User).where(User.id == user_id)
@@ -910,15 +916,14 @@ async def delete_user(
     deleted_name = user.name
     deleted_role = user.role
 
-    task_ids = [
-        row[0]
-        for row in (
-            await db.execute(select(MonitoringTask.id).where(MonitoringTask.user_id == user.id))
-        ).all()
-    ]
-    if task_ids:
-        await db.execute(sa_delete(CrawlResult).where(CrawlResult.task_id.in_(task_ids)))
-        await db.execute(sa_delete(MonitoringTask).where(MonitoringTask.user_id == user.id))
+    # 资讯中心属于全团队共享资产：删除离职成员时绝不连带清空其创建的监控任务与标讯，
+    # 而是将监控任务归属权无缝转移给执行删除操作的当前管理员账号。
+    transfer_res = await db.execute(
+        sa_update(MonitoringTask)
+        .where(MonitoringTask.user_id == user.id)
+        .values(user_id=current_user.id)
+    )
+    transferred_monitor_tasks = int(transfer_res.rowcount or 0)
     await db.execute(sa_delete(Notification).where(Notification.user_id == user.id))
     await db.execute(sa_delete(UserSession).where(UserSession.user_id == user.id))
     await db.execute(sa_delete(UserIdentity).where(UserIdentity.user_id == user.id))
@@ -938,7 +943,11 @@ async def delete_user(
         target_type="user",
         target_id=deleted_uid,
         target_name=deleted_email,
-        detail={"name": deleted_name, "role": deleted_role},
+        detail={
+            "name": deleted_name,
+            "role": deleted_role,
+            "transferred_monitor_tasks": transferred_monitor_tasks,
+        },
     )
     return {"success": True}
 
@@ -1218,15 +1227,23 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
         )
         role = existing.scalar_one_or_none()
         role_newly_created = False
+        default_desc = str(role_def.get("description") or "")
+        default_is_system = bool(role_def.get("is_system", False))
         if not role:
             role = RBACRole(
                 name=role_name,
                 display_name=role_def["display_name"],
-                is_system=role_def.get("is_system", False),
+                description=default_desc,
+                is_system=default_is_system,
             )
             db.add(role)
             await db.flush()
             role_newly_created = True
+        else:
+            if default_is_system and not role.is_system:
+                role.is_system = True
+            if default_desc and not (role.description or "").strip():
+                role.description = default_desc
 
         is_all_role = role_def.get("permissions") == "ALL"
         if is_all_role:
@@ -1271,8 +1288,90 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
     await db.flush()
 
     admin_role = (
-        await db.execute(select(RBACRole).where(RBACRole.name == "admin"))
+        await db.execute(select(RBACRole).where(RBACRole.name == UserRole.ADMIN.value))
     ).scalar_one_or_none()
+    member_role = (
+        await db.execute(select(RBACRole).where(RBACRole.name == UserRole.MEMBER.value))
+    ).scalar_one_or_none()
+
+    # 幂等迁移存量旧角色（project_manager / writer / reviewer -> member）
+    migrated_roles: list[str] = []
+    legacy_roles = (
+        await db.execute(
+            select(RBACRole).where(RBACRole.name.in_(_LEGACY_ROLE_NAMES))
+        )
+    ).scalars().all()
+    if legacy_roles:
+        legacy_role_ids = [r.id for r in legacy_roles]
+        migrated_roles = sorted(str(r.name) for r in legacy_roles)
+        legacy_user_rows = (
+            await db.execute(
+                select(RBACUserRole.user_id)
+                .where(RBACUserRole.role_id.in_(legacy_role_ids))
+                .distinct()
+            )
+        ).all()
+        legacy_user_ids = [str(row[0]) for row in legacy_user_rows if row[0]]
+
+        if legacy_user_ids and member_role is not None:
+            protected_role_ids = [member_role.id]
+            if admin_role is not None:
+                protected_role_ids.append(admin_role.id)
+            already_bound_rows = (
+                await db.execute(
+                    select(RBACUserRole.user_id)
+                    .where(
+                        RBACUserRole.user_id.in_(legacy_user_ids),
+                        RBACUserRole.role_id.in_(protected_role_ids),
+                    )
+                    .distinct()
+                )
+            ).all()
+            already_bound_ids = {str(row[0]) for row in already_bound_rows if row[0]}
+            for uid in legacy_user_ids:
+                if uid not in already_bound_ids:
+                    db.add(RBACUserRole(user_id=uid, role_id=member_role.id))
+
+        await db.execute(
+            sa_delete(RBACRolePermission).where(
+                RBACRolePermission.role_id.in_(legacy_role_ids)
+            )
+        )
+        await db.execute(
+            sa_delete(RBACUserRole).where(
+                RBACUserRole.role_id.in_(legacy_role_ids)
+            )
+        )
+        await db.execute(
+            sa_delete(RBACRole).where(RBACRole.id.in_(legacy_role_ids))
+        )
+        await db.flush()
+
+    # 将旧角色字符串或空值的非管理员用户的 User.role 统一归一化为 member
+    rbac_admin_user_ids: set[str] = set()
+    if admin_role is not None:
+        admin_ur_rows = (
+            await db.execute(
+                select(RBACUserRole.user_id).where(RBACUserRole.role_id == admin_role.id)
+            )
+        ).all()
+        rbac_admin_user_ids = {str(row[0]) for row in admin_ur_rows if row[0]}
+
+    stale_users = (
+        await db.execute(
+            select(User).where(
+                or_(
+                    User.role.in_((*_LEGACY_ROLE_NAMES, "")),
+                    User.role.is_(None),
+                )
+            )
+        )
+    ).scalars().all()
+    for stale_user in stale_users:
+        if str(stale_user.id) not in rbac_admin_user_ids:
+            stale_user.role = UserRole.MEMBER.value
+    if stale_users:
+        await db.flush()
 
     auth_required = get_settings().is_auth_required()
     admin_email, admin_password, admin_name = _get_configured_admin_credentials()
@@ -1363,6 +1462,7 @@ async def seed_rbac_defaults(db: AsyncSession) -> dict:
         "permissions_count": len(perm_map),
         "new_permissions": sorted(newly_created_codes),
         "removed_permissions": removed_permissions,
+        "migrated_roles": migrated_roles,
         "roles_count": len(DEFAULT_ROLES),
         "admin_seeded": admin_seeded,
         "admin_config_missing": admin_config_missing,

@@ -144,7 +144,7 @@ export default function AdminConsolePage() {
               lineHeight: 1.6,
             }}
           >
-            当前账号未分配管理中心（admin.*）权限。如需查看团队项目、Token 用量账单或成员动态，请联系管理员在「平台设置 → 权限管理」中授权。
+            当前账号尚未开通管理中心访问权限。如需查看团队项目、AI 用量账单或操作日志，请联系管理员在「平台设置 → 角色与权限」中授权。
           </p>
           <button
             type="button"
@@ -170,13 +170,13 @@ export default function AdminConsolePage() {
               <span>管理中心</span>
             </h2>
             <span className={`bm-badge ${authRequired ? 'bm-badge-primary' : 'bm-badge-success'}`}>
-              {authRequired
-                ? `已授权 ${visibleTabs.length} / 4 个板块`
-                : '本地单机模式'}
+              {authRequired ? '团队管理模式' : '本地单机模式'}
             </span>
           </div>
           <p className="bm-page-subtitle">
-            团队标书项目总览、招标摘要与合规风险透视、Token 成本对账与团队成员动态
+            {authRequired
+              ? '团队标书项目总览、招标摘要与合规风险透视、AI 费用对账与成员动态'
+              : '标书项目总览、招标摘要与合规风险透视、AI 用量与费用对账'}
           </p>
         </div>
 
@@ -188,7 +188,7 @@ export default function AdminConsolePage() {
               className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               <Settings size={13} />
-              <span>角色与权限矩阵</span>
+              <span>成员与权限设置</span>
             </button>
           )}
         </div>

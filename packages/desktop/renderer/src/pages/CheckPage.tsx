@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock, Trash2, Eye } from 'lucide-react';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock, Trash2, Eye, Edit3 } from 'lucide-react';
 import { checkApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
@@ -35,16 +35,16 @@ function writeStoredCheckMode(mode: CheckMode): void {
 }
 
 const REPORT_TYPE_LABELS: Record<string, string> = {
-  full_check: '全面检查',
-  fullCheck: '全面检查',
-  upload_full_check: '全面检查',
+  full_check: '全面体检',
+  fullCheck: '全面体检',
+  upload_full_check: '全面体检',
   compliance: '合规性检查',
   disqualification: '废标项检查',
   qualification: '资质核查',
   pricing: '报价核查',
   fit_score: '贴合度评分',
   fitScore: '贴合度评分',
-  selfcheck: '废标自查',
+  selfcheck: '废标自查清单',
   deposit: '保证金核查',
   signature: '签章核查',
   validity: '有效期核查',
@@ -54,14 +54,14 @@ const REPORT_TYPE_LABELS: Record<string, string> = {
   mandatoryReq: '★▲参数对照',
   doc_integrity: '文件完整性',
   docIntegrity: '文件完整性',
-  ai_text: 'AI文本检查',
-  aiTextCheck: 'AI文本检查',
-  risk_score: '风险评分',
-  riskScore: '风险评分',
-  cross_check: '交叉比对',
-  crossCheck: '交叉比对',
-  sample_report: '样品/检测报告',
-  sampleReport: '样品/检测报告',
+  ai_text: '文本质量检查',
+  aiTextCheck: '文本质量检查',
+  risk_score: '综合风险评分',
+  riskScore: '综合风险评分',
+  cross_check: '评分项交叉比对',
+  crossCheck: '评分项交叉比对',
+  sample_report: '样品与检测报告',
+  sampleReport: '样品与检测报告',
   joint_bid: '联合投标协议',
   jointBid: '联合投标协议',
   ebid_submit: '电子投标提交',
@@ -333,7 +333,291 @@ const FIELD_ZH_LABELS: Record<string, string> = {
   coverage: '已评估维度覆盖',
   blocking_reasons: '投递阻断原因',
   manual_confirm_required: '待人工确认项',
+  checked_types: '已完成核查项',
+  missing_types: '待补充核查项',
+  assessed: '已评估维度数',
+  total: '总维度数',
+  assessed_dimensions: '已评估维度',
+  missing_dimensions: '未评估维度',
+  failed_items: '不通过数',
+  pending_items: '待检测数',
+  manual_items: '待人工确认数',
+  effective_weight: '有效权重',
+  weighted_score: '加权分',
+  source_types: '来源检查项',
+  worst_source: '主要风险来源',
+  risk_level: '风险等级',
+  overall_risk: '综合风险等级',
+  status: '核查状态',
+  detail: '详情说明',
+  description: '说明',
+  suggestion: '修改建议',
+  location: '文档位置',
+  content: '内容',
+  title: '标题',
+  name: '名称',
+  score: '得分',
+  weight: '权重',
+  rate: '比率',
+  count: '数量',
+  total_count: '总数',
+  pass_rate: '通过率',
+  score_rate: '得分率',
+  max_price: '最高限价',
+  bid_price: '投标报价',
+  deviation: '偏离情况',
+  reason: '原因',
+  evidence: '核查依据',
+  message: '提示信息',
+  similarity: '相似度',
+  whitelist_filtered: '白名单过滤',
+  filtered_count: '白名单过滤条数',
+  missing_sections: '缺失章节',
+  anomalies: '异常项',
+  rare_sequences: '异常字符序列',
+  category: '类别',
+  severity: '严重程度',
+  check_type: '检查项',
+  source_report_id: '关联报告',
+  checked_at: '核查时间',
+  has_critical_issues: '存在致命问题',
+  note: '备注',
+  unit: '单位',
+  amount: '金额',
+  period: '期限',
+  deadline: '截止时间',
+  total_score: '总分',
+  obtained_score: '预计得分',
+  deducted_score: '预计扣分',
+  missing_score: '缺失项预计失分',
+  partial_score: '不完整项扣分风险',
+  max_obtainable_score: '最高预估可得',
+  sections_checked: '已检章节数',
+  word_count: '正文字数',
+  paragraph_count: '段落数',
+  risk_summary: '风险概述',
+  conclusion: '核查结论',
 };
+
+const ENUM_ZH_LABELS: Record<string, string> = {
+  critical: '极高风险',
+  high: '高风险',
+  medium: '中风险',
+  low: '低风险',
+  pass: '通过',
+  passed: '通过',
+  ok: '通过',
+  fail: '不通过',
+  failed: '不通过',
+  pending: '待检测',
+  manual: '待人工确认',
+  warning: '警告',
+  compliant: '合规',
+  non_compliant: '不合规',
+  partial: '部分响应',
+  missing: '缺失',
+  consistent: '一致',
+  inconsistent: '不一致',
+  assessed: '已评估',
+  not_assessed: '未评估',
+  skipped: '已跳过',
+  llm: 'AI 深度核查',
+  rule: '规则核查',
+  hybrid: '规则 + AI 联合核查',
+};
+
+const KEY_TOKEN_ZH: Record<string, string> = {
+  total: '总',
+  count: '数量',
+  rate: '比率',
+  ratio: '比例',
+  percent: '占比',
+  score: '评分',
+  risk: '风险',
+  level: '等级',
+  status: '状态',
+  item: '项',
+  items: '明细项',
+  check: '核查',
+  checks: '核查项',
+  issue: '问题',
+  issues: '问题',
+  missing: '缺失',
+  passed: '通过',
+  pass: '通过',
+  failed: '未通过',
+  fail: '未通过',
+  valid: '有效',
+  invalid: '无效',
+  summary: '汇总',
+  detail: '详情',
+  details: '详情',
+  price: '报价',
+  pricing: '报价',
+  amount: '金额',
+  date: '日期',
+  days: '天数',
+  list: '清单',
+  name: '名称',
+  type: '类型',
+  types: '类型',
+  reason: '原因',
+  reasons: '原因',
+  warning: '警告',
+  warnings: '警告',
+  error: '异常',
+  errors: '异常',
+  info: '信息',
+  result: '结果',
+  results: '结果',
+  doc: '文档',
+  file: '文件',
+  files: '文件',
+  bid: '投标',
+  tender: '招标',
+  section: '章节',
+  sections: '章节',
+  clause: '条款',
+  clauses: '条款',
+  cert: '证书',
+  seal: '签章',
+  sign: '签字',
+  manual: '人工',
+  auto: '自动',
+  confirm: '确认',
+  confirmed: '已确认',
+  coverage: '覆盖度',
+  dimension: '维度',
+  dimensions: '维度',
+  report: '报告',
+  reports: '报告',
+  max: '最高',
+  min: '最低',
+  avg: '平均',
+  source: '来源',
+  target: '目标',
+  match: '匹配',
+  matched: '已匹配',
+  unmatched: '未匹配',
+  filter: '过滤',
+  filtered: '已过滤',
+  duplicate: '重复',
+  similarity: '相似度',
+  text: '文本',
+  quality: '质量',
+  format: '格式',
+  integrity: '完整性',
+  consistency: '一致性',
+  qualification: '资质',
+  deposit: '保证金',
+  validity: '有效期',
+  signature: '签章',
+  mandatory: '强制参数',
+  compliance: '合规性',
+  disqualification: '废标项',
+};
+
+function translateKeyToZh(rawKey: string): string {
+  const key = rawKey.trim();
+  if (!key) return '补充指标';
+  if (/[\u4e00-\u9fa5]/.test(key)) return key;
+  const direct =
+    FIELD_ZH_LABELS[key] ||
+    FIELD_ZH_LABELS[key.toLowerCase()] ||
+    DIMENSION_LABELS[key] ||
+    DIMENSION_LABELS[key.toLowerCase()] ||
+    REPORT_TYPE_LABELS[key] ||
+    REPORT_TYPE_LABELS[key.toLowerCase()] ||
+    CHECK_TYPE_LABELS[key] ||
+    CHECK_TYPE_LABELS[key.toLowerCase()];
+  if (direct) return direct;
+
+  const tokens = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[_\-\s]+/)
+    .filter(Boolean);
+  const translated = tokens.map((tok) => KEY_TOKEN_ZH[tok]).filter(Boolean);
+  if (translated.length > 0) {
+    return Array.from(new Set(translated)).join('');
+  }
+  return '其他核查指标';
+}
+
+const CHECK_CODE_PATTERN =
+  /\b(doc_integrity|fit_score|ai_text|cross_check|sample_report|joint_bid|ebid_submit|pricing_logic|risk_score|full_check|upload_full_check|mandatoryReq|docIntegrity|aiTextCheck|riskScore|crossCheck|sampleReport|jointBid|ebidSubmit|pricingLogic|fitScore|fullCheck|disqualification|qualification|mandatory|compliance|consistency|duplicate|signature|validity|deposit|pricing|selfcheck)\b/g;
+
+function humanizeCheckText(text: string): string {
+  if (!text) return '';
+  return text.replace(CHECK_CODE_PATTERN, (matched) => REPORT_TYPE_LABELS[matched] || matched);
+}
+
+function extractReportId(obj: unknown, fallbackId?: string | null): string | undefined {
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    const rec = obj as Record<string, unknown>;
+    if (typeof rec.report_id === 'string' && rec.report_id.trim()) {
+      return rec.report_id.trim();
+    }
+    if (rec.result && typeof rec.result === 'object' && !Array.isArray(rec.result)) {
+      const innerRes = rec.result as Record<string, unknown>;
+      if (typeof innerRes.report_id === 'string' && innerRes.report_id.trim()) {
+        return innerRes.report_id.trim();
+      }
+    }
+    if (rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)) {
+      const innerData = rec.data as Record<string, unknown>;
+      if (typeof innerData.report_id === 'string' && innerData.report_id.trim()) {
+        return innerData.report_id.trim();
+      }
+    }
+  }
+  if (typeof fallbackId === 'string' && fallbackId.trim()) {
+    return fallbackId.trim();
+  }
+  return undefined;
+}
+
+function isSkippedMissingTenderEntry(rawEntry: Record<string, unknown>): boolean {
+  if (rawEntry.skipped === true || rawEntry.status === 'skipped') return true;
+  if (rawEntry.success === false && typeof rawEntry.error === 'string') {
+    const err = rawEntry.error;
+    return (
+      err.includes('未提供招标文件') ||
+      err.includes('缺少招标文件') ||
+      err.includes('未上传招标文件') ||
+      err.includes('已跳过该比对项')
+    );
+  }
+  return false;
+}
+
+function formatCoverageSummary(cov: unknown): string {
+  if (!cov) return '-';
+  if (typeof cov !== 'object' || Array.isArray(cov)) {
+    return renderScalarValue(cov);
+  }
+  const obj = cov as Record<string, unknown>;
+  if (typeof obj.assessed === 'number' && typeof obj.total === 'number') {
+    const missingDims = Array.isArray(obj.missing_dimensions)
+      ? obj.missing_dimensions.map((d) => DIMENSION_LABELS[String(d)] || translateKeyToZh(String(d))).filter(Boolean)
+      : [];
+    const base = `已评估 ${obj.assessed}/${obj.total} 个风控维度`;
+    return missingDims.length > 0 ? `${base}（待补评：${missingDims.join('、')}）` : `${base}（全维度覆盖）`;
+  }
+  if (Array.isArray(obj.checked_types) || Array.isArray(obj.missing_types)) {
+    const checked = Array.isArray(obj.checked_types)
+      ? obj.checked_types.map((t) => getReportTypeLabel(String(t))).filter(Boolean)
+      : [];
+    const missing = Array.isArray(obj.missing_types)
+      ? obj.missing_types.map((t) => getReportTypeLabel(String(t))).filter(Boolean)
+      : [];
+    if (missing.length === 0) {
+      return `自动核查已全部覆盖（已完成 ${checked.length} 项）`;
+    }
+    return `已完成 ${checked.length} 项自动核查，待补充 ${missing.length} 项（${missing.join('、')}）`;
+  }
+  return renderScalarValue(obj);
+}
 
 function strVal(obj: Record<string, unknown>, ...keys: string[]): string {
   for (const key of keys) {
@@ -630,28 +914,67 @@ function getBucketStyle(bucket: StatusBucket): { bg: string; color: string; bord
   return { bg: '#ecfdf5', color: '#059669', border: '#a7f3d0', rowBg: '#ffffff' };
 }
 
-function renderScalarValue(val: unknown): string {
+function renderScalarValue(val: unknown, depth = 0): string {
   if (val === null || val === undefined) return '-';
   if (typeof val === 'boolean') return val ? '是' : '否';
-  if (typeof val === 'number' || typeof val === 'string') return String(val);
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '-';
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s) return '-';
+    const lower = s.toLowerCase();
+    if (ENUM_ZH_LABELS[lower]) return ENUM_ZH_LABELS[lower];
+    if (DIMENSION_LABELS[s]) return DIMENSION_LABELS[s];
+    if (REPORT_TYPE_LABELS[s]) return REPORT_TYPE_LABELS[s];
+    if (CHECK_TYPE_LABELS[s]) return CHECK_TYPE_LABELS[s];
+    return humanizeCheckText(s);
+  }
   if (Array.isArray(val)) {
     if (val.length === 0) return '无';
-    return val.map((v) => (typeof v === 'object' ? JSON.stringify(v) : String(v))).join('、');
+    if (depth >= 4) return `共 ${val.length} 项`;
+    const hasObjects = val.some((v) => v && typeof v === 'object' && !Array.isArray(v));
+    const parts = val
+      .map((v) => {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const inner = renderScalarValue(v, depth + 1);
+          return inner && inner !== '-' ? `（${inner}）` : '';
+        }
+        return renderScalarValue(v, depth + 1);
+      })
+      .filter((s) => s && s !== '-');
+    if (parts.length === 0) return '无';
+    return parts.join(hasObjects ? '；' : '、');
   }
   if (typeof val === 'object') {
-    return Object.entries(val as Record<string, unknown>)
-      .map(([k, v]) => `${FIELD_ZH_LABELS[k] || DIMENSION_LABELS[k] || k}: ${renderScalarValue(v)}`)
+    if (depth >= 4) return '包含子项明细';
+    const entries = Object.entries(val as Record<string, unknown>).filter(
+      ([, v]) => v !== undefined && v !== null && v !== '',
+    );
+    if (entries.length === 0) return '无';
+    return entries
+      .map(([k, v]) => `${translateKeyToZh(k)}：${renderScalarValue(v, depth + 1)}`)
       .join('；');
   }
   return String(val);
 }
 
+function splitRadarLabel(label: string): string[] {
+  const clean = label.trim();
+  if (clean.length <= 5) return [clean];
+  const sepIdx = clean.indexOf('与');
+  if (sepIdx >= 2 && sepIdx <= clean.length - 2) {
+    return [clean.slice(0, sepIdx + 1), clean.slice(sepIdx + 1)];
+  }
+  const mid = Math.ceil(clean.length / 2);
+  return [clean.slice(0, mid), clean.slice(mid)];
+}
+
 function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: number }> }) {
   if (entries.length < 3) return null;
-  const size = 210;
-  const cx = size / 2;
-  const cy = size / 2;
-  const radius = 72;
+  const vbWidth = 330;
+  const vbHeight = 258;
+  const cx = vbWidth / 2;
+  const cy = vbHeight / 2 + 2;
+  const radius = 68;
   const count = entries.length;
 
   const pointAt = (idx: number, ratio: number) => {
@@ -659,6 +982,8 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
     return {
       x: cx + Math.cos(angle) * radius * ratio,
       y: cy + Math.sin(angle) * radius * ratio,
+      cos: Math.cos(angle),
+      sin: Math.sin(angle),
     };
   };
 
@@ -667,7 +992,13 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
   const polyPath = dataPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
   return (
-    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ flexShrink: 0 }} aria-label="五维风险雷达图">
+    <svg
+      width={290}
+      height={226}
+      viewBox={`0 0 ${vbWidth} ${vbHeight}`}
+      style={{ width: '100%', maxWidth: '296px', height: 'auto', flexShrink: 0, display: 'block' }}
+      aria-label="五维风险雷达图"
+    >
       {rings.map((r) => {
         const pts = entries.map((_, i) => pointAt(i, r)).map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
         return (
@@ -683,26 +1014,43 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
       })}
       {entries.map((entry, idx) => {
         const end = pointAt(idx, 1);
-        const lbl = pointAt(idx, 1.24);
+        const isVerticalAxis = Math.abs(end.cos) < 0.22;
+        const textAnchor: 'start' | 'middle' | 'end' = isVerticalAxis
+          ? 'middle'
+          : end.cos > 0
+            ? 'start'
+            : 'end';
+        const lblRatio = isVerticalAxis ? 1.24 : 1.16;
+        const lbl = pointAt(idx, lblRatio);
+        const lines = splitRadarLabel(entry.label);
+        const lineHeight = 13;
+        const startY = lbl.y - ((lines.length - 1) * lineHeight) / 2;
+
         return (
           <g key={entry.label}>
             <line x1={cx} y1={cy} x2={end.x} y2={end.y} stroke="var(--color-border)" strokeWidth="1" />
             <text
               x={lbl.x}
-              y={lbl.y}
-              textAnchor="middle"
+              y={startY}
+              textAnchor={textAnchor}
               dominantBaseline="middle"
-              fontSize="10"
+              fontSize="11"
               fill="var(--color-text-secondary)"
             >
-              {entry.label.slice(0, 6)}
+              {lines.map((line, li) => (
+                <tspan key={li} x={lbl.x} dy={li === 0 ? 0 : lineHeight}>
+                  {line}
+                </tspan>
+              ))}
             </text>
           </g>
         );
       })}
       <polygon points={polyPath} fill="rgba(220, 38, 38, 0.16)" stroke="#dc2626" strokeWidth="1.8" />
       {dataPoints.map((p, idx) => (
-        <circle key={idx} cx={p.x} cy={p.y} r="3" fill="#dc2626" />
+        <circle key={idx} cx={p.x} cy={p.y} r="3.2" fill="#dc2626">
+          <title>{`${entries[idx].label}：${entries[idx].score} 分`}</title>
+        </circle>
       ))}
     </svg>
   );
@@ -845,7 +1193,22 @@ function StructuredCheckView({
         : 'bm-callout-success';
   const riskLabel = riskLevel === 'high' || riskLevel === 'critical' ? '高风险' : riskLevel === 'medium' ? '中风险' : '低风险';
 
+  const rawRecord = (raw && typeof raw === 'object' && !Array.isArray(raw))
+    ? (raw as Record<string, unknown>)
+    : {};
+  const isSkippedNoTender = isSkippedMissingTenderEntry(rawRecord);
+
   const q = searchQuery.trim().toLowerCase();
+
+  // ── 渲染未传招标文件自动跳过态（中性样式，非异常） ──
+  if (isSkippedNoTender && Object.keys(payload).length === 0) {
+    return (
+      <div className="bm-callout bm-callout-info">
+        <Info size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+        <span>未对比（未传招标文件）：当前未上传招标文件，已自动跳过该招投标比对项。如需核查，请补充上传招标文件后重新检查。</span>
+      </div>
+    );
+  }
 
   // ── 渲染错误态 ──
   if (failed && errorMessage && Object.keys(payload).length === 0) {
@@ -860,13 +1223,13 @@ function StructuredCheckView({
   return (
     <div style={{ minWidth: 0, maxWidth: '100%' }}>
       {failed && errorMessage && (
-        <div className="bm-callout bm-callout-danger" style={{ marginBottom: '12px' }}>
-          <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>执行告警：{errorMessage}</span>
+        <div className={`bm-callout ${isSkippedNoTender ? 'bm-callout-info' : 'bm-callout-danger'}`} style={{ marginBottom: '12px' }}>
+          {isSkippedNoTender ? <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} /> : <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />}
+          <span>{isSkippedNoTender ? '未对比（未传招标文件）：该项需对照招标文件，已自动跳过。' : `执行告警：${errorMessage}`}</span>
         </div>
       )}
 
-      {!compact && (
+      {!compact && !isSelfcheckMode && (
         <div
           className={`bm-callout ${riskCalloutClass}`}
           style={{
@@ -916,27 +1279,52 @@ function StructuredCheckView({
       {/* ════════════════ 模式 S: 20 项废标自查四态视图 (selfcheck) ════════════════ */}
       {isSelfcheckMode && (() => {
         const items = extractSelfcheckItems(payload);
-        const passCnt = items.filter((i) => (i.isManualItem ? Boolean(manualChecked[i.id]) : i.status === 'pass')).length;
-        const failCnt = items.filter((i) => i.status === 'fail').length;
-        const pendingCnt = items.filter((i) => i.status === 'pending').length;
-        const manualCnt = items.filter((i) => i.isManualItem).length;
-        const manualUncheckedCnt = items.filter((i) => i.isManualItem && !manualChecked[i.id]).length;
+        const canEditManual = Boolean(onSaveSelfcheckManual);
+        const confirmedFromPayload = new Set<string>(
+          Array.isArray(payload.manual_confirmed_ids)
+            ? payload.manual_confirmed_ids.map((x) => String(x).trim()).filter(Boolean)
+            : [],
+        );
 
-        const canSubmit = Boolean(payload.can_submit) && failCnt === 0;
+        // 四态严格互斥且完备（pass + fail + pending + manual 恒等于总项数，不超 20 项）
+        const enrichedItems = items.map((it) => {
+          const initialChecked = it.isManualItem && (it.status === 'pass' || confirmedFromPayload.has(it.id));
+          const isManualConfirmed = it.isManualItem
+            ? (canEditManual ? (it.id in manualChecked ? Boolean(manualChecked[it.id]) : initialChecked) : initialChecked)
+            : false;
+          const effectiveStatus: 'pass' | 'fail' | 'pending' | 'manual' = it.isManualItem
+            ? (isManualConfirmed ? 'pass' : 'manual')
+            : it.status;
+          return { ...it, initialChecked, isManualConfirmed, effectiveStatus };
+        });
+
+        const currentConfirmations: Record<string, boolean> = {};
+        for (const it of enrichedItems) {
+          if (it.isManualItem) {
+            currentConfirmations[it.id] = it.isManualConfirmed;
+          }
+        }
+
+        const passCnt = enrichedItems.filter((i) => i.effectiveStatus === 'pass').length;
+        const failCnt = enrichedItems.filter((i) => i.effectiveStatus === 'fail').length;
+        const pendingCnt = enrichedItems.filter((i) => i.effectiveStatus === 'pending').length;
+        const manualPendingCnt = enrichedItems.filter((i) => i.effectiveStatus === 'manual').length;
+        const manualTotalCnt = enrichedItems.filter((i) => i.isManualItem).length;
+        const hasUnsavedManual =
+          canEditManual &&
+          enrichedItems.some((i) => i.isManualItem && i.isManualConfirmed !== i.initialChecked);
+
+        const canSubmit = Boolean(payload.can_submit) && failCnt === 0 && pendingCnt === 0;
         const blockingReasons = Array.isArray(payload.blocking_reasons)
-          ? payload.blocking_reasons.map((x) => String(x)).filter(Boolean)
+          ? payload.blocking_reasons.map((x) => humanizeCheckText(String(x))).filter(Boolean)
           : [];
-        const manualRequiredList = Array.isArray(payload.manual_confirm_required)
-          ? payload.manual_confirm_required.map((x) => String(x)).filter(Boolean)
-          : [];
+        const manualUncheckedItems = enrichedItems.filter((i) => i.isManualItem && !i.isManualConfirmed);
         const covObj = (payload.coverage && typeof payload.coverage === 'object')
           ? (payload.coverage as Record<string, unknown>)
           : null;
 
-        const filteredItems = items.filter((it) => {
-          if (selfcheckFilter === 'manual') {
-            if (!it.isManualItem) return false;
-          } else if (selfcheckFilter !== 'all' && it.status !== selfcheckFilter) {
+        const filteredItems = enrichedItems.filter((it) => {
+          if (selfcheckFilter !== 'all' && it.effectiveStatus !== selfcheckFilter) {
             return false;
           }
           if (q) {
@@ -954,9 +1342,12 @@ function StructuredCheckView({
               style={{ flexDirection: 'column', gap: '8px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', width: '100%' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px', flexWrap: 'wrap' }}>
                   {canSubmit ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
-                  <span>{canSubmit ? '投递就绪：全部自动核查项已通过，满足投递条件' : '存在阻断项，当前暂不建议投递'}</span>
+                  <span>{canSubmit ? '投递就绪：全部自动核查项已通过，满足投递条件' : '存在阻断或待检项，当前暂不建议直接投递'}</span>
+                  {hasUnsavedManual && (
+                    <span className="bm-badge bm-badge-warning">人工核销有未保存修改</span>
+                  )}
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   {onRerunSelfcheckMissing && pendingCnt > 0 && (
@@ -970,15 +1361,15 @@ function StructuredCheckView({
                       <span>{selfcheckBusy ? '补跑中...' : `补跑缺失自动项 (${pendingCnt})`}</span>
                     </button>
                   )}
-                  {onSaveSelfcheckManual && manualCnt > 0 && (
+                  {onSaveSelfcheckManual && manualTotalCnt > 0 && (
                     <button
                       type="button"
                       disabled={selfcheckBusy}
-                      onClick={() => void onSaveSelfcheckManual(manualChecked)}
-                      className="bm-btn bm-btn-primary bm-btn-sm"
+                      onClick={() => void onSaveSelfcheckManual(currentConfirmations)}
+                      className={`bm-btn bm-btn-sm ${hasUnsavedManual ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
                     >
                       <ClipboardCheck size={13} />
-                      <span>{selfcheckBusy ? '保存中...' : '保存人工确认状态'}</span>
+                      <span>{selfcheckBusy ? '保存中...' : hasUnsavedManual ? '保存人工核销记录 *' : '保存人工核销记录'}</span>
                     </button>
                   )}
                 </div>
@@ -989,20 +1380,25 @@ function StructuredCheckView({
                   {blockingReasons.join('；')}
                 </div>
               )}
-              {(manualRequiredList.length > 0 || manualUncheckedCnt > 0) && (
+              {manualUncheckedItems.length > 0 && (
                 <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
-                  <strong>需人工确认项（线下盖章/密封/原件核验）：</strong>
-                  {manualRequiredList.length > 0 ? manualRequiredList.join('、') : `剩余 ${manualUncheckedCnt} 项待勾选确认`}
+                  <strong>待线下核验项（盖章 / 密封 / 原件核验）：</strong>
+                  {manualUncheckedItems.map((i) => `${i.id} ${i.name}`).join('；')}
+                </div>
+              )}
+              {!canEditManual && manualTotalCnt > 0 && (
+                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                  提示：仅站内项目支持保存人工核销记录，当前外部上传模式仅供核对参考。
                 </div>
               )}
               {covObj && (
-                <div style={{ fontSize: '12px', opacity: 0.9 }}>
-                  覆盖度：{renderScalarValue(covObj)}
+                <div style={{ fontSize: '12px', opacity: 0.92 }}>
+                  核查覆盖：{formatCoverageSummary(covObj)}
                 </div>
               )}
             </div>
 
-            {/* 四态统计 KPI */}
+            {/* 四态统计 KPI（四项严格互斥，总和等于 20 项） */}
             <div className="bm-kpi-grid">
               <div className="bm-kpi-card bm-kpi-accent-success">
                 <span className="bm-kpi-label">已通过</span>
@@ -1016,21 +1412,21 @@ function StructuredCheckView({
                 <span className="bm-kpi-label">待检测</span>
                 <div className="bm-kpi-value" style={{ color: pendingCnt > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>{pendingCnt}</div>
               </div>
-              <div className="bm-kpi-card bm-kpi-accent-primary">
-                <span className="bm-kpi-label">人工确认</span>
-                <div className="bm-kpi-value" style={{ color: 'var(--color-primary)' }}>{manualCnt}</div>
+              <div className={`bm-kpi-card ${manualPendingCnt > 0 ? 'bm-kpi-accent-primary' : 'bm-kpi-accent-neutral'}`}>
+                <span className="bm-kpi-label">待人工确认</span>
+                <div className="bm-kpi-value" style={{ color: manualPendingCnt > 0 ? 'var(--color-primary)' : 'var(--color-text)' }}>{manualPendingCnt}</div>
               </div>
             </div>
 
-            {/* 四态筛选条 */}
+            {/* 四态筛选条（与上方 KPI 统计口径 100% 一致） */}
             <div className="bm-toolbar">
               <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="自查清单状态筛选">
                 {([
-                  { key: 'all' as const, label: '全部', count: items.length },
+                  { key: 'all' as const, label: '全部', count: enrichedItems.length },
                   { key: 'fail' as const, label: '不通过', count: failCnt },
                   { key: 'pending' as const, label: '待检测', count: pendingCnt },
-                  { key: 'manual' as const, label: '人工确认', count: manualCnt },
-                  { key: 'pass' as const, label: '通过', count: items.filter((i) => i.status === 'pass').length },
+                  { key: 'manual' as const, label: '待人工确认', count: manualPendingCnt },
+                  { key: 'pass' as const, label: '已通过', count: passCnt },
                 ]).map((tab) => (
                   <button
                     key={tab.key}
@@ -1072,38 +1468,39 @@ function StructuredCheckView({
                     <th style={{ width: '92px' }}>编号</th>
                     <th style={{ width: '110px' }}>分类</th>
                     <th>自查项目</th>
-                    <th style={{ width: '130px' }}>当前状态</th>
+                    <th style={{ width: '150px' }}>当前状态</th>
                     <th>详情与处理建议</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredItems.map((it) => {
-                    const isManualConfirmed = it.isManualItem && Boolean(manualChecked[it.id]);
-                    const badgeCls = it.isManualItem
-                      ? (isManualConfirmed ? 'bm-badge-success' : 'bm-badge-primary')
-                      : it.status === 'pass'
-                        ? 'bm-badge-success'
-                        : it.status === 'fail'
-                          ? 'bm-badge-danger'
+                  {filteredItems.length > 0 ? filteredItems.map((it) => {
+                    const badgeCls = it.effectiveStatus === 'pass'
+                      ? 'bm-badge-success'
+                      : it.effectiveStatus === 'fail'
+                        ? 'bm-badge-danger'
+                        : it.effectiveStatus === 'manual'
+                          ? 'bm-badge-primary'
                           : 'bm-badge-warning';
                     const statusText = it.isManualItem
-                      ? (isManualConfirmed ? '已人工确认' : '待人工确认')
-                      : it.status === 'pass'
+                      ? (it.isManualConfirmed ? '已人工确认' : '待人工确认')
+                      : it.effectiveStatus === 'pass'
                         ? '已通过'
-                        : it.status === 'fail'
+                        : it.effectiveStatus === 'fail'
                           ? '不通过'
                           : '待检测';
+                    const displayDetail = humanizeCheckText(it.detail);
+                    const displaySuggestion = humanizeCheckText(it.suggestion);
                     return (
-                      <tr key={it.id} style={it.status === 'fail' ? { background: '#fffafa' } : undefined}>
+                      <tr key={it.id} style={it.effectiveStatus === 'fail' ? { background: '#fffafa' } : undefined}>
                         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{it.id}</td>
                         <td><span className="bm-badge bm-badge-neutral">{it.category || '常规'}</span></td>
                         <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{it.name}</td>
                         <td>
-                          {it.isManualItem ? (
+                          {it.isManualItem && canEditManual ? (
                             <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
                               <input
                                 type="checkbox"
-                                checked={isManualConfirmed}
+                                checked={it.isManualConfirmed}
                                 onChange={(e) =>
                                   setManualChecked((prev) => ({ ...prev, [it.id]: e.target.checked }))
                                 }
@@ -1111,18 +1508,29 @@ function StructuredCheckView({
                               />
                               <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
                             </label>
+                          ) : it.isManualItem ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '3px' }}>
+                              <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
+                              <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>仅站内项目可保存核销</span>
+                            </div>
                           ) : (
                             <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
                           )}
                         </td>
                         <td style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
-                          {it.detail && <div>{it.detail}</div>}
-                          {it.suggestion && <div style={{ color: 'var(--color-primary)', marginTop: '3px' }}>建议：{it.suggestion}</div>}
-                          {!it.detail && !it.suggestion && '-'}
+                          {displayDetail && <div>{displayDetail}</div>}
+                          {displaySuggestion && <div style={{ color: 'var(--color-primary)', marginTop: '3px' }}>建议：{displaySuggestion}</div>}
+                          {!displayDetail && !displaySuggestion && '-'}
                         </td>
                       </tr>
                     );
-                  })}
+                  }) : (
+                    <tr>
+                      <td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
+                        当前筛选条件下无匹配自查项
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
@@ -1369,7 +1777,7 @@ function StructuredCheckView({
           if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
             for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
               extraSummaryEntries.push({
-                label: FIELD_ZH_LABELS[k] || CHECK_TYPE_LABELS[k] || k,
+                label: translateKeyToZh(k),
                 value: renderScalarValue(v),
               });
             }
@@ -1531,7 +1939,75 @@ function StructuredCheckView({
               </div>
             </div>
 
-            {/* 5 列招投标逐点对比明细表 */}
+            {/* 5 列招投标逐点对比明细表（移动端自动切换卡片列表防横向溢出） */}
+            {isMobile ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {filteredRows.length > 0 ? filteredRows.map((row) => {
+                  const sty = getBucketStyle(row.bucket);
+                  const badgeCls = row.bucket === 'pass' ? 'bm-badge-success' : row.bucket === 'fail' ? 'bm-badge-danger' : 'bm-badge-warning';
+                  const sevCls = row.severity === 'critical' ? 'bm-badge-danger' : row.severity === 'major' ? 'bm-badge-warning' : 'bm-badge-neutral';
+                  return (
+                    <div
+                      key={row.rowKey}
+                      style={{
+                        padding: '12px',
+                        borderRadius: '10px',
+                        border: '1px solid var(--color-border)',
+                        borderLeft: `3px solid ${sty.color}`,
+                        background: sty.rowBg,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, fontSize: '12px' }}>{row.idLabel}</span>
+                          {row.marker === '★' && <span className="bm-badge bm-badge-danger" style={{ height: '20px', fontSize: '11px' }}>★ 强制</span>}
+                          {row.marker === '▲' && <span className="bm-badge bm-badge-warning" style={{ height: '20px', fontSize: '11px' }}>▲ 重要</span>}
+                          {row.category && <span className="bm-badge bm-badge-neutral" style={{ height: '20px', fontSize: '11px' }}>{row.category}</span>}
+                          {row.scoreLabel && <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>{row.scoreLabel}</span>}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                          <span className={`bm-badge ${badgeCls}`}>{row.statusLabel}</span>
+                          {row.severityLabel && <span className={`bm-badge ${sevCls}`}>{row.severityLabel}</span>}
+                        </div>
+                      </div>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.5 }}>
+                        {row.requirement}
+                      </div>
+                      {row.requirementSub && (
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>{row.requirementSub}</div>
+                      )}
+                      <div style={{ fontSize: '12.5px', lineHeight: 1.55, padding: '8px 10px', borderRadius: '6px', background: 'var(--color-surface)', border: '1px solid var(--color-border)' }}>
+                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginBottom: '3px' }}>投标响应</div>
+                        {row.response ? (
+                          <div style={{ color: 'var(--color-text-body)' }}>{row.response}</div>
+                        ) : row.isSelfcheckPending ? (
+                          <div style={{ color: 'var(--color-warning-hover)', fontStyle: 'italic' }}>待核查（需运行对应专项检查）</div>
+                        ) : (
+                          <div style={{ color: 'var(--color-danger)', fontStyle: 'italic', fontWeight: 500 }}>未找到明确响应内容</div>
+                        )}
+                      </div>
+                      {row.gapAnalysis && (
+                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
+                          <strong>差距分析：</strong>{row.gapAnalysis}
+                        </div>
+                      )}
+                      {row.suggestion && (
+                        <div style={{ color: '#1e40af', background: 'var(--color-primary-light)', padding: '6px 9px', borderRadius: '6px', border: '1px solid var(--color-primary-border)', fontSize: '12px', lineHeight: 1.55 }}>
+                          <strong>修改建议：</strong>{row.suggestion}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }) : (
+                  <div style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
+                    {allRows.length === 0 ? '未检出明细条目' : '当前筛选或搜索条件下无匹配项'}
+                  </div>
+                )}
+              </div>
+            ) : (
             <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
               <table className="bm-table" style={{ tableLayout: 'fixed', minWidth: '820px' }}>
                 <thead>
@@ -1655,6 +2131,7 @@ function StructuredCheckView({
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         );
       })()}
@@ -1753,13 +2230,14 @@ function StructuredCheckView({
           'internal_duplicate', 'external_similarity', 'template_traces', 'paraphrase_detected', 'algorithm_scores',
           'risk_level', 'overall_risk', 'has_critical_issues', 'warnings', 'success', 'error',
           'source', 'project_id', 'bid_filename', 'tender_filename',
+          'veto', 'veto_reasons', 'coverage', 'report_id', 'check_type', 'cancelled', 'method',
         ]);
         const remainingEntries = Object.entries(payload).filter(([k, v]) => !consumedKeys.has(k) && v !== undefined && v !== null && v !== '');
 
         const isRiskScoreType = checkType === 'riskScore' || payload.composite_score !== undefined;
         const isVetoTriggered = Boolean(payload.veto);
         const vetoReasons = Array.isArray(payload.veto_reasons)
-          ? payload.veto_reasons.map((x) => String(x)).filter(Boolean)
+          ? payload.veto_reasons.map((x) => humanizeCheckText(String(x))).filter(Boolean)
           : [];
         const evalCoverage = payload.coverage;
         const radarEntries = dimensions
@@ -1776,7 +2254,7 @@ function StructuredCheckView({
                   Number.isNaN(Number(obj.score));
                 if (isNotAssessed) return null;
                 return {
-                  label: DIMENSION_LABELS[dk] || dk,
+                  label: DIMENSION_LABELS[dk] || translateKeyToZh(dk),
                   score: Number(obj.score),
                 };
               })
@@ -1846,7 +2324,11 @@ function StructuredCheckView({
                       <span style={{ fontSize: '13px', fontWeight: 600, marginLeft: '2px' }}>{scoreSuffix}</span>
                     </div>
                     <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                      {higherIsBetter ? '满分 100' : '越低越安全'}
+                      {higherIsBetter
+                        ? '越高越好（满分 100）'
+                        : scoreSuffix === '%'
+                          ? '重复度越低越好'
+                          : '风险分越低越安全'}
                     </div>
                   </div>
                   <div style={{ flex: 1, minWidth: isMobile ? 0 : '200px' }}>
@@ -1855,7 +2337,7 @@ function StructuredCheckView({
                       <span className={`bm-badge ${badgeCls}`}>{riskLabel}</span>
                       {evalCoverage !== undefined && evalCoverage !== null && (
                         <span className="bm-badge bm-badge-primary">
-                          已评估覆盖度：{typeof evalCoverage === 'object' ? renderScalarValue(evalCoverage) : String(evalCoverage)}
+                          {formatCoverageSummary(evalCoverage)}
                         </span>
                       )}
                       {typeof payload.method === 'string' && (
@@ -1867,7 +2349,7 @@ function StructuredCheckView({
                               ? '规则核查'
                               : payload.method.toLowerCase() === 'hybrid'
                                 ? '规则 + AI 联合核查'
-                                : payload.method}
+                                : translateKeyToZh(payload.method)}
                         </span>
                       )}
                     </div>
@@ -1878,7 +2360,7 @@ function StructuredCheckView({
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px', fontSize: '12px', color: 'var(--color-text-body)' }}>
                         {Object.entries(algoScores).map(([ak, av]) => (
                           <span key={ak} style={{ background: 'var(--color-surface-subtle)', padding: '3px 9px', borderRadius: '6px', border: '1px solid var(--color-border)' }}>
-                            {FIELD_ZH_LABELS[ak] || ak}：<strong>{typeof av === 'number' ? `${Math.round(av * 100)}%` : String(av)}</strong>
+                            {translateKeyToZh(ak)}：<strong>{typeof av === 'number' ? `${Math.round(av * 100)}%` : renderScalarValue(av)}</strong>
                           </span>
                         ))}
                       </div>
@@ -1915,10 +2397,11 @@ function StructuredCheckView({
                     const dimScore = isNotAssessed ? 0 : Number(obj.score);
                     const dimWeight = typeof obj.weight === 'number' ? `${Math.round(obj.weight * 100)}%` : '';
                     const dimColor = isNotAssessed ? '#94a3b8' : getScoreColor(dimScore, !isRiskScoreType);
-                    const dimTitle = DIMENSION_LABELS[dimKey] || dimKey;
-                    const dimDetail =
+                    const dimTitle = DIMENSION_LABELS[dimKey] || translateKeyToZh(dimKey);
+                    const dimDetail = humanizeCheckText(
                       strVal(obj, 'detail', 'description') ||
-                      (isNotAssessed ? '尚未运行对应专项检查，未计入综合风险分' : '');
+                      (isNotAssessed ? '尚未运行对应专项检查，未计入综合风险分' : ''),
+                    );
 
                     return (
                       <div
@@ -2149,7 +2632,7 @@ function StructuredCheckView({
                       >
                         {idx + 1}
                       </span>
-                      <span>{sug}</span>
+                      <span>{humanizeCheckText(sug)}</span>
                     </div>
                   ))}
                 </div>
@@ -2170,7 +2653,7 @@ function StructuredCheckView({
                     {remainingEntries.map(([k, v]) => (
                       <tr key={k}>
                         <td style={{ fontWeight: 600, color: 'var(--color-text)', verticalAlign: 'top' }}>
-                          {FIELD_ZH_LABELS[k] || DIMENSION_LABELS[k] || CHECK_TYPE_LABELS[k] || k}
+                          {translateKeyToZh(k)}
                         </td>
                         <td style={{ color: 'var(--color-text-body)', lineHeight: 1.6, wordBreak: 'break-word' }}>
                           {renderScalarValue(v)}
@@ -2198,7 +2681,9 @@ export default function CheckPage() {
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
   const selectedProject = projects.find((p) => p.id === selectedProjectId) || null;
-  const exportStepAccess = getProjectWorkflowState(selectedProject).getStep(3);
+  const workflowState = getProjectWorkflowState(selectedProject);
+  const generateStepAccess = workflowState.getStep(2);
+  const exportStepAccess = workflowState.getStep(3);
 
   const initialMode: CheckMode = (() => {
     const urlMode = searchParams.get('mode');
@@ -2227,21 +2712,25 @@ export default function CheckPage() {
   const resultsSectionRef = useRef<HTMLElement>(null);
   const [selfcheckBusy, setSelfcheckBusy] = useState(false);
   const [reportExportMsg, setReportExportMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, unknown> | null>(null);
   const [resultCheckType, setResultCheckType] = useState<CheckType>('fullCheck');
   const [reportMeta, setReportMeta] = useState<ReportMetaBanner | null>(null);
   const [loadingReportId, setLoadingReportId] = useState<string | null>(null);
-  const [fullCheckFilter, setFullCheckFilter] = useState<'all' | 'risk'>('all');
+  const [fullCheckFilter, setFullCheckFilter] = useState<'all' | 'risk' | 'skipped'>('all');
   const [expandedChecks, setExpandedChecks] = useState<Record<string, boolean>>({});
   const [showSpecialistGrid, setShowSpecialistGrid] = useState(false);
   const [setupCollapsed, setSetupCollapsed] = useState(false);
   const [showHistoryTable, setShowHistoryTable] = useState(false);
   const [error, setError] = useState<string>('');
+  const [notice, setNotice] = useState<string>('');
+  const [reportsLoadError, setReportsLoadError] = useState<string>('');
   const [activeCheck, setActiveCheck] = useState<CheckType>('fullCheck');
   const [reports, setReports] = useState<Array<{ id: string; type: string; risk_level: string; created_at: string }>>([]);
 
   const [bidFile, setBidFile] = useState<File | null>(null);
   const [tenderFile, setTenderFile] = useState<File | null>(null);
+  const [dragOverZone, setDragOverZone] = useState<'bid' | 'tender' | null>(null);
   const [uploadFileHints, setUploadFileHints] = useState<{ bidFileName?: string | null; tenderFileName?: string | null }>({});
   const bidFileRef = useRef<HTMLInputElement>(null);
   const tenderFileRef = useRef<HTMLInputElement>(null);
@@ -2355,27 +2844,27 @@ export default function CheckPage() {
   };
 
   const checkOptions: CheckOption[] = [
-    { key: 'fullCheck', label: '全面检查', description: '15项核心检查(不含自查/风险评分等)', color: '#1a56db' },
-    { key: 'compliance', label: '合规性检查', description: '逐条检查硬性要求响应', color: '#059669' },
-    { key: 'disqualification', label: '废标项检查', description: '检查废标条款响应', color: '#dc2626' },
-    { key: 'mandatoryReq', label: '★▲参数对照', description: '强制性参数逐条响应', color: '#dc2626' },
-    { key: 'qualification', label: '资质核查', description: '证书有效期/名称/三证合一', color: '#d97706' },
-    { key: 'deposit', label: '保证金核查', description: '金额/形式/到账/保函有效期', color: '#d97706' },
-    { key: 'signature', label: '签章核查', description: '法人签字/公章/骑缝章/CA', color: '#d97706' },
-    { key: 'validity', label: '有效期核查', description: '投标有效期/保函/资质/CA', color: '#475569' },
-    { key: 'pricing', label: '报价核查', description: '限价/算术/大小写/安全区间', color: '#475569' },
-    { key: 'consistency', label: '一致性校验', description: '跨章节数据一致性', color: '#0f766e' },
-    { key: 'duplicate', label: '标书查重', description: '内部重复/模板痕迹检测', color: '#0f766e' },
-    { key: 'docIntegrity', label: '文件完整性', description: '正副本/密封/页码/附件', color: '#be185d' },
-    { key: 'fitScore', label: '贴合度评分', description: '内容贴合/针对性/通用套话', color: '#be185d' },
-    { key: 'selfcheck', label: '废标自查', description: '20项自查清单', color: '#be185d' },
-    { key: 'crossCheck', label: '交叉比对', description: '打分标准↔标书正文逐项核对', color: '#1a56db' },
-    { key: 'aiTextCheck', label: '文本质量检查', description: '错别字/标点/名称前后一致', color: '#059669' },
-    { key: 'riskScore', label: '综合风险评分', description: '5大方面综合打分与一票否决排查', color: '#dc2626' },
-    { key: 'sampleReport', label: '样品/检测报告', description: '检测机构资质与报告缺漏核查', color: '#d97706' },
-    { key: 'jointBid', label: '联合投标协议', description: '联合体分工与各方签章核查', color: '#475569' },
-    { key: 'ebidSubmit', label: '电子投标提交', description: '电子标格式与电子签章核查', color: '#0f766e' },
-    { key: 'pricingLogic', label: '报价逻辑闭环', description: '单价×数量算术与成本合理性', color: '#be185d' },
+    { key: 'fullCheck', label: '全面体检', description: '一次执行 15 项核心审查，并自动汇总 20 项废标自查清单与 5 维综合风险评分', color: '#1a56db' },
+    { key: 'compliance', label: '合规性检查', description: '逐条核对招标文件硬性要求响应情况', color: '#059669' },
+    { key: 'disqualification', label: '废标项检查', description: '排查否决投标与废标红线条款响应', color: '#dc2626' },
+    { key: 'mandatoryReq', label: '★▲参数对照', description: '强制性 ★ / 重要 ▲ 技术参数逐条对照', color: '#dc2626' },
+    { key: 'qualification', label: '资质核查', description: '证书有效期、主体名称与三证合一校验', color: '#d97706' },
+    { key: 'deposit', label: '保证金核查', description: '金额、缴纳形式、到账时间与保函有效期', color: '#d97706' },
+    { key: 'signature', label: '签章核查', description: '法人签字、公章、骑缝章与 CA 要求', color: '#d97706' },
+    { key: 'validity', label: '有效期核查', description: '投标有效期、保函、资质与 CA 期限', color: '#475569' },
+    { key: 'pricing', label: '报价核查', description: '最高限价、算术验算、大小写与安全区间', color: '#475569' },
+    { key: 'consistency', label: '一致性校验', description: '跨章节工期、金额、人员与企业信息核对', color: '#0f766e' },
+    { key: 'duplicate', label: '标书查重', description: '内部重复片段、模板痕迹与改写排查', color: '#0f766e' },
+    { key: 'docIntegrity', label: '文件完整性', description: '正副本份数、密封、页码连续性与附件清单', color: '#be185d' },
+    { key: 'fitScore', label: '贴合度评分', description: '方案针对性、评分覆盖度与通用套话识别', color: '#be185d' },
+    { key: 'selfcheck', label: '废标自查清单', description: '20 项交标前自动检查与线下人工核销清单', color: '#be185d' },
+    { key: 'crossCheck', label: '评分项交叉比对', description: '招标打分细则与标书正文逐项核对', color: '#1a56db' },
+    { key: 'aiTextCheck', label: '文本质量检查', description: '错别字、标点规范与实体名称前后一致', color: '#059669' },
+    { key: 'riskScore', label: '综合风险评分', description: '5 大业务风控维度加权评分与一票否决排查', color: '#dc2626' },
+    { key: 'sampleReport', label: '样品与检测报告', description: '检测机构 CMA/CNAS 资质与报告缺漏核查', color: '#d97706' },
+    { key: 'jointBid', label: '联合投标协议', description: '联合体牵头方分工与各方签章核查', color: '#475569' },
+    { key: 'ebidSubmit', label: '电子投标提交', description: '电子标格式规范与电子签章完整性核查', color: '#0f766e' },
+    { key: 'pricingLogic', label: '报价逻辑闭环', description: '单价×数量算术闭环、人天与成本分摊核验', color: '#be185d' },
   ];
 
   useEffect(() => {
@@ -2421,7 +2910,8 @@ export default function CheckPage() {
       setTaskProgress(null);
       setLoading(false);
       setSelfcheckBusy(false);
-      setError(`${cancelTitle}已取消`);
+      setError('');
+      setNotice(`${cancelTitle}已取消，如需审查可随时重新发起。`);
       void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
     } catch (e: unknown) {
       setError(getApiErrorMessage(e, '取消检查任务失败'));
@@ -2469,6 +2959,9 @@ export default function CheckPage() {
 
     const targetSnapshotKey = reqProjectId ? `check:project:${reqProjectId}` : 'check:upload';
     const maxPolls = 450;
+    const MAX_POLL_ERRORS = 5;
+    let pollErrorCount = 0;
+
     for (let i = 0; i < maxPolls; i++) {
       if (pollRunTokenRef.current !== runToken) return;
       if (reqProjectId && selectedProjectIdRef.current !== reqProjectId) return;
@@ -2481,6 +2974,7 @@ export default function CheckPage() {
         const statusRes = await checkApi.getTask(taskId);
         if (pollRunTokenRef.current !== runToken) return;
         if (reqProjectId && selectedProjectIdRef.current !== reqProjectId) return;
+        pollErrorCount = 0;
         const t = statusRes.data;
         const liveTitle = resolveTaskTitle(t, checkType) || resolvedTitle;
         setTaskProgress({
@@ -2497,16 +2991,34 @@ export default function CheckPage() {
           const resultObj = (t.result as Record<string, unknown>) || {};
           setTaskProgress(null);
           if (resultObj.cancelled === true) {
-            setError(`${liveTitle}已取消`);
+            setError('');
+            setNotice(`${liveTitle}已取消，如需审查可随时重新发起。`);
             void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
             return;
           }
+          if (
+            resultObj.success === false &&
+            typeof resultObj.error === 'string' &&
+            resultObj.error.trim() &&
+            (!resultObj.data || (typeof resultObj.data === 'object' && Object.keys(resultObj.data as object).length === 0))
+          ) {
+            setNotice('');
+            setError(resultObj.error.trim());
+            void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
+            return;
+          }
+          const resolvedReportId = extractReportId(
+            resultObj,
+            (t as unknown as { report_id?: string | null }).report_id,
+          );
           const metaBanner: ReportMetaBanner = {
-            reportId: typeof resultObj.report_id === 'string' ? resultObj.report_id : undefined,
+            reportId: resolvedReportId,
             typeLabel: getReportTypeLabel(checkType),
             createdAt: new Date().toISOString(),
             source: 'live',
           };
+          setNotice('');
+          setError('');
           setResultCheckType(checkType);
           setResults(resultObj);
           setReportMeta(metaBanner);
@@ -2548,20 +3060,69 @@ export default function CheckPage() {
           void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
           return;
         }
-        if (t.status === 'failed' || t.status === 'cancelled') {
+        if (t.status === 'cancelled') {
           useTaskStore.getState().markTaskConsumed(taskId);
           setTaskProgress(null);
-          setError(t.error || (t.status === 'cancelled' ? `${liveTitle}已取消` : `${liveTitle}执行失败`));
+          setError('');
+          setNotice(t.error || `${liveTitle}已取消，如需审查可随时重新发起。`);
           void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
           return;
         }
-      } catch {
-        // 轮询瞬时错误继续重试
+        if (t.status === 'failed') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          setTaskProgress(null);
+          setNotice('');
+          setError(t.error || `${liveTitle}执行失败`);
+          void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
+          return;
+        }
+      } catch (err: unknown) {
+        if (pollRunTokenRef.current !== runToken) return;
+        if (reqProjectId && selectedProjectIdRef.current !== reqProjectId) return;
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 401) {
+          setTaskProgress(null);
+          setLoading(false);
+          setSelfcheckBusy(false);
+          setNotice('');
+          setError('登录状态已失效，请重新登录后查看检查任务。');
+          return;
+        }
+        if (status === 403) {
+          setTaskProgress(null);
+          setLoading(false);
+          setSelfcheckBusy(false);
+          setNotice('');
+          setError(getApiErrorMessage(err, '无权查看该检查任务进度，请确认账号权限或切换项目。'));
+          return;
+        }
+        if (status === 404) {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          setTaskProgress(null);
+          setLoading(false);
+          setSelfcheckBusy(false);
+          setNotice('');
+          setError('检查任务不存在或已过期（可能因服务重启），请刷新历史报告或重新发起检查。');
+          void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
+          return;
+        }
+        pollErrorCount += 1;
+        if (pollErrorCount > MAX_POLL_ERRORS) {
+          setTaskProgress(null);
+          setLoading(false);
+          setSelfcheckBusy(false);
+          setNotice('');
+          const detailMsg = getApiErrorMessage(err, '网络或服务异常');
+          setError(`${resolvedTitle}进度查询异常超过 ${MAX_POLL_ERRORS} 次（${detailMsg}），已停止轮询。请确认服务正常后重新发起检查或刷新历史报告。`);
+          return;
+        }
       }
     }
     if (pollRunTokenRef.current === runToken && (!reqProjectId || selectedProjectIdRef.current === reqProjectId)) {
       setTaskProgress(null);
-      setError(`${resolvedTitle}等待超时，请稍后刷新报告列表查看结果`);
+      setLoading(false);
+      setSelfcheckBusy(false);
+      setError(`${resolvedTitle}等待超时，请稍后刷新历史报告或重新发起检查`);
     }
   };
 
@@ -2575,6 +3136,8 @@ export default function CheckPage() {
 
     setLoading(true);
     setError('');
+    setNotice('');
+    setReportExportMsg(null);
     setResults(null);
     setReportMeta(null);
     setTaskProgress(null);
@@ -2638,6 +3201,7 @@ export default function CheckPage() {
         });
       } else {
         const metaBanner: ReportMetaBanner = {
+          reportId: extractReportId(dataObj),
           typeLabel: checkLabel,
           createdAt: new Date().toISOString(),
           source: 'live',
@@ -2686,6 +3250,11 @@ export default function CheckPage() {
       setError('请先上传投标文件');
       return;
     }
+    if (needsTenderCheck(activeCheck) && !tenderFile) {
+      const label = checkOptions.find((o) => o.key === activeCheck)?.label || getReportTypeLabel(activeCheck);
+      setError(`「${label}」需同时上传招标文件，请补充招标文件，或改选「全面体检」/ 一致性校验 / 标书查重 / 文本质量检查`);
+      return;
+    }
     const runToken = ++pollRunTokenRef.current;
     const reqCheckType = activeCheck;
     const reqBidFile = bidFile;
@@ -2694,6 +3263,8 @@ export default function CheckPage() {
 
     setLoading(true);
     setError('');
+    setNotice('');
+    setReportExportMsg(null);
     setResults(null);
     setReportMeta(null);
     setTaskProgress(null);
@@ -2745,6 +3316,7 @@ export default function CheckPage() {
         });
       } else {
         const metaBanner: ReportMetaBanner = {
+          reportId: extractReportId(dataObj),
           typeLabel: checkLabel,
           createdAt: new Date().toISOString(),
           source: 'live',
@@ -2798,6 +3370,7 @@ export default function CheckPage() {
     const runToken = pollRunTokenRef.current;
     setSelfcheckBusy(true);
     setError('');
+    setNotice('');
     try {
       const manualConfirmedIds = Object.entries(confirmations)
         .filter(([, checked]) => checked)
@@ -2807,7 +3380,8 @@ export default function CheckPage() {
         manual_confirmed_ids: manualConfirmedIds,
       });
       const metaBanner: ReportMetaBanner = {
-        typeLabel: '废标自查',
+        reportId: extractReportId(res.data),
+        typeLabel: '废标自查清单',
         createdAt: new Date().toISOString(),
         source: 'live',
       };
@@ -2823,6 +3397,7 @@ export default function CheckPage() {
       setResultCheckType('selfcheck');
       setResults(res.data);
       setReportMeta(metaBanner);
+      setNotice('人工核销记录已保存到当前项目');
       void loadReports(reqProjectId);
     } catch (e: unknown) {
       if (!isProjectContextStale(reqProjectId, runToken)) {
@@ -2842,6 +3417,7 @@ export default function CheckPage() {
     setSelfcheckBusy(true);
     setLoading(true);
     setError('');
+    setNotice('');
     try {
       const res = await checkApi.selfcheck(reqProjectId, { rerun_missing: true }, { asyncMode: true });
       const dataObj = res.data as Record<string, unknown>;
@@ -2861,7 +3437,8 @@ export default function CheckPage() {
         });
       } else {
         const metaBanner: ReportMetaBanner = {
-          typeLabel: '废标自查',
+          reportId: extractReportId(dataObj),
+          typeLabel: '废标自查清单',
           createdAt: new Date().toISOString(),
           source: 'live',
         };
@@ -2968,17 +3545,26 @@ export default function CheckPage() {
     }
   };
 
+  const closeClosestDetails = (el: HTMLElement | null) => {
+    const details = el?.closest('details');
+    if (details) {
+      details.open = false;
+    }
+  };
+
   const loadReports = async (targetProjectId: string) => {
     const pid = targetProjectId.trim();
     if (!pid) return;
     const seq = ++reportsSeqRef.current;
+    setReportsLoadError('');
     try {
       const res = await checkApi.listReports(pid);
       if (reportsSeqRef.current !== seq || selectedProjectIdRef.current !== pid) return;
       setReports(res.data.reports || []);
+      setReportsLoadError('');
     } catch (e) {
       if (reportsSeqRef.current !== seq || selectedProjectIdRef.current !== pid) return;
-      console.error('加载报告列表失败', e);
+      setReportsLoadError(getApiErrorMessage(e, '历史检查报告列表加载失败，请稍后重试'));
     }
   };
 
@@ -2988,6 +3574,8 @@ export default function CheckPage() {
     const runToken = pollRunTokenRef.current;
     setLoadingReportId(reportId);
     setError('');
+    setNotice('');
+    setReportExportMsg(null);
     try {
       const res = await checkApi.getReportDetail(reqProjectId, reportId);
       if (isProjectContextStale(reqProjectId, runToken)) return;
@@ -3004,6 +3592,7 @@ export default function CheckPage() {
       setResultCheckType(mappedType);
       setResults(normalizedResults);
       setReportMeta(metaBanner);
+      setFullCheckFilter('all');
       setExpandedChecks({});
       persistSnapshot(`check:project:${reqProjectId}`, {
         results: normalizedResults,
@@ -3024,10 +3613,17 @@ export default function CheckPage() {
     }
   };
 
-  const handleExportReport = async (reportId: string, format: 'markdown' | 'html' | 'pdf' = 'markdown') => {
+  const handleExportReport = async (
+    reportId: string,
+    format: 'markdown' | 'html' | 'pdf' = 'markdown',
+    triggerEl?: HTMLElement | null,
+  ) => {
+    closeClosestDetails(triggerEl ?? null);
     const reqProjectId = selectedProjectId;
-    if (!reqProjectId) return;
+    if (!reqProjectId || exportingKey) return;
     const runToken = pollRunTokenRef.current;
+    const currentKey = `${reportId}:${format}`;
+    setExportingKey(currentKey);
     setReportExportMsg(null);
     try {
       const res = await checkApi.exportReport(reqProjectId, reportId, format);
@@ -3074,6 +3670,10 @@ export default function CheckPage() {
       if (!isProjectContextStale(reqProjectId, runToken)) {
         setReportExportMsg({ type: 'error', text: msg });
       }
+    } finally {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setExportingKey(null);
+      }
     }
   };
 
@@ -3083,19 +3683,25 @@ export default function CheckPage() {
     setLoading(false);
     setTaskProgress(null);
     setError('');
+    setNotice('');
+    setReportsLoadError('');
     setSelfcheckBusy(false);
     setBidUploading(false);
     setBidClearing(false);
     setLoadingReportId(null);
     setReportExportMsg(null);
+    setExportingKey(null);
     setBidUploadMsg(null);
     setProjectBidFile(null);
+    setFullCheckFilter('all');
+    setExpandedChecks({});
 
     if (checkMode === 'project') {
       if (!selectedProjectId) {
         setReports([]);
         setResults(null);
         setReportMeta(null);
+        setActiveCheck('fullCheck');
         return;
       }
 
@@ -3109,9 +3715,7 @@ export default function CheckPage() {
       );
       const hadSnapshotError = Boolean(snap?.error);
 
-      if (snap?.activeCheck) {
-        setActiveCheck(snap.activeCheck);
-      }
+      setActiveCheck(snap?.activeCheck || 'fullCheck');
       if (snap?.results) {
         setResultCheckType(snap.resultCheckType || 'fullCheck');
         setResults(snap.results);
@@ -3144,8 +3748,11 @@ export default function CheckPage() {
           };
           if (reportsSeqRef.current === reportsSeq && selectedProjectIdRef.current === targetProjectId) {
             setReports(repData.reports || []);
+            setReportsLoadError('');
           }
           latestDetail = repData.latest_report_detail ?? repData.latest_detail ?? null;
+        } else if (reportsSeqRef.current === reportsSeq && selectedProjectIdRef.current === targetProjectId) {
+          setReportsLoadError(getApiErrorMessage(reportsOutcome.reason, '历史检查报告列表加载失败，请稍后重试'));
         }
 
         const taskData = tasksOutcome.status === 'fulfilled' ? tasksOutcome.value.data : null;
@@ -3190,19 +3797,18 @@ export default function CheckPage() {
         if (latestTask && !useTaskStore.getState().isTaskConsumed(latestTask.task_id)) {
           const recoveredType = resolveCheckTypeFromTask(latestTask);
           const recoveredTitle = resolveTaskTitle(latestTask, recoveredType);
-          if (
+          if (latestTask.status === 'cancelled') {
+            useTaskStore.getState().markTaskConsumed(latestTask.task_id);
+            hadTaskError = true;
+            setError('');
+            setNotice(latestTask.error || `${recoveredTitle}已取消，如需审查可随时重新发起。`);
+          } else if (
             latestTask.status === 'failed' ||
-            latestTask.status === 'cancelled' ||
             (latestTask.status === 'completed' && latestTask.success === false)
           ) {
             useTaskStore.getState().markTaskConsumed(latestTask.task_id);
             hadTaskError = true;
-            setError(
-              latestTask.error ||
-                (latestTask.status === 'cancelled'
-                  ? `${recoveredTitle}已取消`
-                  : `后台${recoveredTitle}执行失败`),
-            );
+            setError(latestTask.error || `后台${recoveredTitle}执行失败`);
           } else if (latestTask.status === 'completed') {
             try {
               const fullRes = await tasksApi.get(latestTask.task_id);
@@ -3212,10 +3818,7 @@ export default function CheckPage() {
               if (fullTask?.result && typeof fullTask.result === 'object') {
                 const resultObj = fullTask.result as Record<string, unknown>;
                 const metaBanner: ReportMetaBanner = {
-                  reportId:
-                    typeof resultObj.report_id === 'string'
-                      ? resultObj.report_id
-                      : latestTask.report_id || undefined,
+                  reportId: extractReportId(resultObj, latestTask.report_id),
                   typeLabel: recoveredTitle,
                   createdAt: fullTask.created_at
                     ? new Date(fullTask.created_at * 1000).toISOString()
@@ -3277,9 +3880,7 @@ export default function CheckPage() {
     // 外部上传模式（checkMode === 'upload'）：恢复快照并检测后台上传任务 / 项目活跃任务
     const uploadSnap = useTaskStore.getState().getPageSnapshot<CheckPageSnapshot>('check:upload');
     lastSyncedBgCompletedRef.current = uploadSnap?.bgCompletedAt || 0;
-    if (uploadSnap?.activeCheck) {
-      setActiveCheck(uploadSnap.activeCheck);
-    }
+    setActiveCheck(uploadSnap?.activeCheck || 'fullCheck');
     if (uploadSnap?.results) {
       setResultCheckType(uploadSnap.resultCheckType || 'fullCheck');
       setResults(uploadSnap.results);
@@ -3379,18 +3980,16 @@ export default function CheckPage() {
       if (uploadLatest && !useTaskStore.getState().isTaskConsumed(uploadLatest.task_id)) {
         const recoveredType = resolveCheckTypeFromTask(uploadLatest);
         const recoveredTitle = resolveTaskTitle(uploadLatest, recoveredType);
-        if (
+        if (uploadLatest.status === 'cancelled') {
+          useTaskStore.getState().markTaskConsumed(uploadLatest.task_id);
+          setError('');
+          setNotice(uploadLatest.error || `外部标书${recoveredTitle}已取消，如需审查可随时重新发起。`);
+        } else if (
           uploadLatest.status === 'failed' ||
-          uploadLatest.status === 'cancelled' ||
           (uploadLatest.status === 'completed' && uploadLatest.success === false)
         ) {
           useTaskStore.getState().markTaskConsumed(uploadLatest.task_id);
-          setError(
-            uploadLatest.error ||
-              (uploadLatest.status === 'cancelled'
-                ? `外部标书${recoveredTitle}已取消`
-                : `外部标书${recoveredTitle}失败`),
-          );
+          setError(uploadLatest.error || `外部标书${recoveredTitle}失败`);
         } else if (uploadLatest.status === 'completed') {
           try {
             const fullRes = await tasksApi.get(uploadLatest.task_id);
@@ -3468,72 +4067,130 @@ export default function CheckPage() {
     },
   ];
 
+  // 严格对齐后端 services/routers/check.py 单投标书白名单：
+  // 仅 consistency / duplicate / aiTextCheck 支持免招标文件，聚合项（fullCheck / selfcheck / riskScore）自动降级为标书自检子集，其余 15 项均强制需招标文件
+  const BID_ONLY_SINGLE_CHECKS = new Set<CheckType>(['consistency', 'duplicate', 'aiTextCheck']);
+  const BID_ONLY_AGGREGATE_CHECKS = new Set<CheckType>(['fullCheck', 'selfcheck', 'riskScore']);
   const needsTenderCheck = (key: CheckType): boolean =>
-    ['compliance', 'disqualification', 'mandatoryReq', 'crossCheck', 'fitScore'].includes(key);
+    !BID_ONLY_SINGLE_CHECKS.has(key) && !BID_ONLY_AGGREGATE_CHECKS.has(key);
+
+  const ALLOWED_UPLOAD_EXTS = ['.docx', '.doc', '.wps', '.pdf', '.txt', '.md'];
 
   const renderUploadZone = (
+    zoneKey: 'bid' | 'tender',
     label: string,
     file: File | null,
     setFileFn: (f: File | null) => void,
     ref: React.RefObject<HTMLInputElement | null>,
     accept: string,
     required: boolean,
-  ) => (
-    <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-        <label className="bm-label" style={{ marginBottom: 0 }}>
-          {label} {required && <span style={{ color: 'var(--color-danger)' }}>*</span>}
-        </label>
-        {file && (
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); setFileFn(null); }}
-            className="bm-btn bm-btn-ghost bm-btn-sm"
-            style={{ height: '24px', padding: '0 6px', color: 'var(--color-danger)' }}
-          >
-            移除文件
-          </button>
-        )}
-      </div>
-      <div
-        onClick={() => ref.current?.click()}
-        style={{
-          border: file ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
-          borderRadius: '10px',
-          padding: '20px 16px',
-          textAlign: 'center',
-          cursor: 'pointer',
-          background: file ? '#f7fdf9' : 'var(--color-surface-subtle)',
-          transition: 'all var(--transition-fast)',
-        }}
-      >
-        <Upload size={22} color={file ? 'var(--color-success)' : 'var(--color-text-muted)'} style={{ margin: '0 auto 8px' }} />
-        <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text)', wordBreak: 'break-all' }}>
-          {file ? file.name : '点击上传文件'}
+  ) => {
+    const isDragging = dragOverZone === zoneKey;
+    return (
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+          <label className="bm-label" style={{ marginBottom: 0 }}>
+            {label} {required && <span style={{ color: 'var(--color-danger)' }}>*</span>}
+          </label>
+          {file && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (ref.current) ref.current.value = '';
+                setFileFn(null);
+              }}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              style={{ height: '24px', padding: '0 6px', color: 'var(--color-danger)' }}
+            >
+              移除文件
+            </button>
+          )}
         </div>
-        <div style={{ fontSize: '12px', color: file ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '4px' }}>
-          {file ? `${(file.size / 1024).toFixed(1)} KB · 点击可替换` : '支持 .docx .doc .wps .pdf .txt .md 格式'}
+        <div
+          onClick={() => ref.current?.click()}
+          onDragEnter={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (dragOverZone !== zoneKey) setDragOverZone(zoneKey);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (dragOverZone !== zoneKey) setDragOverZone(zoneKey);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragOverZone((prev) => (prev === zoneKey ? null : prev));
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDragOverZone(null);
+            const dropped = e.dataTransfer?.files?.[0];
+            if (!dropped) return;
+            const lower = dropped.name.toLowerCase();
+            if (!ALLOWED_UPLOAD_EXTS.some((ext) => lower.endsWith(ext))) {
+              setError(`不支持的文件格式：${dropped.name}（仅支持 .docx / .doc / .wps / .pdf / .txt / .md）`);
+              return;
+            }
+            setError('');
+            if (ref.current) ref.current.value = '';
+            setFileFn(dropped);
+          }}
+          style={{
+            border: isDragging
+              ? '1.5px dashed var(--color-primary)'
+              : file
+                ? '1.5px solid var(--color-success-border)'
+                : '1.5px dashed var(--color-border-strong)',
+            borderRadius: '10px',
+            padding: '20px 16px',
+            textAlign: 'center',
+            cursor: 'pointer',
+            background: isDragging ? '#eff6ff' : file ? '#f7fdf9' : 'var(--color-surface-subtle)',
+            transition: 'all var(--transition-fast)',
+          }}
+        >
+          <Upload
+            size={22}
+            color={isDragging ? 'var(--color-primary)' : file ? 'var(--color-success)' : 'var(--color-text-muted)'}
+            style={{ margin: '0 auto 8px' }}
+          />
+          <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text)', wordBreak: 'break-all' }}>
+            {isDragging ? '松开鼠标即可上传文件' : file ? file.name : '点击或拖拽文件到此处上传'}
+          </div>
+          <div style={{ fontSize: '12px', color: file ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '4px' }}>
+            {file ? `${(file.size / 1024).toFixed(1)} KB · 点击或拖拽可替换` : '支持 .docx .doc .wps .pdf .txt .md 格式'}
+          </div>
         </div>
+        <input
+          ref={ref}
+          type="file"
+          accept={accept}
+          onChange={(e) => {
+            const picked = e.target.files?.[0] || null;
+            if (picked) {
+              setError('');
+              setFileFn(picked);
+            }
+            e.target.value = '';
+          }}
+          style={{ display: 'none' }}
+        />
       </div>
-      <input
-        ref={ref}
-        type="file"
-        accept={accept}
-        onChange={(e) => {
-          if (e.target.files && e.target.files[0]) {
-            setFileFn(e.target.files[0]);
-          }
-        }}
-        style={{ display: 'none' }}
-      />
-    </div>
-  );
+    );
+  };
 
   const renderFullCheckSummary = (data: Record<string, unknown>, fullRaw: Record<string, unknown>) => {
     const checks = Object.entries(data);
     let passCount = 0;
     let mediumCount = 0;
     let failCount = 0;
+    let skippedCount = 0;
     let errorCount = 0;
 
     const checkItems = checks.map(([key, val]) => {
@@ -3543,7 +4200,8 @@ export default function CheckPage() {
       const d = (rawEntry.data && typeof rawEntry.data === 'object' && !Array.isArray(rawEntry.data))
         ? (rawEntry.data as Record<string, unknown>)
         : {};
-      const success = rawEntry.success !== false;
+      const isSkippedNoTender = isSkippedMissingTenderEntry(rawEntry);
+      const success = !isSkippedNoTender && rawEntry.success !== false;
       const errText = typeof rawEntry.error === 'string' ? rawEntry.error : '';
 
       const normalized = normalizeCompareRows(d, key);
@@ -3565,15 +4223,18 @@ export default function CheckPage() {
       const isHigh = success && (riskLevel === 'high' || riskLevel === 'critical' || hasCritical || rowFailCnt > 0);
       const isMedium = success && !isHigh && (riskLevel === 'medium' || rowPartialCnt > 0);
 
-      if (!success) errorCount++;
+      if (isSkippedNoTender) skippedCount++;
+      else if (!success) errorCount++;
       else if (isHigh) failCount++;
       else if (isMedium) mediumCount++;
       else passCount++;
 
       // 生成每行一行式摘要，方便用户不展开也能掌握关键信息
       let brief = '';
-      if (!success) {
-        brief = errText ? `失败：${errText}` : '检查执行异常';
+      if (isSkippedNoTender) {
+        brief = '未对比（未传招标文件）';
+      } else if (!success) {
+        brief = errText ? `异常：${errText}` : '检查执行异常';
       } else if (rowTotalCnt > 0) {
         const parts = [`共 ${rowTotalCnt} 项`];
         if (rowFailCnt > 0) parts.push(`${rowFailCnt} 项不满足`);
@@ -3588,14 +4249,20 @@ export default function CheckPage() {
         brief = `综合风险分：${String(d.composite_score)} 分`;
       }
 
-      const label = checkOptions.find((o) => o.key === key)?.label || key;
-      const isAbnormal = !success || isHigh || isMedium;
+      const label = checkOptions.find((o) => o.key === key)?.label || getReportTypeLabel(key);
+      const isAbnormal = !isSkippedNoTender && (!success || isHigh || isMedium);
 
-      return { key, label, success, riskLevel, isHigh, isMedium, isAbnormal, brief, rawEntry };
+      return { key, label, success, isSkippedNoTender, riskLevel, isHigh, isMedium, isAbnormal, brief, rawEntry };
     });
 
     const abnormalItems = checkItems.filter((item) => item.isAbnormal);
-    const visibleItems = fullCheckFilter === 'risk' ? abnormalItems : checkItems;
+    const skippedItems = checkItems.filter((item) => item.isSkippedNoTender);
+    const visibleItems =
+      fullCheckFilter === 'risk'
+        ? abnormalItems
+        : fullCheckFilter === 'skipped'
+          ? skippedItems
+          : checkItems;
 
     const toggleExpand = (key: string) => {
       setExpandedChecks((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -3611,52 +4278,111 @@ export default function CheckPage() {
 
     const collapseAll = () => setExpandedChecks({});
 
-    const attachedRisk = (fullRaw.risk_score && typeof fullRaw.risk_score === 'object')
+    const attachedRisk = (fullRaw.risk_score && typeof fullRaw.risk_score === 'object' && Object.keys(fullRaw.risk_score as object).length > 0)
       ? (fullRaw.risk_score as Record<string, unknown>)
       : null;
-    const attachedSelfcheck = (fullRaw.selfcheck && typeof fullRaw.selfcheck === 'object')
+    const attachedSelfcheck = (fullRaw.selfcheck && typeof fullRaw.selfcheck === 'object' && Object.keys(fullRaw.selfcheck as object).length > 0)
       ? (fullRaw.selfcheck as Record<string, unknown>)
       : null;
+    const viewKeyPrefix = `${checkMode === 'project' ? (selectedProjectId || 'no-project') : 'upload'}-${reportMeta?.reportId || reportMeta?.createdAt || 'live'}`;
+    const isRiskExpanded = Boolean(expandedChecks.__attached_risk);
+    const isSelfcheckExpanded = Boolean(expandedChecks.__attached_selfcheck);
 
     return (
       <div style={{ minWidth: 0, maxWidth: '100%' }}>
-        {/* 全面检查末尾附带的综合风险评分与自查门禁摘要 */}
+        {/* 未传招标文件时的清晰说明条 */}
+        {skippedCount > 0 && (
+          <div className="bm-callout bm-callout-info" style={{ marginBottom: '14px' }}>
+            <Info size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>
+              本次未上传招标文件，已完成 <strong>{passCount + mediumCount + failCount}</strong> 项标书自身检查（一致性 / 查重 / 文本质量），其余 <strong>{skippedCount}</strong> 项需对照招标文件的比对项已归类为「未对比（未传招标文件）」。补充上传招标文件后即可执行完整对比体检。
+            </span>
+          </div>
+        )}
+
+        {/* 全面体检末尾附带的综合风险评分与自查门禁摘要（支持点击展开明细） */}
         {(attachedRisk || attachedSelfcheck) && (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
-              gap: '12px',
-              marginBottom: '16px',
-            }}
-          >
-            {attachedRisk && (
-              <div className={`bm-callout ${attachedRisk.veto ? 'bm-callout-danger' : 'bm-callout-info'}`} style={{ margin: 0, flexDirection: 'column', gap: '4px' }}>
-                <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
-                  综合风险分：{String(attachedRisk.composite_score ?? '-')} 分
-                  {attachedRisk.veto ? ' · 已触发一票否决' : ''}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
+                gap: '12px',
+              }}
+            >
+              {attachedRisk && (
+                <div className={`bm-callout ${attachedRisk.veto ? 'bm-callout-danger' : 'bm-callout-info'}`} style={{ margin: 0, flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
+                    <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                      综合风险分：{String(attachedRisk.composite_score ?? '-')} 分（越低越安全）
+                      {attachedRisk.veto ? ' · 已触发一票否决' : ''}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleExpand('__attached_risk')}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                    >
+                      {isRiskExpanded ? '收起风评明细' : '展开风评明细'}
+                    </button>
+                  </div>
+                  {Array.isArray(attachedRisk.veto_reasons) && attachedRisk.veto_reasons.length > 0 && (
+                    <div style={{ fontSize: '12px' }}>否决原因：{attachedRisk.veto_reasons.map((r) => humanizeCheckText(String(r))).join('；')}</div>
+                  )}
                 </div>
-                {Array.isArray(attachedRisk.veto_reasons) && attachedRisk.veto_reasons.length > 0 && (
-                  <div style={{ fontSize: '12px' }}>否决原因：{attachedRisk.veto_reasons.map(String).join('；')}</div>
-                )}
+              )}
+              {attachedSelfcheck && (
+                <div className={`bm-callout ${attachedSelfcheck.can_submit ? 'bm-callout-success' : 'bm-callout-warning'}`} style={{ margin: 0, flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
+                    <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                      20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断或待检项，暂不建议直接投递'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleExpand('__attached_selfcheck')}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                    >
+                      {isSelfcheckExpanded ? '收起自查清单' : '展开 20 项自查'}
+                    </button>
+                  </div>
+                  {Array.isArray(attachedSelfcheck.blocking_reasons) && attachedSelfcheck.blocking_reasons.length > 0 && (
+                    <div style={{ fontSize: '12px' }}>
+                      阻断原因：{attachedSelfcheck.blocking_reasons.slice(0, 3).map((r) => humanizeCheckText(String(r))).join('；')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {attachedRisk && isRiskExpanded && (
+              <div style={{ padding: isMobile ? '12px' : '16px', border: '1px solid var(--color-border)', borderRadius: '10px', background: '#fcfcfd' }}>
+                <StructuredCheckView
+                  key={`${viewKeyPrefix}-attached-risk`}
+                  raw={attachedRisk}
+                  checkType="riskScore"
+                  compact
+                />
               </div>
             )}
-            {attachedSelfcheck && (
-              <div className={`bm-callout ${attachedSelfcheck.can_submit ? 'bm-callout-success' : 'bm-callout-warning'}`} style={{ margin: 0, flexDirection: 'column', gap: '4px' }}>
-                <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
-                  20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断项，暂不建议直接投递'}
-                </div>
-                {Array.isArray(attachedSelfcheck.blocking_reasons) && attachedSelfcheck.blocking_reasons.length > 0 && (
-                  <div style={{ fontSize: '12px' }}>
-                    阻断原因：{attachedSelfcheck.blocking_reasons.slice(0, 3).map(String).join('；')}
-                  </div>
-                )}
+
+            {attachedSelfcheck && isSelfcheckExpanded && (
+              <div style={{ padding: isMobile ? '12px' : '16px', border: '1px solid var(--color-border)', borderRadius: '10px', background: '#fcfcfd' }}>
+                <StructuredCheckView
+                  key={`${viewKeyPrefix}-attached-selfcheck`}
+                  raw={attachedSelfcheck}
+                  checkType="selfcheck"
+                  compact
+                  onSaveSelfcheckManual={checkMode === 'project' ? handleSaveSelfcheckManual : undefined}
+                  onRerunSelfcheckMissing={checkMode === 'project' ? handleRerunSelfcheckMissing : undefined}
+                  selfcheckBusy={selfcheckBusy}
+                />
               </div>
             )}
           </div>
         )}
 
-        {/* 纯白人因汇总 KPI 卡（仅风险数字 > 0 时语义着色） */}
+        {/* 纯白人因汇总 KPI 卡（仅风险数字 > 0 时语义着色；未传招标书跳过项归为中性统计） */}
         <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
           <div className="bm-kpi-card bm-kpi-accent-success">
             <div className="bm-kpi-head">
@@ -3706,18 +4432,40 @@ export default function CheckPage() {
             </div>
             <span className="bm-kpi-meta">{failCount > 0 ? '需重点排查整改' : '未检出高风险'}</span>
           </div>
-          <div className="bm-kpi-card bm-kpi-accent-neutral">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">执行异常</span>
-              <span className="bm-kpi-icon" style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-secondary)' }}>
-                <Info size={15} />
-              </span>
+          {skippedCount > 0 && (
+            <div className="bm-kpi-card bm-kpi-accent-neutral">
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">未对比（未传招标文件）</span>
+                <span className="bm-kpi-icon" style={{ background: 'var(--color-surface-muted)', color: 'var(--color-text-secondary)' }}>
+                  <Info size={15} />
+                </span>
+              </div>
+              <div className="bm-kpi-value" style={{ color: 'var(--color-text-secondary)' }}>
+                {skippedCount}
+              </div>
+              <span className="bm-kpi-meta">上传招标文件后即可对比</span>
             </div>
-            <div className="bm-kpi-value" style={{ color: errorCount > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
-              {errorCount}
+          )}
+          {(skippedCount === 0 || errorCount > 0) && (
+            <div className={`bm-kpi-card ${errorCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
+              <div className="bm-kpi-head">
+                <span className="bm-kpi-label">执行异常</span>
+                <span
+                  className="bm-kpi-icon"
+                  style={{
+                    background: errorCount > 0 ? 'var(--color-warning-light)' : 'var(--color-surface-muted)',
+                    color: errorCount > 0 ? 'var(--color-warning)' : 'var(--color-text-secondary)',
+                  }}
+                >
+                  <Info size={15} />
+                </span>
+              </div>
+              <div className="bm-kpi-value" style={{ color: errorCount > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
+                {errorCount}
+              </div>
+              <span className="bm-kpi-meta">{errorCount > 0 ? '部分子项未能完成' : '全部正常执行'}</span>
             </div>
-            <span className="bm-kpi-meta">{errorCount > 0 ? '部分子项未能完成' : '全部正常执行'}</span>
-          </div>
+          )}
         </div>
 
         {/* 顶部筛选与展开控制栏 */}
@@ -3745,6 +4493,19 @@ export default function CheckPage() {
               <span>仅看风险 / 异常项</span>
               <span className="bm-tab-count">{abnormalItems.length}</span>
             </button>
+            {skippedCount > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={fullCheckFilter === 'skipped'}
+                onClick={() => setFullCheckFilter('skipped')}
+                className={`bm-segmented-item${fullCheckFilter === 'skipped' ? ' is-active' : ''}`}
+                style={{ height: '28px', fontSize: '12.5px' }}
+              >
+                <span>未对比</span>
+                <span className="bm-tab-count">{skippedCount}</span>
+              </button>
+            )}
           </div>
           <div className="bm-filter-bar">
             {abnormalItems.length > 0 && (
@@ -3753,7 +4514,7 @@ export default function CheckPage() {
                 onClick={expandAllAbnormal}
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                展开全部异常项
+                展开全部风险项
               </button>
             )}
             {Object.values(expandedChecks).some(Boolean) && (
@@ -3777,21 +4538,33 @@ export default function CheckPage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {visibleItems.map((item) => {
               const isExpanded = Boolean(expandedChecks[item.key]);
-              const accentColor = !item.success
-                ? 'var(--color-warning)'
-                : item.isHigh
-                  ? 'var(--color-danger)'
-                  : item.isMedium
-                    ? 'var(--color-warning)'
-                    : 'var(--color-success)';
-              const badgeCls = !item.success
-                ? 'bm-badge-warning'
-                : item.isHigh
-                  ? 'bm-badge-danger'
-                  : item.isMedium
-                    ? 'bm-badge-warning'
-                    : 'bm-badge-success';
-              const badgeText = !item.success ? '执行异常' : item.isHigh ? '高风险' : item.isMedium ? '中风险 / 警告' : '通过';
+              const accentColor = item.isSkippedNoTender
+                ? 'var(--color-border-strong)'
+                : !item.success
+                  ? 'var(--color-warning)'
+                  : item.isHigh
+                    ? 'var(--color-danger)'
+                    : item.isMedium
+                      ? 'var(--color-warning)'
+                      : 'var(--color-success)';
+              const badgeCls = item.isSkippedNoTender
+                ? 'bm-badge-neutral'
+                : !item.success
+                  ? 'bm-badge-warning'
+                  : item.isHigh
+                    ? 'bm-badge-danger'
+                    : item.isMedium
+                      ? 'bm-badge-warning'
+                      : 'bm-badge-success';
+              const badgeText = item.isSkippedNoTender
+                ? '未对比（未传招标文件）'
+                : !item.success
+                  ? '执行异常'
+                  : item.isHigh
+                    ? '高风险'
+                    : item.isMedium
+                      ? '中风险 / 警告'
+                      : '通过';
 
               return (
                 <div
@@ -3803,6 +4576,7 @@ export default function CheckPage() {
                     overflow: 'hidden',
                     background: 'var(--color-surface)',
                     boxShadow: 'var(--shadow-xs)',
+                    opacity: item.isSkippedNoTender ? 0.85 : 1,
                   }}
                 >
                   <div
@@ -3821,7 +4595,9 @@ export default function CheckPage() {
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
                       {isExpanded ? <ChevronDown size={16} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} /> : <ChevronRight size={16} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />}
-                      {!item.success ? (
+                      {item.isSkippedNoTender ? (
+                        <Info size={16} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />
+                      ) : !item.success ? (
                         <AlertTriangle size={16} color="var(--color-warning)" style={{ flexShrink: 0 }} />
                       ) : item.isHigh ? (
                         <XCircle size={16} color="var(--color-danger)" style={{ flexShrink: 0 }} />
@@ -3851,7 +4627,12 @@ export default function CheckPage() {
 
                   {isExpanded && (
                     <div style={{ padding: isMobile ? '12px' : '16px 18px', borderTop: '1px solid var(--color-border)', background: '#fcfcfd', minWidth: 0, maxWidth: '100%' }}>
-                      <StructuredCheckView raw={item.rawEntry} checkType={item.key} compact />
+                      <StructuredCheckView
+                        key={`${viewKeyPrefix}-${item.key}`}
+                        raw={item.rawEntry}
+                        checkType={item.key}
+                        compact
+                      />
                     </div>
                   )}
                 </div>
@@ -3861,7 +4642,11 @@ export default function CheckPage() {
         ) : (
           <div className="bm-callout bm-callout-success">
             <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>当前没有高风险或异常检查项，全部检查均已通过！</span>
+            <span>
+              {fullCheckFilter === 'risk'
+                ? '已执行的检查项均未发现高风险或执行异常！'
+                : '当前筛选条件下无检查项。'}
+            </span>
           </div>
         )}
       </div>
@@ -3870,7 +4655,7 @@ export default function CheckPage() {
 
   const renderSingleCheckResult = (raw: Record<string, unknown>, checkType: CheckType) => (
     <StructuredCheckView
-      key={checkType}
+      key={`${checkMode === 'project' ? (selectedProjectId || 'no-project') : 'upload'}-${checkType}-${reportMeta?.reportId || reportMeta?.createdAt || 'live'}`}
       raw={raw}
       checkType={checkType}
       onSaveSelfcheckManual={checkMode === 'project' ? handleSaveSelfcheckManual : undefined}
@@ -3887,12 +4672,134 @@ export default function CheckPage() {
     (checkMode === 'upload' && !bidFile) ||
     (checkMode === 'upload' && needsTenderCheck(activeCheck) && !tenderFile);
 
-  const quickPresets: Array<{ key: CheckType; label: string }> = [
-    { key: 'disqualification', label: '废标红线' },
-    { key: 'mandatoryReq', label: '★▲强制参数' },
-    { key: 'pricing', label: '报价核查' },
-    { key: 'duplicate', label: '标书查重' },
+  const scenarioGroups: Array<{
+    key: string;
+    title: string;
+    subtitle: string;
+    items: Array<{ key: CheckType; label: string }>;
+  }> = [
+    {
+      key: 'redline',
+      title: '废标与参数红线',
+      subtitle: '排查废标条款、★▲强制参数与 20 项自查清单',
+      items: [
+        { key: 'disqualification', label: '废标项检查' },
+        { key: 'mandatoryReq', label: '★▲参数对照' },
+        { key: 'selfcheck', label: '废标自查清单' },
+      ],
+    },
+    {
+      key: 'pricing',
+      title: '报价核查',
+      subtitle: '最高限价、大小写金额、算术与报价逻辑闭环',
+      items: [
+        { key: 'pricing', label: '报价核查' },
+        { key: 'pricingLogic', label: '报价逻辑闭环' },
+      ],
+    },
+    {
+      key: 'qual_sign',
+      title: '资质与签章',
+      subtitle: '资质证书有效期、保证金与签章形式要件',
+      items: [
+        { key: 'qualification', label: '资质核查' },
+        { key: 'signature', label: '签章核查' },
+        { key: 'deposit', label: '保证金核查' },
+      ],
+    },
+    {
+      key: 'dup_text',
+      title: '查重与文本',
+      subtitle: '跨章节一致性、标书查重与文本错别字质检',
+      items: [
+        { key: 'consistency', label: '一致性校验' },
+        { key: 'duplicate', label: '标书查重' },
+        { key: 'aiTextCheck', label: '文本质量检查' },
+      ],
+    },
   ];
+
+  // 分析当前审查结果是否存在高风险/问题，用于驱动「前往投标生成修改」闭环引导
+  const resultRiskSummary = (() => {
+    if (!results || typeof results !== 'object') {
+      return { hasHighRisk: false, hasAnyIssues: false };
+    }
+    if (resultCheckType === 'fullCheck') {
+      const fullObj = results as Record<string, unknown>;
+      let hasHighRisk = Boolean(fullObj.has_critical);
+      let hasAnyIssues = hasHighRisk;
+      const riskObj = fullObj.risk_score as Record<string, unknown> | undefined;
+      if (riskObj && typeof riskObj === 'object') {
+        const rl = String(riskObj.risk_level || '').toLowerCase();
+        if (riskObj.veto === true || rl === 'high' || rl === 'critical') {
+          hasHighRisk = true;
+          hasAnyIssues = true;
+        } else if (rl === 'medium') {
+          hasAnyIssues = true;
+        }
+      }
+      const scObj = fullObj.selfcheck as Record<string, unknown> | undefined;
+      if (scObj && typeof scObj === 'object' && scObj.can_submit === false) {
+        hasAnyIssues = true;
+        if (Number(scObj.failed_items || 0) > 0) hasHighRisk = true;
+      }
+      const dataMap = fullObj.data;
+      if (dataMap && typeof dataMap === 'object' && !Array.isArray(dataMap)) {
+        for (const [k, v] of Object.entries(dataMap as Record<string, unknown>)) {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+          const entry = v as Record<string, unknown>;
+          if (isSkippedMissingTenderEntry(entry)) continue;
+          if (entry.success === false) {
+            hasAnyIssues = true;
+            continue;
+          }
+          const inner = (entry.data && typeof entry.data === 'object' && !Array.isArray(entry.data))
+            ? (entry.data as Record<string, unknown>)
+            : {};
+          const rl = strVal(inner, 'risk_level', 'overall_risk').toLowerCase();
+          const norm = normalizeCompareRows(inner, k);
+          const hasFailRow =
+            (norm.mode === 'compare' && norm.rows.some((r) => r.bucket === 'fail')) ||
+            (norm.mode === 'consistency' && norm.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'inconsistent'));
+          const hasWarnRow =
+            (norm.mode === 'compare' && norm.rows.some((r) => r.bucket === 'partial')) ||
+            (norm.mode === 'consistency' && norm.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'warning'));
+          if (rl === 'high' || rl === 'critical' || inner.has_critical_issues === true || inner.disqualification_risk === true || hasFailRow) {
+            hasHighRisk = true;
+            hasAnyIssues = true;
+          } else if (rl === 'medium' || hasWarnRow) {
+            hasAnyIssues = true;
+          }
+        }
+      }
+      return { hasHighRisk, hasAnyIssues };
+    }
+
+    const { payload } = unwrapCheckPayload(results);
+    const rl = strVal(payload, 'risk_level', 'overall_risk').toLowerCase();
+    const norm = normalizeCompareRows(payload, resultCheckType);
+    const hasFailRow =
+      (norm.mode === 'compare' && norm.rows.some((r) => r.bucket === 'fail')) ||
+      (norm.mode === 'consistency' && norm.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'inconsistent'));
+    const hasWarnRow =
+      (norm.mode === 'compare' && norm.rows.some((r) => r.bucket === 'partial')) ||
+      (norm.mode === 'consistency' && norm.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'warning'));
+    const hasHighRisk =
+      rl === 'high' ||
+      rl === 'critical' ||
+      payload.has_critical_issues === true ||
+      payload.disqualification_risk === true ||
+      payload.veto === true ||
+      payload.can_submit === false ||
+      hasFailRow ||
+      (typeof payload.fit_score === 'number' && payload.fit_score < 60);
+    const hasAnyIssues =
+      hasHighRisk ||
+      rl === 'medium' ||
+      hasWarnRow ||
+      (typeof payload.fit_score === 'number' && payload.fit_score < 80);
+    return { hasHighRisk, hasAnyIssues };
+  })();
 
   const prevHasResultsRef = useRef(false);
   useEffect(() => {
@@ -3906,6 +4813,12 @@ export default function CheckPage() {
   }, [results]);
 
   const showCompactSetupBar = Boolean(results && setupCollapsed && !effectiveLoading);
+  const isUploadFileLost = checkMode === 'upload' && !bidFile;
+  const isUploadMissingTenderForActive =
+    checkMode === 'upload' && Boolean(bidFile) && needsTenderCheck(activeCheck) && !tenderFile;
+  const isCurrentReportExporting = Boolean(
+    reportMeta?.reportId && exportingKey?.startsWith(`${reportMeta.reportId}:`),
+  );
 
   return (
     <div className="bm-page">
@@ -3917,17 +4830,19 @@ export default function CheckPage() {
             <span className="bm-badge bm-badge-neutral">独立工具</span>
           </div>
           <p className="bm-page-subtitle">
-            21 项合规、废标红线、参数偏离与交叉审查
+            交标前一键全面体检（15 项核心审查 + 风险评分与废标自查），支持 20 项专项按需核查
           </p>
         </div>
         <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
-          {checkMode === 'project' && (
+          {checkMode === 'project' && selectedProjectId && (
             <Tooltip
               title="前往标书导出"
               content={
-                exportStepAccess.unlocked
-                  ? '审查完成后导出正式 Word / PDF 标书'
-                  : exportStepAccess.disabledReason
+                !exportStepAccess.unlocked
+                  ? exportStepAccess.disabledReason
+                  : resultRiskSummary.hasHighRisk
+                    ? '本次审查发现高风险项，建议先前往「投标生成」修改后再导出'
+                    : '审查完成后导出正式 Word / PDF 标书'
               }
             >
               <button
@@ -3938,7 +4853,7 @@ export default function CheckPage() {
                   if (selectedProjectId) setCurrentProject(selectedProjectId);
                   navigate('/export');
                 }}
-                className="bm-btn bm-btn-secondary"
+                className={`bm-btn ${resultRiskSummary.hasHighRisk ? 'bm-btn-ghost' : 'bm-btn-secondary'}`}
                 style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
               >
                 <span>前往标书导出</span>
@@ -3987,8 +4902,134 @@ export default function CheckPage() {
         </div>
       </div>
 
-      {/* 已有审查结果时支持将配置区折叠为单行摘要条，让审查报告直接呈现于首屏 */}
-      {showCompactSetupBar ? (
+      {/* 站内模式未选项目时：展示清晰的二选一引导卡，不再铺开一整页禁用表单 */}
+      {checkMode === 'project' && !selectedProjectId ? (
+        <section
+          aria-label="选择项目引导"
+          className="bm-card bm-card-pad"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '16px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+            <div
+              style={{
+                width: '40px',
+                height: '40px',
+                borderRadius: '10px',
+                background: 'var(--color-primary-light)',
+                color: 'var(--color-primary)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <FolderOpen size={20} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <h3 style={{ margin: 0, fontSize: '15.5px', fontWeight: 700, color: 'var(--color-text)' }}>
+                请先选择要体检的投标项目
+              </h3>
+              <p style={{ margin: '6px 0 0', fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
+                站内项目体检会自动读取项目的招标解读要点与已生成标书章节，并自动留存历史审查报告。如果只想快速核查本地 Word / PDF 标书，也可直接免建项上传检查。
+              </p>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+              gap: '12px',
+            }}
+          >
+            <div
+              style={{
+                padding: '14px 16px',
+                borderRadius: '10px',
+                border: '1px solid var(--color-primary-border)',
+                background: '#f8fbff',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '12px',
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>方式一：检查站内投标项目</div>
+                <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.55 }}>
+                  支持 20 项全量合规审查、历史报告留档、废标自查人工核销以及一键跳转修改章节。
+                </div>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => navigate('/dashboard')}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <FolderOpen size={14} />
+                  <span>前往工作台选择 / 新建项目</span>
+                  <ArrowRight size={13} />
+                </button>
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: '14px 16px',
+                borderRadius: '10px',
+                border: '1px solid var(--color-border)',
+                background: 'var(--color-surface-subtle)',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '12px',
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>方式二：直接上传外部标书</div>
+                <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.55 }}>
+                  无需建项，直接拖拽上传本地投标文件（可选同时上传招标文件）立即开展体检。
+                </div>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => handleSelectMode('upload')}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                >
+                  <Upload size={14} />
+                  <span>直接切换外部标书上传检查</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {projects.filter((p) => p.status !== 'archived').length > 0 && (
+            <div style={{ paddingTop: '12px', borderTop: '1px dashed var(--color-border)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>快速选择已有项目：</span>
+              {projects
+                .filter((p) => p.status !== 'archived')
+                .slice(0, 5)
+                .map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setCurrentProject(p.id)}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                    style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  >
+                    {p.name}
+                  </button>
+                ))}
+            </div>
+          )}
+        </section>
+      ) : showCompactSetupBar ? (
+        /* 已有审查结果时支持将配置区折叠为单行摘要条，让审查报告直接呈现于首屏 */
         <section
           aria-label="审查配置摘要"
           className="bm-card bm-card-pad-sm"
@@ -4000,8 +5041,8 @@ export default function CheckPage() {
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px' }}>
-            <ShieldCheck size={15} color="var(--color-primary)" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px', minWidth: 0 }}>
+            <ShieldCheck size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
             <span style={{ color: 'var(--color-text-secondary)' }}>审查对象：</span>
             <strong style={{ color: 'var(--color-text)' }}>
               {checkMode === 'project'
@@ -4009,8 +5050,18 @@ export default function CheckPage() {
                 : bidFile?.name || uploadFileHints.bidFileName || '本地上传文件'}
             </strong>
             <span className="bm-badge bm-badge-primary">
-              {activeCheckOption?.label || activeCheck}
+              {activeCheckOption?.label || getReportTypeLabel(activeCheck)}
             </span>
+            {isUploadFileLost && (
+              <span className="bm-badge bm-badge-warning">
+                上次检查结果已保留，如需重跑请重新选择本地文件
+              </span>
+            )}
+            {isUploadMissingTenderForActive && (
+              <span className="bm-badge bm-badge-warning">
+                当前检查项需同时上传招标文件
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <button
@@ -4021,15 +5072,26 @@ export default function CheckPage() {
               <ChevronRight size={13} />
               <span>展开修改范围 / 文件</span>
             </button>
-            <button
-              type="button"
-              disabled={runDisabled}
-              onClick={() => void handleCheck()}
-              className="bm-btn bm-btn-primary bm-btn-sm"
-            >
-              <ShieldCheck size={13} />
-              <span>重新执行检查</span>
-            </button>
+            {isUploadFileLost || isUploadMissingTenderForActive ? (
+              <button
+                type="button"
+                onClick={() => setSetupCollapsed(false)}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Upload size={13} />
+                <span>{isUploadFileLost ? '重新选择文件' : '补充招标文件'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={runDisabled}
+                onClick={() => void handleCheck()}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <ShieldCheck size={13} />
+                <span>重新执行检查</span>
+              </button>
+            )}
           </div>
         </section>
       ) : (
@@ -4044,12 +5106,12 @@ export default function CheckPage() {
             </h3>
             <span className="bm-section-meta">
               {bidFile && tenderFile
-                ? '双文件就绪（支持全部 21 项审查）'
+                ? '双文件就绪（支持全面体检及全部 20 项专项审查）'
                 : bidFile
-                  ? '已上传投标文件'
+                  ? '仅传投标书（未传招标文件，全面体检将仅做标书自身一致性 / 查重 / 文本质量检查）'
                   : (uploadFileHints.bidFileName || uploadFileHints.tenderFileName)
-                    ? `上次审查：${uploadFileHints.bidFileName || '未记录'}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}（重跑请重新选择文件）`
-                    : '请上传投标文件'}
+                    ? `上次审查：${uploadFileHints.bidFileName || '未记录'}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}（如需重跑请重新选择本地文件）`
+                    : '请上传投标文件（支持点击或拖拽）'}
             </span>
           </div>
           <div
@@ -4059,13 +5121,21 @@ export default function CheckPage() {
               gap: isMobile ? '12px' : '16px',
             }}
           >
-            {renderUploadZone('投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', true)}
-            {renderUploadZone('招标文件（可选）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', false)}
+            {renderUploadZone('bid', '投标文件（必填）', bidFile, handleSetBidFile, bidFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', true)}
+            {renderUploadZone('tender', '招标文件（对比必传；仅自检可不传）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', false)}
           </div>
+          {bidFile && !tenderFile && (
+            <div className="bm-callout bm-callout-info" style={{ marginTop: '12px', marginBottom: 0 }}>
+              <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                当前未传招标文件：可执行「全面体检（标书自检模式）」以及 <strong>一致性校验、标书查重、文本质量检查</strong>；其余 15 项需对照招标文件的检查（含报价核查、废标项、资质签章等）需同时上传招标文件后解锁。
+              </span>
+            </div>
+          )}
         </section>
       )}
 
-      {checkMode === 'project' && (
+      {checkMode === 'project' && selectedProject && (
         <section aria-label="当前检查的投标项目" className="bm-card bm-card-pad">
           <div className="bm-card-header" style={{ marginBottom: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
@@ -4073,24 +5143,18 @@ export default function CheckPage() {
                 <FolderOpen size={16} color="var(--color-primary)" />
                 <span>当前检查的投标项目</span>
               </h3>
-              {selectedProject ? (
-                <span
-                  className="bm-badge bm-badge-success"
-                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
-                >
-                  当前项目：{selectedProject.name}
-                </span>
-              ) : (
-                <span className="bm-badge bm-badge-warning">
-                  未选择项目（请在顶部导航栏选择）
-                </span>
-              )}
+              <span
+                className="bm-badge bm-badge-success"
+                style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+              >
+                当前项目：{selectedProject.name}
+              </span>
             </div>
           </div>
 
           <details style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px dashed var(--color-border)' }}>
             <summary style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
-              上传外部成稿覆盖项目正文（高级可选）
+              上传外部定稿覆盖项目章节正文（高级可选）
             </summary>
             <div style={{ marginTop: '12px' }}>
               <div className="bm-filter-bar">
@@ -4100,7 +5164,9 @@ export default function CheckPage() {
                   accept=".docx,.doc,.wps,.pdf,.txt,.md"
                   style={{ display: 'none' }}
                   onChange={(e) => {
-                    if (e.target.files && e.target.files[0]) setProjectBidFile(e.target.files[0]);
+                    const picked = e.target.files?.[0] || null;
+                    if (picked) setProjectBidFile(picked);
+                    e.target.value = '';
                   }}
                 />
                 <button
@@ -4110,22 +5176,33 @@ export default function CheckPage() {
                   className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   <Upload size={13} />
-                  <span>{bidUploading ? '上传中...' : '选择投标文件'}</span>
+                  <span>{bidUploading ? '上传中...' : '选择投标定稿'}</span>
                 </button>
                 {projectBidFile && (
-                  <span style={{ fontSize: '12.5px', color: 'var(--color-text-body)', fontWeight: 500 }}>
-                    {projectBidFile.name}
-                  </span>
-                )}
-                {projectBidFile && (
-                  <button
-                    type="button"
-                    onClick={() => void handleUploadBid()}
-                    disabled={bidUploading || bidClearing}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                  >
-                    上传到项目
-                  </button>
+                  <>
+                    <span style={{ fontSize: '12.5px', color: 'var(--color-text-body)', fontWeight: 500 }}>
+                      {projectBidFile.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleUploadBid()}
+                      disabled={bidUploading || bidClearing}
+                      className="bm-btn bm-btn-soft bm-btn-sm"
+                    >
+                      上传到项目
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProjectBidFile(null);
+                        if (projectBidFileRef.current) projectBidFileRef.current.value = '';
+                      }}
+                      className="bm-btn bm-btn-ghost bm-btn-sm"
+                      style={{ color: 'var(--color-danger)' }}
+                    >
+                      取消选择
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -4134,7 +5211,7 @@ export default function CheckPage() {
                   className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   <Trash2 size={13} />
-                  <span>{bidClearing ? '清除中...' : '清除外部成稿（恢复检查站内生成章节）'}</span>
+                  <span>{bidClearing ? '恢复中...' : '恢复检查站内生成章节'}</span>
                 </button>
               </div>
               <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
@@ -4143,7 +5220,7 @@ export default function CheckPage() {
                     {bidUploadMsg.text}
                   </span>
                 ) : (
-                  '上传线下定稿以替代站内章节参与审查（一般无需上传）'
+                  '默认审查当前项目在「投标生成」中编写的章节；如已导出并在线下定稿，可上传定稿以替代正文参与审查。'
                 )}
               </div>
             </div>
@@ -4151,7 +5228,7 @@ export default function CheckPage() {
         </section>
       )}
 
-      {/* 审查范围选择器：突出「全面检查（推荐）」+ 快捷预设，20 项专项默认折叠 */}
+      {/* 审查范围选择器：主界面聚焦「全面体检（推荐）」+ 4 个常用业务场景快捷组，20 项专项默认折叠 */}
       <section aria-label="审查范围选择器" className="bm-card bm-card-pad">
         <div className="bm-card-header" style={{ marginBottom: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -4171,30 +5248,14 @@ export default function CheckPage() {
               </button>
             )}
           </div>
-          <div className="bm-filter-bar">
-            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>常用单项：</span>
-            {quickPresets.map((preset) => {
-              const presetDisabled = checkMode === 'upload' && needsTenderCheck(preset.key) && !tenderFile;
-              const isCurrent = activeCheck === preset.key;
-              return (
-                <button
-                  key={preset.key}
-                  type="button"
-                  disabled={presetDisabled}
-                  onClick={() => handleSelectActiveCheck(preset.key)}
-                  className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
+          <span className="bm-section-meta">推荐先做「全面体检」，或按下方场景直选重点核查</span>
         </div>
 
-        {/* 推荐入口卡片：全面检查 */}
+        {/* 推荐入口卡片：全面体检 */}
         {(() => {
           const fullOpt = checkOptions.find((o) => o.key === 'fullCheck');
           const isFullSelected = activeCheck === 'fullCheck';
+          const isBidOnlyFull = checkMode === 'upload' && !tenderFile;
           return (
             <button
               type="button"
@@ -4205,7 +5266,7 @@ export default function CheckPage() {
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: '14px',
-                padding: '13px 16px',
+                padding: '14px 16px',
                 borderRadius: '10px',
                 border: isFullSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
                 background: isFullSelected ? '#f8fbff' : 'var(--color-surface)',
@@ -4215,15 +5276,20 @@ export default function CheckPage() {
                 marginBottom: '12px',
               }}
             >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '14px', fontWeight: 700, color: isFullSelected ? 'var(--color-primary)' : 'var(--color-text)' }}>
-                    全面检查（推荐）
+                  <span style={{ fontSize: '14.5px', fontWeight: 700, color: isFullSelected ? 'var(--color-primary)' : 'var(--color-text)' }}>
+                    全面体检（推荐）
                   </span>
                   <span className="bm-badge bm-badge-primary">交标前必做</span>
+                  {isBidOnlyFull && (
+                    <span className="bm-badge bm-badge-warning">未传招标文件 · 仅标书自检</span>
+                  )}
                 </div>
-                <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                  {fullOpt?.description || '一次扫描 15 项核心废标红线、资质、保证金、签章、报价与一致性问题'}
+                <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                  {isBidOnlyFull
+                    ? '未传招标文件，仅做标书自身一致性校验 / 标书查重 / 文本质量检查（自动跳过 12 项招投标对比项）'
+                    : (fullOpt?.description || '一次执行 15 项核心审查，并自动汇总 20 项废标自查清单与 5 维综合风险评分')}
                 </span>
               </div>
               <span
@@ -4240,6 +5306,86 @@ export default function CheckPage() {
             </button>
           );
         })()}
+
+        {/* 4 个常用业务场景快捷组 */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+            gap: '10px',
+            marginBottom: '12px',
+          }}
+        >
+          {scenarioGroups.map((group) => {
+            const allNeedTender = group.items.every((it) => needsTenderCheck(it.key));
+            const allBidOnlySafe = group.items.every((it) => !needsTenderCheck(it.key));
+            const groupLocked = checkMode === 'upload' && !tenderFile && allNeedTender;
+            const hasSelectedChild = group.items.some((it) => it.key === activeCheck);
+
+            return (
+              <div
+                key={group.key}
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  border: hasSelectedChild ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                  background: hasSelectedChild ? '#f8fbff' : groupLocked ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
+                  opacity: groupLocked ? 0.72 : 1,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '13.5px', fontWeight: 600, color: hasSelectedChild ? 'var(--color-primary)' : 'var(--color-text)' }}>
+                    {group.title}
+                  </span>
+                  {groupLocked ? (
+                    <span className="bm-badge bm-badge-warning" style={{ fontSize: '11px', height: '20px' }}>
+                      需同时上传招标文件
+                    </span>
+                  ) : checkMode === 'upload' && !tenderFile && allBidOnlySafe ? (
+                    <span className="bm-badge bm-badge-success" style={{ fontSize: '11px', height: '20px' }}>
+                      免招标文件可用
+                    </span>
+                  ) : null}
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                  {group.subtitle}
+                </div>
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '2px' }}>
+                  {group.items.map((item) => {
+                    const itemDisabled = checkMode === 'upload' && needsTenderCheck(item.key) && !tenderFile;
+                    const isCurrent = activeCheck === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        disabled={itemDisabled}
+                        title={itemDisabled ? '需同时上传招标文件' : undefined}
+                        onClick={() => { if (!itemDisabled) handleSelectActiveCheck(item.key); }}
+                        className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
+                        style={{
+                          height: '28px',
+                          padding: '0 10px',
+                          fontSize: '12px',
+                          cursor: itemDisabled ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        <span>{item.label}</span>
+                        {itemDisabled && !groupLocked && (
+                          <span style={{ fontSize: '11px', color: 'var(--color-warning-hover)', marginLeft: '2px' }}>
+                            (需招标文件)
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
 
         {/* 20 项专项检查默认折叠，按需展开 */}
         <div
@@ -4274,7 +5420,7 @@ export default function CheckPage() {
                 <ChevronRight size={14} color="var(--color-text-secondary)" />
               )}
               <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                按专项单独勾选检查（共 20 项，可选展开）
+                按专项单独检查（共 20 项，按需展开）
               </span>
               {activeCheck !== 'fullCheck' && activeCheckOption && (
                 <span className="bm-badge bm-badge-primary">
@@ -4283,7 +5429,7 @@ export default function CheckPage() {
               )}
             </div>
             <span style={{ fontSize: '12px', color: 'var(--color-primary)', fontWeight: 500, flexShrink: 0 }}>
-              {showSpecialistGrid ? '收起列表' : '展开选择'}
+              {showSpecialistGrid ? '收起列表' : '展开全部 20 项'}
             </span>
           </button>
 
@@ -4331,6 +5477,7 @@ export default function CheckPage() {
                             key={opt.key}
                             type="button"
                             disabled={disabled}
+                            title={disabled ? '需同时上传招标文件' : undefined}
                             onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
                             style={{
                               width: '100%',
@@ -4387,7 +5534,7 @@ export default function CheckPage() {
                             </div>
                             {disabled && (
                               <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', fontWeight: 500, marginTop: '2px' }}>
-                                需先上传招标文件
+                                需同时上传招标文件
                               </div>
                             )}
                           </button>
@@ -4401,7 +5548,7 @@ export default function CheckPage() {
           )}
         </div>
 
-        {/* 底部统一主行动栏（全页唯一 .bm-btn-primary） */}
+        {/* 底部统一主行动栏 */}
         <div
           className="bm-toolbar"
           style={{
@@ -4412,7 +5559,10 @@ export default function CheckPage() {
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
             <span>已选审查项：</span>
-            <span className="bm-badge bm-badge-primary">{activeCheckOption?.label || activeCheck}</span>
+            <span className="bm-badge bm-badge-primary">{activeCheckOption?.label || getReportTypeLabel(activeCheck)}</span>
+            {checkMode === 'upload' && !tenderFile && needsTenderCheck(activeCheck) && (
+              <span className="bm-badge bm-badge-warning">需同时上传招标文件后可执行</span>
+            )}
           </div>
           <button
             type="button"
@@ -4429,8 +5579,8 @@ export default function CheckPage() {
               {effectiveLoading
                 ? '审查执行中...'
                 : activeCheck === 'fullCheck'
-                  ? '开始全面合规审查'
-                  : `执行单项审查 · ${activeCheckOption?.label || '检查'}`}
+                  ? (checkMode === 'upload' && !tenderFile ? '开始标书自检（未传招标文件）' : '开始全面体检')
+                  : `执行专项审查 · ${activeCheckOption?.label || '检查'}`}
             </span>
           </button>
         </div>
@@ -4443,7 +5593,7 @@ export default function CheckPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
             <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />
             <span>
-              单项审查「{currentSnapshot?.singleCheckLabel || activeCheckOption?.label || '合规检查'}」正在后台执行，完成后将自动回显结果...
+              专项审查「{currentSnapshot?.singleCheckLabel || activeCheckOption?.label || '合规检查'}」正在后台执行，完成后将自动回显结果...
             </span>
           </div>
         </section>
@@ -4488,16 +5638,68 @@ export default function CheckPage() {
         </section>
       )}
 
+      {/* 中性提示条（用于取消检查任务、人工核销保存成功等非报错反馈） */}
+      {notice && (
+        <div className="bm-callout bm-callout-info" style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <Info size={16} style={{ flexShrink: 0 }} />
+            <span>{notice}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setNotice('')}
+            className="bm-btn bm-btn-ghost bm-btn-sm"
+            style={{ height: '24px', padding: '0 6px' }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* 异常报错条（附带清晰重试指引与操作按钮） */}
       {error && (
-        <div className="bm-callout bm-callout-danger">
-          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>{error}</span>
+        <div className="bm-callout bm-callout-danger" style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flex: 1, minWidth: '200px' }}>
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{error}</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+            {!effectiveLoading && !runDisabled && (
+              <button
+                type="button"
+                onClick={() => void handleCheck()}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                <RefreshCw size={12} />
+                <span>重新检查</span>
+              </button>
+            )}
+            {checkMode === 'project' && selectedProjectId && (
+              <button
+                type="button"
+                onClick={() => void loadReports(selectedProjectId)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+              >
+                <span>刷新历史报告</span>
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="关闭报错"
+              onClick={() => setError('')}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              style={{ height: '24px', padding: '0 6px' }}
+            >
+              <X size={13} />
+            </button>
+          </div>
         </div>
       )}
 
       {results && (
         <section ref={resultsSectionRef} aria-label="审查结果详情" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
-          <div className="bm-card-header">
+          <div className="bm-card-header" style={{ flexWrap: 'wrap', gap: '10px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
               <h3 className="bm-section-title">
                 <span>
@@ -4527,55 +5729,146 @@ export default function CheckPage() {
                 </span>
               )}
             </div>
-            {checkMode === 'project' && reportMeta?.reportId && (
-              <details style={{ position: 'relative' }}>
-                <summary
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                  style={{ listStyle: 'none', cursor: 'pointer', userSelect: 'none' }}
-                >
-                  <Download size={12} />
-                  <span>导出当前报告</span>
-                  <ChevronDown size={12} />
-                </summary>
-                <div
-                  className="bm-popover"
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    top: 'calc(100% + 6px)',
-                    minWidth: '150px',
-                    padding: '6px',
-                    zIndex: 40,
-                  }}
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {checkMode === 'project' && selectedProjectId && (
+                <Tooltip
+                  title="前往投标生成修改"
+                  content={
+                    generateStepAccess.unlocked
+                      ? '根据审查发现的问题，前往投标生成页修改对应章节正文'
+                      : generateStepAccess.disabledReason
+                  }
                 >
                   <button
                     type="button"
-                    onClick={() => void handleExportReport(reportMeta.reportId!, 'pdf')}
-                    className="bm-menu-item"
+                    disabled={!generateStepAccess.unlocked}
+                    onClick={() => {
+                      if (!generateStepAccess.unlocked) return;
+                      setCurrentProject(selectedProjectId);
+                      navigate('/generate');
+                    }}
+                    className={`bm-btn bm-btn-sm ${
+                      resultRiskSummary.hasHighRisk
+                        ? 'bm-btn-primary'
+                        : resultRiskSummary.hasAnyIssues
+                          ? 'bm-btn-soft'
+                          : 'bm-btn-secondary'
+                    }`}
+                    style={{ cursor: generateStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
                   >
-                    <Download size={12} />
-                    <span>PDF 报告</span>
+                    <Edit3 size={13} />
+                    <span>前往投标生成修改</span>
+                    {generateStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExportReport(reportMeta.reportId!, 'html')}
-                    className="bm-menu-item"
+                </Tooltip>
+              )}
+
+              {checkMode === 'project' && reportMeta?.reportId && (
+                <details style={{ position: 'relative' }}>
+                  <summary
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                    style={{
+                      listStyle: 'none',
+                      cursor: exportingKey ? 'wait' : 'pointer',
+                      userSelect: 'none',
+                      pointerEvents: exportingKey ? 'none' : undefined,
+                      opacity: exportingKey ? 0.72 : 1,
+                    }}
                   >
-                    <Download size={12} />
-                    <span>HTML 网页报告</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExportReport(reportMeta.reportId!, 'markdown')}
-                    className="bm-menu-item"
+                    {isCurrentReportExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                    <span>{isCurrentReportExporting ? '导出中...' : '导出当前报告'}</span>
+                    <ChevronDown size={12} />
+                  </summary>
+                  <div
+                    className="bm-popover"
+                    style={{
+                      position: 'absolute',
+                      right: 0,
+                      top: 'calc(100% + 6px)',
+                      minWidth: '156px',
+                      padding: '6px',
+                      zIndex: 40,
+                    }}
                   >
-                    <Download size={12} />
-                    <span>Markdown 报告</span>
-                  </button>
-                </div>
-              </details>
-            )}
+                    <button
+                      type="button"
+                      disabled={Boolean(exportingKey)}
+                      onClick={(e) => void handleExportReport(reportMeta.reportId!, 'pdf', e.currentTarget)}
+                      className="bm-menu-item"
+                    >
+                      <Download size={12} />
+                      <span>PDF 报告</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(exportingKey)}
+                      onClick={(e) => void handleExportReport(reportMeta.reportId!, 'html', e.currentTarget)}
+                      className="bm-menu-item"
+                    >
+                      <Download size={12} />
+                      <span>HTML 网页报告</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(exportingKey)}
+                      onClick={(e) => void handleExportReport(reportMeta.reportId!, 'markdown', e.currentTarget)}
+                      className="bm-menu-item"
+                    >
+                      <Download size={12} />
+                      <span>Markdown 报告</span>
+                    </button>
+                  </div>
+                </details>
+              )}
+            </div>
           </div>
+
+          {/* 报告导出反馈移至结果区顶栏醒目位置，成功/失败立即可见 */}
+          {reportExportMsg && (
+            <div
+              className={`bm-callout ${reportExportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
+              style={{ marginBottom: '12px', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {reportExportMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
+                <span>{reportExportMsg.text}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭导出提示"
+                onClick={() => setReportExportMsg(null)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                style={{ height: '24px', padding: '0 6px' }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {/* 高风险/废标问题闭环引导条（站内模式） */}
+          {checkMode === 'project' && selectedProjectId && resultRiskSummary.hasHighRisk && generateStepAccess.unlocked && (
+            <div
+              className="bm-callout bm-callout-warning"
+              style={{ marginBottom: '14px', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+                <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                <span>本次审查检出高风险或废标隐患，建议先前往「投标生成」逐条修改完善后再导出提交。</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentProject(selectedProjectId);
+                  navigate('/generate');
+                }}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Edit3 size={13} />
+                <span>立即去修改标书</span>
+              </button>
+            </div>
+          )}
 
           {resultCheckType === 'fullCheck' && typeof results === 'object' && results !== null && 'data' in results && results.data && typeof results.data === 'object' && !Array.isArray(results.data)
             ? renderFullCheckSummary(results.data as Record<string, unknown>, results as Record<string, unknown>)
@@ -4583,7 +5876,39 @@ export default function CheckPage() {
         </section>
       )}
 
-      {checkMode === 'project' && reports.length > 0 && (() => {
+      {/* 历史检查报告加载失败时的轻量非阻塞提示（不再静默吞错） */}
+      {checkMode === 'project' && selectedProjectId && reportsLoadError && (
+        <div
+          className="bm-callout bm-callout-warning"
+          style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+            <span>历史检查报告加载失败：{reportsLoadError}</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <button
+              type="button"
+              onClick={() => void loadReports(selectedProjectId)}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              <RefreshCw size={12} />
+              <span>重新加载</span>
+            </button>
+            <button
+              type="button"
+              aria-label="关闭历史加载提示"
+              onClick={() => setReportsLoadError('')}
+              className="bm-btn bm-btn-ghost bm-btn-sm"
+              style={{ height: '24px', padding: '0 6px' }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {checkMode === 'project' && selectedProjectId && reports.length > 0 && (() => {
         const isHistoryOpen = showHistoryTable || !results;
         return (
         <section aria-label="历史检查报告" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
@@ -4603,17 +5928,27 @@ export default function CheckPage() {
               </button>
             )}
           </div>
-          {isHistoryOpen && (
-          <>
-          {reportExportMsg && (
+          {!results && reportExportMsg && (
             <div
               className={`bm-callout ${reportExportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-              style={{ marginBottom: '12px' }}
+              style={{ marginBottom: '12px', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}
             >
-              {reportExportMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-              <span>{reportExportMsg.text}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {reportExportMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
+                <span>{reportExportMsg.text}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭导出提示"
+                onClick={() => setReportExportMsg(null)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                style={{ height: '24px', padding: '0 6px' }}
+              >
+                <X size={13} />
+              </button>
             </div>
           )}
+          {isHistoryOpen && (
           <div
             className="bm-table-wrap"
             style={
@@ -4628,13 +5963,14 @@ export default function CheckPage() {
                   <th>检查类型</th>
                   <th style={{ width: '110px' }}>风险等级</th>
                   <th style={{ width: '190px' }}>生成时间</th>
-                  <th style={{ width: '210px', textAlign: 'right' }}>操作</th>
+                  <th style={{ width: '220px', textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
                 {reports.map(report => {
                   const isCurrentViewed = reportMeta?.reportId === report.id;
                   const isRowLoading = loadingReportId === report.id;
+                  const isRowExporting = Boolean(exportingKey?.startsWith(`${report.id}:`));
                   return (
                     <tr
                       key={report.id}
@@ -4671,14 +6007,16 @@ export default function CheckPage() {
                             <>
                               <button
                                 type="button"
+                                disabled={Boolean(exportingKey)}
                                 onClick={() => void handleExportReport(report.id, 'pdf')}
                                 className="bm-btn bm-btn-secondary bm-btn-sm"
                               >
-                                <Download size={12} />
+                                {isRowExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
                                 <span>PDF</span>
                               </button>
                               <button
                                 type="button"
+                                disabled={Boolean(exportingKey)}
                                 onClick={() => void handleExportReport(report.id, 'html')}
                                 className="bm-btn bm-btn-secondary bm-btn-sm"
                               >
@@ -4686,6 +6024,7 @@ export default function CheckPage() {
                               </button>
                               <button
                                 type="button"
+                                disabled={Boolean(exportingKey)}
                                 onClick={() => void handleExportReport(report.id, 'markdown')}
                                 className="bm-btn bm-btn-secondary bm-btn-sm"
                               >
@@ -4696,10 +6035,16 @@ export default function CheckPage() {
                           <details style={{ position: 'relative' }}>
                             <summary
                               className="bm-btn bm-btn-secondary bm-btn-sm"
-                              style={{ listStyle: 'none', cursor: 'pointer', userSelect: 'none' }}
+                              style={{
+                                listStyle: 'none',
+                                cursor: exportingKey ? 'wait' : 'pointer',
+                                userSelect: 'none',
+                                pointerEvents: exportingKey ? 'none' : undefined,
+                                opacity: exportingKey ? 0.72 : 1,
+                              }}
                             >
-                              <Download size={12} />
-                              <span>导出</span>
+                              {isRowExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                              <span>{isRowExporting ? '导出中...' : '导出'}</span>
                               <ChevronDown size={11} />
                             </summary>
                             <div
@@ -4716,7 +6061,8 @@ export default function CheckPage() {
                             >
                               <button
                                 type="button"
-                                onClick={() => void handleExportReport(report.id, 'pdf')}
+                                disabled={Boolean(exportingKey)}
+                                onClick={(e) => void handleExportReport(report.id, 'pdf', e.currentTarget)}
                                 className="bm-menu-item"
                               >
                                 <Download size={12} />
@@ -4724,7 +6070,8 @@ export default function CheckPage() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => void handleExportReport(report.id, 'html')}
+                                disabled={Boolean(exportingKey)}
+                                onClick={(e) => void handleExportReport(report.id, 'html', e.currentTarget)}
                                 className="bm-menu-item"
                               >
                                 <Download size={12} />
@@ -4732,7 +6079,8 @@ export default function CheckPage() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => void handleExportReport(report.id, 'markdown')}
+                                disabled={Boolean(exportingKey)}
+                                onClick={(e) => void handleExportReport(report.id, 'markdown', e.currentTarget)}
                                 className="bm-menu-item"
                               >
                                 <Download size={12} />
@@ -4749,7 +6097,6 @@ export default function CheckPage() {
               </tbody>
             </table>
           </div>
-          </>
           )}
         </section>
         );

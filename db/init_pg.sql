@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS users (
     id VARCHAR(36) PRIMARY KEY,                        -- 用户唯一标识，UUID 字符串格式
     email VARCHAR(255) UNIQUE NOT NULL,                -- 登录邮箱，唯一标识用户
     name VARCHAR(100) NOT NULL,                        -- 用户姓名，显示名称
-    role VARCHAR(20) DEFAULT 'writer',                 -- 内置角色标识：admin(管理员)/project_manager(项目经理)/writer(撰写员)/reviewer(审核员)
+    role VARCHAR(20) DEFAULT 'member',                 -- 内置角色标识：admin(管理员)/member(普通成员)
     avatar VARCHAR(500),                               -- 用户头像 URL 地址
     password_hash VARCHAR(255),                        -- 密码哈希值，使用加盐 PBKDF2-HMAC-SHA256 加密（兼容历史 SHA-256）
     is_active BOOLEAN NOT NULL DEFAULT TRUE,           -- 账号是否启用（停用后拒绝登录与业务访问并吊销会话）
@@ -36,7 +36,7 @@ COMMENT ON TABLE users IS '系统用户表 - 存储平台注册用户信息';
 COMMENT ON COLUMN users.id IS '用户唯一标识，UUID 字符串格式';
 COMMENT ON COLUMN users.email IS '登录邮箱，唯一标识用户';
 COMMENT ON COLUMN users.name IS '用户姓名，显示名称';
-COMMENT ON COLUMN users.role IS '内置角色标识：admin/project_manager/writer/reviewer';
+COMMENT ON COLUMN users.role IS '内置角色标识：admin(管理员)/member(普通成员)';
 COMMENT ON COLUMN users.avatar IS '用户头像 URL 地址';
 COMMENT ON COLUMN users.password_hash IS '密码哈希值，使用加盐 PBKDF2-HMAC-SHA256 加密（兼容历史 SHA-256）';
 COMMENT ON COLUMN users.is_active IS '账号是否启用（FALSE 表示已停用）';
@@ -91,7 +91,7 @@ COMMENT ON TABLE oauth_states IS 'OAuth 授权临时状态表 - 防 CSRF/重放�
 -- 1.2 RBAC 角色表 - 权限角色定义
 CREATE TABLE IF NOT EXISTS rbac_roles (
     id VARCHAR(36) PRIMARY KEY,
-    name VARCHAR(100) UNIQUE NOT NULL,                 -- 角色标识（英文）：admin/project_manager/writer/reviewer
+    name VARCHAR(100) UNIQUE NOT NULL,                 -- 角色标识（英文）：admin(管理员)/member(普通成员)
     display_name VARCHAR(200) NOT NULL,                -- 角色显示名称（中文）
     description TEXT DEFAULT '',                       -- 角色详细描述说明
     is_system BOOLEAN DEFAULT FALSE,                   -- 是否为系统内置角色，内置角色不可删除
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS rbac_roles (
 );
 COMMENT ON TABLE rbac_roles IS 'RBAC角色表 - 定义系统角色及其权限范围';
 COMMENT ON COLUMN rbac_roles.id IS '角色唯一标识，UUID 字符串格式';
-COMMENT ON COLUMN rbac_roles.name IS '角色标识（英文）：admin/project_manager/writer/reviewer';
+COMMENT ON COLUMN rbac_roles.name IS '角色标识（英文）：admin(管理员)/member(普通成员)';
 COMMENT ON COLUMN rbac_roles.display_name IS '角色显示名称（中文）';
 COMMENT ON COLUMN rbac_roles.description IS '角色详细描述说明';
 COMMENT ON COLUMN rbac_roles.is_system IS '是否为系统内置角色，内置角色不可删除';
@@ -108,17 +108,17 @@ COMMENT ON COLUMN rbac_roles.created_at IS '角色创建时间';
 -- 1.3 RBAC 权限表 - 细粒度权限码
 CREATE TABLE IF NOT EXISTS rbac_permissions (
     id VARCHAR(36) PRIMARY KEY,
-    code VARCHAR(200) UNIQUE NOT NULL,                 -- 权限码（英文）：project.create / interpret.upload 等
+    code VARCHAR(200) UNIQUE NOT NULL,                 -- 权限码（英文）：project.create / news.manage / company.sensitive 等
     name VARCHAR(200) NOT NULL,                        -- 权限名称（中文）
-    category VARCHAR(100) NOT NULL,                    -- 权限分类：project/interpret/generate/check/format/knowledge/news/settings
+    category VARCHAR(100) NOT NULL,                    -- 权限分类：project/news/knowledge/company/format/settings/admin
     description TEXT DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 COMMENT ON TABLE rbac_permissions IS 'RBAC权限表 - 定义系统细粒度权限';
 COMMENT ON COLUMN rbac_permissions.id IS '权限唯一标识，UUID 字符串格式';
-COMMENT ON COLUMN rbac_permissions.code IS '权限码（英文）：project.create / interpret.upload 等';
+COMMENT ON COLUMN rbac_permissions.code IS '权限码（英文）：project.create / news.manage / company.sensitive 等';
 COMMENT ON COLUMN rbac_permissions.name IS '权限名称（中文）';
-COMMENT ON COLUMN rbac_permissions.category IS '权限分类：project/interpret/generate/check/format/knowledge/news/settings';
+COMMENT ON COLUMN rbac_permissions.category IS '权限分类：project/news/knowledge/company/format/settings/admin';
 COMMENT ON COLUMN rbac_permissions.description IS '权限功能描述';
 COMMENT ON COLUMN rbac_permissions.created_at IS '权限创建时间';
 
@@ -518,7 +518,7 @@ COMMENT ON COLUMN company_assets.expires_at IS '有效期截止日（YYYY-MM-DD�
 COMMENT ON COLUMN company_assets.is_sensitive IS '是否敏感个人证件原件';
 COMMENT ON COLUMN company_assets.page_images IS '渲染后的各页 PNG 相对路径列表';
 
--- 7.2 监控任务表 - 招投标资讯监控
+-- 7.2 监控任务表 - 招投标资讯监控（全团队共享池，全员共享查看与维护，仅管理员可删除）
 CREATE TABLE IF NOT EXISTS monitoring_tasks (
     id VARCHAR(36) PRIMARY KEY,
     user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -536,9 +536,9 @@ CREATE TABLE IF NOT EXISTS monitoring_tasks (
     last_run_at TIMESTAMP,                             -- 上次执行时间
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
-COMMENT ON TABLE monitoring_tasks IS '监控任务表 - 存储招投标资讯监控任务配置';
+COMMENT ON TABLE monitoring_tasks IS '监控任务表 - 全团队共享资讯监控任务池（全员可查看、新建、编辑与执行，仅管理员可删除）';
 COMMENT ON COLUMN monitoring_tasks.id IS '监控任务唯一标识，UUID 字符串格式';
-COMMENT ON COLUMN monitoring_tasks.user_id IS '创建任务的用户ID';
+COMMENT ON COLUMN monitoring_tasks.user_id IS '任务创建者用户ID（任务归属全团队共享池，删除成员账号时将自动转交管理员）';
 COMMENT ON COLUMN monitoring_tasks.name IS '任务名称';
 COMMENT ON COLUMN monitoring_tasks.keywords IS '监控关键词（逗号分隔）';
 COMMENT ON COLUMN monitoring_tasks.exclude_keywords IS '排除关键词（逗号分隔）';
@@ -553,7 +553,7 @@ COMMENT ON COLUMN monitoring_tasks.enabled IS '任务是否启用';
 COMMENT ON COLUMN monitoring_tasks.last_run_at IS '上次执行时间';
 COMMENT ON COLUMN monitoring_tasks.created_at IS '任务创建时间';
 
--- 7.3 爬取结果表 - 资讯爬取结果
+-- 7.3 爬取结果表 - 资讯爬取结果（全团队共享标讯池，全局去重，全员可查看与一键立项，仅管理员可删除）
 CREATE TABLE IF NOT EXISTS crawl_results (
     id VARCHAR(36) PRIMARY KEY,
     task_id VARCHAR(36) NOT NULL REFERENCES monitoring_tasks(id) ON DELETE CASCADE,
@@ -587,7 +587,7 @@ CREATE TABLE IF NOT EXISTS crawl_results (
     hot_score FLOAT DEFAULT 0.0,                       -- 热度分数（keyword*0.4 + relevance*0.6）
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
-COMMENT ON TABLE crawl_results IS '爬取结果表 - 存储资讯爬取结果与结构化招投标要素';
+COMMENT ON TABLE crawl_results IS '爬取结果表 - 全团队共享标讯池，存储全局去重后的采集标讯与结构化招投标要素（全员共享查看与立项，仅管理员可删除）';
 COMMENT ON COLUMN crawl_results.id IS '爬取结果唯一标识，UUID 字符串格式';
 COMMENT ON COLUMN crawl_results.task_id IS '关联的监控任务ID';
 COMMENT ON COLUMN crawl_results.content_id IS '清洗后标题 MD5 跨平台去重指纹';
@@ -756,14 +756,12 @@ CREATE INDEX IF NOT EXISTS ix_audit_logs_target ON audit_logs(target_type, targe
 CREATE INDEX IF NOT EXISTS ix_audit_logs_action_created ON audit_logs(action, created_at);
 
 -- ============================================================
--- 九、初始数据 - 角色
+-- 九、初始数据 - 角色 (双角色极简体系，与 rbac.py DEFAULT_ROLES 对齐)
 -- ============================================================
 
 INSERT INTO rbac_roles (id, name, display_name, description, is_system) VALUES
-    ('00000000-0000-0000-0000-role00001', 'admin', '管理员', '系统管理员，拥有所有系统权限', TRUE),
-    ('00000000-0000-0000-0000-role00002', 'project_manager', '项目经理', '管理项目和团队成员，可分配任务', FALSE),
-    ('00000000-0000-0000-0000-role00003', 'writer', '撰写员', '编写和编辑投标文件内容', FALSE),
-    ('00000000-0000-0000-0000-role00004', 'reviewer', '审核员', '审核投标文件内容和检查报告', FALSE)
+    ('00000000-0000-0000-0000-role00001', 'admin', '管理员', '系统管理员，可查看与修改全部项目，管理公共资料库、资讯中心与系统配置', TRUE),
+    ('00000000-0000-0000-0000-role00002', 'member', '普通成员', '独立创建与编写个人标书项目，共享查看采集资讯，检索引用企业公开资料库', TRUE)
 ON CONFLICT (name) DO NOTHING;
 
 -- ============================================================
@@ -773,44 +771,26 @@ ON CONFLICT (name) DO NOTHING;
 INSERT INTO rbac_permissions (id, code, name, category, description) VALUES
     -- 项目管理权限
     ('00000000-0000-0000-0000-perm00001', 'project.create', '创建项目', 'project', '创建新的投标项目'),
-    ('00000000-0000-0000-0000-perm00002', 'project.read', '查看项目', 'project', '查看项目详情信息'),
-    ('00000000-0000-0000-0000-perm00003', 'project.update', '更新项目', 'project', '修改项目基本信息'),
+    ('00000000-0000-0000-0000-perm00003', 'project.update', '更新项目', 'project', '修改项目基本信息与正文内容'),
     ('00000000-0000-0000-0000-perm00004', 'project.delete', '删除项目', 'project', '删除投标项目'),
-    -- 招标解读权限
-    ('00000000-0000-0000-0000-perm00005', 'interpret.upload', '上传招标文件', 'interpret', '上传招标文件进行智能解读'),
-    ('00000000-0000-0000-0000-perm00006', 'interpret.parse', '解析招标文件', 'interpret', '执行智能解读分析'),
-    ('00000000-0000-0000-0000-perm00007', 'interpret.view', '查看解读结果', 'interpret', '查看解读结果和评分矩阵'),
-    -- 投标生成权限
-    ('00000000-0000-0000-0000-perm00008', 'generate.outline', '生成大纲', 'generate', '根据解读结果生成投标大纲'),
-    ('00000000-0000-0000-0000-perm00009', 'generate.content', '生成正文', 'generate', '根据大纲生成章节内容'),
-    ('00000000-0000-0000-0000-perm00010', 'generate.review', '审核内容', 'generate', '审核生成的内容'),
-    -- 投标检查权限
-    ('00000000-0000-0000-0000-perm00011', 'check.run', '执行检查', 'check', '执行各项投标检查'),
-    ('00000000-0000-0000-0000-perm00012', 'check.export', '导出检查结果', 'check', '导出检查报告'),
-    ('00000000-0000-0000-0000-perm00013', 'check.report', '生成检查报告', 'check', '生成综合检查报告'),
-    -- 文档格式化权限
-    ('00000000-0000-0000-0000-perm00014', 'format.run', '执行格式化', 'format', '应用文档格式化'),
-    ('00000000-0000-0000-0000-perm00015', 'format.template', '管理模板', 'format', '管理格式化模板'),
-    ('00000000-0000-0000-0000-perm00016', 'format.config', '配置格式化', 'format', '配置格式化参数'),
     -- 资讯中心权限
-    ('00000000-0000-0000-0000-perm00017', 'news.monitor', '监控资讯', 'news', '创建资讯监控任务'),
-    ('00000000-0000-0000-0000-perm00018', 'news.view', '查看资讯', 'news', '查看招投标资讯'),
-    ('00000000-0000-0000-0000-perm00019', 'news.manage', '管理资讯', 'news', '管理资讯监控任务'),
+    ('00000000-0000-0000-0000-perm00019', 'news.manage', '管理与删除共享资讯', 'news', '删除共享标讯与监控任务等资讯中心治理操作'),
     -- 知识库权限
-    ('00000000-0000-0000-0000-perm00020', 'knowledge.create', '创建知识库', 'knowledge', '创建企业知识库'),
-    ('00000000-0000-0000-0000-perm00021', 'knowledge.upload', '上传知识文档', 'knowledge', '上传知识文档'),
-    ('00000000-0000-0000-0000-perm00022', 'knowledge.search', '搜索知识库', 'knowledge', '搜索知识库内容'),
-    ('00000000-0000-0000-0000-perm00023', 'knowledge.delete', '删除知识库', 'knowledge', '删除知识库'),
+    ('00000000-0000-0000-0000-perm00020', 'knowledge.create', '创建知识库', 'knowledge', '创建企业共享知识库'),
+    ('00000000-0000-0000-0000-perm00021', 'knowledge.upload', '上传知识文档', 'knowledge', '向企业共享知识库上传知识文档'),
+    ('00000000-0000-0000-0000-perm00022', 'knowledge.search', '检索引用知识库', 'knowledge', '检索并在标书编写中引用企业共享知识库'),
+    ('00000000-0000-0000-0000-perm00023', 'knowledge.delete', '删除知识库与文档', 'knowledge', '删除企业共享知识库及已上传文档'),
     -- 企业档案与证照权限
-    ('00000000-0000-0000-0000-perm00028', 'company.read', '查看企业档案与证照', 'company', '查看企业档案、证照原件列表与占位符'),
+    ('00000000-0000-0000-0000-perm00028', 'company.read', '查看与引用企业档案及证照', 'company', '查看企业档案、证照原件列表与占位符，编写及导出标书时自动引用'),
     ('00000000-0000-0000-0000-perm00029', 'company.write', '维护企业档案与证照', 'company', '新建/修改/删除企业档案及上传证照原件'),
     ('00000000-0000-0000-0000-perm00030', 'company.sensitive', '查看与维护敏感身份信息', 'company', '查看及维护法人/授权代表/股东身份证号及敏感证照原件'),
+    -- 排版样式模板权限
+    ('00000000-0000-0000-0000-perm00015', 'format.template', '管理排版样式模板', 'format', '新建、编辑与删除自定义排版样式模板'),
     -- 系统设置权限
-    ('00000000-0000-0000-0000-perm00024', 'settings.view', '查看设置', 'settings', '查看系统设置'),
-    ('00000000-0000-0000-0000-perm00025', 'settings.llm', '配置LLM', 'settings', '配置大语言模型参数'),
-    ('00000000-0000-0000-0000-perm00026', 'settings.agent', '配置Agent', 'settings', '配置Agent工作流'),
-    ('00000000-0000-0000-0000-perm00027', 'settings.rbac', '管理权限', 'settings', '管理角色和权限'),
-    -- 管理中心权限（v2 精简为 7 项核心治理权限）
+    ('00000000-0000-0000-0000-perm00025', 'settings.llm', '配置模型与单价', 'settings', '配置大模型供应商、模型绑定与参考单价'),
+    ('00000000-0000-0000-0000-perm00026', 'settings.agent', '配置智能体与Skill', 'settings', '配置智能体工作流与 Skill 技能'),
+    ('00000000-0000-0000-0000-perm00027', 'settings.rbac', '管理成员与权限', 'settings', '管理团队成员账号、角色与权限分配'),
+    -- 管理中心权限（7 项核心治理权限）
     ('00000000-0000-0000-0000-perm00031', 'admin.console.view', '进入管理中心与数据总览', 'admin', '访问管理中心与全平台数据总览'),
     ('00000000-0000-0000-0000-perm00032', 'admin.projects.read', '跨用户项目只读审阅', 'admin', '查看与审阅所有成员的投标项目'),
     ('00000000-0000-0000-0000-perm00033', 'admin.projects.manage', '跨用户项目治理', 'admin', '编辑、变更负责人、归档、恢复与安全删除他人项目'),
@@ -824,7 +804,7 @@ ON CONFLICT (code) DO NOTHING;
 -- 十一、初始数据 - 角色权限分配 (与 rbac.py DEFAULT_ROLES 对齐)
 -- ============================================================
 
--- 管理员: 拥有所有权限
+-- 管理员: 拥有全部权限
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
 SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
@@ -835,53 +815,14 @@ WHERE r.name = 'admin'
   )
 ON CONFLICT (id) DO NOTHING;
 
--- 项目经理: 除高阶系统/管理中心写与账单审计权限外所有权限（默认含 3 个管理中心只读码）
+-- 普通成员: 个人项目创建/更新 + 企业知识库检索引用 + 企业公开档案与证照查看引用（不含 project.delete 与 news.manage）
 INSERT INTO rbac_role_permissions (id, role_id, permission_id)
 SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
 FROM rbac_roles r, rbac_permissions p
-WHERE r.name = 'project_manager'
-  AND p.code NOT IN (
-      'settings.rbac', 'settings.agent',
-      'admin.projects.manage', 'admin.usage.read',
-      'admin.sessions.manage', 'admin.audit.read'
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM rbac_role_permissions rp
-      WHERE rp.role_id = r.id AND rp.permission_id = p.id
-  )
-ON CONFLICT (id) DO NOTHING;
-
--- 撰写员: 项目读写 + 解读 + 生成 + 检查执行/导出 + 格式化执行 + 知识搜索 + 企业档案查看
-INSERT INTO rbac_role_permissions (id, role_id, permission_id)
-SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
-FROM rbac_roles r, rbac_permissions p
-WHERE r.name = 'writer'
+WHERE r.name = 'member'
   AND p.code IN (
-      'project.create', 'project.read', 'project.update',
-      'interpret.upload', 'interpret.parse', 'interpret.view',
-      'generate.outline', 'generate.content', 'generate.review',
-      'check.run', 'check.export',
-      'format.run',
+      'project.create', 'project.update',
       'knowledge.search',
-      'company.read'
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM rbac_role_permissions rp
-      WHERE rp.role_id = r.id AND rp.permission_id = p.id
-  )
-ON CONFLICT (id) DO NOTHING;
-
--- 审核员: 项目查看 + 解读查看 + 内容审核 + 检查 + 格式化 + 企业档案查看
-INSERT INTO rbac_role_permissions (id, role_id, permission_id)
-SELECT md5('rp:' || r.name || ':' || p.code)::uuid::varchar(36), r.id, p.id
-FROM rbac_roles r, rbac_permissions p
-WHERE r.name = 'reviewer'
-  AND p.code IN (
-      'project.read',
-      'interpret.view',
-      'generate.review',
-      'check.run', 'check.export', 'check.report',
-      'format.run',
       'company.read'
   )
   AND NOT EXISTS (

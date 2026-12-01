@@ -66,8 +66,10 @@ const STATUS_FILTER_OPTIONS = [
   { value: 'created', label: '已立项' },
   { value: 'interpreting', label: '解读中' },
   { value: 'analyzing', label: '分析中' },
+  { value: 'interpreted', label: '已解读' },
   { value: 'outlining', label: '大纲编排' },
   { value: 'generating', label: '生成中' },
+  { value: 'generated', label: '已生成' },
   { value: 'checking', label: '审查中' },
   { value: 'formatting', label: '排版中' },
   { value: 'completed', label: '已完成' },
@@ -99,6 +101,7 @@ export default function ProjectsTab({
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
   const upsertProject = useAppStore((s) => s.upsertProject);
+  const removeProject = useAppStore((s) => s.removeProject);
   const setCurrentProject = useAppStore((s) => s.setCurrentProject);
 
   const canManage = hasPermission(user, ADMIN_PERMISSIONS.PROJECTS_MANAGE, authRequired);
@@ -245,7 +248,7 @@ export default function ProjectsTab({
     name: string;
     status: string;
     created_at?: string | null;
-    owner?: { id?: string } | null;
+    owner?: { id?: string; name?: string; email?: string } | null;
     workflow?: AdminProjectItem['workflow'];
   }) => {
     const normalized = {
@@ -254,6 +257,8 @@ export default function ProjectsTab({
       status: project.status,
       created_at: project.created_at || new Date().toISOString(),
       user_id: project.owner?.id || null,
+      owner_name: project.owner?.name || undefined,
+      owner_email: project.owner?.email || undefined,
       workflow: project.workflow,
     };
     upsertProject(normalized);
@@ -342,7 +347,9 @@ export default function ProjectsTab({
     setDeleteBusy(true);
     setFeedback(null);
     try {
-      await adminApi.deleteProject(detailData.id, detailData.name);
+      const deletedId = detailData.id;
+      await adminApi.deleteProject(deletedId, detailData.name);
+      removeProject(deletedId);
       setFeedback({ type: 'success', text: `项目「${detailData.name}」已删除` });
       setDeleteModalOpen(false);
       setDeleteConfirmInput('');

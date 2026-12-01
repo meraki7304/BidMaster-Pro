@@ -269,6 +269,16 @@ describe('通用 AI 助手上下文感知、路由白名单、轻量富文本解
       tab: 'llm',
       label: '平台设置 · 模型配置',
     });
+    assert.deepStrictEqual(getAssistantPageContext('/admin', ''), {
+      route: '/admin',
+      tab: '',
+      label: '管理中心',
+    });
+    assert.deepStrictEqual(getAssistantPageContext('/admin', '?tab=usage'), {
+      route: '/admin',
+      tab: 'usage',
+      label: '管理中心 · 用量与费用',
+    });
     assert.deepStrictEqual(getAssistantPageContext('/', ''), {
       route: '/dashboard',
       tab: '',
@@ -288,6 +298,7 @@ describe('通用 AI 助手上下文感知、路由白名单、轻量富文本解
       ['/knowledge', '?tab=kb'],
       ['/knowledge', '?tab=profile'],
       ['/knowledge', '?tab=assets'],
+      ['/admin', '?tab=projects'],
       ['/settings', '?tab=llm'],
     ];
     for (const [pathname, search] of routeSamples) {
@@ -596,15 +607,15 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
       true,
     );
     assert.strictEqual(
-      hasCompanyPermission({ role: 'writer', permissions: ['company.read'] }, true, 'company.read'),
+      hasCompanyPermission({ role: 'member', permissions: ['company.read'] }, true, 'company.read'),
       true,
     );
     assert.strictEqual(
-      hasCompanyPermission({ role: 'writer', permissions: ['company.read'] }, true, 'company.write'),
+      hasCompanyPermission({ role: 'member', permissions: ['company.read'] }, true, 'company.write'),
       false,
     );
     assert.strictEqual(
-      hasCompanyPermission({ role: 'writer', permissions: ['company.read'] }, true, 'company.sensitive'),
+      hasCompanyPermission({ role: 'member', permissions: ['company.read'] }, true, 'company.sensitive'),
       false,
     );
   });

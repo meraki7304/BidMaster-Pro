@@ -34,6 +34,7 @@ services:
       BMP_UPLOADS_DIR: /app/uploads
       BMP_EXPORTS_DIR: /app/exports
       BMP_CHECKPOINTS_DIR: /app/checkpoints
+      BMP_COMPANY_ASSETS_DIR: /app/data/company_assets
       # 可选：若希望改前端也不用重建镜像，可在宿主机/本地编好前端后同步到 ./packages/desktop/dist，
       # 然后取消下方注释，刷新浏览器即可直接生效（默认使用镜像内置的 /opt/web_dist）：
       # BMP_WEB_DIST_DIR: /app/packages/desktop/dist

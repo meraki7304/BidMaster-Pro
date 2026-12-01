@@ -18,6 +18,8 @@ import {
   Cpu,
   FileText,
   RefreshCw,
+  Sparkles,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   llmApi,
@@ -43,6 +45,7 @@ export interface AgentSkillSettingsPanelProps {
   onAgentsChange: (nextAgents: AgentModelConfig[]) => void;
   onRefreshAll?: () => Promise<void>;
   onNavigateToLlm?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 interface NormalizedAgentConfig {
@@ -93,14 +96,85 @@ const DEFAULT_MAX_ITERATIONS_BY_AGENT: Record<string, number> = {
 };
 
 const AGENT_RECOMMENDATION_HINTS: Record<string, string> = {
-  interpret: '推荐强推理 / 长上下文模型，Temperature 0.1~0.3',
-  outline: '推荐综合能力强的模型，Temperature 0.4~0.6',
-  content: '推荐长输出能力强的模型，Temperature 0.6~0.8',
-  check: '推荐指令遵循强的模型，Temperature 0.1~0.2',
-  format: '跟随默认模型，低 Temperature 即可',
-  final_check: '推荐强推理模型，Temperature 设为 0.1',
-  export: '跟随默认模型，Temperature 设为 0',
+  interpret: '推荐逻辑推理强、支持长文档阅读的模型（默认已调优）',
+  outline: '推荐综合规划能力强的对话模型（默认已调优）',
+  content: '推荐中文写作流畅、支持长文本输出的模型（默认已调优）',
+  check: '推荐严谨细致、指令遵循度高的模型（默认已调优）',
+  format: '保持跟随全局默认模型即可',
+  final_check: '推荐综合判断严谨的强推理模型（默认已调优）',
+  export: '保持跟随全局默认模型即可',
 };
+
+const CUSTOM_INSTRUCTION_EXAMPLES: Array<{ label: string; text: string }> = [
+  {
+    label: '严禁编造资质业绩',
+    text: '严禁编造我方未具备的企业资质、人员证书或历史业绩；若资料缺失，统一使用【待补：具体项】标注。',
+  },
+  {
+    label: '金额保留两位小数',
+    text: '所有涉及报价、预算及工期的数据须前后一致，金额统一保留两位小数并注明含税口径。',
+  },
+  {
+    label: '突出本地售后优势',
+    text: '技术与服务方案应重点突出 7×24 小时本地化售后支持、快速应急响应与专属项目经理负责制。',
+  },
+  {
+    label: '严谨书面语风格',
+    text: '全文采用客观严谨的招投标正式书面语，紧扣评分标准逐项应答，避免空泛夸大表述。',
+  },
+];
+
+const SKILL_CN_NAMES: Record<string, string> = {
+  tender_interpret: '招标文件全面解读',
+  key_points_extract: '核心要点与评分提取',
+  scoring_matrix: '评分标准矩阵拆解',
+  risk_alert: '废标风险预警分析',
+  interpret_export: '解读报告导出',
+  outline_gen: '投标大纲智能生成',
+  structure_template: '标书结构模板匹配',
+  score_coverage: '评分点覆盖率核验',
+  mandatory_req_extract: '实质性星标条款提取',
+  content_gen: '章节正文智能撰写',
+  content_expand: '章节内容深度扩写',
+  knowledge_assist: '企业知识库检索辅助',
+  multi_agent_pipeline: '多环节流水线编排',
+  ai_image: '章节 AI 自动配图',
+  compliance_check: '商务与技术合规审查',
+  pricing_check: '报价合规性核查',
+  pricing_logic_check: '报价算术与逻辑校验',
+  disqualification_check: '废标项专项排查',
+  qualification_check: '资格条件响应检查',
+  fit_score: '标书综合匹配度评分',
+  selfcheck_list: '投标前自查清单',
+  deposit_check: '投标保证金条款核查',
+  signature_check: '签字盖章规范检查',
+  validity_check: '投标有效期与工期核查',
+  consistency_check: '前后文一致性核对',
+  duplicate_check: '文本重复率检测',
+  doc_integrity: '文档结构完整性检查',
+  mandatory_req_check: '实质性条款逐条核验',
+  whitelist_filter: '敏感词与白名单过滤',
+  check_report_export: '合规审查报告导出',
+  ai_text_check: 'AI 生成痕迹检测',
+  risk_score: '综合风险等级评估',
+  cross_check: '跨章节数据交叉比对',
+  sample_report_check: '检测报告与样品核查',
+  joint_bid_check: '联合体投标规范核查',
+  ebid_submit_check: '电子标书上传规范检查',
+  full_check: '标书全量深度体检',
+  docx_format: 'Word 自动排版美化',
+  pdf_export: 'PDF 格式转换导出',
+  bid_docx_export: '完整标书 Word 组装导出',
+  bid_package: '投标文件打包归档',
+  revision: '修订留痕前后对比',
+  news_crawler: '招投标资讯采集',
+  ai_semantic_filter: '标讯 AI 语义筛选',
+  notification: '标讯消息推送通知',
+};
+
+function getSkillCnName(skillName: string): string {
+  return SKILL_CN_NAMES[skillName] || skillName;
+}
 
 const SKILL_NAME_AGENT_FALLBACK_MAP: Record<string, string> = {
   full_check: 'final_check',
@@ -263,18 +337,22 @@ export default function AgentSkillSettingsPanel({
   onAgentsChange,
   onRefreshAll,
   onNavigateToLlm,
+  onDirtyChange,
 }: AgentSkillSettingsPanelProps) {
   const { isMobile } = useResponsive();
   const [activeView, setActiveView] = useState<AgentSkillPanelView>(initialView);
   const [selectedAgentName, setSelectedAgentName] = useState<string>(() => agents[0]?.name || '');
   const [dirtyDrafts, setDirtyDrafts] = useState<Record<string, NormalizedAgentConfig>>({});
+  const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({});
   const [savingAgentName, setSavingAgentName] = useState<string>('');
   const [resettingAll, setResettingAll] = useState(false);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [confirmDisableAgentName, setConfirmDisableAgentName] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // 编辑态辅助 UI 状态
+  const [advancedExpanded, setAdvancedExpanded] = useState<Record<string, boolean>>({});
   const [customModelAgent, setCustomModelAgent] = useState<string>('');
   const [customModelInput, setCustomModelInput] = useState<string>('');
   const [customMaxTokensMode, setCustomMaxTokensMode] = useState<Record<string, boolean>>({});
@@ -302,6 +380,38 @@ export default function AgentSkillSettingsPanel({
       mountedRef.current = false;
     };
   }, []);
+
+  const hasAnyDirtyDraft = Object.keys(dirtyDrafts).length > 0;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(hasAnyDirtyDraft);
+  }, [hasAnyDirtyDraft]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
+
+  const getNumDraftKey = (agentName: string, field: string) => `${agentName}:${field}`;
+
+  const clearAgentNumericDrafts = (agentName: string) => {
+    const prefix = `${agentName}:`;
+    setNumericDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
 
   useEffect(() => {
     setActiveView(initialView);
@@ -408,6 +518,8 @@ export default function AgentSkillSettingsPanel({
       delete copy[agentName];
       return copy;
     });
+    clearAgentNumericDrafts(agentName);
+    setConfirmDisableAgentName((prev) => (prev === agentName ? '' : prev));
     setCustomMaxTokensMode((prev) => ({ ...prev, [agentName]: false }));
     setCustomTopPMode((prev) => ({ ...prev, [agentName]: false }));
     setCustomContextMode((prev) => ({ ...prev, [agentName]: false }));
@@ -427,6 +539,7 @@ export default function AgentSkillSettingsPanel({
     setShowSkillPicker(false);
     setSkillPickerQuery('');
     setConfirmResetAll(false);
+    setConfirmDisableAgentName('');
   };
 
   const handleAgentProviderChange = (agent: NormalizedAgentConfig, nextProviderId: string) => {
@@ -446,14 +559,41 @@ export default function AgentSkillSettingsPanel({
   };
 
   const handleSaveAgent = async (draft: NormalizedAgentConfig) => {
-    const safeTemp = Math.round(clampNumber(draft.temperature, 0, 2) * 100) / 100;
-    const safeMaxTokens = Math.round(clampNumber(draft.max_tokens, 256, 200000));
+    // 串行保存锁：防止切换智能体后并发保存导致 onAgentsChange 相互覆盖
+    if (savingAgentName) return;
+
+    const parseDraftNum = (field: string, fallback: number, isInt: boolean): number => {
+      const key = getNumDraftKey(draft.name, field);
+      if (!(key in numericDrafts)) return fallback;
+      const raw = numericDrafts[key].trim();
+      if (!raw) return fallback;
+      const parsed = isInt ? parseInt(raw, 10) : parseFloat(raw);
+      return Number.isFinite(parsed) ? parsed : fallback;
+    };
+
+    const rawTemp = parseDraftNum('temperature', draft.temperature, false);
+    const rawMaxTokens = parseDraftNum('max_tokens', draft.max_tokens, true);
+    const topPKey = getNumDraftKey(draft.name, 'top_p');
+    const rawTopP =
+      topPKey in numericDrafts
+        ? numericDrafts[topPKey].trim() === ''
+          ? null
+          : Number.isFinite(parseFloat(numericDrafts[topPKey]))
+            ? parseFloat(numericDrafts[topPKey])
+            : draft.top_p
+        : draft.top_p;
+    const rawContextWindow = parseDraftNum('context_window', draft.context_window, true);
+    const rawMemoryWindow = parseDraftNum('memory_window', draft.memory_window, true);
+    const rawMaxIterations = parseDraftNum('max_iterations', draft.max_iterations, true);
+
+    const safeTemp = Math.round(clampNumber(rawTemp, 0, 2) * 100) / 100;
+    const safeMaxTokens = Math.round(clampNumber(rawMaxTokens, 256, 200000));
     const safeTopP =
-      draft.top_p === null ? null : Math.round(clampNumber(draft.top_p, 0.05, 1) * 100) / 100;
+      rawTopP === null ? null : Math.round(clampNumber(rawTopP, 0.05, 1) * 100) / 100;
     const safeContextWindow =
-      draft.context_window <= 0 ? 0 : Math.round(clampNumber(draft.context_window, 4096, 1000000));
-    const safeMemoryWindow = Math.round(clampNumber(draft.memory_window, 0, 50));
-    const safeMaxIterations = Math.round(clampNumber(draft.max_iterations, 1, 30));
+      rawContextWindow <= 0 ? 0 : Math.round(clampNumber(rawContextWindow, 4096, 1000000));
+    const safeMemoryWindow = Math.round(clampNumber(rawMemoryWindow, 0, 50));
+    const safeMaxIterations = Math.round(clampNumber(rawMaxIterations, 1, 30));
     const safeSystemPrompt =
       draft.system_prompt.trim() === draft.default_system_prompt.trim() ? '' : draft.system_prompt;
     const cleanedSkills = dedupeStrings(draft.skills);
@@ -493,6 +633,8 @@ export default function AgentSkillSettingsPanel({
         delete copy[draft.name];
         return copy;
       });
+      clearAgentNumericDrafts(draft.name);
+      setConfirmDisableAgentName('');
       setCustomMaxTokensMode((prev) => ({ ...prev, [draft.name]: false }));
       setCustomTopPMode((prev) => ({ ...prev, [draft.name]: false }));
       setCustomContextMode((prev) => ({ ...prev, [draft.name]: false }));
@@ -520,6 +662,8 @@ export default function AgentSkillSettingsPanel({
       }));
       onAgentsChange(freshAgents);
       setDirtyDrafts({});
+      setNumericDrafts({});
+      setConfirmDisableAgentName('');
       setCustomMaxTokensMode({});
       setCustomTopPMode({});
       setCustomContextMode({});
@@ -640,11 +784,13 @@ export default function AgentSkillSettingsPanel({
         if (enabledSkillSet.has(s.name)) return false;
         if (!pickerKeyword) return true;
         const name = (s.name || '').toLowerCase();
+        const cnName = getSkillCnName(s.name || '').toLowerCase();
         const desc = (s.description || '').toLowerCase();
         const cat = (s.category || '').toLowerCase();
         const triggers = Array.isArray(s.triggers) ? s.triggers.join(' ').toLowerCase() : '';
         return (
           name.includes(pickerKeyword) ||
+          cnName.includes(pickerKeyword) ||
           desc.includes(pickerKeyword) ||
           cat.includes(pickerKeyword) ||
           triggers.includes(pickerKeyword)
@@ -678,6 +824,38 @@ export default function AgentSkillSettingsPanel({
 
       const defaultIter = DEFAULT_MAX_ITERATIONS_BY_AGENT[agent.name] ?? 10;
       const recHint = AGENT_RECOMMENDATION_HINTS[agent.name];
+      const isAdvancedOpen = Boolean(advancedExpanded[agent.name]);
+      const isAnySaving = Boolean(savingAgentName);
+
+      const getNumInputValue = (field: string, fallback: number | null): string => {
+        const key = getNumDraftKey(agent.name, field);
+        if (key in numericDrafts) return numericDrafts[key];
+        return fallback === null ? '' : String(fallback);
+      };
+
+      const setNumInputDraft = (field: string, val: string) => {
+        const key = getNumDraftKey(agent.name, field);
+        setNumericDrafts((prev) => ({ ...prev, [key]: val }));
+      };
+
+      const clearNumInputDraft = (field: string) => {
+        const key = getNumDraftKey(agent.name, field);
+        setNumericDrafts((prev) => {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+      };
+
+      const handleAppendInstructionExample = (exampleText: string) => {
+        updateAgentDraft(agent.name, (prev) => {
+          const cur = prev.custom_instructions.trim();
+          if (cur.includes(exampleText)) return prev;
+          const combined = cur ? `${cur}\n${exampleText}` : exampleText;
+          return { ...prev, custom_instructions: combined.slice(0, 4000) };
+        });
+      };
 
       return (
         <div key={agent.name} style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -699,33 +877,22 @@ export default function AgentSkillSettingsPanel({
                   width: '36px',
                   height: '36px',
                   borderRadius: 'var(--radius-md)',
-                  background: 'var(--color-primary-light)',
-                  border: '1px solid var(--color-primary-border)',
+                  background: agent.enabled ? 'var(--color-primary-light)' : 'var(--color-surface-muted)',
+                  border: `1px solid ${agent.enabled ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexShrink: 0,
                 }}
               >
-                <Bot size={18} color="var(--color-primary)" />
+                <Bot size={18} color={agent.enabled ? 'var(--color-primary)' : 'var(--color-text-muted)'} />
               </div>
               <div style={{ minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
                     {agent.display_name}
                   </h3>
-                  <code
-                    style={{
-                      fontSize: '11.5px',
-                      fontFamily: 'var(--font-mono)',
-                      padding: '1px 6px',
-                      borderRadius: '4px',
-                      background: 'var(--color-surface-muted)',
-                      color: 'var(--color-text-secondary)',
-                    }}
-                  >
-                    {agent.name}
-                  </code>
+                  {!agent.enabled && <span className="bm-badge bm-badge-danger">已停用</span>}
                   {selectedAgentDirty && <span className="bm-badge bm-badge-warning">未保存修改</span>}
                 </div>
                 <p className="bm-section-meta" style={{ marginTop: '3px' }}>
@@ -735,38 +902,11 @@ export default function AgentSkillSettingsPanel({
             </div>
 
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', flexShrink: 0 }}>
-              <label
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  cursor: 'pointer',
-                  fontSize: '12px',
-                  height: 'var(--control-height-sm)',
-                  padding: '0 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  border: `1px solid ${agent.enabled ? 'var(--color-success-border)' : 'var(--color-border)'}`,
-                  background: agent.enabled ? 'var(--color-success-light)' : 'var(--color-surface-subtle)',
-                  color: agent.enabled ? 'var(--color-success)' : 'var(--color-text-secondary)',
-                  fontWeight: 500,
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={agent.enabled}
-                  onChange={(e) =>
-                    updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: e.target.checked }))
-                  }
-                  style={{ width: '14px', height: '14px', cursor: 'pointer', accentColor: 'var(--color-success)' }}
-                />
-                {agent.enabled ? '已启用' : '已停用'}
-              </label>
-
               {selectedAgentDirty && (
                 <button
                   type="button"
                   onClick={() => discardAgentDraft(agent.name)}
-                  disabled={savingAgentName === agent.name}
+                  disabled={isAnySaving}
                   className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   放弃修改
@@ -776,7 +916,7 @@ export default function AgentSkillSettingsPanel({
               <button
                 type="button"
                 onClick={() => void handleSaveAgent(agent)}
-                disabled={savingAgentName === agent.name}
+                disabled={isAnySaving}
                 className="bm-btn bm-btn-primary bm-btn-sm"
               >
                 {savingAgentName === agent.name ? (
@@ -784,12 +924,31 @@ export default function AgentSkillSettingsPanel({
                 ) : (
                   <Save size={13} />
                 )}
-                <span>{savingAgentName === agent.name ? '保存中...' : '保存当前智能体配置'}</span>
+                <span>{savingAgentName === agent.name ? '保存中...' : '保存配置'}</span>
               </button>
             </div>
           </div>
 
-          {/* 区块一：模型路由与生成参数 */}
+          {!agent.enabled && (
+            <div
+              className="bm-callout bm-callout-warning"
+              style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                <span>当前环节已停用，业务流程调用此环节时将被拦截。如需恢复请点击右侧按钮重新启用。</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: true }))}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                恢复启用
+              </button>
+            </div>
+          )}
+
+          {/* 主配置 1：本环节使用模型 */}
           <div
             style={{
               padding: '16px',
@@ -812,7 +971,7 @@ export default function AgentSkillSettingsPanel({
             >
               <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
                 <Cpu size={15} color="var(--color-primary)" />
-                <span>一、模型路由与生成参数</span>
+                <span>一、本环节使用模型</span>
               </h4>
               {recHint && (
                 <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
@@ -820,6 +979,17 @@ export default function AgentSkillSettingsPanel({
                 </span>
               )}
             </div>
+
+            {hubProviders.length === 0 && (
+              <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '8px 12px', margin: 0 }}>
+                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                <span>
+                  {onNavigateToLlm
+                    ? '当前尚未在「模型配置」中配置可用模型平台；本环节默认跟随全局对话模型运行。'
+                    : '当前账号无模型池管理权限，或管理员尚未配置可用模型；本环节将默认跟随系统全局对话模型运行。'}
+                </span>
+              </div>
+            )}
 
             <div
               style={{
@@ -831,7 +1001,7 @@ export default function AgentSkillSettingsPanel({
               }}
             >
               <div>
-                <label className="bm-label">供应商</label>
+                <label className="bm-label">模型平台</label>
                 <select
                   value={selectedProviderId}
                   onChange={(e) => handleAgentProviderChange(agent, e.target.value)}
@@ -839,19 +1009,19 @@ export default function AgentSkillSettingsPanel({
                   style={{ background: 'var(--color-surface)' }}
                 >
                   <option value="">
-                    跟随全局默认对话供应商{defaultLlmProvider ? `（${defaultLlmProvider.name}）` : ''}
+                    跟随全局默认对话平台（推荐）{defaultLlmProvider ? ` · ${defaultLlmProvider.name}` : ''}
                   </option>
                   {providerOptions.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
-                      {p.configured ? '' : '（未配置 Key）'}
+                      {p.configured ? '' : '（未配置密钥）'}
                     </option>
                   ))}
                 </select>
                 <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
                   {selectedProviderId
-                    ? `使用「${effectiveProvider?.name || selectedProviderId}」接口与密钥`
-                    : '留空则跟随默认对话供应商'}
+                    ? `单独使用「${effectiveProvider?.name || selectedProviderId}」平台`
+                    : '默认跟随全局对话模型，无需逐个环节重复设置'}
                 </div>
               </div>
 
@@ -866,7 +1036,7 @@ export default function AgentSkillSettingsPanel({
                   }}
                 >
                   <label className="bm-label" style={{ marginBottom: 0 }}>
-                    使用模型
+                    具体模型
                   </label>
                   <button
                     type="button"
@@ -887,7 +1057,7 @@ export default function AgentSkillSettingsPanel({
                       padding: 0,
                     }}
                   >
-                    {customModelAgent === agent.name ? '返回下拉选择' : '手动填写模型 ID'}
+                    {customModelAgent === agent.name ? '返回下拉选择' : '手动填写模型名'}
                   </button>
                 </div>
 
@@ -907,7 +1077,7 @@ export default function AgentSkillSettingsPanel({
                           setCustomModelAgent('');
                         }
                       }}
-                      placeholder="输入完整模型 ID（留空跟随默认）"
+                      placeholder="输入完整模型名称（留空跟随全局默认）"
                       className="bm-input"
                       style={{ flex: 1, background: 'var(--color-surface)' }}
                     />
@@ -933,7 +1103,7 @@ export default function AgentSkillSettingsPanel({
                   >
                     <option value="">
                       {selectedProviderId
-                        ? `使用该供应商默认模型${providerModels[0] ? `（${providerModels[0]}）` : ''}`
+                        ? `使用该平台默认模型${providerModels[0] ? `（${providerModels[0]}）` : ''}`
                         : `跟随全局默认模型（推荐${defaultLlmModel ? `：${defaultLlmModel}` : ''}）`}
                     </option>
                     {!agentModelInList && agent.model && (
@@ -959,18 +1129,10 @@ export default function AgentSkillSettingsPanel({
                   }}
                 >
                   <span>
-                    当前：
-                    <code
-                      style={{
-                        background: 'var(--color-surface-muted)',
-                        padding: '1px 5px',
-                        borderRadius: '4px',
-                        color: 'var(--color-text-body)',
-                        fontFamily: 'var(--font-mono)',
-                      }}
-                    >
-                      {agent.model || '跟随默认'}
-                    </code>
+                    当前生效：
+                    <strong style={{ color: 'var(--color-text-body)', fontWeight: 500 }}>
+                      {agent.model || (defaultLlmModel ? `跟随默认（${defaultLlmModel}）` : '跟随全局默认')}
+                    </strong>
                   </span>
                   {agent.model && (
                     <button
@@ -988,7 +1150,7 @@ export default function AgentSkillSettingsPanel({
                         padding: 0,
                       }}
                     >
-                      清除
+                      恢复跟随默认
                     </button>
                   )}
                   {providerModels.length === 0 && onNavigateToLlm && (
@@ -1011,202 +1173,18 @@ export default function AgentSkillSettingsPanel({
                 </div>
               </div>
             </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile
-                  ? 'minmax(0, 1fr)'
-                  : 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
-                gap: '14px',
-              }}
-            >
-              <div>
-                <label className="bm-label">生成灵活度 (Temperature)</label>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    height: 'var(--control-height)',
-                    padding: '0 10px',
-                    border: '1px solid var(--color-border-strong)',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'var(--color-surface)',
-                  }}
-                >
-                  <input
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.1"
-                    value={Math.min(1, Math.max(0, agent.temperature))}
-                    onChange={(e) =>
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        temperature: parseFloat(e.target.value),
-                      }))
-                    }
-                    style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--color-primary)' }}
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    max={2}
-                    step={0.1}
-                    aria-label="Temperature 数值"
-                    value={agent.temperature}
-                    onChange={(e) => {
-                      const parsed = parseFloat(e.target.value);
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        temperature: Number.isNaN(parsed) ? 0 : clampNumber(parsed, 0, 2),
-                      }));
-                    }}
-                    style={{
-                      width: '56px',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '6px',
-                      padding: '2px 6px',
-                      fontSize: '12.5px',
-                      textAlign: 'center',
-                      fontVariantNumeric: 'tabular-nums',
-                      background: 'var(--color-surface-subtle)',
-                      color: 'var(--color-text)',
-                    }}
-                  />
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                  常用 0~1（支持最高 2.0）；低值严谨稳定，高值更具创意
-                </div>
-              </div>
-
-              <div>
-                <label className="bm-label">最大输出长度 (max_tokens)</label>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                  <select
-                    value={isMaxTokensCustom ? 'custom' : String(agent.max_tokens)}
-                    onChange={(e) => {
-                      if (e.target.value === 'custom') {
-                        setCustomMaxTokensMode((prev) => ({ ...prev, [agent.name]: true }));
-                      } else {
-                        setCustomMaxTokensMode((prev) => ({ ...prev, [agent.name]: false }));
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          max_tokens: parseInt(e.target.value, 10),
-                        }));
-                      }
-                    }}
-                    className="bm-select"
-                    style={{ flex: 1, background: 'var(--color-surface)' }}
-                  >
-                    {MAX_TOKENS_PRESETS.map((v) => (
-                      <option key={v} value={String(v)}>
-                        {v.toLocaleString()} Tokens
-                      </option>
-                    ))}
-                    <option value="custom">自定义...</option>
-                  </select>
-                  {isMaxTokensCustom && (
-                    <input
-                      type="number"
-                      min={256}
-                      max={200000}
-                      step={512}
-                      value={agent.max_tokens}
-                      onChange={(e) => {
-                        const parsed = parseInt(e.target.value, 10);
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          max_tokens: Number.isNaN(parsed) ? 4096 : parsed,
-                        }));
-                      }}
-                      className="bm-input"
-                      style={{ width: '108px', background: 'var(--color-surface)' }}
-                    />
-                  )}
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                  单次回复最大输出 Token（256 ~ 200,000）
-                </div>
-              </div>
-
-              <div>
-                <label className="bm-label">核采样 (Top-P，可选)</label>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                  <select
-                    value={isTopPCustom ? 'custom' : agent.top_p === null ? '' : String(agent.top_p)}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === 'custom') {
-                        setCustomTopPMode((prev) => ({ ...prev, [agent.name]: true }));
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          top_p: prev.top_p ?? 0.9,
-                        }));
-                      } else if (val === '') {
-                        setCustomTopPMode((prev) => ({ ...prev, [agent.name]: false }));
-                        updateAgentDraft(agent.name, (prev) => ({ ...prev, top_p: null }));
-                      } else {
-                        setCustomTopPMode((prev) => ({ ...prev, [agent.name]: false }));
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          top_p: parseFloat(val),
-                        }));
-                      }
-                    }}
-                    className="bm-select"
-                    style={{ flex: 1, background: 'var(--color-surface)' }}
-                  >
-                    <option value="">跟随模型默认</option>
-                    {TOP_P_PRESETS.map((v) => (
-                      <option key={v} value={String(v)}>
-                        {v}
-                      </option>
-                    ))}
-                    <option value="custom">自定义...</option>
-                  </select>
-                  {isTopPCustom && (
-                    <input
-                      type="number"
-                      min={0.05}
-                      max={1}
-                      step={0.05}
-                      value={agent.top_p ?? 0.9}
-                      onChange={(e) => {
-                        const raw = e.target.value.trim();
-                        if (!raw) {
-                          updateAgentDraft(agent.name, (prev) => ({ ...prev, top_p: null }));
-                          return;
-                        }
-                        const parsed = parseFloat(raw);
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          top_p: Number.isNaN(parsed) ? null : clampNumber(parsed, 0.05, 1),
-                        }));
-                      }}
-                      className="bm-input"
-                      style={{ width: '84px', background: 'var(--color-surface)' }}
-                    />
-                  )}
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
-                  控制候选词概率采样范围（0.05 ~ 1.0），留空跟随默认
-                </div>
-              </div>
-            </div>
           </div>
 
-          {/* 区块二：上下文、记忆与提示词设置 */}
+          {/* 主配置 2：企业专属写作要求与禁令（业务员最常用，提至核心主位） */}
           <div
             style={{
               padding: '16px',
               borderRadius: '10px',
-              border: '1px solid var(--color-border)',
-              background: 'var(--color-surface-subtle)',
+              border: '1px solid var(--color-primary-border)',
+              background: '#f8fbff',
               display: 'flex',
               flexDirection: 'column',
-              gap: '14px',
+              gap: '10px',
             }}
           >
             <div
@@ -1214,713 +1192,1153 @@ export default function AgentSkillSettingsPanel({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                gap: '10px',
+                gap: '8px',
                 flexWrap: 'wrap',
               }}
             >
               <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                <SlidersHorizontal size={15} color="var(--color-primary)" />
-                <span>二、上下文、记忆与提示词设置</span>
+                <Sparkles size={15} color="var(--color-primary)" />
+                <span>二、企业专属写作要求与禁令</span>
               </h4>
-              <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                真实作用于该智能体的输入裁剪、多轮记忆与系统约束
-              </span>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile
-                  ? 'minmax(0, 1fr)'
-                  : 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))',
-                gap: '14px',
-              }}
-            >
-              <div>
-                <label className="bm-label">最大输入上下文窗口 (context_window)</label>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                  <select
-                    value={isContextCustom ? 'custom' : String(agent.context_window)}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === 'custom') {
-                        setCustomContextMode((prev) => ({ ...prev, [agent.name]: true }));
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          context_window: prev.context_window >= 4096 ? prev.context_window : 32768,
-                        }));
-                      } else {
-                        setCustomContextMode((prev) => ({ ...prev, [agent.name]: false }));
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          context_window: parseInt(val, 10),
-                        }));
-                      }
-                    }}
-                    className="bm-select"
-                    style={{ flex: 1, background: 'var(--color-surface)' }}
-                  >
-                    {CONTEXT_WINDOW_PRESETS.map((opt) => (
-                      <option key={opt.value} value={String(opt.value)}>
-                        {opt.label}
-                      </option>
-                    ))}
-                    <option value="custom">自定义 Tokens...</option>
-                  </select>
-                  {isContextCustom && (
-                    <input
-                      type="number"
-                      min={4096}
-                      max={1000000}
-                      step={1024}
-                      value={agent.context_window}
-                      onChange={(e) => {
-                        const parsed = parseInt(e.target.value, 10);
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          context_window: Number.isNaN(parsed) ? 0 : Math.max(0, parsed),
-                        }));
-                      }}
-                      className="bm-input"
-                      style={{ width: '116px', background: 'var(--color-surface)' }}
-                    />
-                  )}
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
-                  限制输入文本预算，超限时自动头尾精简中间长文本，防止小窗口模型超长报错（0 = 不额外裁剪）
-                </div>
-              </div>
-
-              <div>
-                <label className="bm-label">多轮对话记忆轮数 (memory_window)</label>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    height: 'var(--control-height)',
-                    padding: '0 10px',
-                    border: '1px solid var(--color-border-strong)',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'var(--color-surface)',
-                  }}
-                >
-                  <input
-                    type="range"
-                    min={0}
-                    max={50}
-                    step={1}
-                    value={agent.memory_window}
-                    onChange={(e) =>
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        memory_window: parseInt(e.target.value, 10),
-                      }))
-                    }
-                    style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--color-primary)' }}
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    step={1}
-                    aria-label="记忆轮数"
-                    value={agent.memory_window}
-                    onChange={(e) => {
-                      const parsed = parseInt(e.target.value, 10);
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        memory_window: Number.isNaN(parsed) ? 0 : clampNumber(parsed, 0, 50),
-                      }));
-                    }}
-                    style={{
-                      width: '56px',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '6px',
-                      padding: '2px 6px',
-                      fontSize: '12.5px',
-                      textAlign: 'center',
-                      fontVariantNumeric: 'tabular-nums',
-                      background: 'var(--color-surface-subtle)',
-                      color: 'var(--color-text)',
-                    }}
-                  />
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flexShrink: 0 }}>轮</span>
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
-                  0 ~ 50 轮（默认 10 轮）；设为 0 表示单轮无状态，不保留跨轮记忆
-                </div>
-              </div>
-
-              <div>
-                <label className="bm-label">最大思考与工具迭代步数 (max_iterations)</label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    step={1}
-                    value={agent.max_iterations}
-                    onChange={(e) => {
-                      const parsed = parseInt(e.target.value, 10);
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        max_iterations: Number.isNaN(parsed) ? defaultIter : clampNumber(parsed, 1, 30),
-                      }));
-                    }}
-                    className="bm-input"
-                    style={{ width: '110px', background: 'var(--color-surface)' }}
-                  />
-                  <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                    默认 {defaultIter} 步
-                  </span>
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
-                  控制 ReAct 自主调用工具与推理的最大步数（1 ~ 30 步）
-                </div>
-              </div>
-
-              <div>
-                <label className="bm-label">自动注入项目上下文 (enable_project_context)</label>
-                <label
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    minHeight: 'var(--control-height)',
-                    padding: '6px 12px',
-                    borderRadius: 'var(--radius-md)',
-                    border: `1px solid ${
-                      agent.enable_project_context ? 'var(--color-primary-border)' : 'var(--color-border-strong)'
-                    }`,
-                    background: agent.enable_project_context ? '#f8fbff' : 'var(--color-surface)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-body)' }}>
-                    {agent.enable_project_context ? '已开启自动注入项目上下文' : '已关闭项目上下文自动注入'}
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={agent.enable_project_context}
-                    onChange={(e) =>
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        enable_project_context: e.target.checked,
-                      }))
-                    }
-                    style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--color-primary)', flexShrink: 0 }}
-                  />
-                </label>
-                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
-                  开启后执行任务时自动注入当前项目的招标解读摘要、大纲结构与章节进度
-                </div>
-              </div>
-            </div>
-
-            {/* 本环节附加业务指令 */}
-            <div>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  flexWrap: 'wrap',
-                  marginBottom: '6px',
-                }}
-              >
-                <label className="bm-label" style={{ marginBottom: 0 }}>
-                  本环节附加业务指令 (custom_instructions)
-                </label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
-                    {agent.custom_instructions.length} / 4000
-                  </span>
-                  {agent.custom_instructions && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateAgentDraft(agent.name, (prev) => ({ ...prev, custom_instructions: '' }))
-                      }
-                      style={{
-                        fontSize: '11.5px',
-                        color: 'var(--color-danger)',
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                        padding: 0,
-                      }}
-                    >
-                      清空
-                    </button>
-                  )}
-                </div>
-              </div>
-              <textarea
-                rows={3}
-                maxLength={4000}
-                value={agent.custom_instructions}
-                onChange={(e) =>
-                  updateAgentDraft(agent.name, (prev) => ({
-                    ...prev,
-                    custom_instructions: e.target.value,
-                  }))
-                }
-                placeholder="如：我方为软件研发企业，严禁编造硬件生产资质；所有报价单位统一保留两位小数"
-                className="bm-textarea"
-                style={{ background: 'var(--color-surface)', width: '100%', resize: 'vertical', lineHeight: 1.6 }}
-              />
-              <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '4px' }}>
-                对本环节所有 AI 生成、解读与检查调用自动追加生效（无需修改底层系统提示词即可注入企业口径）。
-              </div>
-            </div>
-
-            {/* Agent 系统角色提示词 (可展开编辑 + 一键恢复默认) */}
-            <div
-              style={{
-                border: '1px solid var(--color-border)',
-                borderRadius: '8px',
-                background: 'var(--color-surface)',
-                overflow: 'hidden',
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '10px',
-                  padding: '9px 12px',
-                  background: isPromptOpen ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-                  borderBottom: isPromptOpen ? '1px solid var(--color-border)' : 'none',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
-                  }
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '7px',
-                    background: 'none',
-                    border: 'none',
-                    padding: 0,
-                    cursor: 'pointer',
-                    color: 'var(--color-text)',
-                    fontSize: '13px',
-                    fontWeight: 600,
-                  }}
-                >
-                  {isPromptOpen ? (
-                    <ChevronDown size={14} color="var(--color-text-secondary)" />
-                  ) : (
-                    <ChevronRight size={14} color="var(--color-text-secondary)" />
-                  )}
-                  <FileText size={13} color="var(--color-primary)" />
-                  <span>Agent 系统角色提示词 (system_prompt)</span>
-                  <span className={`bm-badge ${isPromptCustomized ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
-                    {isPromptCustomized ? '已自定义' : '默认'}
-                  </span>
-                </button>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  {isPromptCustomized && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateAgentDraft(agent.name, (prev) => ({
-                          ...prev,
-                          system_prompt: prev.default_system_prompt,
-                        }))
-                      }
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ height: '24px', padding: '0 8px', color: 'var(--color-primary)' }}
-                    >
-                      <RotateCcw size={12} />
-                      <span>恢复默认提示词</span>
-                    </button>
-                  )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                  {agent.custom_instructions.length} / 4000
+                </span>
+                {agent.custom_instructions && (
                   <button
                     type="button"
                     onClick={() =>
-                      setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
+                      updateAgentDraft(agent.name, (prev) => ({ ...prev, custom_instructions: '' }))
                     }
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
-                  >
-                    {isPromptOpen ? '收起' : '展开查看 / 编辑'}
-                  </button>
-                </div>
-              </div>
-
-              {isPromptOpen && (
-                <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <textarea
-                    rows={7}
-                    value={agent.system_prompt}
-                    onChange={(e) =>
-                      updateAgentDraft(agent.name, (prev) => ({
-                        ...prev,
-                        system_prompt: e.target.value,
-                      }))
-                    }
-                    placeholder="输入该智能体的系统角色 Prompt（清空并保存将恢复内置默认提示词）"
-                    className="bm-textarea"
                     style={{
-                      width: '100%',
-                      fontFamily: 'var(--font-sans)',
-                      fontSize: '12.5px',
-                      lineHeight: 1.65,
-                      resize: 'vertical',
+                      fontSize: '11.5px',
+                      color: 'var(--color-danger)',
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                      padding: 0,
                     }}
-                  />
-                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                    定义该智能体在多智能体编排与 ReAct 任务执行中的角色职责与输出原则；若只需补充业务规范，推荐优先使用上方「本环节附加业务指令」。
-                  </div>
-                </div>
-              )}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+              在此写明贵公司的投标口径、禁令或突出优势，每次执行「{agent.display_name}」时 AI 都会自动遵守，无需修改复杂底层参数。
+            </div>
+
+            <textarea
+              rows={4}
+              maxLength={4000}
+              value={agent.custom_instructions}
+              onChange={(e) =>
+                updateAgentDraft(agent.name, (prev) => ({
+                  ...prev,
+                  custom_instructions: e.target.value,
+                }))
+              }
+              placeholder="例如：我方为软件研发企业，严禁编造硬件生产资质；所有报价单位统一保留两位小数；技术方案突出本地 2 小时应急响应能力。"
+              className="bm-textarea"
+              style={{ background: 'var(--color-surface)', width: '100%', resize: 'vertical', lineHeight: 1.65 }}
+            />
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>常用示例（点击追加）：</span>
+              {CUSTOM_INSTRUCTION_EXAMPLES.map((ex) => (
+                <button
+                  key={ex.label}
+                  type="button"
+                  onClick={() => handleAppendInstructionExample(ex.text)}
+                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', background: 'var(--color-surface)' }}
+                  title={ex.text}
+                >
+                  <Plus size={11} />
+                  <span>{ex.label}</span>
+                </button>
+              ))}
             </div>
           </div>
 
-          {/* 区块三：该智能体使用的 Skill（技能绑定与管理） */}
+          {/* 默认折叠：高级开发者参数（系统默认已调优，一般无需修改） */}
           <div
             style={{
-              padding: '16px',
-              borderRadius: '10px',
               border: '1px solid var(--color-border)',
-              background: 'var(--color-surface-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
+              borderRadius: '10px',
+              background: 'var(--color-surface)',
+              overflow: 'hidden',
             }}
           >
-            <div
+            <button
+              type="button"
+              onClick={() =>
+                setAdvancedExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
+              }
               style={{
+                width: '100%',
+                padding: '12px 16px',
+                border: 'none',
+                borderBottom: isAdvancedOpen ? '1px solid var(--color-border)' : 'none',
+                background: 'var(--color-surface-subtle)',
+                cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: '10px',
-                flexWrap: 'wrap',
+                textAlign: 'left',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                  <Layers size={15} color="var(--color-primary)" />
-                  <span>三、该智能体使用的 Skill</span>
-                </h4>
-                <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                  已启用 {enabledCount} / {unionSkillNames.length}
-                </span>
-                {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">已自定义绑定</span>}
-              </div>
-
-              <div className="bm-filter-bar">
-                {skillsDiffFromDefault && (
-                  <button
-                    type="button"
-                    onClick={handleRestoreDefaultSkills}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                  >
-                    <RotateCcw size={12} />
-                    <span>恢复默认 Skill</span>
-                  </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+                {isAdvancedOpen ? (
+                  <ChevronDown size={15} color="var(--color-text-secondary)" />
+                ) : (
+                  <ChevronRight size={15} color="var(--color-text-secondary)" />
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowSkillPicker((prev) => !prev);
-                    setSkillPickerQuery('');
-                  }}
-                  className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-primary' : 'bm-btn-soft'}`}
-                >
-                  <Plus size={13} />
-                  <span>{showSkillPicker ? '收起绑定列表' : '绑定其他 Skill'}</span>
-                </button>
+                <SlidersHorizontal size={14} color="var(--color-text-secondary)" />
+                <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                  高级开发者参数（系统默认已调优，一般无需修改）
+                </span>
+                {isPromptCustomized && <span className="bm-badge bm-badge-primary">自定义提示词</span>}
+                {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">自定义技能</span>}
+                {!agent.enabled && <span className="bm-badge bm-badge-danger">环节已停用</span>}
               </div>
-            </div>
+              <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', flexShrink: 0 }}>
+                {isAdvancedOpen ? '收起' : '展开'}
+              </span>
+            </button>
 
-            {showSkillPicker && (
-              <div
-                style={{
-                  padding: '12px',
-                  borderRadius: '9px',
-                  border: '1px solid var(--color-primary-border)',
-                  background: 'var(--color-surface)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '10px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                  <div
-                    className="bm-search-box"
-                    style={{
-                      flex: isMobile ? '1 1 100%' : '1 1 240px',
-                      maxWidth: isMobile ? '100%' : '380px',
-                    }}
-                  >
-                    <span className="bm-search-icon">
-                      <Search size={13} />
-                    </span>
-                    <input
-                      type="text"
-                      value={skillPickerQuery}
-                      onChange={(e) => setSkillPickerQuery(e.target.value)}
-                      placeholder="从全量 Skill 库中搜索名称、描述或触发词..."
-                      className="bm-input bm-input-sm"
-                    />
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                      可挂载 {candidateExtraSkills.length} 个 Skill
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowSkillPicker(false)}
-                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                      aria-label="关闭 Skill 绑定选择器"
+            {isAdvancedOpen && (
+              <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                  <span>
+                    内部环节标识：
+                    <code
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        padding: '1px 6px',
+                        borderRadius: '4px',
+                        background: 'var(--color-surface-muted)',
+                        color: 'var(--color-text)',
+                      }}
                     >
-                      <X size={14} />
-                    </button>
+                      {agent.name}
+                    </code>
+                  </span>
+                  <span>非专业人员建议保持默认配置</span>
+                </div>
+
+                {/* 生成与上下文微调参数 */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: isMobile
+                      ? 'minmax(0, 1fr)'
+                      : 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
+                    gap: '14px',
+                  }}
+                >
+                  <div>
+                    <label className="bm-label">生成灵活度 (Temperature)</label>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        height: 'var(--control-height)',
+                        padding: '0 10px',
+                        border: '1px solid var(--color-border-strong)',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'var(--color-surface)',
+                      }}
+                    >
+                      <input
+                        type="range"
+                        min="0"
+                        max="2"
+                        step="0.1"
+                        value={Math.min(2, Math.max(0, agent.temperature))}
+                        onChange={(e) => {
+                          clearNumInputDraft('temperature');
+                          updateAgentDraft(agent.name, (prev) => ({
+                            ...prev,
+                            temperature: parseFloat(e.target.value),
+                          }));
+                        }}
+                        style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--color-primary)' }}
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={2}
+                        step={0.1}
+                        aria-label="Temperature 数值"
+                        value={getNumInputValue('temperature', agent.temperature)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setNumInputDraft('temperature', raw);
+                          const parsed = parseFloat(raw);
+                          if (raw.trim() !== '' && Number.isFinite(parsed)) {
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              temperature: clampNumber(parsed, 0, 2),
+                            }));
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = getNumInputValue('temperature', agent.temperature).trim();
+                          const parsed = parseFloat(raw);
+                          clearNumInputDraft('temperature');
+                          if (raw !== '' && Number.isFinite(parsed)) {
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              temperature: Math.round(clampNumber(parsed, 0, 2) * 100) / 100,
+                            }));
+                          }
+                        }}
+                        style={{
+                          width: '56px',
+                          border: '1px solid var(--color-border)',
+                          borderRadius: '6px',
+                          padding: '2px 6px',
+                          fontSize: '12.5px',
+                          textAlign: 'center',
+                          fontVariantNumeric: 'tabular-nums',
+                          background: 'var(--color-surface-subtle)',
+                          color: 'var(--color-text)',
+                        }}
+                      />
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                      范围 0~2.0；低值严谨稳定，高值更具创意
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="bm-label">最大输出长度 (max_tokens)</label>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
+                      <select
+                        value={isMaxTokensCustom ? 'custom' : String(agent.max_tokens)}
+                        onChange={(e) => {
+                          clearNumInputDraft('max_tokens');
+                          if (e.target.value === 'custom') {
+                            setCustomMaxTokensMode((prev) => ({ ...prev, [agent.name]: true }));
+                          } else {
+                            setCustomMaxTokensMode((prev) => ({ ...prev, [agent.name]: false }));
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              max_tokens: parseInt(e.target.value, 10),
+                            }));
+                          }
+                        }}
+                        className="bm-select"
+                        style={{ flex: 1, background: 'var(--color-surface)' }}
+                      >
+                        {MAX_TOKENS_PRESETS.map((v) => (
+                          <option key={v} value={String(v)}>
+                            {v.toLocaleString()} Tokens
+                          </option>
+                        ))}
+                        <option value="custom">自定义...</option>
+                      </select>
+                      {isMaxTokensCustom && (
+                        <input
+                          type="number"
+                          min={256}
+                          max={200000}
+                          step={512}
+                          value={getNumInputValue('max_tokens', agent.max_tokens)}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setNumInputDraft('max_tokens', raw);
+                            const parsed = parseInt(raw, 10);
+                            if (raw.trim() !== '' && Number.isFinite(parsed)) {
+                              updateAgentDraft(agent.name, (prev) => ({
+                                ...prev,
+                                max_tokens: parsed,
+                              }));
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = getNumInputValue('max_tokens', agent.max_tokens).trim();
+                            const parsed = parseInt(raw, 10);
+                            clearNumInputDraft('max_tokens');
+                            if (raw !== '' && Number.isFinite(parsed)) {
+                              updateAgentDraft(agent.name, (prev) => ({
+                                ...prev,
+                                max_tokens: Math.round(clampNumber(parsed, 256, 200000)),
+                              }));
+                            }
+                          }}
+                          className="bm-input"
+                          style={{ width: '108px', background: 'var(--color-surface)' }}
+                        />
+                      )}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                      单次回复最大输出 Token（256 ~ 200,000）
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="bm-label">核采样 (Top-P，可选)</label>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
+                      <select
+                        value={isTopPCustom ? 'custom' : agent.top_p === null ? '' : String(agent.top_p)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          clearNumInputDraft('top_p');
+                          if (val === 'custom') {
+                            setCustomTopPMode((prev) => ({ ...prev, [agent.name]: true }));
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              top_p: prev.top_p ?? 0.9,
+                            }));
+                          } else if (val === '') {
+                            setCustomTopPMode((prev) => ({ ...prev, [agent.name]: false }));
+                            updateAgentDraft(agent.name, (prev) => ({ ...prev, top_p: null }));
+                          } else {
+                            setCustomTopPMode((prev) => ({ ...prev, [agent.name]: false }));
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              top_p: parseFloat(val),
+                            }));
+                          }
+                        }}
+                        className="bm-select"
+                        style={{ flex: 1, background: 'var(--color-surface)' }}
+                      >
+                        <option value="">跟随模型默认</option>
+                        {TOP_P_PRESETS.map((v) => (
+                          <option key={v} value={String(v)}>
+                            {v}
+                          </option>
+                        ))}
+                        <option value="custom">自定义...</option>
+                      </select>
+                      {isTopPCustom && (
+                        <input
+                          type="number"
+                          min={0.05}
+                          max={1}
+                          step={0.05}
+                          placeholder="0.9"
+                          value={getNumInputValue('top_p', agent.top_p)}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setNumInputDraft('top_p', raw);
+                            if (raw.trim() === '') return;
+                            const parsed = parseFloat(raw);
+                            if (Number.isFinite(parsed)) {
+                              updateAgentDraft(agent.name, (prev) => ({
+                                ...prev,
+                                top_p: clampNumber(parsed, 0.05, 1),
+                              }));
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = getNumInputValue('top_p', agent.top_p).trim();
+                            clearNumInputDraft('top_p');
+                            if (raw === '') {
+                              setCustomTopPMode((prev) => ({ ...prev, [agent.name]: false }));
+                              updateAgentDraft(agent.name, (prev) => ({ ...prev, top_p: null }));
+                              return;
+                            }
+                            const parsed = parseFloat(raw);
+                            if (Number.isFinite(parsed)) {
+                              updateAgentDraft(agent.name, (prev) => ({
+                                ...prev,
+                                top_p: Math.round(clampNumber(parsed, 0.05, 1) * 100) / 100,
+                              }));
+                            }
+                          }}
+                          className="bm-input"
+                          style={{ width: '84px', background: 'var(--color-surface)' }}
+                        />
+                      )}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                      控制候选词概率采样范围（0.05 ~ 1.0），留空跟随默认
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="bm-label">最大输入上下文窗口 (context_window)</label>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
+                      <select
+                        value={isContextCustom ? 'custom' : String(agent.context_window)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          clearNumInputDraft('context_window');
+                          if (val === 'custom') {
+                            setCustomContextMode((prev) => ({ ...prev, [agent.name]: true }));
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              context_window: prev.context_window >= 4096 ? prev.context_window : 32768,
+                            }));
+                          } else {
+                            setCustomContextMode((prev) => ({ ...prev, [agent.name]: false }));
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              context_window: parseInt(val, 10),
+                            }));
+                          }
+                        }}
+                        className="bm-select"
+                        style={{ flex: 1, background: 'var(--color-surface)' }}
+                      >
+                        {CONTEXT_WINDOW_PRESETS.map((opt) => (
+                          <option key={opt.value} value={String(opt.value)}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        <option value="custom">自定义 Tokens...</option>
+                      </select>
+                      {isContextCustom && (
+                        <input
+                          type="number"
+                          min={4096}
+                          max={1000000}
+                          step={1024}
+                          placeholder="32768"
+                          value={getNumInputValue('context_window', agent.context_window)}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setNumInputDraft('context_window', raw);
+                            if (raw.trim() === '') return;
+                            const parsed = parseInt(raw, 10);
+                            if (Number.isFinite(parsed) && parsed > 0) {
+                              updateAgentDraft(agent.name, (prev) => ({
+                                ...prev,
+                                context_window: parsed,
+                              }));
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = getNumInputValue('context_window', agent.context_window).trim();
+                            clearNumInputDraft('context_window');
+                            if (raw === '' || parseInt(raw, 10) <= 0) {
+                              setCustomContextMode((prev) => ({ ...prev, [agent.name]: false }));
+                              updateAgentDraft(agent.name, (prev) => ({ ...prev, context_window: 0 }));
+                              return;
+                            }
+                            const parsed = parseInt(raw, 10);
+                            if (Number.isFinite(parsed)) {
+                              updateAgentDraft(agent.name, (prev) => ({
+                                ...prev,
+                                context_window: Math.round(clampNumber(parsed, 4096, 1000000)),
+                              }));
+                            }
+                          }}
+                          className="bm-input"
+                          style={{ width: '116px', background: 'var(--color-surface)' }}
+                        />
+                      )}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                      超限时自动头尾精简中间长文本，防止小窗口模型超长报错（0 = 不额外裁剪）
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="bm-label">多轮对话记忆轮数 (memory_window)</label>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        height: 'var(--control-height)',
+                        padding: '0 10px',
+                        border: '1px solid var(--color-border-strong)',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'var(--color-surface)',
+                      }}
+                    >
+                      <input
+                        type="range"
+                        min={0}
+                        max={50}
+                        step={1}
+                        value={agent.memory_window}
+                        onChange={(e) => {
+                          clearNumInputDraft('memory_window');
+                          updateAgentDraft(agent.name, (prev) => ({
+                            ...prev,
+                            memory_window: parseInt(e.target.value, 10),
+                          }));
+                        }}
+                        style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--color-primary)' }}
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        step={1}
+                        aria-label="记忆轮数"
+                        value={getNumInputValue('memory_window', agent.memory_window)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setNumInputDraft('memory_window', raw);
+                          const parsed = parseInt(raw, 10);
+                          if (raw.trim() !== '' && Number.isFinite(parsed)) {
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              memory_window: clampNumber(parsed, 0, 50),
+                            }));
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = getNumInputValue('memory_window', agent.memory_window).trim();
+                          clearNumInputDraft('memory_window');
+                          const parsed = parseInt(raw, 10);
+                          updateAgentDraft(agent.name, (prev) => ({
+                            ...prev,
+                            memory_window: raw === '' || !Number.isFinite(parsed) ? 0 : Math.round(clampNumber(parsed, 0, 50)),
+                          }));
+                        }}
+                        style={{
+                          width: '56px',
+                          border: '1px solid var(--color-border)',
+                          borderRadius: '6px',
+                          padding: '2px 6px',
+                          fontSize: '12.5px',
+                          textAlign: 'center',
+                          fontVariantNumeric: 'tabular-nums',
+                          background: 'var(--color-surface-subtle)',
+                          color: 'var(--color-text)',
+                        }}
+                      />
+                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flexShrink: 0 }}>轮</span>
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                      0 ~ 50 轮（默认 10 轮）；设为 0 表示单轮无记忆
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="bm-label">最大推理与调用步数 (max_iterations)</label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        step={1}
+                        value={getNumInputValue('max_iterations', agent.max_iterations)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setNumInputDraft('max_iterations', raw);
+                          const parsed = parseInt(raw, 10);
+                          if (raw.trim() !== '' && Number.isFinite(parsed)) {
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              max_iterations: clampNumber(parsed, 1, 30),
+                            }));
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = getNumInputValue('max_iterations', agent.max_iterations).trim();
+                          clearNumInputDraft('max_iterations');
+                          const parsed = parseInt(raw, 10);
+                          updateAgentDraft(agent.name, (prev) => ({
+                            ...prev,
+                            max_iterations: raw === '' || !Number.isFinite(parsed) ? defaultIter : Math.round(clampNumber(parsed, 1, 30)),
+                          }));
+                        }}
+                        className="bm-input"
+                        style={{ width: '110px', background: 'var(--color-surface)' }}
+                      />
+                      <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                        默认 {defaultIter} 步
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                      控制智能体自主分析与调用工具的最大步数（1 ~ 30 步）
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="bm-label">自动带入项目背景信息</label>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        minHeight: 'var(--control-height)',
+                        padding: '6px 12px',
+                        borderRadius: 'var(--radius-md)',
+                        border: `1px solid ${
+                          agent.enable_project_context ? 'var(--color-primary-border)' : 'var(--color-border-strong)'
+                        }`,
+                        background: agent.enable_project_context ? '#f8fbff' : 'var(--color-surface)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-body)' }}>
+                        {agent.enable_project_context ? '已开启自动带入项目摘要' : '已关闭项目摘要自动带入'}
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={agent.enable_project_context}
+                        onChange={(e) =>
+                          updateAgentDraft(agent.name, (prev) => ({
+                            ...prev,
+                            enable_project_context: e.target.checked,
+                          }))
+                        }
+                        style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--color-primary)', flexShrink: 0 }}
+                      />
+                    </label>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                      开启后执行任务时自动带入当前项目的招标解读摘要与大纲结构
+                    </div>
                   </div>
                 </div>
 
-                {candidateExtraSkills.length === 0 ? (
-                  <div style={{ padding: '16px', textAlign: 'center', fontSize: '12.5px', color: 'var(--color-text-muted)' }}>
-                    {skillPickerQuery.trim()
-                      ? `未找到匹配「${skillPickerQuery}」的可挂载 Skill`
-                      : '平台全部 Skill 均已挂载到当前智能体'}
-                  </div>
-                ) : (
+                {/* 系统角色提示词 (可展开编辑 + 一键恢复默认) */}
+                <div
+                  style={{
+                    border: '1px solid var(--color-border)',
+                    borderRadius: '8px',
+                    background: 'var(--color-surface)',
+                    overflow: 'hidden',
+                  }}
+                >
                   <div
                     style={{
-                      maxHeight: '240px',
-                      overflowY: 'auto',
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
-                      gap: '8px',
-                      paddingRight: '2px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      padding: '9px 12px',
+                      background: isPromptOpen ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
+                      borderBottom: isPromptOpen ? '1px solid var(--color-border)' : 'none',
+                      flexWrap: 'wrap',
                     }}
                   >
-                    {candidateExtraSkills.map((skill) => {
-                      const ownerKey = resolveSkillAgentKey(skill);
-                      const ownerLabel = ownerKey ? agentDisplayNameMap.get(ownerKey) || ownerKey : '公共平台技能';
-                      return (
-                        <div
-                          key={skill.name}
-                          style={{
-                            padding: '9px 11px',
-                            borderRadius: '8px',
-                            border: '1px solid var(--color-border)',
-                            background: 'var(--color-surface-subtle)',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            justifyContent: 'space-between',
-                            gap: '6px',
-                          }}
-                        >
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                              <span
-                                style={{
-                                  fontSize: '12.5px',
-                                  fontWeight: 600,
-                                  fontFamily: 'var(--font-mono)',
-                                  color: 'var(--color-text)',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
-                                title={skill.name}
-                              >
-                                {skill.name}
-                              </span>
-                              <span className="bm-badge bm-badge-neutral" style={{ fontSize: '10.5px', height: '18px', flexShrink: 0 }}>
-                                {ownerLabel}
-                              </span>
-                            </div>
-                            <div
-                              style={{
-                                fontSize: '11.5px',
-                                color: 'var(--color-text-secondary)',
-                                marginTop: '3px',
-                                lineHeight: 1.45,
-                                display: '-webkit-box',
-                                WebkitLineClamp: 2,
-                                WebkitBoxOrient: 'vertical',
-                                overflow: 'hidden',
-                              }}
-                            >
-                              {skill.description || '暂无说明'}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
-                            <button
-                              type="button"
-                              onClick={() => void handleViewSkillDetail(skill)}
-                              className="bm-btn bm-btn-ghost bm-btn-sm"
-                              style={{ height: '24px', padding: '0 7px', fontSize: '11.5px' }}
-                            >
-                              <Eye size={11} />
-                              <span>详情</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleBindExtraSkill(skill.name)}
-                              className="bm-btn bm-btn-soft bm-btn-sm"
-                              style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                            >
-                              <Plus size={11} />
-                              <span>挂载</span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {unionSkillNames.length === 0 ? (
-              <div
-                className="bm-empty"
-                style={{
-                  padding: '24px 16px',
-                  fontSize: '12.5px',
-                  background: 'var(--color-surface)',
-                  borderRadius: '8px',
-                  border: '1px dashed var(--color-border-strong)',
-                }}
-              >
-                该智能体暂未关联 Skill，点击右上角「绑定其他 Skill」可按需挂载能力模块。
-              </div>
-            ) : (
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 250px), 1fr))',
-                  gap: '10px',
-                }}
-              >
-                {unionSkillNames.map((skillName) => {
-                  const meta: SkillSummary = skillByName.get(skillName) || {
-                    name: skillName,
-                    description: '已绑定技能模块',
-                    category: agent.name,
-                  };
-                  const isChecked = enabledSkillSet.has(skillName);
-                  const isDefault = defaultSkillSet.has(skillName);
-
-                  return (
-                    <div
-                      key={skillName}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
+                      }
                       style={{
-                        padding: '11px 13px',
-                        borderRadius: '9px',
-                        border: `1px solid ${isChecked ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                        background: isChecked ? 'var(--color-surface)' : 'var(--color-surface-muted)',
-                        opacity: isChecked ? 1 : 0.72,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        justifyContent: 'space-between',
-                        gap: '8px',
-                        transition: 'border-color var(--transition-fast), opacity var(--transition-fast)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '7px',
+                        background: 'none',
+                        border: 'none',
+                        padding: 0,
+                        cursor: 'pointer',
+                        color: 'var(--color-text)',
+                        fontSize: '13px',
+                        fontWeight: 600,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '9px' }}>
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          aria-label={`启用 Skill ${skillName}`}
-                          onChange={(e) => handleToggleSkill(skillName, e.target.checked)}
+                      {isPromptOpen ? (
+                        <ChevronDown size={14} color="var(--color-text-secondary)" />
+                      ) : (
+                        <ChevronRight size={14} color="var(--color-text-secondary)" />
+                      )}
+                      <FileText size={13} color="var(--color-primary)" />
+                      <span>底层系统提示词 (system_prompt)</span>
+                      <span className={`bm-badge ${isPromptCustomized ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
+                        {isPromptCustomized ? '已自定义' : '默认'}
+                      </span>
+                    </button>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {isPromptCustomized && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateAgentDraft(agent.name, (prev) => ({
+                              ...prev,
+                              system_prompt: prev.default_system_prompt,
+                            }))
+                          }
+                          className="bm-btn bm-btn-ghost bm-btn-sm"
+                          style={{ height: '24px', padding: '0 8px', color: 'var(--color-primary)' }}
+                        >
+                          <RotateCcw size={12} />
+                          <span>恢复默认提示词</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
+                        }
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                      >
+                        {isPromptOpen ? '收起' : '展开查看 / 编辑'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {isPromptOpen && (
+                    <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <textarea
+                        rows={7}
+                        value={agent.system_prompt}
+                        onChange={(e) =>
+                          updateAgentDraft(agent.name, (prev) => ({
+                            ...prev,
+                            system_prompt: e.target.value,
+                          }))
+                        }
+                        placeholder="输入该智能体的系统角色 Prompt（清空并保存将恢复内置默认提示词）"
+                        className="bm-textarea"
+                        style={{
+                          width: '100%',
+                          fontFamily: 'var(--font-sans)',
+                          fontSize: '12.5px',
+                          lineHeight: 1.65,
+                          resize: 'vertical',
+                        }}
+                      />
+                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                        定义底层系统角色指令；普通业务要求建议优先填写在上方的「企业专属写作要求与禁令」中。
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 技能模块绑定（Skill） */}
+                <div
+                  style={{
+                    padding: '14px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '12px',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
+                        <Layers size={14} color="var(--color-primary)" />
+                        <span>已绑定的业务技能模块 (Skill)</span>
+                      </h4>
+                      <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                        已启用 {enabledCount} / {unionSkillNames.length}
+                      </span>
+                      {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">已自定义绑定</span>}
+                    </div>
+
+                    <div className="bm-filter-bar">
+                      {skillsDiffFromDefault && (
+                        <button
+                          type="button"
+                          onClick={handleRestoreDefaultSkills}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          <RotateCcw size={12} />
+                          <span>恢复默认技能</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSkillPicker((prev) => !prev);
+                          setSkillPickerQuery('');
+                        }}
+                        className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-primary' : 'bm-btn-soft'}`}
+                      >
+                        <Plus size={13} />
+                        <span>{showSkillPicker ? '收起技能库' : '挂载其他技能'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {showSkillPicker && (
+                    <div
+                      style={{
+                        padding: '12px',
+                        borderRadius: '9px',
+                        border: '1px solid var(--color-primary-border)',
+                        background: 'var(--color-surface)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <div
+                          className="bm-search-box"
                           style={{
-                            width: '15px',
-                            height: '15px',
-                            marginTop: '2px',
-                            cursor: 'pointer',
-                            accentColor: 'var(--color-primary)',
-                            flexShrink: 0,
+                            flex: isMobile ? '1 1 100%' : '1 1 240px',
+                            maxWidth: isMobile ? '100%' : '380px',
+                            position: 'relative',
                           }}
-                        />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            <span
-                              style={{
-                                fontSize: '13px',
-                                fontWeight: 600,
-                                fontFamily: 'var(--font-mono)',
-                                color: 'var(--color-text)',
-                                wordBreak: 'break-word',
-                              }}
+                        >
+                          <span className="bm-search-icon">
+                            <Search size={13} />
+                          </span>
+                          <input
+                            type="text"
+                            value={skillPickerQuery}
+                            onChange={(e) => setSkillPickerQuery(e.target.value)}
+                            placeholder="搜索技能中文名、功能说明或标识..."
+                            className="bm-input bm-input-sm"
+                            style={{ paddingRight: skillPickerQuery ? '28px' : undefined }}
+                          />
+                          {skillPickerQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setSkillPickerQuery('')}
+                              aria-label="清空技能搜索"
+                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                              style={{ position: 'absolute', right: '3px', top: '50%', transform: 'translateY(-50%)', width: '22px', height: '22px' }}
                             >
-                              {skillName}
-                            </span>
-                            <span
-                              className={`bm-badge ${isDefault ? 'bm-badge-neutral' : 'bm-badge-primary'}`}
-                              style={{ height: '18px', fontSize: '10.5px' }}
-                            >
-                              {isDefault ? '默认归属' : '额外挂载'}
-                            </span>
-                            {typeof meta.requires_llm === 'boolean' && (
-                              <span
-                                className={`bm-badge ${meta.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'}`}
-                                style={{ height: '18px', fontSize: '10.5px' }}
-                              >
-                                {meta.requires_llm ? 'AI 模型' : '本地规则'}
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--color-text-secondary)',
-                              lineHeight: 1.5,
-                              marginTop: '4px',
-                            }}
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                            可挂载 {candidateExtraSkills.length} 项
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowSkillPicker(false)}
+                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                            aria-label="关闭技能选择器"
                           >
-                            {meta.description || '暂无说明'}
-                          </div>
+                            <X size={14} />
+                          </button>
                         </div>
                       </div>
 
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '8px',
-                          paddingTop: '6px',
-                          borderTop: '1px solid var(--color-surface-muted)',
-                        }}
-                      >
-                        <span
+                      {candidateExtraSkills.length === 0 ? (
+                        <div style={{ padding: '16px', textAlign: 'center', fontSize: '12.5px', color: 'var(--color-text-muted)' }}>
+                          {skillPickerQuery.trim()
+                            ? `未找到匹配「${skillPickerQuery}」的可挂载技能`
+                            : '平台全部技能均已挂载到当前环节'}
+                        </div>
+                      ) : (
+                        <div
                           style={{
-                            fontSize: '11.5px',
-                            color: isChecked ? 'var(--color-success)' : 'var(--color-text-muted)',
-                            fontWeight: 500,
+                            maxHeight: '240px',
+                            overflowY: 'auto',
+                            display: 'grid',
+                            gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
+                            gap: '8px',
+                            paddingRight: '2px',
                           }}
                         >
-                          {isChecked ? '已授权调用' : '已取消启用'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleViewSkillDetail(meta)}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                          style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                        >
-                          <Eye size={12} />
-                          <span>查看详情</span>
-                        </button>
+                          {candidateExtraSkills.map((skill) => {
+                            const ownerKey = resolveSkillAgentKey(skill);
+                            const ownerLabel = ownerKey ? agentDisplayNameMap.get(ownerKey) || ownerKey : '公共平台技能';
+                            const cnName = getSkillCnName(skill.name);
+                            return (
+                              <div
+                                key={skill.name}
+                                style={{
+                                  padding: '9px 11px',
+                                  borderRadius: '8px',
+                                  border: '1px solid var(--color-border)',
+                                  background: 'var(--color-surface-subtle)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  justifyContent: 'space-between',
+                                  gap: '6px',
+                                }}
+                              >
+                                <div>
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                    <span
+                                      style={{
+                                        fontSize: '12.5px',
+                                        fontWeight: 600,
+                                        color: 'var(--color-text)',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                      title={`${cnName} (${skill.name})`}
+                                    >
+                                      {cnName}
+                                    </span>
+                                    <span className="bm-badge bm-badge-neutral" style={{ fontSize: '10.5px', height: '18px', flexShrink: 0 }}>
+                                      {ownerLabel}
+                                    </span>
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: '11.5px',
+                                      color: 'var(--color-text-secondary)',
+                                      marginTop: '3px',
+                                      lineHeight: 1.45,
+                                      display: '-webkit-box',
+                                      WebkitLineClamp: 2,
+                                      WebkitBoxOrient: 'vertical',
+                                      overflow: 'hidden',
+                                    }}
+                                  >
+                                    {skill.description || '暂无说明'}
+                                  </div>
+                                </div>
+                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleViewSkillDetail(skill)}
+                                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                                    style={{ height: '24px', padding: '0 7px', fontSize: '11.5px' }}
+                                  >
+                                    <Eye size={11} />
+                                    <span>详情</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleBindExtraSkill(skill.name)}
+                                    className="bm-btn bm-btn-soft bm-btn-sm"
+                                    style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                                  >
+                                    <Plus size={11} />
+                                    <span>挂载</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {unionSkillNames.length === 0 ? (
+                    <div
+                      className="bm-empty"
+                      style={{
+                        padding: '20px 16px',
+                        fontSize: '12.5px',
+                        background: 'var(--color-surface)',
+                        borderRadius: '8px',
+                        border: '1px dashed var(--color-border-strong)',
+                      }}
+                    >
+                      该环节暂未关联技能模块，点击右上角「挂载其他技能」可按需添加。
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 250px), 1fr))',
+                        gap: '10px',
+                      }}
+                    >
+                      {unionSkillNames.map((skillName) => {
+                        const meta: SkillSummary = skillByName.get(skillName) || {
+                          name: skillName,
+                          description: '已绑定技能模块',
+                          category: agent.name,
+                        };
+                        const cnName = getSkillCnName(skillName);
+                        const isChecked = enabledSkillSet.has(skillName);
+                        const isDefault = defaultSkillSet.has(skillName);
+
+                        return (
+                          <div
+                            key={skillName}
+                            style={{
+                              padding: '11px 13px',
+                              borderRadius: '9px',
+                              border: `1px solid ${isChecked ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
+                              background: isChecked ? 'var(--color-surface)' : 'var(--color-surface-muted)',
+                              opacity: isChecked ? 1 : 0.72,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              justifyContent: 'space-between',
+                              gap: '8px',
+                              transition: 'border-color var(--transition-fast), opacity var(--transition-fast)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '9px' }}>
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                aria-label={`启用技能 ${cnName}`}
+                                onChange={(e) => handleToggleSkill(skillName, e.target.checked)}
+                                style={{
+                                  width: '15px',
+                                  height: '15px',
+                                  marginTop: '2px',
+                                  cursor: 'pointer',
+                                  accentColor: 'var(--color-primary)',
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                  <span
+                                    style={{
+                                      fontSize: '13px',
+                                      fontWeight: 600,
+                                      color: 'var(--color-text)',
+                                      wordBreak: 'break-word',
+                                    }}
+                                  >
+                                    {cnName}
+                                  </span>
+                                  <span
+                                    className={`bm-badge ${isDefault ? 'bm-badge-neutral' : 'bm-badge-primary'}`}
+                                    style={{ height: '18px', fontSize: '10.5px' }}
+                                  >
+                                    {isDefault ? '默认归属' : '额外挂载'}
+                                  </span>
+                                  {typeof meta.requires_llm === 'boolean' && (
+                                    <span
+                                      className={`bm-badge ${meta.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'}`}
+                                      style={{ height: '18px', fontSize: '10.5px' }}
+                                    >
+                                      {meta.requires_llm ? 'AI 模型' : '本地规则'}
+                                    </span>
+                                  )}
+                                </div>
+                                {cnName !== skillName && (
+                                  <div
+                                    style={{
+                                      fontSize: '11px',
+                                      fontFamily: 'var(--font-mono)',
+                                      color: 'var(--color-text-muted)',
+                                      marginTop: '2px',
+                                    }}
+                                  >
+                                    {skillName}
+                                  </div>
+                                )}
+                                <div
+                                  style={{
+                                    fontSize: '12px',
+                                    color: 'var(--color-text-secondary)',
+                                    lineHeight: 1.5,
+                                    marginTop: '4px',
+                                  }}
+                                >
+                                  {meta.description || '暂无说明'}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                                paddingTop: '6px',
+                                borderTop: '1px solid var(--color-surface-muted)',
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: '11.5px',
+                                  color: isChecked ? 'var(--color-success)' : 'var(--color-text-muted)',
+                                  fontWeight: 500,
+                                }}
+                              >
+                                {isChecked ? '已授权调用' : '已取消启用'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleViewSkillDetail(meta)}
+                                className="bm-btn bm-btn-secondary bm-btn-sm"
+                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                              >
+                                <Eye size={12} />
+                                <span>查看详情</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 高危启停开关（带二次确认，防止误停核心环节导致业务报错） */}
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: '8px',
+                    border: `1px solid ${agent.enabled ? 'var(--color-border)' : 'var(--color-warning-border)'}`,
+                    background: agent.enabled ? 'var(--color-surface-subtle)' : '#fffbeb',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        环节启用状态（高危开关）
+                      </div>
+                      <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
+                        {agent.enabled
+                          ? `当前已启用「${agent.display_name}」。停用后标书流程中该环节将被阻断，请谨慎操作。`
+                          : `「${agent.display_name}」当前处于停用状态，需重新启用并保存后才能恢复该业务功能。`}
                       </div>
                     </div>
-                  );
-                })}
+
+                    {agent.enabled ? (
+                      confirmDisableAgentName === agent.name ? (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: false }));
+                              setConfirmDisableAgentName('');
+                            }}
+                            className="bm-btn bm-btn-danger bm-btn-sm"
+                          >
+                            确认停用该环节
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDisableAgentName('')}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDisableAgentName(agent.name)}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ color: 'var(--color-danger)', borderColor: 'var(--color-danger)' }}
+                        >
+                          停用本环节
+                        </button>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: true }))}
+                        className="bm-btn bm-btn-primary bm-btn-sm"
+                      >
+                        重新启用
+                      </button>
+                    )}
+                  </div>
+                  {confirmDisableAgentName === agent.name && (
+                    <div style={{ fontSize: '12px', color: 'var(--color-danger)', lineHeight: 1.5 }}>
+                      确认要停用「{agent.display_name}」吗？停用并保存后，所有成员使用该功能时都会收到“智能体已停用”拦截提示。
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1938,7 +2356,7 @@ export default function AgentSkillSettingsPanel({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              <span>保存后立即对「{agent.display_name}」的后续调用与技能工具授权生效。</span>
+              <span>保存后立即对「{agent.display_name}」的后续任务生效。</span>
               {selectedAgentDirty && <span className="bm-badge bm-badge-warning">有未保存修改</span>}
             </div>
             <div
@@ -1954,7 +2372,7 @@ export default function AgentSkillSettingsPanel({
                 <button
                   type="button"
                   onClick={() => discardAgentDraft(agent.name)}
-                  disabled={savingAgentName === agent.name}
+                  disabled={isAnySaving}
                   className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   放弃修改
@@ -1963,7 +2381,7 @@ export default function AgentSkillSettingsPanel({
               <button
                 type="button"
                 onClick={() => void handleSaveAgent(agent)}
-                disabled={savingAgentName === agent.name}
+                disabled={isAnySaving}
                 className="bm-btn bm-btn-primary"
                 style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
               >
@@ -1972,7 +2390,7 @@ export default function AgentSkillSettingsPanel({
                 ) : (
                   <Save size={14} />
                 )}
-                <span>{savingAgentName === agent.name ? '保存中...' : '保存当前智能体配置'}</span>
+                <span>{savingAgentName === agent.name ? '保存中...' : '保存当前环节配置'}</span>
               </button>
             </div>
           </div>
@@ -2152,6 +2570,7 @@ export default function AgentSkillSettingsPanel({
 
       if (!keyword) return true;
       const name = String(skill.name || '').toLowerCase();
+      const cnName = getSkillCnName(skill.name || '').toLowerCase();
       const desc = String(skill.description || '').toLowerCase();
       const cat = String(skill.category || '').toLowerCase();
       const triggers = Array.isArray(skill.triggers)
@@ -2159,6 +2578,7 @@ export default function AgentSkillSettingsPanel({
         : '';
       return (
         name.includes(keyword) ||
+        cnName.includes(keyword) ||
         desc.includes(keyword) ||
         cat.includes(keyword) ||
         triggers.includes(keyword)
@@ -2209,7 +2629,7 @@ export default function AgentSkillSettingsPanel({
               <option value="__public__">公共平台技能 ({publicSkillsCount})</option>
             </select>
 
-            <div className="bm-search-box" style={{ width: isMobile ? '100%' : '240px', maxWidth: '100%' }}>
+            <div className="bm-search-box" style={{ width: isMobile ? '100%' : '240px', maxWidth: '100%', position: 'relative' }}>
               <span className="bm-search-icon">
                 <Search size={13} />
               </span>
@@ -2217,9 +2637,21 @@ export default function AgentSkillSettingsPanel({
                 type="text"
                 value={libraryQuery}
                 onChange={(e) => setLibraryQuery(e.target.value)}
-                placeholder="筛选 Skill 名称、分类或触发词..."
+                placeholder="筛选技能中文名、分类或触发词..."
                 className="bm-input bm-input-sm"
+                style={{ paddingRight: libraryQuery ? '28px' : undefined }}
               />
+              {libraryQuery && (
+                <button
+                  type="button"
+                  onClick={() => setLibraryQuery('')}
+                  aria-label="清空技能库搜索"
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  style={{ position: 'absolute', right: '3px', top: '50%', transform: 'translateY(-50%)', width: '22px', height: '22px' }}
+                >
+                  <X size={12} />
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2269,17 +2701,30 @@ export default function AgentSkillSettingsPanel({
                 >
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                      <div
-                        style={{
-                          fontSize: '14px',
-                          fontWeight: 600,
-                          fontFamily: 'var(--font-mono)',
-                          color: 'var(--color-text)',
-                          lineHeight: 1.4,
-                          wordBreak: 'break-word',
-                        }}
-                      >
-                        {name}
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: '14px',
+                            fontWeight: 600,
+                            color: 'var(--color-text)',
+                            lineHeight: 1.4,
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {getSkillCnName(name)}
+                        </div>
+                        {getSkillCnName(name) !== name && (
+                          <div
+                            style={{
+                              fontSize: '11px',
+                              fontFamily: 'var(--font-mono)',
+                              color: 'var(--color-text-muted)',
+                              marginTop: '1px',
+                            }}
+                          >
+                            {name}
+                          </div>
+                        )}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                         <span className="bm-badge bm-badge-primary">{category}</span>
@@ -2425,8 +2870,22 @@ export default function AgentSkillSettingsPanel({
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
               <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
                 <Layers size={16} color="var(--color-primary)" />
-                <span style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-word' }}>{modalName}</span>
+                <span style={{ wordBreak: 'break-word' }}>{getSkillCnName(modalName)}</span>
               </h3>
+              {getSkillCnName(modalName) !== modalName && (
+                <code
+                  style={{
+                    fontSize: '11.5px',
+                    fontFamily: 'var(--font-mono)',
+                    padding: '1px 6px',
+                    borderRadius: '4px',
+                    background: 'var(--color-surface-muted)',
+                    color: 'var(--color-text-secondary)',
+                  }}
+                >
+                  {modalName}
+                </code>
+              )}
               <span className="bm-badge bm-badge-primary">{modalCategory}</span>
               {modalVersion && (
                 <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)' }}>

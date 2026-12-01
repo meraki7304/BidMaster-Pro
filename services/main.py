@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import traceback
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,6 +22,7 @@ logging.basicConfig(
 )
 # 降低 SQLAlchemy 引擎日志级别（太多 INFO 日志）
 logging.getLogger("sqlalchemy.engine.Engine").setLevel(logging.WARNING)
+logger = logging.getLogger(__name__)
 from core.exceptions import (
     LLMGatewayError,
     JsonRepairError,
@@ -175,7 +177,8 @@ async def agent_disabled_handler(request: Request, exc: AgentDisabledError):
 
 @app.exception_handler(LLMGatewayError)
 async def llm_gateway_error_handler(request: Request, exc: LLMGatewayError):
-    return JSONResponse(status_code=502, content={"detail": f"LLM网关错误: {str(exc)}"})
+    status_code = 400 if getattr(exc, "code", None) == "unconfigured" else 502
+    return JSONResponse(status_code=status_code, content={"detail": str(exc)})
 
 
 @app.exception_handler(JsonRepairError)
@@ -205,13 +208,22 @@ async def project_not_found_handler(request: Request, exc: ProjectNotFoundError)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    tb = traceback.format_exc()
+    error_id = uuid.uuid4().hex[:8]
+    is_debug = bool(get_settings().debug)
+    logger.exception(
+        "[HTTP 500] error_id=%s %s %s 未捕获异常",
+        error_id,
+        request.method,
+        request.url.path,
+        exc_info=exc,
+    )
     return JSONResponse(
         status_code=500,
         content={
-            "detail": "服务器内部错误",
-            "error": str(exc),
-            "traceback": tb if get_settings().debug else None,
+            "detail": f"服务器内部错误（参考编号：{error_id}），请稍后重试或联系管理员",
+            "error_id": error_id,
+            "error": str(exc) if is_debug else None,
+            "traceback": traceback.format_exc() if is_debug else None,
         },
     )
 
@@ -304,12 +316,14 @@ async def list_tasks(
 
         active_list = tm.list_tasks(
             owner_id=owner_filter,
+            include_shared=True,
             task_types=type_set,
             active_only=True,
             projectless_only=projectless_only,
         )
         terminal_list = tm.list_tasks(
             owner_id=owner_filter,
+            include_shared=True,
             task_types=type_set,
             terminal_only=True,
             projectless_only=projectless_only,

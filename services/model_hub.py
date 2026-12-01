@@ -234,10 +234,14 @@ def is_provider_configured(
     image_protocol: str | None = "",
     custom_headers: dict[str, str] | None = None,
 ) -> bool:
-    if (api_key or "").strip():
+    cleaned = (api_key or "").strip()
+    if cleaned and cleaned.lower() != "sk-placeholder":
         return True
     headers = normalize_custom_headers(custom_headers)
-    return any(k.lower() in ("authorization", "x-api-key", "api-key") for k in headers)
+    return any(
+        k.lower() in ("authorization", "x-api-key", "api-key") and bool((v or "").strip())
+        for k, v in headers.items()
+    )
 
 
 def match_host_to_provider_id(

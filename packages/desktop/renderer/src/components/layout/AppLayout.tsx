@@ -7,15 +7,18 @@ import FloatingAssistant from '../company/FloatingAssistant';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
 import { useResponsive } from '../../hooks/useResponsive';
+import { hasPermission } from '../../utils/permissions';
 import { getValidStoredToken, subscribeAgentDisabled, type AgentDisabledNotice } from '../../services/api';
 
 export default function AppLayout() {
   const navigate = useNavigate();
   const { isMobile } = useResponsive();
   const token = useAppStore((s) => s.token);
+  const user = useAppStore((s) => s.user);
   const hydrated = useAppStore((s) => s._hydrated);
   const authRequired = useAppStore((s) => s.authRequired);
   const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const canManageAgents = hasPermission(user, 'settings.agent', authRequired);
   const activeTasks = useTaskStore((s) => s.activeTasks);
   const syncTasks = useTaskStore((s) => s.syncTasks);
   const [disabledNotice, setDisabledNotice] = useState<AgentDisabledNotice | null>(null);
@@ -147,20 +150,31 @@ export default function AppLayout() {
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 320px' }}>
                   <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-                  <span>{disabledNotice.detail}</span>
+                  <span>
+                    {disabledNotice.detail}
+                    {disabledNotice.detail.includes('智能体配置')
+                      ? ''
+                      : `${disabledNotice.detail.endsWith('。') ? '' : '。'}${
+                          canManageAgents
+                            ? '请前往「平台设置 → 智能体配置」重新启用后再试。'
+                            : '请联系管理员在「平台设置 → 智能体配置」中重新启用后再试。'
+                        }`}
+                  </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDisabledNotice(null);
-                      navigate('/settings');
-                    }}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
-                  >
-                    <Settings size={13} />
-                    <span>前往平台设置</span>
-                  </button>
+                  {canManageAgents && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDisabledNotice(null);
+                        navigate('/settings?tab=agents');
+                      }}
+                      className="bm-btn bm-btn-primary bm-btn-sm"
+                    >
+                      <Settings size={13} />
+                      <span>前往智能体配置</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setDisabledNotice(null)}

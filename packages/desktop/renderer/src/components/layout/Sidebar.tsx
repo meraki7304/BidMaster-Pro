@@ -23,7 +23,7 @@ import { getDesktopPlatform, isElectronApp, type BackgroundTaskResponse } from '
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
 import { useResponsive } from '../../hooks/useResponsive';
-import { canAccessAdminConsole } from '../../utils/permissions';
+import { canAccessAdminConsole, hasAnyPermission } from '../../utils/permissions';
 import { getProjectWorkflowState } from '../../utils/workflow';
 
 const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
@@ -226,18 +226,25 @@ export default function Sidebar() {
   }, [activeTasks, currentProjectId]);
 
   const showAdminConsole = canAccessAdminConsole(user, authRequired);
+  const hasAdminSettings = authRequired
+    ? hasAnyPermission(user, ['settings.llm', 'settings.rbac'], authRequired)
+    : true;
 
   const otherNavItems = [
     { path: '/knowledge', icon: BookOpen, label: '企业资料与知识库', desc: '企业档案/证照库/知识库' },
     { path: '/news', icon: Newspaper, label: '资讯中心', desc: '今日热点/商机' },
     ...(showAdminConsole
-      ? [{ path: '/admin', icon: Gauge, label: '管理中心', desc: '数据总览/全部项目/Token用量/成员与日志' }]
+      ? [{ path: '/admin', icon: Gauge, label: '管理中心', desc: '数据总览/全部项目/用量与费用/成员与日志' }]
       : []),
     {
       path: '/settings',
       icon: Settings,
       label: '平台设置',
-      desc: authRequired ? '模型/样式模板/Skill/权限' : '模型/样式模板/Skill/参数',
+      desc: authRequired
+        ? hasAdminSettings
+          ? '模型 / 模板 / 智能体 / 成员权限'
+          : '运行参数 / 样式模板'
+        : '模型 / 样式模板 / 智能体 / 参数',
     },
   ];
 

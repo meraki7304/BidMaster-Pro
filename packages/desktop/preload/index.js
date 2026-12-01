@@ -22,6 +22,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveConfig: (data) => ipcRenderer.invoke('config:save', data),
   getBackendStatus: () => ipcRenderer.invoke('backend:status'),
   restartBackend: () => ipcRenderer.invoke('backend:restart'),
+  onBackendStatusChange: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_, status) => callback(status);
+    ipcRenderer.on('backend:status-change', handler);
+    return () => ipcRenderer.removeListener('backend:status-change', handler);
+  },
   selectFile: (options) => ipcRenderer.invoke('file:select', options),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   showDesktopNotification: (payload) => ipcRenderer.invoke('notification:show', payload),
@@ -35,10 +41,5 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('window:maximized-change', handler);
       return () => ipcRenderer.removeListener('window:maximized-change', handler);
     },
-  },
-  onMenuAction: (callback) => {
-    const handler = (_, data) => callback(data);
-    ipcRenderer.on('menu:action', handler);
-    return () => ipcRenderer.removeListener('menu:action', handler);
   },
 });

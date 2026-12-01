@@ -1,13 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertCircle, ExternalLink, Laptop, Loader2, ShieldCheck } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Laptop,
+  Loader2,
+  Pencil,
+  Server,
+  ShieldCheck,
+} from 'lucide-react';
 import logoImg from '../assets/logo.png';
 import WindowControls from '../components/layout/WindowControls';
 import {
   authApi,
+  checkHealth,
+  getApiBase,
   getApiErrorMessage,
   isElectronApp,
+  isLocalApiBase,
+  normalizeApiBase,
   setApiBase,
+  subscribeApiBase,
   type LoginUser,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
@@ -15,6 +31,12 @@ import { useResponsive } from '../hooks/useResponsive';
 
 // 防止 React StrictMode 双重触发把一次性 feishu_ticket 重复提交消费
 const consumedFeishuTickets = new Set<string>();
+
+function formatServerAddressForDisplay(apiBase: string): string {
+  const trimmed = String(apiBase || '').trim();
+  if (!trimmed) return '未设置';
+  return trimmed.replace(/\/api\/?$/i, '');
+}
 
 function FeishuLogoIcon({ size = 16 }: { size?: number }) {
   return (
@@ -44,11 +66,22 @@ export default function LoginPage() {
   const isElectron = isElectronApp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [feishuLoading, setFeishuLoading] = useState(false);
   const [feishuExchanging, setFeishuExchanging] = useState(false);
   const [switchingLocal, setSwitchingLocal] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  // Electron 远程服务器地址展示与内联修改状态
+  const [currentApiBase, setCurrentApiBase] = useState<string>(() => getApiBase());
+  const [editingServer, setEditingServer] = useState(false);
+  const [serverDraftUrl, setServerDraftUrl] = useState<string>(() =>
+    formatServerAddressForDisplay(getApiBase()),
+  );
+  const [serverSaving, setServerSaving] = useState(false);
+  const [serverError, setServerError] = useState('');
 
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [passwordEnabled, setPasswordEnabled] = useState(true);
@@ -91,9 +124,36 @@ export default function LoginPage() {
     [clearPollTimer, navigate, resetProjects, setToken, setUser],
   );
 
-  // 探测服务端开放的认证方式（邮箱密码 / 飞书 OAuth2）
+  // 同步当前连接的服务器地址（Electron 远程模式下支持就地查看与修改）
+  useEffect(() => {
+    const unsubscribe = subscribeApiBase((nextBase) => {
+      setCurrentApiBase(nextBase);
+      if (!isLocalApiBase(nextBase)) {
+        setServerDraftUrl(formatServerAddressForDisplay(nextBase));
+      }
+    });
+    if (isElectron && window.electronAPI?.getConfig) {
+      window.electronAPI
+        .getConfig()
+        .then((cfg) => {
+          if (!isMountedRef.current || !cfg) return;
+          const base = cfg.effectiveApiBase || getApiBase();
+          setCurrentApiBase(base);
+          setServerDraftUrl(
+            cfg.remoteApiUrl
+              ? formatServerAddressForDisplay(cfg.remoteApiUrl)
+              : formatServerAddressForDisplay(base),
+          );
+        })
+        .catch(() => undefined);
+    }
+    return unsubscribe;
+  }, [isElectron]);
+
+  // 探测服务端开放的认证方式（邮箱密码 / 飞书 OAuth2），切换服务器地址后自动重新探测
   useEffect(() => {
     let cancelled = false;
+    setProvidersLoaded(false);
     authApi
       .getProviders()
       .then((res) => {
@@ -114,7 +174,7 @@ export default function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [currentApiBase]);
 
   // 处理飞书 OAuth2 回调参数（Web 端一次性 ticket 兑换或错误展示）
   useEffect(() => {
@@ -263,12 +323,84 @@ export default function LoginPage() {
     setFeishuLoading(false);
   };
 
+  const handleUpdateRemoteServer = async () => {
+    if (!window.electronAPI?.saveConfig || serverSaving) return;
+    const raw = serverDraftUrl.trim();
+    if (!raw) {
+      setServerError('请输入服务器地址（例如 http://192.168.1.100:8000）');
+      return;
+    }
+    const normalized = normalizeApiBase(raw);
+    try {
+      const parsed = new URL(normalized);
+      if (!parsed.hostname) {
+        setServerError('服务器地址格式无效，请检查 IP 或域名');
+        return;
+      }
+    } catch {
+      setServerError('服务器地址格式无效，请检查协议、IP/域名与端口');
+      return;
+    }
+
+    setServerError('');
+    setError('');
+    setNotice('');
+    setServerSaving(true);
+    clearPollTimer();
+    setDesktopPollSession(null);
+    setFeishuLoading(false);
+
+    try {
+      const saved = await window.electronAPI.saveConfig({
+        mode: 'remote',
+        remoteApiUrl: raw,
+      });
+      const applied = setApiBase(saved.effectiveApiBase || normalized);
+      setCurrentApiBase(applied);
+      setServerDraftUrl(formatServerAddressForDisplay(applied));
+      logout();
+
+      try {
+        const health = await checkHealth(applied);
+        if (!isMountedRef.current) return;
+        const resolvedDb = health.db_type || 'postgresql';
+        const nextAuthRequired =
+          typeof health.auth_required === 'boolean'
+            ? health.auth_required
+            : resolvedDb.toLowerCase() !== 'sqlite';
+        setDbType(resolvedDb);
+        setAuthRequired(nextAuthRequired);
+        if (!nextAuthRequired) {
+          setUser(DEFAULT_LOCAL_USER);
+          navigate('/dashboard', { replace: true });
+          return;
+        }
+        setEditingServer(false);
+        setNotice(`已连接至新服务器（${formatServerAddressForDisplay(applied)}），请登录`);
+      } catch (probeErr: unknown) {
+        if (!isMountedRef.current) return;
+        setServerError(
+          `服务器地址已更新，但暂无法连通目标服务：${getApiErrorMessage(probeErr, '请检查地址是否正确或服务端是否已启动')}`,
+        );
+      }
+    } catch (err: unknown) {
+      if (!isMountedRef.current) return;
+      setServerError(getApiErrorMessage(err, '保存服务器地址失败'));
+    } finally {
+      if (isMountedRef.current) {
+        setServerSaving(false);
+      }
+    }
+  };
+
   const handleReturnToLocalMode = async () => {
     if (!window.electronAPI?.saveConfig || switchingLocal) return;
     clearPollTimer();
     setDesktopPollSession(null);
     setFeishuLoading(false);
     setError('');
+    setNotice('');
+    setServerError('');
     setSwitchingLocal(true);
     try {
       const saved = await window.electronAPI.saveConfig({ mode: 'local' });
@@ -286,6 +418,8 @@ export default function LoginPage() {
       setSwitchingLocal(false);
     }
   };
+
+  const loginBgSrc = `${import.meta.env.BASE_URL}login-bg.svg`;
 
   return (
     <div
@@ -327,7 +461,7 @@ export default function LoginPage() {
 
       {/* Subtle SVG Background */}
       <img
-        src="/login-bg.svg"
+        src={loginBgSrc}
         alt=""
         style={{ position: 'fixed', inset: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 0 }}
       />
@@ -419,6 +553,114 @@ export default function LoginPage() {
           <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
             <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
             <span>{error}</span>
+          </div>
+        )}
+
+        {notice && !error && (
+          <div className="bm-callout bm-callout-success" style={{ marginBottom: '16px' }}>
+            <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <span>{notice}</span>
+          </div>
+        )}
+
+        {/* Electron 远程服务器连接栏：展示当前地址并支持内联修改/切回本地单机，防止输错地址困死登录页 */}
+        {isElectron && (
+          <div
+            style={{
+              marginBottom: '16px',
+              padding: '10px 12px',
+              borderRadius: '10px',
+              background: 'var(--color-surface-subtle)',
+              border: '1px solid var(--color-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
+                <Server size={13} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+                <span
+                  style={{
+                    fontSize: '12px',
+                    color: 'var(--color-text-secondary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={formatServerAddressForDisplay(currentApiBase)}
+                >
+                  服务器：{formatServerAddressForDisplay(currentApiBase)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingServer((prev) => !prev);
+                  setServerError('');
+                  setServerDraftUrl(formatServerAddressForDisplay(currentApiBase));
+                }}
+                disabled={serverSaving || switchingLocal}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                style={{ height: '24px', padding: '0 6px', fontSize: '12px', color: 'var(--color-primary)', flexShrink: 0 }}
+              >
+                <Pencil size={11} />
+                <span>{editingServer ? '收起' : '修改地址'}</span>
+              </button>
+            </div>
+
+            {editingServer && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px', borderTop: '1px solid var(--color-border)' }}>
+                <input
+                  type="text"
+                  value={serverDraftUrl}
+                  onChange={(e) => {
+                    setServerDraftUrl(e.target.value);
+                    if (serverError) setServerError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !serverSaving) {
+                      e.preventDefault();
+                      void handleUpdateRemoteServer();
+                    } else if (e.key === 'Escape' && !serverSaving) {
+                      setEditingServer(false);
+                      setServerError('');
+                    }
+                  }}
+                  placeholder="例如：http://192.168.1.100:8000"
+                  aria-label="远程服务器地址"
+                  className="bm-input bm-input-sm"
+                  style={{ background: 'var(--color-surface)' }}
+                />
+                {serverError && (
+                  <div style={{ fontSize: '11.5px', color: 'var(--color-danger)', lineHeight: 1.45 }}>
+                    {serverError}
+                  </div>
+                )}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingServer(false);
+                      setServerError('');
+                    }}
+                    disabled={serverSaving}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateRemoteServer()}
+                    disabled={serverSaving || !serverDraftUrl.trim()}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
+                  >
+                    {serverSaving && <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />}
+                    <span>{serverSaving ? '连接中...' : '保存并连接'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -584,16 +826,36 @@ export default function LoginPage() {
               <label className="bm-label" htmlFor="login-password">
                 密码
               </label>
-              <input
-                id="login-password"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入登录密码"
-                required
-                className="bm-input bm-input-lg"
-              />
+              <div style={{ position: 'relative' }}>
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="请输入登录密码"
+                  required
+                  className="bm-input bm-input-lg"
+                  style={{ paddingRight: '38px' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  title={showPassword ? '隐藏密码' : '显示密码'}
+                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                  style={{
+                    position: 'absolute',
+                    right: '5px',
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: '28px',
+                    height: '28px',
+                  }}
+                >
+                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
             </div>
 
             <button

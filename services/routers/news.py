@@ -499,12 +499,10 @@ def _serialize_notice(row: CrawlResult, include_full_content: bool = False) -> d
 
 
 async def _get_or_create_default_task(db: AsyncSession, user: User) -> MonitoringTask:
+    """获取或创建全库唯一的默认定向直采/人工补录挂载桶（团队共享，不再按用户分桶）。"""
     result = await db.execute(
         select(MonitoringTask)
-        .where(
-            MonitoringTask.user_id == user.id,
-            MonitoringTask.name == DEFAULT_DIRECT_TASK_NAME,
-        )
+        .where(MonitoringTask.name == DEFAULT_DIRECT_TASK_NAME)
         .order_by(MonitoringTask.created_at.asc())
         .limit(1)
     )
@@ -530,12 +528,10 @@ async def _get_or_create_default_task(db: AsyncSession, user: User) -> Monitorin
     return task
 
 
-async def _get_user_fingerprints(db: AsyncSession, user_id: str) -> set[str]:
+async def _get_global_fingerprints(db: AsyncSession) -> set[str]:
+    """查询全库共享标讯池的已入库指纹集合，用于跨成员全局去重。"""
     result = await db.execute(
-        select(CrawlResult.content_id)
-        .join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
-        .where(
-            MonitoringTask.user_id == user_id,
+        select(CrawlResult.content_id).where(
             CrawlResult.content_id.isnot(None),
             CrawlResult.content_id != "",
         )
@@ -543,26 +539,27 @@ async def _get_user_fingerprints(db: AsyncSession, user_id: str) -> set[str]:
     return {row[0] for row in result.all() if row[0]}
 
 
+async def _get_user_fingerprints(db: AsyncSession, user_id: str | None = None) -> set[str]:
+    """向后兼容别名：资讯中心已改为全员同源共享，统一返回全局指纹集合。"""
+    _ = user_id
+    return await _get_global_fingerprints(db)
+
+
 async def _load_notice_with_access(
     db: AsyncSession,
     notice_id: str,
     current_user: User,
     *,
-    access: Literal["read", "write"] = "read",
+    access: Literal["read", "write", "delete"] = "read",
 ) -> CrawlResult:
+    """加载共享标讯：全员可读可编辑字段，仅具备 news.manage 的管理员可删除。"""
+    if access == "delete" and not await has_permission(db, current_user, "news.manage"):
+        raise HTTPException(status_code=403, detail="仅管理员可删除共享标讯")
+
     result = await db.execute(select(CrawlResult).where(CrawlResult.id == notice_id))
     row = result.scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="标讯不存在")
-
-    if not await has_permission(db, current_user, "news.manage"):
-        task_res = await db.execute(
-            select(MonitoringTask.user_id).where(MonitoringTask.id == row.task_id)
-        )
-        owner_id = task_res.scalar_one_or_none()
-        if str(owner_id or "") != str(current_user.id):
-            detail = "无权修改或删除他人标讯" if access == "write" else "无权访问该标讯"
-            raise HTTPException(status_code=403, detail=detail)
     return row
 
 
@@ -570,26 +567,9 @@ async def _save_crawl_results(db: AsyncSession, task_id: str, items: list[dict[s
     if not items:
         return 0
 
-    owner_row = (
-        await db.execute(select(MonitoringTask.user_id).where(MonitoringTask.id == task_id))
-    ).first()
-    owner_user_id = owner_row[0] if owner_row else None
-
-    if owner_user_id:
-        existing_rows = (
-            await db.execute(
-                select(CrawlResult.url, CrawlResult.content_id)
-                .join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
-                .where(MonitoringTask.user_id == owner_user_id)
-            )
-        ).all()
-    else:
-        existing_rows = (
-            await db.execute(
-                select(CrawlResult.url, CrawlResult.content_id)
-                .where(CrawlResult.task_id == task_id)
-            )
-        ).all()
+    existing_rows = (
+        await db.execute(select(CrawlResult.url, CrawlResult.content_id))
+    ).all()
 
     existing_urls = {r[0] for r in existing_rows if r[0]}
     existing_cids = {r[1] for r in existing_rows if r[1]}
@@ -718,10 +698,12 @@ def _is_html_intercept(data: bytes, content_type: str) -> bool:
 # ==================== 监控任务管理端点（向后兼容 + 扩展字段） ====================
 
 
-def _serialize_monitor_task(t: MonitoringTask) -> dict[str, Any]:
+def _serialize_monitor_task(t: MonitoringTask, creator_name: str = "") -> dict[str, Any]:
     plain_nets, regions = _split_task_nets_and_regions(t.biz_nets)
     return {
         "id": str(t.id),
+        "user_id": str(t.user_id) if t.user_id is not None else None,
+        "creator_name": creator_name,
         "name": t.name,
         "keywords": t.keywords,
         "exclude_keywords": t.exclude_keywords,
@@ -743,14 +725,27 @@ async def list_monitor_tasks(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _ = current_user
     result = await db.execute(
         select(MonitoringTask)
-        .where(MonitoringTask.user_id == current_user.id)
+        .where(MonitoringTask.name != DEFAULT_DIRECT_TASK_NAME)
         .order_by(MonitoringTask.created_at.desc())
     )
     tasks = result.scalars().all()
+    creator_ids = {str(t.user_id) for t in tasks if t.user_id is not None}
+    creator_map: dict[str, str] = {}
+    if creator_ids:
+        u_rows = (
+            await db.execute(
+                select(User.id, User.name).where(User.id.in_(creator_ids))
+            )
+        ).all()
+        creator_map = {str(uid): str(uname or "") for uid, uname in u_rows}
     return {
-        "tasks": [_serialize_monitor_task(t) for t in tasks]
+        "tasks": [
+            _serialize_monitor_task(t, creator_name=creator_map.get(str(t.user_id), ""))
+            for t in tasks
+        ]
     }
 
 
@@ -776,7 +771,7 @@ async def create_monitor_task(
     )
     db.add(new_task)
     await db.flush()
-    return _serialize_monitor_task(new_task)
+    return _serialize_monitor_task(new_task, creator_name=current_user.name or "")
 
 
 @router.patch("/tasks/{task_id}")
@@ -787,7 +782,7 @@ async def update_monitor_task(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """更新监控任务（启停/改名/改关键词/地区与站点配置）。前端以 JSON body 提交。"""
+    """更新共享监控任务（启停/改名/改关键词/地区与站点配置，全员可协同维护）。"""
     result = await db.execute(
         select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
@@ -796,9 +791,6 @@ async def update_monitor_task(
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
     is_cross_user = str(task.user_id) != str(current_user.id)
-    if is_cross_user and not await has_permission(db, current_user, "news.manage"):
-        raise HTTPException(status_code=403, detail="无权修改他人的监控任务")
-
     previous_enabled = bool(task.enabled)
     if update.enabled is not None:
         task.enabled = update.enabled
@@ -826,7 +818,7 @@ async def update_monitor_task(
     if update.webhook_url is not None:
         task.webhook_url = update.webhook_url.strip()[:500]
 
-    if is_cross_user:
+    if is_cross_user or (update.enabled is not None and bool(task.enabled) != previous_enabled):
         await record_audit(
             db,
             actor=current_user,
@@ -846,7 +838,13 @@ async def update_monitor_task(
         )
     await db.flush()
 
-    return _serialize_monitor_task(task)
+    creator_name = current_user.name or ""
+    if is_cross_user and task.user_id is not None:
+        u_row = (
+            await db.execute(select(User.name).where(User.id == task.user_id))
+        ).first()
+        creator_name = str(u_row[0] or "") if u_row else ""
+    return _serialize_monitor_task(task, creator_name=creator_name)
 
 
 @router.delete("/tasks/{task_id}")
@@ -856,6 +854,9 @@ async def delete_monitor_task(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if not await has_permission(db, current_user, "news.manage"):
+        raise HTTPException(status_code=403, detail="仅管理员可删除监控任务")
+
     result = await db.execute(
         select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
@@ -863,37 +864,32 @@ async def delete_monitor_task(
     if not task:
         raise HTTPException(status_code=404, detail="监控任务不存在")
 
-    is_cross_user = str(task.user_id) != str(current_user.id)
-    if is_cross_user and not await has_permission(db, current_user, "news.manage"):
-        raise HTTPException(status_code=403, detail="无权删除他人的监控任务")
-
     task_name = task.name or ""
     owner_id = str(task.user_id)
     await db.execute(sa_delete(CrawlResult).where(CrawlResult.task_id == task.id))
     await db.delete(task)
-    if is_cross_user:
-        await record_audit(
-            db,
-            actor=current_user,
-            request=request,
-            category="news",
-            action="monitor.task.delete",
-            target_type="monitor_task",
-            target_id=str(task_id),
-            target_name=task_name,
-            result="success",
-            detail={"owner_id": owner_id, "via": "news_router"},
-        )
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="news",
+        action="monitor.task.delete",
+        target_type="monitor_task",
+        target_id=str(task_id),
+        target_name=task_name,
+        result="success",
+        detail={"owner_id": owner_id, "via": "news_router"},
+    )
     await db.flush()
     return {"success": True}
 
 
 def _find_active_monitor_bg_task(
-    owner_id: str,
+    owner_id: str | None,
     task_type: str,
     monitor_task_id: str,
 ) -> AsyncTask | None:
-    """按 (owner_id, task_type, monitor_task_id) 查找当前活跃的后台任务，实现同任务防重入复用。"""
+    """按 (owner_id 可选, task_type, monitor_task_id) 查找当前活跃的后台任务，实现同任务防重入复用。"""
     tm = TaskManager.instance()
     active_list = tm.list_tasks(
         owner_id=owner_id,
@@ -946,7 +942,7 @@ async def _do_monitor_task_run(
     await asyncio.sleep(0)
 
     async with async_session()() as read_db:
-        existing_fps = await _get_user_fingerprints(read_db, owner_user_id)
+        existing_fps = await _get_global_fingerprints(read_db)
 
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
@@ -1059,10 +1055,7 @@ async def run_monitor_task(
     current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
-        select(MonitoringTask).where(
-            MonitoringTask.id == task_id,
-            MonitoringTask.user_id == current_user.id,
-        )
+        select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
     task = result.scalar_one_or_none()
     if not task:
@@ -1070,7 +1063,7 @@ async def run_monitor_task(
 
     if async_mode:
         uid = str(current_user.id)
-        existing = _find_active_monitor_bg_task(uid, "news_task_run", task_id)
+        existing = _find_active_monitor_bg_task(None, "news_task_run", task_id)
         if existing is not None:
             return {
                 "task_id": existing.task_id,
@@ -1103,11 +1096,12 @@ async def run_monitor_task(
             lookback_hours=lookback_snap,
             max_pages=max_pages_snap,
             pass_task=True,
-            owner_id=uid,
+            owner_id=None,
             project_id=None,
             meta={
                 "monitor_task_id": task_id,
                 "task_name": task_name,
+                "triggered_by": uid,
             },
         )
         return {
@@ -1119,7 +1113,7 @@ async def run_monitor_task(
 
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
-    existing_fps = await _get_user_fingerprints(db, current_user.id)
+    existing_fps = await _get_global_fingerprints(db)
     gateway = get_llm_gateway()
     skill = NewsCrawlerSkill()
     ctx = SkillContext(
@@ -1487,10 +1481,7 @@ async def semantic_filter_results(
     current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
-        select(MonitoringTask).where(
-            MonitoringTask.id == task_id,
-            MonitoringTask.user_id == current_user.id,
-        )
+        select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
     task = result.scalar_one_or_none()
     if not task:
@@ -1677,11 +1668,9 @@ async def list_task_results(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _ = current_user
     task_result = await db.execute(
-        select(MonitoringTask).where(
-            MonitoringTask.id == task_id,
-            MonitoringTask.user_id == current_user.id,
-        )
+        select(MonitoringTask).where(MonitoringTask.id == task_id)
     )
     if not task_result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="监控任务不存在")
@@ -1712,31 +1701,23 @@ async def get_today_hot(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _ = current_user
     today_start = datetime.combine(date.today(), datetime.min.time())
-    is_admin = await has_permission(db, current_user, "news.manage")
 
     base_conditions: list[Any] = [CrawlResult.created_at >= today_start]
-    if not is_admin:
-        base_conditions.append(MonitoringTask.user_id == current_user.id)
-
     filtered_conditions = list(base_conditions)
     if category == "hot":
         filtered_conditions.append(CrawlResult.category == "hot")
     elif category == "business":
         filtered_conditions.append(CrawlResult.category == "business")
 
-    def _apply_scope(stmt):
-        if not is_admin:
-            return stmt.join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
-        return stmt
-
     count_result = await db.execute(
-        _apply_scope(select(func.count(CrawlResult.id))).where(and_(*filtered_conditions))
+        select(func.count(CrawlResult.id)).where(and_(*filtered_conditions))
     )
     total = count_result.scalar() or 0
 
     result = await db.execute(
-        _apply_scope(select(CrawlResult))
+        select(CrawlResult)
         .where(and_(*filtered_conditions))
         .order_by(CrawlResult.hot_score.desc(), CrawlResult.created_at.desc())
         .limit(limit)
@@ -1744,14 +1725,14 @@ async def get_today_hot(
     items = result.scalars().all()
 
     hot_count_result = await db.execute(
-        _apply_scope(select(func.count(CrawlResult.id))).where(
+        select(func.count(CrawlResult.id)).where(
             and_(*base_conditions, CrawlResult.category == "hot")
         )
     )
     hot_count = hot_count_result.scalar() or 0
 
     biz_count_result = await db.execute(
-        _apply_scope(select(func.count(CrawlResult.id))).where(
+        select(func.count(CrawlResult.id)).where(
             and_(*base_conditions, CrawlResult.category == "business")
         )
     )
@@ -1777,9 +1758,10 @@ async def _do_refresh_hot_task(
     task: AsyncTask,
     *,
     current_user_id: str,
-    can_manage_all: bool = False,
+    can_manage_all: bool = True,
 ) -> dict[str, Any]:
-    """刷新今日热点/商机后台执行体：独立会话、按源平滑进度回写与快速取消。"""
+    """刷新今日热点/商机后台执行体：全员共享全部启用监控任务，按源平滑进度回写与快速取消。"""
+    _ = (current_user_id, can_manage_all)
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
 
@@ -1795,9 +1777,10 @@ async def _do_refresh_hot_task(
     await asyncio.sleep(0)
 
     async with async_session()() as read_db:
-        stmt = select(MonitoringTask).where(MonitoringTask.enabled == True)
-        if not can_manage_all:
-            stmt = stmt.where(MonitoringTask.user_id == current_user_id)
+        stmt = select(MonitoringTask).where(
+            MonitoringTask.enabled == True,
+            MonitoringTask.name != DEFAULT_DIRECT_TASK_NAME,
+        )
         rows = (await read_db.execute(stmt)).scalars().all()
         task_snapshots = [
             {
@@ -1856,7 +1839,7 @@ async def _do_refresh_hot_task(
 
         try:
             async with async_session()() as fp_db:
-                existing_fps = await _get_user_fingerprints(fp_db, snap["user_id"])
+                existing_fps = await _get_global_fingerprints(fp_db)
 
             if task.cancel_event.is_set():
                 raise asyncio.CancelledError()
@@ -1939,12 +1922,11 @@ async def refresh_today_hot(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    can_manage_all = await has_permission(db, current_user, "news.manage")
     if async_mode:
         uid = str(current_user.id)
         tm = TaskManager.instance()
+        # 全员共享热点刷新任务：按 task_types 全局防重入复用，并以 owner_id=None 提交使任意成员轮询进度均不触发 403
         existing = tm.get_active_task(
-            owner_id=uid,
             task_types={"news_refresh_hot"},
             projectless_only=True,
         )
@@ -1960,11 +1942,11 @@ async def refresh_today_hot(
             "news_refresh_hot",
             _do_refresh_hot_task,
             current_user_id=uid,
-            can_manage_all=can_manage_all,
+            can_manage_all=True,
             pass_task=True,
-            owner_id=uid,
+            owner_id=None,
             project_id=None,
-            meta={"label": "刷新今日热点商机"},
+            meta={"label": "刷新今日热点商机", "triggered_by": uid},
         )
         return {
             "task_id": bg_task.task_id,
@@ -1973,9 +1955,10 @@ async def refresh_today_hot(
             "already_running": False,
         }
 
-    stmt = select(MonitoringTask).where(MonitoringTask.enabled == True)
-    if not can_manage_all:
-        stmt = stmt.where(MonitoringTask.user_id == current_user.id)
+    stmt = select(MonitoringTask).where(
+        MonitoringTask.enabled == True,
+        MonitoringTask.name != DEFAULT_DIRECT_TASK_NAME,
+    )
 
     result = await db.execute(stmt)
     tasks = result.scalars().all()
@@ -1995,7 +1978,7 @@ async def refresh_today_hot(
 
     for task in tasks:
         try:
-            existing_fps = await _get_user_fingerprints(db, str(task.user_id))
+            existing_fps = await _get_global_fingerprints(db)
             skill = NewsCrawlerSkill()
             ctx = SkillContext(
                 project_id="",
@@ -2085,10 +2068,11 @@ def _ensure_site_home_urls(entries: Any) -> list[dict[str, Any]]:
 
 async def _resolve_persisted_results(
     db: AsyncSession,
-    owner_user_id: str,
+    owner_user_id: str | None,
     items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """按用户范围查回本次采集项对应的数据库 CrawlResult 记录并序列化（含真实 DB id）。"""
+    """按全库共享池查回本次采集项对应的数据库 CrawlResult 记录并序列化（含真实 DB id）。"""
+    _ = owner_user_id
     if not items:
         return []
 
@@ -2116,11 +2100,7 @@ async def _resolve_persisted_results(
     rows = (
         await db.execute(
             select(CrawlResult)
-            .join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
-            .where(
-                MonitoringTask.user_id == owner_user_id,
-                or_(*lookup_conds),
-            )
+            .where(or_(*lookup_conds))
             .order_by(CrawlResult.created_at.desc())
         )
     ).scalars().all()
@@ -2148,12 +2128,14 @@ async def get_scheduler_status(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _ = current_user
     from services.news.scheduler import get_news_scheduler
 
     st = get_news_scheduler().status()
-    count_stmt = select(func.count(MonitoringTask.id)).where(MonitoringTask.enabled == True)
-    if not await has_permission(db, current_user, "news.manage"):
-        count_stmt = count_stmt.where(MonitoringTask.user_id == current_user.id)
+    count_stmt = select(func.count(MonitoringTask.id)).where(
+        MonitoringTask.enabled == True,
+        MonitoringTask.name != DEFAULT_DIRECT_TASK_NAME,
+    )
     active_count = (await db.execute(count_stmt)).scalar() or 0
     return {
         "running": bool(st["running"]),
@@ -2593,8 +2575,6 @@ async def start_async_direct_crawl(
     task_row: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
-        if not await has_permission(db, current_user, "news.manage"):
-            task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
         task_row = (await db.execute(task_stmt)).scalar_one_or_none()
 
     if task_row is None:
@@ -2602,7 +2582,7 @@ async def start_async_direct_crawl(
 
     used_task_id = str(task_row.id)
     owner_user_id = str(task_row.user_id)
-    existing_fps = await _get_user_fingerprints(db, owner_user_id)
+    existing_fps = await _get_global_fingerprints(db)
     await db.commit()
 
     targets = _resolve_crawl_targets(
@@ -2652,8 +2632,6 @@ async def stream_direct_crawl_notices(
     task: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
-        if not await has_permission(db, current_user, "news.manage"):
-            task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
         task = (await db.execute(task_stmt)).scalar_one_or_none()
 
     if task is None:
@@ -2661,7 +2639,7 @@ async def stream_direct_crawl_notices(
 
     used_task_id = str(task.id)
     owner_user_id = str(task.user_id)
-    existing_fps = await _get_user_fingerprints(db, owner_user_id)
+    existing_fps = await _get_global_fingerprints(db)
     await db.commit()
 
     total_sources = _estimate_crawl_total_sources(
@@ -2736,15 +2714,13 @@ async def direct_crawl_notices(
     task: MonitoringTask | None = None
     if req.task_id:
         task_stmt = select(MonitoringTask).where(MonitoringTask.id == req.task_id)
-        if not await has_permission(db, current_user, "news.manage"):
-            task_stmt = task_stmt.where(MonitoringTask.user_id == current_user.id)
         task = (await db.execute(task_stmt)).scalar_one_or_none()
 
     if task is None:
         task = await _get_or_create_default_task(db, current_user)
 
     used_task_id = str(task.id)
-    existing_fps = await _get_user_fingerprints(db, str(task.user_id))
+    existing_fps = await _get_global_fingerprints(db)
 
     from services.news.skills.news_crawler_skill import NewsCrawlerSkill
 
@@ -2827,11 +2803,9 @@ async def _query_notices_filtered(
     page_size: int = 20,
     max_rows: int | None = None,
 ) -> tuple[int, list[CrawlResult]]:
-    """统一标讯多维筛选、排序与分页查询（供搜索库、AI 智能挑标与 Excel 导出复用）。"""
-    is_admin = await has_permission(db, current_user, "news.manage")
+    """统一标讯多维筛选、排序与分页查询（全员共享标讯池，供搜索库、AI 智能挑标与 Excel 导出复用）。"""
+    _ = current_user
     conditions: list[Any] = []
-    if not is_admin:
-        conditions.append(MonitoringTask.user_id == current_user.id)
 
     q_clean = (q or "").strip()
     if q_clean:
@@ -2905,9 +2879,6 @@ async def _query_notices_filtered(
 
     count_stmt = select(func.count(CrawlResult.id))
     query_stmt = select(CrawlResult)
-    if not is_admin:
-        count_stmt = count_stmt.join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
-        query_stmt = query_stmt.join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
 
     if conditions:
         where_clause = and_(*conditions)
@@ -3531,11 +3502,7 @@ async def create_manual_notice(
 
     existing_res = await db.execute(
         select(CrawlResult)
-        .join(MonitoringTask, CrawlResult.task_id == MonitoringTask.id)
-        .where(
-            MonitoringTask.user_id == current_user.id,
-            or_(*dup_conds),
-        )
+        .where(or_(*dup_conds))
         .order_by(CrawlResult.created_at.desc())
         .limit(1)
     )
@@ -3606,11 +3573,25 @@ async def update_notice_fields(
 @router.delete("/notices/{notice_id}")
 async def delete_notice(
     notice_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    row = await _load_notice_with_access(db, notice_id, current_user, access="write")
+    row = await _load_notice_with_access(db, notice_id, current_user, access="delete")
+    notice_title = row.title or ""
     await db.delete(row)
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="news",
+        action="notice.delete",
+        target_type="notice",
+        target_id=str(notice_id),
+        target_name=notice_title[:200],
+        result="success",
+        detail={"via": "news_router"},
+    )
     await db.flush()
     return {"success": True}
 

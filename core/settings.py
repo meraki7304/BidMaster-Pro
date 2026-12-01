@@ -145,7 +145,7 @@ class Settings(BaseSettings):
     feishu_allowed_tenant_key: str = ""
     feishu_auto_provision: bool = True
     feishu_auto_link_email: bool = False
-    feishu_default_role: str = "writer"
+    feishu_default_role: str = "member"
     feishu_scope: str = ""
     feishu_authorize_url: str = "https://accounts.feishu.cn/open-apis/authen/v1/authorize"
     feishu_api_base: str = "https://open.feishu.cn"

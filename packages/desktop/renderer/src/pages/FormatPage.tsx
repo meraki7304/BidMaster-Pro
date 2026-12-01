@@ -19,6 +19,7 @@ import {
 import { formatApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { hasPermission } from '../utils/permissions';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
@@ -49,6 +50,7 @@ interface FormatWorkspaceSnapshot {
   formatSubMode?: FormatSubMode;
   mode?: FormatMode;
   template?: string;
+  appliedTemplate?: string;
   fileName?: string;
   fileSize?: number;
   loading?: boolean;
@@ -126,6 +128,9 @@ export default function FormatPage() {
   const navigate = useNavigate();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
+  const user = useAppStore((s) => s.user);
+  const authRequired = useAppStore((s) => s.authRequired);
+  const canManageTemplates = hasPermission(user, 'format.template', authRequired);
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const exportStepAccess = getProjectWorkflowState(currentProject).getStep(3);
 
@@ -141,10 +146,17 @@ export default function FormatPage() {
   const [formatSubMode, setFormatSubMode] = useState<FormatSubMode>(initialSubMode);
   const [file, setFile] = useState<File | null>(() => cachedFormatFiles.file);
   const [template, setTemplate] = useState<string>(initialSnapshot?.template || DEFAULT_TEMPLATE_NAME);
+  const [appliedTemplate, setAppliedTemplate] = useState<string>(
+    initialSnapshot?.appliedTemplate || initialSnapshot?.template || DEFAULT_TEMPLATE_NAME,
+  );
   const [mode, setMode] = useState<FormatMode>(
     initialTab === 'check' ? 'check' : initialTab === 'diff' ? 'diff' : initialSubMode,
   );
   const [loading, setLoading] = useState<boolean>(Boolean(initialSnapshot?.loading));
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [isDraggingMain, setIsDraggingMain] = useState(false);
+  const [isDraggingOrig, setIsDraggingOrig] = useState(false);
+  const [isDraggingNew, setIsDraggingNew] = useState(false);
   const [error, setError] = useState<string>(initialSnapshot?.error || '');
   const [checkResult, setCheckResult] = useState<Record<string, unknown> | null>(
     initialSnapshot?.checkResult ?? null,
@@ -209,6 +221,9 @@ export default function FormatPage() {
     if ('loading' in workspaceSnapshot) setLoading(Boolean(workspaceSnapshot.loading));
     if ('taskProgress' in workspaceSnapshot) setTaskProgress(workspaceSnapshot.taskProgress ?? null);
     if ('error' in workspaceSnapshot) setError(workspaceSnapshot.error || '');
+    if ('appliedTemplate' in workspaceSnapshot && workspaceSnapshot.appliedTemplate) {
+      setAppliedTemplate(workspaceSnapshot.appliedTemplate);
+    }
     if ('checkResult' in workspaceSnapshot) setCheckResult(workspaceSnapshot.checkResult ?? null);
     if ('diffResult' in workspaceSnapshot) setDiffResult(workspaceSnapshot.diffResult ?? null);
     if ('formatResult' in workspaceSnapshot) setFormatResult(workspaceSnapshot.formatResult ?? null);
@@ -237,12 +252,19 @@ export default function FormatPage() {
       const activeTpl =
         payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).active_template === 'string'
           ? String((payload as Record<string, unknown>).active_template).trim()
-          : '';
+          : payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).template === 'string'
+            ? String((payload as Record<string, unknown>).template).trim()
+            : '';
+      const resolvedAppliedTpl =
+        activeTpl ||
+        useTaskStore.getState().getPageSnapshot<FormatWorkspaceSnapshot>(FORMAT_SNAPSHOT_KEY)?.appliedTemplate ||
+        template;
       const patch: Partial<FormatWorkspaceSnapshot> = {
         loading: false,
         taskProgress: null,
         error: '',
         ...(activeTpl && (tool === 'check' || tool === 'diff') ? { template: activeTpl } : {}),
+        ...(resolvedAppliedTpl ? { appliedTemplate: resolvedAppliedTpl } : {}),
         checkResult: tool === 'check' ? payload : null,
         diffResult: tool === 'diff' ? payload : null,
         formatResult: tool === 'format' ? payload : null,
@@ -257,6 +279,9 @@ export default function FormatPage() {
         if (activeTpl && (tool === 'check' || tool === 'diff')) {
           setTemplate(activeTpl);
         }
+        if (resolvedAppliedTpl) {
+          setAppliedTemplate(resolvedAppliedTpl);
+        }
         setCheckResult(tool === 'check' ? payload : null);
         setDiffResult(tool === 'diff' ? payload : null);
         setFormatResult(tool === 'format' ? payload : null);
@@ -264,7 +289,7 @@ export default function FormatPage() {
         setBeautifyResult(tool === 'beautify' ? payload : null);
       }
     },
-    [patchWorkspaceSnapshot],
+    [patchWorkspaceSnapshot, template],
   );
 
   const pollDocFormatTask = useCallback(
@@ -276,6 +301,7 @@ export default function FormatPage() {
         patchWorkspaceSnapshot({ loading: true, taskProgress: initial, error: '' });
       }
       let firstLoop = Boolean(initial);
+      let consecutiveErrors = 0;
       while (mountedRef.current && docPollTokenRef.current === token) {
         if (!firstLoop) {
           await new Promise((r) => window.setTimeout(r, 800));
@@ -284,6 +310,7 @@ export default function FormatPage() {
         if (!mountedRef.current || docPollTokenRef.current !== token) return;
         try {
           const res = await tasksApi.get(taskId);
+          consecutiveErrors = 0;
           if (!mountedRef.current || docPollTokenRef.current !== token) return;
           const task = res.data;
           const resolvedTool = normalizeFormatTool(task.meta?.tool || tool);
@@ -320,11 +347,27 @@ export default function FormatPage() {
           return;
         } catch (e) {
           const status = (e as { response?: { status?: number } })?.response?.status;
-          if (status === 404) {
-            patchWorkspaceSnapshot({ loading: false, taskProgress: null });
+          if (status === 401 || status === 403 || status === 404) {
+            const errMsg =
+              status === 404
+                ? '文档处理任务已过期或不存在，请重新执行'
+                : '登录状态已失效或暂无权限查看该任务，请重新登录后重试';
+            patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
             if (mountedRef.current) {
               setLoading(false);
               setTaskProgress(null);
+              setError(errMsg);
+            }
+            return;
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            const errMsg = getApiErrorMessage(e, '无法获取文档处理进度，请检查网络或服务状态后重试');
+            patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
+            if (mountedRef.current) {
+              setLoading(false);
+              setTaskProgress(null);
+              setError(errMsg);
             }
             return;
           }
@@ -343,6 +386,7 @@ export default function FormatPage() {
         patchWorkspaceSnapshot({ revLoading: true, revTaskProgress: initial, revError: '' });
       }
       let firstLoop = Boolean(initial);
+      let consecutiveErrors = 0;
       while (mountedRef.current && revPollTokenRef.current === token) {
         if (!firstLoop) {
           await new Promise((r) => window.setTimeout(r, 800));
@@ -351,6 +395,7 @@ export default function FormatPage() {
         if (!mountedRef.current || revPollTokenRef.current !== token) return;
         try {
           const res = await tasksApi.get(taskId);
+          consecutiveErrors = 0;
           if (!mountedRef.current || revPollTokenRef.current !== token) return;
           const task = res.data;
           if (task.status === 'pending' || task.status === 'running') {
@@ -401,11 +446,27 @@ export default function FormatPage() {
           return;
         } catch (e) {
           const status = (e as { response?: { status?: number } })?.response?.status;
-          if (status === 404) {
-            patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null });
+          if (status === 401 || status === 403 || status === 404) {
+            const errMsg =
+              status === 404
+                ? '修订对比任务已过期或不存在，请重新生成'
+                : '登录状态已失效或暂无权限查看该任务，请重新登录后重试';
+            patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null, revError: errMsg });
             if (mountedRef.current) {
               setRevLoading(false);
               setRevTaskProgress(null);
+              setRevError(errMsg);
+            }
+            return;
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            const errMsg = getApiErrorMessage(e, '无法获取修订对比进度，请检查网络或服务状态后重试');
+            patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null, revError: errMsg });
+            if (mountedRef.current) {
+              setRevLoading(false);
+              setRevTaskProgress(null);
+              setRevError(errMsg);
             }
             return;
           }
@@ -627,53 +688,117 @@ export default function FormatPage() {
     void loadTemplates();
   }, [loadTemplates]);
 
+  const acceptMainDocxFile = (selected: File | null | undefined) => {
+    if (!selected) return;
+    if (!selected.name.toLowerCase().endsWith('.docx')) {
+      const msg = '仅支持 .docx 格式的 Word 文件；若是 .doc 或 .wps 文件，请先在 Word / WPS 中「另存为 .docx」后再上传';
+      setError(msg);
+      patchWorkspaceSnapshot({ error: msg });
+      return;
+    }
+    // 重选文件时递增请求序号并重置 loading，防止旧文件在途请求返回后覆写新文件结果
+    formatExecSeq += 1;
+    cachedFormatFiles.file = selected;
+    setFile(selected);
+    setLoading(false);
+    setError('');
+    setCheckResult(null);
+    setDiffResult(null);
+    setFormatResult(null);
+    setPdfResult(null);
+    setBeautifyResult(null);
+    patchWorkspaceSnapshot({
+      fileName: selected.name,
+      fileSize: selected.size,
+      loading: false,
+      error: '',
+      checkResult: null,
+      diffResult: null,
+      formatResult: null,
+      pdfResult: null,
+      beautifyResult: null,
+    });
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     try {
-      const selected = e.target.files?.[0];
-      if (!selected) return;
-      if (!selected.name.toLowerCase().endsWith('.docx')) {
-        setError('请上传 .docx 格式的 Word 文件');
-        patchWorkspaceSnapshot({ error: '请上传 .docx 格式的 Word 文件' });
-        return;
-      }
-      // 重选文件时递增请求序号并重置 loading，防止旧文件在途请求返回后覆写新文件结果
-      formatExecSeq += 1;
-      cachedFormatFiles.file = selected;
-      setFile(selected);
-      setLoading(false);
-      setError('');
-      setCheckResult(null);
-      setDiffResult(null);
-      setFormatResult(null);
-      setPdfResult(null);
-      setBeautifyResult(null);
-      patchWorkspaceSnapshot({
-        fileName: selected.name,
-        fileSize: selected.size,
-        loading: false,
-        error: '',
-        checkResult: null,
-        diffResult: null,
-        formatResult: null,
-        pdfResult: null,
-        beautifyResult: null,
-      });
+      acceptMainDocxFile(e.target.files?.[0]);
     } finally {
       e.target.value = '';
     }
   };
 
-  const handleExecute = async () => {
+  const acceptRevisionFile = (selected: File | null | undefined, slot: 'orig' | 'new') => {
+    if (!selected) return;
+    if (!selected.name.toLowerCase().endsWith('.docx')) {
+      const prefix = slot === 'orig' ? '原版标书' : '修改版标书';
+      const msg = `${prefix}仅支持 .docx 格式的 Word 文件；若是 .doc 或 .wps 文件，请先另存为 .docx 后再上传`;
+      setRevError(msg);
+      patchWorkspaceSnapshot({ revError: msg });
+      return;
+    }
+    formatRevSeq += 1;
+    if (slot === 'orig') {
+      cachedFormatFiles.revOrigFile = selected;
+      setRevOrigFile(selected);
+    } else {
+      cachedFormatFiles.revNewFile = selected;
+      setRevNewFile(selected);
+    }
+    setRevLoading(false);
+    setRevError('');
+    setRevResult(null);
+    patchWorkspaceSnapshot({
+      ...(slot === 'orig'
+        ? { revOrigFileName: selected.name, revOrigFileSize: selected.size }
+        : { revNewFileName: selected.name, revNewFileSize: selected.size }),
+      revLoading: false,
+      revError: '',
+      revResult: null,
+    });
+  };
+
+  const handleSafeDownload = async (
+    downloadKey: string,
+    outputPath: string,
+    fileName: string,
+    mimeType: string,
+    onErr: (msg: string) => void,
+  ) => {
+    if (downloadingKey) return;
+    setDownloadingKey(downloadKey);
+    try {
+      const res = await formatApi.downloadFile(outputPath);
+      const blob = new Blob([res.data as unknown as BlobPart], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    } catch (err: unknown) {
+      onErr(getApiErrorMessage(err, '下载失败：文件可能已过期，请重新生成后再下载'));
+    } finally {
+      if (mountedRef.current) {
+        setDownloadingKey(null);
+      }
+    }
+  };
+
+  const handleExecute = async (overrideMode?: FormatMode) => {
     if (!file) {
       setError('请先上传 .docx 文件');
       patchWorkspaceSnapshot({ error: '请先上传 .docx 文件' });
       return;
     }
     const seq = ++formatExecSeq;
-    const targetMode = mode;
+    const targetMode = overrideMode ?? mode;
     const targetTemplate = template;
     const targetFile = file;
 
+    setAppliedTemplate(targetTemplate);
     setLoading(true);
     setError('');
     setCheckResult(null);
@@ -685,6 +810,7 @@ export default function FormatPage() {
       loading: true,
       mode: targetMode,
       template: targetTemplate,
+      appliedTemplate: targetTemplate,
       fileName: targetFile.name,
       fileSize: targetFile.size,
       taskProgress: null,
@@ -762,6 +888,20 @@ export default function FormatPage() {
     return '开始一键排版';
   };
 
+  const handleOneClickFormatFix = () => {
+    setPageTab('format');
+    setFormatSubMode('format');
+    setMode('format');
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('tab', 'format');
+    setSearchParams(nextParams, { replace: true });
+    if (file) {
+      void handleExecute('format');
+    } else {
+      setError('请先重新选择 .docx 文件后再执行一键排版');
+    }
+  };
+
   const renderCheckResult = () => {
     if (!checkResult) return null;
     const data = checkResult as Record<string, unknown>;
@@ -823,11 +963,23 @@ export default function FormatPage() {
 
         {issues.length > 0 ? (
           <div>
-            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>问题详情</h4>
-              <span className="bm-section-meta">
-                共 {issues.length} 处{issues.length > 50 ? '（展示前 50 处）' : ''}
-              </span>
+            <div className="bm-card-header" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h4 className="bm-section-title" style={{ fontSize: '14px' }}>问题详情</h4>
+                <span className="bm-section-meta">
+                  共 {issues.length} 处{issues.length > 50 ? '（展示前 50 处）' : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={loading || !file}
+                onClick={handleOneClickFormatFix}
+                title={file ? `使用「${template}」模板自动修复上述格式偏差` : '请先重新选择文件'}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Wand2 size={13} />
+                <span>一键按「{template}」自动排版</span>
+              </button>
             </div>
             <div
               className="bm-table-wrap"
@@ -914,11 +1066,23 @@ export default function FormatPage() {
 
         {diffs.length > 0 ? (
           <div>
-            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>差异明细对照</h4>
-              <span className="bm-section-meta">
-                共 {diffs.length} 处{diffs.length > 100 ? '（展示前 100 处）' : ''}
-              </span>
+            <div className="bm-card-header" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h4 className="bm-section-title" style={{ fontSize: '14px' }}>差异明细对照</h4>
+                <span className="bm-section-meta">
+                  共 {diffs.length} 处{diffs.length > 100 ? '（展示前 100 处）' : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={loading || !file}
+                onClick={handleOneClickFormatFix}
+                title={file ? `使用「${template}」模板自动对齐上述格式差异` : '请先重新选择文件'}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Wand2 size={13} />
+                <span>一键按「{template}」自动排版</span>
+              </button>
             </div>
             <div
               className="bm-table-wrap"
@@ -976,32 +1140,29 @@ export default function FormatPage() {
         <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
             <CheckCircle size={17} />
-            <span>一键排版已完成，已应用模板「{template}」规范</span>
+            <span>一键排版已完成，已应用模板「{String(data.active_template || data.template || appliedTemplate || template)}」规范</span>
           </div>
           {data.output_path ? (
             <button
               type="button"
-              onClick={async () => {
-                const path = data.output_path as string;
-                try {
-                  const res = await formatApi.downloadFile(path);
-                  const blob = new Blob([res.data as unknown as BlobPart], {
-                    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.download = (data.file_name as string) || 'formatted.docx';
-                  link.click();
-                  URL.revokeObjectURL(url);
-                } catch {
-                  setError('下载失败：文件不存在或已过期');
-                }
-              }}
+              disabled={downloadingKey === 'format'}
+              onClick={() =>
+                void handleSafeDownload(
+                  'format',
+                  data.output_path as string,
+                  (data.file_name as string) || 'formatted.docx',
+                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                  setError,
+                )
+              }
               className="bm-btn bm-btn-primary bm-btn-sm"
             >
-              <Download size={14} />
-              <span>下载排版后文件</span>
+              {downloadingKey === 'format' ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Download size={14} />
+              )}
+              <span>{downloadingKey === 'format' ? '下载中...' : '下载排版后文件'}</span>
             </button>
           ) : null}
         </div>
@@ -1046,27 +1207,24 @@ export default function FormatPage() {
           {data.output_path ? (
             <button
               type="button"
-              onClick={async () => {
-                const path = data.output_path as string;
-                try {
-                  const res = await formatApi.downloadFile(path);
-                  const blob = new Blob([res.data as unknown as BlobPart], {
-                    type: 'application/pdf',
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.download = (data.file_name as string) || 'formatted.pdf';
-                  link.click();
-                  setTimeout(() => URL.revokeObjectURL(url), 3000);
-                } catch {
-                  setError('下载失败：文件不存在或已过期');
-                }
-              }}
+              disabled={downloadingKey === 'pdf'}
+              onClick={() =>
+                void handleSafeDownload(
+                  'pdf',
+                  data.output_path as string,
+                  (data.file_name as string) || 'formatted.pdf',
+                  'application/pdf',
+                  setError,
+                )
+              }
               className="bm-btn bm-btn-primary bm-btn-sm"
             >
-              <Download size={14} />
-              <span>下载 PDF 文件</span>
+              {downloadingKey === 'pdf' ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Download size={14} />
+              )}
+              <span>{downloadingKey === 'pdf' ? '下载中...' : '下载 PDF 文件'}</span>
             </button>
           ) : null}
         </div>
@@ -1117,27 +1275,24 @@ export default function FormatPage() {
           {data.output_path ? (
             <button
               type="button"
-              onClick={async () => {
-                const path = data.output_path as string;
-                try {
-                  const res = await formatApi.downloadFile(path);
-                  const blob = new Blob([res.data as unknown as BlobPart], {
-                    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.download = (data.file_name as string) || 'formatted.docx';
-                  link.click();
-                  URL.revokeObjectURL(url);
-                } catch {
-                  setError('下载失败：文件不存在或已过期');
-                }
-              }}
+              disabled={downloadingKey === 'beautify'}
+              onClick={() =>
+                void handleSafeDownload(
+                  'beautify',
+                  data.output_path as string,
+                  (data.file_name as string) || 'beautified.docx',
+                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                  setError,
+                )
+              }
               className="bm-btn bm-btn-primary bm-btn-sm"
             >
-              <Download size={14} />
-              <span>下载美化后文件</span>
+              {downloadingKey === 'beautify' ? (
+                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Download size={14} />
+              )}
+              <span>{downloadingKey === 'beautify' ? '下载中...' : '下载美化后文件'}</span>
             </button>
           ) : null}
         </div>
@@ -1231,24 +1386,50 @@ export default function FormatPage() {
             onClick={() => {
               if (!loading) fileInputRef.current?.click();
             }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!loading) setIsDraggingMain(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingMain(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingMain(false);
+              if (!loading && e.dataTransfer.files?.[0]) {
+                acceptMainDocxFile(e.dataTransfer.files[0]);
+              }
+            }}
             style={{
-              border: file ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
+              border: isDraggingMain
+                ? '1.5px dashed var(--color-primary)'
+                : file
+                  ? '1.5px solid var(--color-success-border)'
+                  : '1.5px dashed var(--color-border-strong)',
               borderRadius: '10px',
               padding: '22px 16px',
               textAlign: 'center',
               cursor: loading ? 'not-allowed' : 'pointer',
               opacity: loading ? 0.72 : 1,
               transition: 'all var(--transition-fast)',
-              background: file ? '#f7fdf9' : 'var(--color-surface-subtle)',
+              background: isDraggingMain
+                ? 'var(--color-primary-light)'
+                : file
+                  ? '#f7fdf9'
+                  : 'var(--color-surface-subtle)',
             }}
           >
             <Upload
               size={24}
-              color={file ? 'var(--color-success)' : 'var(--color-text-muted)'}
+              color={isDraggingMain ? 'var(--color-primary)' : file ? 'var(--color-success)' : 'var(--color-text-muted)'}
               style={{ margin: '0 auto 8px' }}
             />
             <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
-              {file ? file.name : '点击选择 .docx Word 文件'}
+              {file ? file.name : '点击或拖入 .docx Word 文件'}
             </div>
             <div
               style={{
@@ -1257,51 +1438,72 @@ export default function FormatPage() {
                 marginTop: '4px',
               }}
             >
-              {file ? `${(file.size / 1024).toFixed(1)} KB（点击替换）` : '仅支持 .docx 格式'}
+              {file ? `${(file.size / 1024).toFixed(1)} KB（点击或拖入替换）` : '支持拖拽上传，仅限 .docx 格式'}
             </div>
           </div>
           <input ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} style={{ display: 'none' }} />
 
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
-              <label className="bm-label" style={{ marginBottom: 0 }}>目标样式模板</label>
-              <Tooltip
-                title="前往平台设置管理样式模板"
-                content="在「平台设置 → 样式模板」中查看、修改或新增全站共用排版样式模板"
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigate(
-                      template
-                        ? `/settings?tab=templates&template=${encodeURIComponent(template)}`
-                        : '/settings?tab=templates',
-                    )
-                  }
-                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                  style={{ height: '24px', padding: '0 6px', color: 'var(--color-primary)' }}
-                >
-                  <Settings size={12} />
-                  <span>编辑 / 管理模板</span>
-                  <ArrowRight size={11} />
-                </button>
-              </Tooltip>
-            </div>
-            <select
-              value={template}
-              onChange={(e) => {
-                setTemplate(e.target.value);
-                patchWorkspaceSnapshot({ template: e.target.value });
+          {pageTab === 'format' && formatSubMode === 'beautify' ? (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: '8px',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                fontSize: '12px',
+                color: 'var(--color-text-secondary)',
+                lineHeight: 1.55,
               }}
-              className="bm-select"
             >
-              {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
-                <option key={t.name} value={t.name}>
-                  {t.description ? `${t.name}（${t.description}）` : t.name}
-                </option>
-              ))}
-            </select>
-          </div>
+              <strong style={{ color: 'var(--color-text)' }}>自动精细美化模式：</strong>
+              无需选择样式模板，将自动清理标题双重编号、优化四/五级小标题层级与正文首行缩进（不修改原文件）。
+            </div>
+          ) : (
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
+                <label className="bm-label" style={{ marginBottom: 0 }}>目标样式模板</label>
+                <Tooltip
+                  title={canManageTemplates ? '前往平台设置管理样式模板' : '查看样式模板参数'}
+                  content={
+                    canManageTemplates
+                      ? '在「平台设置 → 样式模板」中查看、修改或新增全站共用排版样式模板'
+                      : '在「平台设置 → 样式模板」中查看各样式模板的字体、字号与页边距参数'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(
+                        template
+                          ? `/settings?tab=templates&template=${encodeURIComponent(template)}`
+                          : '/settings?tab=templates',
+                      )
+                    }
+                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                    style={{ height: '24px', padding: '0 6px', color: 'var(--color-primary)' }}
+                  >
+                    <Settings size={12} />
+                    <span>{canManageTemplates ? '编辑 / 管理模板' : '查看样式参数'}</span>
+                    <ArrowRight size={11} />
+                  </button>
+                </Tooltip>
+              </div>
+              <select
+                value={template}
+                onChange={(e) => {
+                  setTemplate(e.target.value);
+                  patchWorkspaceSnapshot({ template: e.target.value });
+                }}
+                className="bm-select"
+              >
+                {(templates.length > 0 ? templates : FALLBACK_TEMPLATES).map(t => (
+                  <option key={t.name} value={t.name}>
+                    {t.description ? `${t.name}（${t.description}）` : t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {pageTab === 'format' && (() => {
             const activeSubOpt = formatSubOptions.find((o) => o.key === formatSubMode) || formatSubOptions[0];
@@ -1585,18 +1787,44 @@ export default function FormatPage() {
             onClick={() => {
               if (!revLoading) revOrigInputRef.current?.click();
             }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!revLoading) setIsDraggingOrig(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOrig(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingOrig(false);
+              if (!revLoading && e.dataTransfer.files?.[0]) {
+                acceptRevisionFile(e.dataTransfer.files[0], 'orig');
+              }
+            }}
             style={{
-              border: revOrigFile ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
+              border: isDraggingOrig
+                ? '1.5px dashed var(--color-primary)'
+                : revOrigFile
+                  ? '1.5px solid var(--color-success-border)'
+                  : '1.5px dashed var(--color-border-strong)',
               borderRadius: '10px',
               padding: '16px 14px',
               textAlign: 'center',
               cursor: revLoading ? 'not-allowed' : 'pointer',
               opacity: revLoading ? 0.72 : 1,
-              background: revOrigFile ? '#f7fdf9' : 'var(--color-surface-subtle)',
+              background: isDraggingOrig
+                ? 'var(--color-primary-light)'
+                : revOrigFile
+                  ? '#f7fdf9'
+                  : 'var(--color-surface-subtle)',
             }}
           >
             <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
-              {revOrigFile ? revOrigFile.name : '点击选择原版 .docx'}
+              {revOrigFile ? revOrigFile.name : '点击或拖入原版 .docx'}
             </div>
             <div style={{ fontSize: '12px', color: revOrigFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
               {revOrigFile ? `${(revOrigFile.size / 1024).toFixed(1)} KB` : '修改前的基准版本'}
@@ -1610,26 +1838,7 @@ export default function FormatPage() {
             style={{ display: 'none' }}
             onChange={(e) => {
               try {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                if (!f.name.toLowerCase().endsWith('.docx')) {
-                  setRevError('原版标书仅支持 .docx 格式的 Word 文件');
-                  patchWorkspaceSnapshot({ revError: '原版标书仅支持 .docx 格式的 Word 文件' });
-                  return;
-                }
-                formatRevSeq += 1;
-                cachedFormatFiles.revOrigFile = f;
-                setRevOrigFile(f);
-                setRevLoading(false);
-                setRevError('');
-                setRevResult(null);
-                patchWorkspaceSnapshot({
-                  revOrigFileName: f.name,
-                  revOrigFileSize: f.size,
-                  revLoading: false,
-                  revError: '',
-                  revResult: null,
-                });
+                acceptRevisionFile(e.target.files?.[0], 'orig');
               } finally {
                 e.target.value = '';
               }
@@ -1643,18 +1852,44 @@ export default function FormatPage() {
             onClick={() => {
               if (!revLoading) revNewInputRef.current?.click();
             }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!revLoading) setIsDraggingNew(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingNew(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingNew(false);
+              if (!revLoading && e.dataTransfer.files?.[0]) {
+                acceptRevisionFile(e.dataTransfer.files[0], 'new');
+              }
+            }}
             style={{
-              border: revNewFile ? '1.5px solid var(--color-success-border)' : '1.5px dashed var(--color-border-strong)',
+              border: isDraggingNew
+                ? '1.5px dashed var(--color-primary)'
+                : revNewFile
+                  ? '1.5px solid var(--color-success-border)'
+                  : '1.5px dashed var(--color-border-strong)',
               borderRadius: '10px',
               padding: '16px 14px',
               textAlign: 'center',
               cursor: revLoading ? 'not-allowed' : 'pointer',
               opacity: revLoading ? 0.72 : 1,
-              background: revNewFile ? '#f7fdf9' : 'var(--color-surface-subtle)',
+              background: isDraggingNew
+                ? 'var(--color-primary-light)'
+                : revNewFile
+                  ? '#f7fdf9'
+                  : 'var(--color-surface-subtle)',
             }}
           >
             <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
-              {revNewFile ? revNewFile.name : '点击选择修改版 .docx'}
+              {revNewFile ? revNewFile.name : '点击或拖入修改版 .docx'}
             </div>
             <div style={{ fontSize: '12px', color: revNewFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
               {revNewFile ? `${(revNewFile.size / 1024).toFixed(1)} KB` : '修订后的最新稿件'}
@@ -1668,26 +1903,7 @@ export default function FormatPage() {
             style={{ display: 'none' }}
             onChange={(e) => {
               try {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                if (!f.name.toLowerCase().endsWith('.docx')) {
-                  setRevError('修改版标书仅支持 .docx 格式的 Word 文件');
-                  patchWorkspaceSnapshot({ revError: '修改版标书仅支持 .docx 格式的 Word 文件' });
-                  return;
-                }
-                formatRevSeq += 1;
-                cachedFormatFiles.revNewFile = f;
-                setRevNewFile(f);
-                setRevLoading(false);
-                setRevError('');
-                setRevResult(null);
-                patchWorkspaceSnapshot({
-                  revNewFileName: f.name,
-                  revNewFileSize: f.size,
-                  revLoading: false,
-                  revError: '',
-                  revResult: null,
-                });
+                acceptRevisionFile(e.target.files?.[0], 'new');
               } finally {
                 e.target.value = '';
               }
@@ -1849,26 +2065,24 @@ export default function FormatPage() {
               {revResult.output_path ? (
                 <button
                   type="button"
-                  onClick={async () => {
-                    try {
-                      const res = await formatApi.downloadFile(String(revResult.output_path));
-                      const blob = new Blob([res.data as unknown as BlobPart], {
-                        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                      });
-                      const url = URL.createObjectURL(blob);
-                      const link = document.createElement('a');
-                      link.href = url;
-                      link.download = String(revResult.file_name || 'revision_compare.docx');
-                      link.click();
-                      setTimeout(() => URL.revokeObjectURL(url), 3000);
-                    } catch {
-                      setRevError('下载失败：文件不存在或已过期');
-                    }
-                  }}
+                  disabled={downloadingKey === 'revision'}
+                  onClick={() =>
+                    void handleSafeDownload(
+                      'revision',
+                      String(revResult.output_path),
+                      String(revResult.file_name || 'revision_compare.docx'),
+                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                      setRevError,
+                    )
+                  }
                   className="bm-btn bm-btn-primary bm-btn-sm"
                 >
-                  <Download size={14} />
-                  <span>下载修订痕迹文档 (.docx)</span>
+                  {downloadingKey === 'revision' ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Download size={14} />
+                  )}
+                  <span>{downloadingKey === 'revision' ? '下载中...' : '下载修订痕迹文档 (.docx)'}</span>
                 </button>
               ) : null}
             </div>

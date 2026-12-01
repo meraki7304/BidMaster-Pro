@@ -44,7 +44,11 @@ from services.llm_factory import (
     normalize_skill_names,
     resolve_effective_agent_skills,
 )
-from services.middleware.rbac_middleware import get_current_user, require_permission
+from services.middleware.rbac_middleware import (
+    get_current_user,
+    require_any_permission,
+    require_permission,
+)
 from services.model_hub import (
     CAPABILITIES,
     DEFAULT_EMBEDDING_API_BASE,
@@ -2110,7 +2114,10 @@ async def test_connection(config: dict):
         return {"success": False, "error": _sanitize_error_text(str(e))}
 
 
-@router.get("/usage")
+@router.get(
+    "/usage",
+    dependencies=[Depends(require_any_permission("settings.llm", "admin.usage.read"))],
+)
 async def get_token_usage():
     return get_usage_report()
 
@@ -2376,3 +2383,20 @@ async def test_embedding(req: EmbeddingTestRequest):
         }
     except Exception as e:
         return {"success": False, "error": _sanitize_error_text(str(e))}
+
+
+@router.get("/readiness")
+async def get_model_readiness(db: AsyncSession = Depends(get_db)):
+    """返回模型能力就绪状态摘要（任何已登录用户可读，绝不泄露明文密钥）。"""
+    await _ensure_hub_seeded(db)
+    llm_cfg = resolve_capability("llm")
+    emb_cfg = resolve_capability("embedding")
+    img_cfg = resolve_capability("image")
+
+    return {
+        "llm_ready": bool(llm_cfg.enabled and llm_cfg.configured),
+        "embedding_ready": bool(emb_cfg.enabled and emb_cfg.configured),
+        "image_ready": bool(img_cfg.enabled and img_cfg.configured),
+        "default_llm_provider": llm_cfg.provider_id or "",
+        "default_llm_model": llm_cfg.model or "",
+    }

@@ -23,16 +23,51 @@ echo   BidMaster Pro 单机完整安装包一键构建
 echo ========================================================
 echo.
 
+REM 检查跨平台残留虚拟环境（避免误用从 macOS/Linux 拷贝过来的 venv）
+if exist "venv\bin\activate" if not exist "venv\Scripts\python.exe" (
+    echo [X] 检测到当前 venv 为 macOS/Linux 虚拟环境，无法在 Windows 上直接使用
+    echo     请先删除 venv 目录后重新运行本脚本
+    set "EXIT_CODE=1"
+    goto :finish
+)
+
 REM 检查并初始化虚拟环境
 if not exist "venv\Scripts\python.exe" (
-    echo [!] 未检测到 venv 虚拟环境，正在创建...
-    python -m venv venv
+    echo [!] 未检测到 venv 虚拟环境，正在检查 Python 3.12+ 并创建...
+    set "BASE_PY="
+    python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        set "BASE_PY=python"
+    ) else (
+        py -3.12 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>&1
+        if not errorlevel 1 (
+            set "BASE_PY=py -3.12"
+        ) else (
+            py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>&1
+            if not errorlevel 1 set "BASE_PY=py -3"
+        )
+    )
+    if not defined BASE_PY (
+        echo [X] 未找到可用的 Python 3.12+ 解释器
+        echo     请安装 Python 3.12+ 并勾选 "Add python.exe to PATH" 后重试
+        set "EXIT_CODE=1"
+        goto :finish
+    )
+    %BASE_PY% -m venv venv
     if errorlevel 1 (
         echo [X] 创建虚拟环境失败，请确认已安装 Python 3.12+ 并加入 PATH
         set "EXIT_CODE=1"
         goto :finish
     )
     echo [OK] 虚拟环境创建完成
+)
+
+REM 校验虚拟环境 Python 版本 >= 3.12
+"venv\Scripts\python.exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>&1
+if errorlevel 1 (
+    echo [X] 当前 venv 内的 Python 版本低于 3.12 或不可用，请删除 venv 目录后重试
+    set "EXIT_CODE=1"
+    goto :finish
 )
 
 REM 激活虚拟环境

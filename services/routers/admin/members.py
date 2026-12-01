@@ -26,6 +26,7 @@ from services.models import (
     UsageLog,
     User,
     UserIdentity,
+    UserRole,
     UserSession,
 )
 from services.project_ops import status_str
@@ -42,6 +43,16 @@ from services.usage_log_writer import get_usage_log_writer
 router = APIRouter()
 
 _ONLINE_WINDOW_MINUTES = 15
+_LEGACY_MEMBER_ROLES: tuple[str, ...] = ("project_manager", "writer", "reviewer")
+
+
+def _normalize_member_role(raw_role: Any) -> str:
+    val = (raw_role.value if hasattr(raw_role, "value") else str(raw_role or "")).strip().lower()
+    if val == UserRole.ADMIN.value:
+        return UserRole.ADMIN.value
+    if not val or val in _LEGACY_MEMBER_ROLES:
+        return UserRole.MEMBER.value
+    return val
 
 
 async def _flush_usage_safe() -> None:
@@ -327,7 +338,7 @@ async def _build_members_metrics(
                 "name": u.name or "",
                 "email": u.email or "",
                 "avatar": u.avatar,
-                "role": u.role.value if hasattr(u.role, "value") else str(u.role or ""),
+                "role": _normalize_member_role(u.role),
                 "roles": roles_map.get(uid, []),
                 "is_active": bool(getattr(u, "is_active", True)),
                 "has_password": has_pwd,
@@ -384,18 +395,24 @@ async def list_admin_members(
 
     role_clean = (role or "").strip()
     if role_clean:
+        role_lower = role_clean.lower()
+        if role_lower == UserRole.MEMBER.value or role_lower in _LEGACY_MEMBER_ROLES:
+            role_filter_names = (UserRole.MEMBER.value, *_LEGACY_MEMBER_ROLES)
+        else:
+            role_filter_names = (role_clean,)
+
         role_user_ids_rows = (
             await db.execute(
                 select(RBACUserRole.user_id)
                 .join(RBACRole, RBACUserRole.role_id == RBACRole.id)
-                .where(or_(RBACRole.name == role_clean, RBACRole.id == role_clean))
+                .where(or_(RBACRole.name.in_(role_filter_names), RBACRole.id == role_clean))
             )
         ).all()
         matched_ids = [str(r[0]) for r in role_user_ids_rows]
         if matched_ids:
-            conditions.append(or_(User.role == role_clean, User.id.in_(matched_ids)))
+            conditions.append(or_(User.role.in_(role_filter_names), User.id.in_(matched_ids)))
         else:
-            conditions.append(User.role == role_clean)
+            conditions.append(User.role.in_(role_filter_names))
 
     where_clause = and_(*conditions) if conditions else True
     users = (

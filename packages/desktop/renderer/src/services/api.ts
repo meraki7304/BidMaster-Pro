@@ -276,10 +276,10 @@ api.interceptors.response.use(
         const agent = String(data.agent || '');
         const rawDetail = typeof data.detail === 'string' && data.detail.trim()
           ? data.detail.trim()
-          : `智能体${agent ? `（${agent}）` : ''}已被停用`;
+          : `智能体${agent ? `（${agent}）` : ''}当前已停用`;
         emitAgentDisabledNotice({
           agent,
-          detail: `${rawDetail}。请前往「平台设置 → Agent 模型配置」重新启用后再试。`,
+          detail: rawDetail,
         });
       }
     }
@@ -339,6 +339,9 @@ export interface CreateProjectResponse {
   name?: string;
   status?: string;
   created_at?: string;
+  user_id?: string | null;
+  owner_name?: string;
+  owner_email?: string;
   workflow?: ProjectWorkflow;
 }
 
@@ -349,6 +352,8 @@ export interface Project {
   created_at: string;
   updated_at?: string | null;
   user_id?: string | null;
+  owner_name?: string;
+  owner_email?: string;
   workflow?: ProjectWorkflow;
 }
 
@@ -681,21 +686,163 @@ export interface FeishuPollResponse {
   user?: LoginUser;
 }
 
-/** 从 axios 错误中提取后端返回的 detail（FastAPI HTTPException），避免只显示 "Request failed with status code xxx" */
+const VALIDATION_FIELD_LABELS: Record<string, string> = {
+  name: '名称',
+  email: '邮箱',
+  password: '密码',
+  old_password: '原密码',
+  new_password: '新密码',
+  title: '标题',
+  api_base: '接口地址',
+  api_key: '密钥',
+  model: '模型名称',
+  provider: '模型平台',
+  expires_at: '到期日期',
+  query: '搜索词',
+  project_id: '项目',
+  chapter_id: '章节',
+  file: '文件',
+  url: '链接地址',
+};
+
+function translateRawErrorText(raw: string): string {
+  const text = raw.trim();
+  if (!text) return '';
+  const lower = text.toLowerCase();
+  if (
+    lower === 'network error' ||
+    lower.includes('network error') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
+    lower.includes('err_network') ||
+    lower.includes('err_connection_refused') ||
+    lower.includes('econnrefused')
+  ) {
+    return '无法连接到服务，请检查网络或确认本地服务已启动';
+  }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('econnaborted') ||
+    lower.includes('etimedout')
+  ) {
+    return '请求响应超时，请稍后重试';
+  }
+  if (/^request failed with status code \d+$/i.test(text)) {
+    return '';
+  }
+  return text;
+}
+
+function translateValidationItemMsg(rawMsg: string): string {
+  const cleaned = rawMsg.replace(/^Value error,\s*/i, '').trim();
+  const lower = cleaned.toLowerCase();
+  if (lower === 'field required') return '为必填项';
+  const minMatch = cleaned.match(/at least (\d+) characters?/i);
+  if (minMatch) return `长度不能少于 ${minMatch[1]} 个字符`;
+  const maxMatch = cleaned.match(/at most (\d+) characters?/i);
+  if (maxMatch) return `长度不能超过 ${maxMatch[1]} 个字符`;
+  if (lower.includes('valid email')) return '邮箱格式不正确';
+  if (lower.includes('valid url') || lower.includes('valid http')) return '链接格式不正确';
+  if (lower.includes('valid integer') || lower.includes('valid number')) return '请输入有效的数字';
+  if (lower.includes('input should be')) return '填写格式不正确';
+  return cleaned;
+}
+
+function formatValidationDetail(detail: unknown): string | null {
+  if (typeof detail === 'string') {
+    const translated = translateRawErrorText(detail);
+    return translated || null;
+  }
+  if (Array.isArray(detail)) {
+    const items: string[] = [];
+    for (const entry of detail) {
+      if (typeof entry === 'string' && entry.trim()) {
+        items.push(entry.trim());
+        continue;
+      }
+      if (entry && typeof entry === 'object') {
+        const obj = entry as { loc?: unknown; msg?: unknown; message?: unknown };
+        const rawMsg = typeof obj.msg === 'string'
+          ? obj.msg
+          : typeof obj.message === 'string'
+            ? obj.message
+            : '';
+        if (!rawMsg.trim()) continue;
+        const locArr = Array.isArray(obj.loc) ? obj.loc.map(String) : [];
+        const fieldKey = [...locArr]
+          .reverse()
+          .find((part) => part !== 'body' && part !== 'query' && part !== 'path' && !/^\d+$/.test(part));
+        const fieldLabel = fieldKey ? VALIDATION_FIELD_LABELS[fieldKey] || '' : '';
+        const friendlyMsg = translateValidationItemMsg(rawMsg);
+        items.push(fieldLabel ? `${fieldLabel}${friendlyMsg.startsWith('为') ? '' : '：'}${friendlyMsg}` : friendlyMsg);
+      }
+    }
+    if (items.length > 0) {
+      return Array.from(new Set(items)).slice(0, 3).join('；');
+    }
+    return '提交的信息格式有误，请检查填写内容后重试';
+  }
+  if (detail && typeof detail === 'object') {
+    const obj = detail as { detail?: unknown; message?: unknown; error?: unknown };
+    for (const candidate of [obj.detail, obj.message, obj.error]) {
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return translateRawErrorText(candidate) || candidate.trim();
+      }
+    }
+  }
+  return null;
+}
+
+/** 判断错误信息是否与未配置或失效的 AI 模型密钥相关（便于展示前往模型配置的快捷按钮） */
+export function isLlmConfigErrorMessage(msg?: string | null): boolean {
+  if (!msg) return false;
+  const text = String(msg);
+  return /未配置.*(?:模型|密钥|key|api)|api[\s_-]*key|密钥(?:无效|错误|过期|缺失)|模型配置|鉴权失败|authentication/i.test(
+    text,
+  );
+}
+
+/** 从 axios 错误中提取后端返回的 detail（FastAPI HTTPException），并转译网络/超时/422 校验错误为简洁中文 */
 export function getApiErrorMessage(e: unknown, fallback = '请求失败'): string {
   if (axios.isAxiosError(e)) {
     const data: unknown = e.response?.data;
     if (e.response?.status === 409 && data && typeof data === 'object' && (data as { code?: unknown }).code === 'AGENT_DISABLED') {
       const detail = String((data as { detail?: unknown }).detail || '对应智能体当前已停用');
-      return `${detail}（请前往「平台设置 → Agent 模型配置」重新开启）`;
+      return `${detail}（可在「平台设置 → 智能体配置」重新启用）`;
     }
-    const detail = (data && typeof data === 'object' ? (data as { detail?: unknown }).detail : undefined);
-    if (typeof detail === 'string' && detail) return detail;
-    if (detail !== undefined && detail !== null) return JSON.stringify(detail);
-    if (e.response?.status) return `${fallback}（HTTP ${e.response.status}）`;
-    if (e.message) return e.message;
+    const rawDetail =
+      data && typeof data === 'object'
+        ? (data as { detail?: unknown; error?: unknown; message?: unknown }).detail ??
+          (data as { error?: unknown }).error ??
+          (data as { message?: unknown }).message
+        : typeof data === 'string' && data.trim() && !data.trim().startsWith('<')
+          ? data.trim()
+          : undefined;
+    const formattedDetail = formatValidationDetail(rawDetail);
+    if (formattedDetail) return formattedDetail;
+
+    if (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT') {
+      return '请求响应超时，请稍后重试';
+    }
+    if (e.code === 'ERR_NETWORK' || (!e.response && e.message)) {
+      const translated = translateRawErrorText(e.message || '');
+      if (translated) return translated;
+    }
+    const status = e.response?.status;
+    if (status === 401) return '登录状态已过期，请重新登录';
+    if (status === 403) return '当前账号暂无此操作权限，请联系管理员';
+    if (status === 404) return `${fallback}，目标资源不存在或已被移除`;
+    if (status === 422) return '提交的参数格式有误，请检查填写内容后重试';
+    if (status === 429) return '当前请求过于频繁，请稍后再试';
+    if (status && status >= 500) return `${fallback}，服务暂时异常，请稍后重试`;
+    if (status) return `${fallback}（状态码 ${status}）`;
+    const translated = translateRawErrorText(e.message || '');
+    if (translated) return translated;
   }
-  if (e instanceof Error && e.message) return e.message;
+  if (e instanceof Error && e.message) {
+    const translated = translateRawErrorText(e.message);
+    if (translated) return translated;
+  }
   return fallback;
 }
 
@@ -724,7 +871,7 @@ export const projectApi = {
       scope && scope !== 'mine' ? `/projects/?scope=${encodeURIComponent(scope)}` : '/projects/',
     ),
   create: (name: string) => api.post<CreateProjectResponse>(`/projects/?name=${encodeURIComponent(name)}`),
-  get: (id: string) => api.get(`/projects/${id}`),
+  get: (id: string) => api.get<Project & { config?: unknown }>(`/projects/${id}`),
   updateStatus: (id: string, status: string) => api.patch(`/projects/${id}/status?status=${status}`),
   delete: (id: string) => api.delete(`/projects/${id}`),
   confirmGate: (id: string, stage: string) => api.post(`/projects/${id}/gate/${stage}`),
@@ -1077,18 +1224,17 @@ export const generateApi = {
           if (errJson && typeof errJson === 'object') {
             const errObj = errJson as { code?: unknown; agent?: unknown; detail?: unknown; error?: unknown };
             const detail = errObj.detail ?? errObj.error;
-            if (typeof detail === 'string' && detail.trim()) {
-              errText = detail.trim();
-            } else if (detail !== undefined && detail !== null) {
-              errText = JSON.stringify(detail);
+            const formatted = formatValidationDetail(detail);
+            if (formatted) {
+              errText = formatted;
             }
             if (res.status === 409 && errObj.code === 'AGENT_DISABLED') {
               const agent = String(errObj.agent || '');
               emitAgentDisabledNotice({
                 agent,
-                detail: `${errText}。请前往「平台设置 → Agent 模型配置」重新启用后再试。`,
+                detail: errText,
               });
-              errText = `${errText}（请前往「平台设置 → Agent 模型配置」重新开启）`;
+              errText = `${errText}（可在「平台设置 → 智能体配置」重新启用）`;
             }
           }
         } catch {
@@ -1208,7 +1354,7 @@ export const generateApi = {
       ) {
         return;
       }
-      emitError(e instanceof Error ? e.message : '流式生成连接中断');
+      emitError(getApiErrorMessage(e, '流式生成连接中断'));
     }
   },
   saveChapterIllustration: (
@@ -2034,6 +2180,34 @@ export interface KnowledgeSearchResult {
   };
 }
 
+export interface KnowledgeDocumentItem {
+  doc_name: string;
+  chunks_count: number;
+  uploaded_at?: string | null;
+  file_type?: string | null;
+  [key: string]: unknown;
+}
+
+export interface KnowledgeDocumentListResponse {
+  documents: KnowledgeDocumentItem[];
+  total?: number;
+  doc_count?: number;
+}
+
+export interface KnowledgeDocumentDeleteResponse {
+  success: boolean;
+  deleted_chunks?: number;
+  doc_count?: number;
+}
+
+export interface LlmReadinessResponse {
+  llm_ready: boolean;
+  embedding_ready: boolean;
+  image_ready: boolean;
+  default_llm_provider: string;
+  default_llm_model: string;
+}
+
 export interface ModelUsageLlmSummary {
   requests: number;
   stream_requests: number;
@@ -2142,6 +2316,8 @@ export interface ModelUsageReportResponse {
 }
 
 export const llmApi = {
+  // 轻量能力就绪探测（普通成员登录可读，不暴露密钥）
+  getReadiness: () => api.get<LlmReadinessResponse>('/llm/readiness'),
   // 统一供应商池与能力默认路由（Model Hub）
   getModelHub: () => api.get<ModelHubResponse>('/llm/model-hub'),
   createModelProvider: (payload: CreateModelProviderRequest) =>
@@ -2470,6 +2646,7 @@ export interface MonitorTaskItem {
   enabled: boolean;
   last_run_at?: string | null;
   created_at?: string | null;
+  creator_name?: string;
 }
 
 export interface MonitorTaskCreateRequest {
@@ -2811,6 +2988,12 @@ export const knowledgeApi = {
     api.post<{ results: KnowledgeSearchResult[] }>(
       `/knowledge/${id}/search?query=${encodeURIComponent(query)}&top_k=${topK}`,
     ),
+  listDocuments: (kbId: string) =>
+    api.get<KnowledgeDocumentListResponse>(`/knowledge/${encodeURIComponent(kbId)}/documents`),
+  deleteDocument: (kbId: string, docName: string) =>
+    api.delete<KnowledgeDocumentDeleteResponse>(`/knowledge/${encodeURIComponent(kbId)}/documents`, {
+      params: { doc_name: docName },
+    }),
 };
 
 export const rbacApi = {

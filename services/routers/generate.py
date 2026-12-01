@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 from dataclasses import dataclass, field
 import json
 import logging
@@ -143,6 +144,123 @@ def _clear_chapter_revisions(project: Project, chapter_id: str) -> list[dict]:
     return _set_chapter_revisions(project, chapter_id, [])
 
 
+_MAX_ILLUSTRATION_BYTES = 20 * 1024 * 1024
+_MAX_ILLUSTRATION_REDIRECTS = 3
+
+
+def _is_forbidden_ip_address(ip_obj) -> bool:
+    """判定是否为回环/内网/链路本地/元数据/保留/非公网地址（含 IPv4-mapped IPv6）。"""
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    return (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+async def _validate_safe_remote_image_url(url: str) -> str:
+    """校验远程配图 URL，防止 SSRF 访问内网或云元数据端点。"""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("仅允许 http/https 远程图片地址")
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError("远程图片地址缺少主机名")
+    if hostname in ("localhost", "localhost.localdomain") or hostname.endswith((".local", ".internal")):
+        raise ValueError("禁止访问本地或内网主机地址")
+
+    # 1. 字面量 IP 校验
+    try:
+        ip_obj = ipaddress.ip_address(hostname.strip("[]"))
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_forbidden_ip_address(ip_obj):
+            raise ValueError("禁止访问内网、回环或保留 IP 地址")
+        return url
+
+    # 2. DNS 解析后逐一校验全部返回 IP
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_infos = await asyncio.to_thread(
+            socket.getaddrinfo, hostname, port, type=socket.SOCK_STREAM
+        )
+    except Exception as exc:
+        raise ValueError(f"远程图片主机解析失败: {exc}") from exc
+
+    if not addr_infos:
+        raise ValueError("远程图片主机未解析到有效 IP")
+
+    for info in addr_infos:
+        ip_str = info[4][0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise ValueError("远程图片主机解析结果无效") from exc
+        if _is_forbidden_ip_address(resolved_ip):
+            raise ValueError("远程图片域名解析到内网或保留 IP，已拒绝下载")
+
+    return url
+
+
+def _verify_image_bytes(raw_bytes: bytes) -> bool:
+    """使用 Pillow 校验字节流为合法图片（且未超限）。"""
+    if not raw_bytes or len(raw_bytes) > _MAX_ILLUSTRATION_BYTES:
+        return False
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.verify()
+        return True
+    except Exception:
+        return False
+
+
+async def _download_safe_remote_image(img_url: str) -> bytes | None:
+    """安全流式下载远程配图：逐跳 SSRF 校验 + 20MB 硬上限 + Pillow 图片格式验证。"""
+    from urllib.parse import urljoin
+    import httpx
+
+    current_url = img_url
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+        for _ in range(_MAX_ILLUSTRATION_REDIRECTS + 1):
+            await _validate_safe_remote_image_url(current_url)
+            async with client.stream("GET", current_url) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        return None
+                    current_url = urljoin(current_url, location)
+                    continue
+                if resp.status_code != 200:
+                    return None
+                content_length = resp.headers.get("content-length")
+                if content_length and content_length.isdigit() and int(content_length) > _MAX_ILLUSTRATION_BYTES:
+                    raise ValueError("远程图片体积超过 20MB 上限")
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > _MAX_ILLUSTRATION_BYTES:
+                        raise ValueError("远程图片体积超过 20MB 上限")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+    raise ValueError("远程图片重定向次数过多")
+
+
 async def _save_illustration_data(project_id: str, chapter_id: str, data: dict) -> Path | None:
     """将 AI 配图结果（base64 或远程 URL）持久化到项目章节插图目录，供导出 Word/PDF 嵌入。"""
     raw_bytes: bytes | None = None
@@ -162,16 +280,16 @@ async def _save_illustration_data(project_id: str, chapter_id: str, data: dict) 
             raw_bytes = None
     elif img_url.startswith(("http://", "https://")):
         try:
-            import httpx
-
-            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-                resp = await client.get(img_url)
-                if resp.status_code == 200 and resp.content:
-                    raw_bytes = resp.content
+            raw_bytes = await _download_safe_remote_image(img_url)
         except Exception as e:
-            logger.warning(f"[章节配图] 下载远程图片失败: {e}")
+            logger.warning(f"[章节配图] 远程图片校验或下载失败: {e}")
+            raw_bytes = None
 
     if not raw_bytes:
+        return None
+    valid_img = await asyncio.to_thread(_verify_image_bytes, raw_bytes)
+    if not valid_img:
+        logger.warning("[章节配图] 拒绝保存非法图片数据或超过 20MB 的文件")
         return None
     out_path = _chapter_illustration_path(project_id, chapter_id)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2871,15 +2989,23 @@ async def _do_batch_chapters(
             if task.cancel_event.is_set():
                 raise asyncio.CancelledError("任务已取消")
 
+    from core.llm_gateway.gateway import is_fatal_llm_error
+
+    fatal_abort_error: str | None = None
+
     async def _process_chapter(cid: str) -> None:
-        nonlocal completed_count, project_missing
+        nonlocal completed_count, project_missing, fatal_abort_error
 
         if task.cancel_event.is_set():
             raise asyncio.CancelledError("任务已取消")
+        if fatal_abort_error is not None:
+            return
 
         async with semaphore:
             if task.cancel_event.is_set():
                 raise asyncio.CancelledError("任务已取消")
+            if fatal_abort_error is not None:
+                return
 
             # 跳过当前正在单章流式生成中的章节，杜绝同章双任务并发写库冲突
             if _running_chapter_stream_job(project_id, cid) is not None:
@@ -3050,6 +3176,16 @@ async def _do_batch_chapters(
                             )
                             if not skill_res.success or not skill_res.data:
                                 err_text = skill_res.error or "章节生成失败"
+                                if is_fatal_llm_error(err_text):
+                                    async with state_lock:
+                                        if fatal_abort_error is None:
+                                            fatal_abort_error = err_text
+                                        failed.append({
+                                            "chapter_id": cid,
+                                            "title": ch_title,
+                                            "error": err_text,
+                                        })
+                                    return
                                 if attempt < len(retry_delays) and _is_retryable_llm_error(RuntimeError(err_text)):
                                     raise RuntimeError(err_text)
                                 async with state_lock:
@@ -3068,6 +3204,11 @@ async def _do_batch_chapters(
                     except asyncio.CancelledError:
                         raise
                     except Exception as llm_exc:
+                        if is_fatal_llm_error(llm_exc):
+                            async with state_lock:
+                                if fatal_abort_error is None:
+                                    fatal_abort_error = str(llm_exc)
+                            raise
                         if attempt < len(retry_delays) and _is_retryable_llm_error(llm_exc):
                             delay = retry_delays[attempt]
                             logger.warning(
@@ -3259,22 +3400,29 @@ async def _do_batch_chapters(
     task.meta["completed_chapter_ids"] = list(completed_chapter_ids)
     task.meta["completed_illustration_chapter_ids"] = list(completed_illustration_chapter_ids)
     task.progress = 1.0
-    task.progress_message = (
-        f"批量生成完成（成功 {completed_count}/{total} 章）"
-        if not failed
-        else f"批量生成结束（成功 {completed_count}/{total} 章，失败 {len(failed)} 章）"
-    )
+    if fatal_abort_error:
+        task.progress_message = f"批量生成已中止：{fatal_abort_error}"
+    else:
+        task.progress_message = (
+            f"批量生成完成（成功 {completed_count}/{total} 章）"
+            if not failed
+            else f"批量生成结束（成功 {completed_count}/{total} 章，失败 {len(failed)} 章）"
+        )
     return {
-        "success": len(failed) == 0,
+        "success": len(failed) == 0 and fatal_abort_error is None,
         "total": total,
         "completed": completed_count,
         "failed": failed,
         "warnings": warnings,
         "concurrency": eff_concurrency,
         "error": (
-            f"以下 {len(failed)} 章生成失败：{'、'.join(f['title'] for f in failed)}"
-            if failed
-            else None
+            fatal_abort_error
+            if fatal_abort_error
+            else (
+                f"以下 {len(failed)} 章生成失败：{'、'.join(f['title'] for f in failed)}"
+                if failed
+                else None
+            )
         ),
     }
 
@@ -4035,9 +4183,15 @@ async def _mark_project_completed_on_export(
     project: Project,
     current_user: User | None = None,
 ) -> None:
-    """导出标书成功后自动推进项目至 completed 终态（跨用户只读审阅下载不改写项目状态）。"""
-    if current_user is not None and str(project.user_id) != str(current_user.id):
-        if not await has_permission(db, current_user, "admin.projects.manage"):
+    """导出标书成功后自动推进项目至 completed 终态（仅项目本人导出时推进，管理员跨用户导出审阅不改写状态）。"""
+    if current_user is not None:
+        if str(project.user_id) != str(current_user.id):
+            return
+    else:
+        from core.usage_context import current_usage_context
+
+        ctx = current_usage_context()
+        if ctx is not None and ctx.user_id and str(project.user_id) != str(ctx.user_id):
             return
     cur = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
     if cur not in (ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value):

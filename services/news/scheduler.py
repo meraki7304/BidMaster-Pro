@@ -183,7 +183,7 @@ class NewsMonitorScheduler:
 
             from services.llm_factory import get_llm_gateway
             from services.news.skills.news_crawler_skill import NewsCrawlerSkill
-            from services.routers.news import _get_user_fingerprints, _save_crawl_results
+            from services.routers.news import _get_global_fingerprints, _save_crawl_results
 
             session_factory = async_session()
             executed: list[dict[str, Any]] = []
@@ -231,7 +231,7 @@ class NewsMonitorScheduler:
                         task_id=str(task.id),
                     ):
                         try:
-                            existing_fps = await _get_user_fingerprints(db, task_uid)
+                            existing_fps = await _get_global_fingerprints(db)
                             ctx = SkillContext(
                                 project_id="",
                                 db=db,

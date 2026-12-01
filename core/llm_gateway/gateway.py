@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -64,6 +65,14 @@ _KNOWN_PROVIDER_PREFIXES: frozenset[str] = frozenset().union(
 )
 
 
+_AUTH_HEADER_KEYS: frozenset[str] = frozenset({"authorization", "x-api-key", "api-key"})
+_PLACEHOLDER_API_KEYS: frozenset[str] = frozenset({"", "sk-placeholder"})
+
+_UNCONFIGURED_LLM_MSG = (
+    "尚未配置对话模型 API Key，请由管理员前往「平台设置 → 模型配置」填写后再试"
+)
+
+
 class _ProtocolHTTPError(Exception):
     """原生 HTTP 协议调用返回的非 2xx 异常。"""
 
@@ -72,6 +81,234 @@ class _ProtocolHTTPError(Exception):
         self.body = body
         preview = (body or "").strip()[:400]
         super().__init__(f"HTTP {status_code}: {preview}" if preview else f"HTTP {status_code}")
+
+
+def has_auth_credential(
+    api_key: str | None,
+    custom_headers: dict[str, str] | None = None,
+) -> bool:
+    """检查是否具备真实鉴权凭据（非空且非占位符 API Key，或自定义鉴权请求头）。"""
+    cleaned = (api_key or "").strip()
+    if cleaned and cleaned.lower() not in _PLACEHOLDER_API_KEYS:
+        return True
+    headers = normalize_custom_headers(custom_headers)
+    return any(
+        k.lower() in _AUTH_HEADER_KEYS and bool((v or "").strip())
+        for k, v in headers.items()
+    )
+
+
+def _extract_error_status_code(exc: Exception) -> int | None:
+    if isinstance(exc, _ProtocolHTTPError):
+        return exc.status_code
+    if isinstance(exc, LLMGatewayError) and exc.status_code is not None:
+        return exc.status_code
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        r_status = getattr(resp, "status_code", None)
+        if isinstance(r_status, int):
+            return r_status
+    return None
+
+
+def _short_err_detail(exc: Exception, max_len: int = 180) -> str:
+    raw = str(exc or "").strip()
+    if len(raw) > max_len:
+        return raw[:max_len] + "..."
+    return raw
+
+
+def _classify_llm_exception(
+    exc: Exception,
+    *,
+    model: str = "",
+) -> tuple[bool, bool, str, str, int | None]:
+    """将底层异常分类为 (retryable, fatal, friendly_message, error_code, status_code)。"""
+    if isinstance(exc, LLMGatewayError):
+        return (
+            bool(exc.retryable),
+            bool(exc.fatal),
+            str(exc),
+            exc.code or "gateway_error",
+            exc.status_code,
+        )
+
+    status = _extract_error_status_code(exc)
+    low = str(exc or "").lower()
+
+    if status == 401 or any(
+        k in low
+        for k in (
+            "invalid_api_key",
+            "incorrect api key",
+            "authentication failed",
+            "invalid x-api-key",
+            "unauthorized",
+        )
+    ):
+        return (
+            False,
+            True,
+            "模型 API Key 无效或已过期（HTTP 401），请管理员前往「平台设置 → 模型配置」核对密钥后重试",
+            "auth_error",
+            status or 401,
+        )
+
+    if status == 402 or any(
+        k in low
+        for k in (
+            "insufficient_quota",
+            "insufficient balance",
+            "insufficient_balance",
+            "quota exceeded",
+            "payment required",
+            "account balance",
+            "余额不足",
+            "欠费",
+        )
+    ):
+        return (
+            False,
+            True,
+            "模型账户余额不足或额度已耗尽，请充值或更换可用供应商后重试",
+            "quota_error",
+            status or 402,
+        )
+
+    if status == 403 or any(k in low for k in ("permission_denied", "permission denied", "forbidden")):
+        return (
+            False,
+            True,
+            "当前 API Key 无权访问该模型或接口（HTTP 403），请检查模型权限或切换供应商",
+            "permission_error",
+            status or 403,
+        )
+
+    if status == 404 or any(
+        k in low for k in ("model_not_found", "model not found", "does not exist")
+    ):
+        model_label = f"「{model}」" if model else ""
+        return (
+            False,
+            False,
+            f"请求的模型{model_label}不存在或供应商接口地址有误（HTTP 404），请前往「平台设置 → 模型配置」确认模型名与 API Base",
+            "model_not_found",
+            status or 404,
+        )
+
+    if status == 429 or "rate limit" in low or "too many requests" in low:
+        return (
+            True,
+            False,
+            "模型接口触发限流（HTTP 429），请求过于频繁，请稍后再试",
+            "rate_limit",
+            status or 429,
+        )
+
+    if any(
+        k in low
+        for k in (
+            "context_length_exceeded",
+            "maximum context length",
+            "context window",
+            "too many tokens",
+            "prompt is too long",
+            "input is too long",
+            "token limit",
+        )
+    ):
+        return (
+            False,
+            False,
+            "输入内容超过模型上下文长度上限，请精简文本或在智能体配置中调整上下文窗口后重试",
+            "context_length",
+            status or 400,
+        )
+
+    if status == 400 or status == 422:
+        return (
+            False,
+            False,
+            f"模型请求参数被拒绝（HTTP {status}）：{_short_err_detail(exc)}",
+            "bad_request",
+            status,
+        )
+
+    if isinstance(exc, (APITimeoutError, httpx.TimeoutException, TimeoutError)) or "timed out" in low or "timeout" in low:
+        return (
+            True,
+            False,
+            "模型服务响应超时，请稍后重试或检查网络连接与模型服务状态",
+            "timeout",
+            status,
+        )
+
+    if isinstance(
+        exc,
+        (APIConnectionError, httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError),
+    ) or any(k in low for k in ("connection error", "name or service not known", "nodename nor servname", "ssl")):
+        return (
+            True,
+            False,
+            "无法连接模型服务接口，请检查网络连通性及 API Base 地址配置",
+            "connection_error",
+            status,
+        )
+
+    if status is not None and status >= 500:
+        return (
+            True,
+            False,
+            f"模型服务端暂时不可用（HTTP {status}），请稍后重试",
+            "upstream_5xx",
+            status,
+        )
+
+    return (
+        True,
+        False,
+        f"模型调用失败：{_short_err_detail(exc)}",
+        "unknown_error",
+        status,
+    )
+
+
+def is_fatal_llm_error(exc_or_msg: Exception | str | None) -> bool:
+    """判定是否为无需继续批量循环的致命配置/鉴权/额度错误。"""
+    if exc_or_msg is None:
+        return False
+    if isinstance(exc_or_msg, LLMGatewayError):
+        if exc_or_msg.fatal or exc_or_msg.code in ("unconfigured", "auth_error", "quota_error", "permission_error"):
+            return True
+    if isinstance(exc_or_msg, Exception):
+        status = _extract_error_status_code(exc_or_msg)
+        if status in (401, 402, 403):
+            return True
+    text = str(exc_or_msg).lower()
+    return any(
+        token in text
+        for token in (
+            "尚未配置",
+            "api key 无效",
+            "invalid_api_key",
+            "incorrect api key",
+            "余额不足",
+            "额度已耗尽",
+            "insufficient_quota",
+            "insufficient balance",
+            "无权访问该模型",
+            "http 401",
+            "http 402",
+            "http 403",
+            "error code: 401",
+            "error code: 402",
+            "error code: 403",
+            "已被停用",
+        )
+    )
 
 
 def _extract_host(url: str | None) -> str:
@@ -222,6 +459,20 @@ class LLMGateway:
 
     # ==================== 公开接口 ====================
 
+    def has_valid_credentials(self, api_key: str | None = None) -> bool:
+        """检查当前网关是否配置了真实鉴权凭据。"""
+        effective_key = self._api_key if api_key is None else api_key
+        return has_auth_credential(effective_key, self._custom_headers)
+
+    def _ensure_credentials(self, api_key: str | None = None) -> None:
+        if not self.has_valid_credentials(api_key):
+            raise LLMGatewayError(
+                _UNCONFIGURED_LLM_MSG,
+                code="unconfigured",
+                fatal=True,
+                retryable=False,
+            )
+
     async def chat(
         self,
         messages: list[dict],
@@ -236,15 +487,18 @@ class LLMGateway:
         effective_max_tokens = max_tokens or 8192
 
         last_error: Exception | None = None
-        for attempt in range(self.max_retries):
+        last_gw_error: LLMGatewayError | None = None
+        total_attempts = max(1, int(self.max_retries or 1))
+        for attempt in range(total_attempts):
             attempt_protocol, current_model, client, api_base, api_key = self._get_attempt_route(
                 attempt, model
             )
+            self._ensure_credentials(api_key)
             t0 = time.monotonic()
             try:
                 logger.info(
                     f"[LLM] 请求开始 protocol={attempt_protocol}, model={current_model}, "
-                    f"attempt={attempt+1}/{self.max_retries}, "
+                    f"attempt={attempt+1}/{total_attempts}, "
                     f"messages={len(messages)}条, temperature={temperature}, "
                     f"max_tokens={effective_max_tokens}, "
                     f"response_format={response_format}, stream={stream}"
@@ -289,30 +543,52 @@ class LLMGateway:
                         usage_ctx=usage_ctx,
                     )
                 else:
-                    raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
+                    raise LLMGatewayError(
+                        f"不支持的 LLM 协议: {attempt_protocol}",
+                        code="unsupported_protocol",
+                        fatal=True,
+                        retryable=False,
+                    )
 
                 return result
 
-            except (APIError, APITimeoutError, APIConnectionError, _ProtocolHTTPError, httpx.HTTPError) as e:
-                elapsed = time.monotonic() - t0
-                logger.error(
-                    f"[LLM] 请求失败 protocol={attempt_protocol}, model={current_model}, "
-                    f"attempt={attempt+1}/{self.max_retries}, "
-                    f"耗时={elapsed:.2f}s, 错误={str(e)[:200]}"
-                )
-                last_error = e
-                continue
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 elapsed = time.monotonic() - t0
+                retryable, fatal, friendly_msg, err_code, status_code = _classify_llm_exception(
+                    e, model=current_model
+                )
                 logger.error(
-                    f"[LLM] 未知异常 protocol={attempt_protocol}, model={current_model}, "
-                    f"attempt={attempt+1}/{self.max_retries}, "
-                    f"耗时={elapsed:.2f}s, 错误={str(e)[:200]}"
+                    f"[LLM] 请求失败 protocol={attempt_protocol}, model={current_model}, "
+                    f"attempt={attempt+1}/{total_attempts}, code={err_code}, "
+                    f"retryable={retryable}, 耗时={elapsed:.2f}s, 错误={str(e)[:200]}"
                 )
                 last_error = e
+                gw_err = (
+                    e
+                    if isinstance(e, LLMGatewayError)
+                    else LLMGatewayError(
+                        friendly_msg,
+                        code=err_code,
+                        fatal=fatal,
+                        status_code=status_code,
+                        retryable=retryable,
+                    )
+                )
+                last_gw_error = gw_err
+                can_try_fallback = (
+                    err_code == "model_not_found"
+                    and attempt + 1 < total_attempts
+                    and self._get_fallback_model_for_attempt(attempt + 1) is not None
+                )
+                if not retryable and not can_try_fallback:
+                    raise gw_err from e
                 continue
 
-        raise LLMGatewayError(f"所有重试失败: {last_error}") from last_error
+        if last_gw_error is not None:
+            raise last_gw_error from last_error
+        raise LLMGatewayError(f"模型调用失败: {last_error}") from last_error
 
     async def collect_json(
         self,
@@ -325,6 +601,7 @@ class LLMGateway:
         max_tokens: int | None = None,
     ) -> dict:
         """调用 LLM 获取 JSON 响应，带修复和校验。"""
+        self._ensure_credentials()
         t0 = time.monotonic()
         logger.info(
             f"[LLM.collect_json] 开始 protocol={self.protocol}, model={model or self._resolved_model}, "
@@ -332,7 +609,7 @@ class LLMGateway:
             f"max_tokens={max_tokens or 'default'}"
         )
 
-        max_attempts = 3  # 与 OpenBidKit 一致：1次正常 + 2次重试
+        max_attempts = 3  # 与 OpenBidKit 一致：1次正常 + 2次 JSON 质量重试
         last_error: Exception | None = None
 
         for attempt in range(max_attempts):
@@ -379,6 +656,19 @@ class LLMGateway:
                 )
                 return result
 
+            except asyncio.CancelledError:
+                raise
+            except LLMGatewayError as e:
+                # 配置/鉴权/模型/传输层已在 chat() 完整处理或判定不可重试，直接向上抛出友好中文异常
+                if e.code != "truncated":
+                    raise
+                last_error = e
+                logger.warning(
+                    f"[LLM.collect_json] 第{attempt+1}次尝试输出截断: {str(e)[:200]}"
+                )
+                if attempt < max_attempts - 1:
+                    logger.info(f"[LLM.collect_json] 准备第{attempt+2}次重试...")
+                    continue
             except Exception as e:
                 last_error = e
                 logger.warning(
@@ -423,10 +713,13 @@ class LLMGateway:
         """支持多协议 function calling 的聊天接口。"""
         usage_ctx = current_usage_context()
         last_error: Exception | None = None
-        for attempt in range(self.max_retries):
+        last_gw_error: LLMGatewayError | None = None
+        total_attempts = max(1, int(self.max_retries or 1))
+        for attempt in range(total_attempts):
             attempt_protocol, current_model, client, api_base, api_key = self._get_attempt_route(
                 attempt, model
             )
+            self._ensure_credentials(api_key)
             try:
                 if attempt_protocol == "openai":
                     return await self._chat_with_tools_openai(
@@ -463,16 +756,47 @@ class LLMGateway:
                         max_tokens=max_tokens,
                         usage_ctx=usage_ctx,
                     )
-                raise LLMGatewayError(f"不支持的 LLM 协议: {attempt_protocol}")
+                raise LLMGatewayError(
+                    f"不支持的 LLM 协议: {attempt_protocol}",
+                    code="unsupported_protocol",
+                    fatal=True,
+                    retryable=False,
+                )
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
+                retryable, fatal, friendly_msg, err_code, status_code = _classify_llm_exception(
+                    e, model=current_model
+                )
                 last_error = e
+                gw_err = (
+                    e
+                    if isinstance(e, LLMGatewayError)
+                    else LLMGatewayError(
+                        friendly_msg,
+                        code=err_code,
+                        fatal=fatal,
+                        status_code=status_code,
+                        retryable=retryable,
+                    )
+                )
+                last_gw_error = gw_err
                 logger.error(
                     f"[LLM.chat_with_tools] 失败 protocol={attempt_protocol}, "
-                    f"attempt={attempt+1}: {e}"
+                    f"attempt={attempt+1}/{total_attempts}, code={err_code}: {e}"
                 )
+                can_try_fallback = (
+                    err_code == "model_not_found"
+                    and attempt + 1 < total_attempts
+                    and self._get_fallback_model_for_attempt(attempt + 1) is not None
+                )
+                if not retryable and not can_try_fallback:
+                    raise gw_err from e
                 continue
 
-        raise LLMGatewayError(f"chat_with_tools 所有重试失败: {last_error}") from last_error
+        if last_gw_error is not None:
+            raise last_gw_error from last_error
+        raise LLMGatewayError(f"chat_with_tools 调用失败: {last_error}") from last_error
 
     # ==================== 协议 1: OpenAI Chat Completions ====================
 
@@ -531,13 +855,23 @@ class LLMGateway:
                     )
 
                 response = await client.chat.completions.create(**kwargs)
-                choice = response.choices[0]
-                content = choice.message.content or ""
+                choices = getattr(response, "choices", None)
+                if not choices:
+                    raise LLMGatewayError(
+                        "模型返回空响应（choices 为空），可能是内容审核拦截或上游服务异常，请稍后重试",
+                        code="empty_choices",
+                        retryable=True,
+                    )
+                choice = choices[0]
+                choice_msg = getattr(choice, "message", None)
+                content = (getattr(choice_msg, "content", None) or "") if choice_msg is not None else ""
 
                 # JSON 模式下输出被 max_tokens 截断会产生半截 JSON，按失败交给上层重试
                 if response_format and choice.finish_reason == "length":
                     raise LLMGatewayError(
-                        f"输出被max_tokens截断(finish_reason=length)，输出长度={len(content)}字符"
+                        f"输出被max_tokens截断(finish_reason=length)，输出长度={len(content)}字符",
+                        code="truncated",
+                        retryable=True,
                     )
 
                 elapsed = time.monotonic() - t0
@@ -628,7 +962,14 @@ class LLMGateway:
                 raise
 
         latency_ms = max(0, int((time.monotonic() - t0) * 1000))
-        msg = response.choices[0].message
+        choices = getattr(response, "choices", None)
+        if not choices or getattr(choices[0], "message", None) is None:
+            raise LLMGatewayError(
+                "模型返回空响应（choices 为空），可能是内容审核拦截或上游服务异常，请稍后重试",
+                code="empty_choices",
+                retryable=True,
+            )
+        msg = choices[0].message
         if response.usage:
             self._record_usage(
                 model,
@@ -873,7 +1214,9 @@ class LLMGateway:
                 incomplete_reason = (data.get("incomplete_details") or {}).get("reason")
                 if response_format and status == "incomplete" and incomplete_reason == "max_output_tokens":
                     raise LLMGatewayError(
-                        f"输出被max_output_tokens截断(status=incomplete)，输出长度={len(content)}字符"
+                        f"输出被max_output_tokens截断(status=incomplete)，输出长度={len(content)}字符",
+                        code="truncated",
+                        retryable=True,
                     )
 
                 elapsed = time.monotonic() - t0
@@ -1289,7 +1632,9 @@ class LLMGateway:
 
         if response_format and data.get("stop_reason") == "max_tokens":
             raise LLMGatewayError(
-                f"输出被max_tokens截断(stop_reason=max_tokens)，输出长度={len(content)}字符"
+                f"输出被max_tokens截断(stop_reason=max_tokens)，输出长度={len(content)}字符",
+                code="truncated",
+                retryable=True,
             )
 
         elapsed = time.monotonic() - t0

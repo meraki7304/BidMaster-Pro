@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
-  Bell,
   User,
   ChevronRight,
   ChevronDown,
@@ -18,10 +17,11 @@ import {
   Loader2,
   Menu,
 } from 'lucide-react';
-import { useAppStore } from '../../stores/appStore';
+import { canReadAllProjects, useAppStore, type ProjectScope } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
 import { useResponsive } from '../../hooks/useResponsive';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../../utils/workflow';
+import { hasPermission } from '../../utils/permissions';
 import {
   authApi,
   formatDbType,
@@ -147,6 +147,7 @@ export default function Header() {
   const navigate = useNavigate();
   const {
     currentProjectId,
+    projectScope,
     projects,
     projectsLoaded,
     projectsLoading,
@@ -161,6 +162,8 @@ export default function Header() {
     dbType,
     toggleMobileSidebar,
   } = useAppStore();
+  const canSwitchScope = canReadAllProjects(user, authRequired);
+  const canCreateProject = hasPermission(user, 'project.create', authRequired);
   const { isMobile } = useResponsive();
 
   const currentPath = location.pathname;
@@ -178,7 +181,6 @@ export default function Header() {
   const [creatingProject, setCreatingProject] = useState(false);
   const [createError, setCreateError] = useState('');
 
-  const [showNotif, setShowNotif] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [apiBaseKey, setApiBaseKey] = useState<string>(() => getApiBase());
 
@@ -190,6 +192,17 @@ export default function Header() {
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const currentStatus = currentProject ? getProjectDisplayStatus(currentProject) : null;
+  const getProjectOwnerTag = (proj: { user_id?: string | null; owner_name?: string; owner_email?: string }) => {
+    if (!authRequired) return null;
+    const isOther = Boolean(proj.user_id && user?.id && proj.user_id !== user.id);
+    if (!isOther && projectScope !== 'all') return null;
+    const rawName = (proj.owner_name || proj.owner_email || '').trim();
+    if (!isOther) {
+      return { label: rawName ? `${rawName}（我）` : '我', isOther: false };
+    }
+    return { label: rawName || '其他成员', isOther: true };
+  };
+  const currentProjectOwnerTag = currentProject ? getProjectOwnerTag(currentProject) : null;
   const activeTasks = useTaskStore((s) => s.activeTasks);
   const hasAnyActiveTask = useMemo(
     () => activeTasks.some((t) => t.status === 'pending' || t.status === 'running'),
@@ -226,7 +239,6 @@ export default function Header() {
   }, [activeTasks, currentProjectId]);
 
   const handleClickOtherRunningCapsule = () => {
-    setShowNotif(false);
     setShowUserMenu(false);
     if (otherRunningProjectIds.length === 1) {
       const targetPid = otherRunningProjectIds[0];
@@ -304,14 +316,12 @@ export default function Header() {
     const handlePointerDown = (e: MouseEvent) => {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
         setShowProjectMenu(false);
-        setShowNotif(false);
         setShowUserMenu(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowProjectMenu(false);
-        setShowNotif(false);
         setShowUserMenu(false);
       }
     };
@@ -326,7 +336,6 @@ export default function Header() {
   const handleToggleProjectMenu = () => {
     const nextOpen = !showProjectMenu;
     setShowProjectMenu(nextOpen);
-    setShowNotif(false);
     setShowUserMenu(false);
     setCreateError('');
     if (nextOpen) {
@@ -348,9 +357,15 @@ export default function Header() {
     }
   };
 
+  const handleSwitchHeaderScope = (nextScope: ProjectScope) => {
+    if (!canSwitchScope) return;
+    if (nextScope === projectScope && projectsLoaded) return;
+    void refreshProjects(nextScope).catch(() => undefined);
+  };
+
   const handleQuickCreateProject = async () => {
     const trimmed = newProjectName.trim();
-    if (!trimmed || creatingProject) return;
+    if (!canCreateProject || !trimmed || creatingProject) return;
     setCreatingProject(true);
     setCreateError('');
     try {
@@ -362,6 +377,9 @@ export default function Header() {
           name: res.data?.name || trimmed,
           status: res.data?.status || 'created',
           created_at: res.data?.created_at || new Date().toISOString(),
+          user_id: res.data?.user_id ?? user?.id ?? null,
+          owner_name: res.data?.owner_name || user?.name,
+          owner_email: res.data?.owner_email || user?.email,
           workflow: res.data?.workflow,
         });
         setCurrentProject(newId);
@@ -416,7 +434,6 @@ export default function Header() {
             type="button"
             onClick={() => {
               setShowProjectMenu(false);
-              setShowNotif(false);
               setShowUserMenu(false);
               toggleMobileSidebar();
             }}
@@ -553,7 +570,11 @@ export default function Header() {
               <button
                 type="button"
                 onClick={handleToggleProjectMenu}
-                title={currentProject ? `当前项目：${currentProject.name}（点击切换或新建）` : '点击选择或新建投标项目'}
+                title={
+                  currentProject
+                    ? `当前项目：${currentProject.name}${currentProjectOwnerTag ? `（负责人：${currentProjectOwnerTag.label}）` : ''}（点击切换或新建）`
+                    : '点击选择或新建投标项目'
+                }
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -563,7 +584,7 @@ export default function Header() {
                   borderRadius: 'var(--radius-pill)',
                   fontSize: '12.5px',
                   cursor: 'pointer',
-                  maxWidth: isMobile ? 'min(180px, 44vw)' : '380px',
+                  maxWidth: isMobile ? 'min(180px, 44vw)' : currentProjectOwnerTag ? '460px' : '380px',
                   background: needsProjectAttention
                     ? 'var(--color-warning-light)'
                     : showProjectMenu
@@ -609,6 +630,34 @@ export default function Header() {
                     >
                       {currentProject.name}
                     </span>
+                    {!isMobile && currentProjectOwnerTag && (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '3px',
+                          padding: '1px 7px',
+                          borderRadius: '999px',
+                          fontSize: '11px',
+                          fontWeight: 500,
+                          background: currentProjectOwnerTag.isOther ? '#eff6ff' : 'var(--color-surface-muted)',
+                          color: currentProjectOwnerTag.isOther ? '#1d4ed8' : 'var(--color-text-secondary)',
+                          border: currentProjectOwnerTag.isOther
+                            ? '1px solid #bfdbfe'
+                            : '1px solid var(--color-border)',
+                          maxWidth: '104px',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <User size={10} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {currentProjectOwnerTag.label}
+                        </span>
+                      </span>
+                    )}
                     {!isMobile && currentStatus && (
                       <span
                         style={{
@@ -713,19 +762,61 @@ export default function Header() {
                           style={projectsLoading ? { animation: 'spin 1s linear infinite' } : undefined}
                         />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowQuickCreate((v) => !v);
-                          setCreateError('');
-                        }}
-                        className={`bm-btn bm-btn-sm ${showQuickCreate ? 'bm-btn-soft' : 'bm-btn-primary'}`}
-                      >
-                        <Plus size={13} />
-                        <span>新建项目</span>
-                      </button>
+                      {canCreateProject && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowQuickCreate((v) => !v);
+                            setCreateError('');
+                          }}
+                          className={`bm-btn bm-btn-sm ${showQuickCreate ? 'bm-btn-soft' : 'bm-btn-primary'}`}
+                        >
+                          <Plus size={13} />
+                          <span>新建项目</span>
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {canSwitchScope && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '7px 14px',
+                        borderBottom: '1px solid var(--color-border)',
+                        background: 'var(--color-surface)',
+                      }}
+                    >
+                      <span style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
+                        项目视角
+                      </span>
+                      <div className="bm-segmented" role="tablist" aria-label="快捷切换项目视角">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={projectScope === 'mine'}
+                          onClick={() => handleSwitchHeaderScope('mine')}
+                          className={`bm-segmented-item${projectScope === 'mine' ? ' is-active' : ''}`}
+                          style={{ height: '24px', padding: '0 10px', fontSize: '11.5px' }}
+                        >
+                          我的
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={projectScope === 'all'}
+                          onClick={() => handleSwitchHeaderScope('all')}
+                          className={`bm-segmented-item${projectScope === 'all' ? ' is-active' : ''}`}
+                          style={{ height: '24px', padding: '0 10px', fontSize: '11.5px' }}
+                        >
+                          全部
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {showQuickCreate && (
                     <div
@@ -806,6 +897,7 @@ export default function Header() {
                       projects.map((p) => {
                         const isSelected = p.id === currentProjectId;
                         const st = getProjectDisplayStatus(p);
+                        const itemOwnerTag = getProjectOwnerTag(p);
                         const projTasks = activeTasksByProject.get(p.id) || [];
                         const primaryTask = pickPrimaryTask(projTasks);
                         const taskPct = primaryTask ? formatTaskPercent(primaryTask.progress) : 0;
@@ -816,8 +908,8 @@ export default function Header() {
                             type="button"
                             title={
                               primaryTask
-                                ? `${p.name} · ${taskStage}${taskPct > 0 ? ` (${taskPct}%)` : ''}`
-                                : p.name
+                                ? `${p.name}${itemOwnerTag ? `（负责人：${itemOwnerTag.label}）` : ''} · ${taskStage}${taskPct > 0 ? ` (${taskPct}%)` : ''}`
+                                : `${p.name}${itemOwnerTag ? `（负责人：${itemOwnerTag.label}）` : ''}`
                             }
                             onClick={() => {
                               setCurrentProject(p.id);
@@ -837,15 +929,41 @@ export default function Header() {
                                 style={{ flexShrink: 0 }}
                               />
                               <div style={{ minWidth: 0, flex: 1 }}>
-                                <div
-                                  style={{
-                                    fontSize: '13px',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                  }}
-                                >
-                                  {p.name}
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                                  <span
+                                    style={{
+                                      fontSize: '13px',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                      minWidth: 0,
+                                    }}
+                                  >
+                                    {p.name}
+                                  </span>
+                                  {itemOwnerTag && (
+                                    <span
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '3px',
+                                        fontSize: '10.5px',
+                                        fontWeight: 500,
+                                        padding: '0 5px',
+                                        height: '18px',
+                                        borderRadius: '999px',
+                                        background: itemOwnerTag.isOther ? '#eff6ff' : 'var(--color-surface-muted)',
+                                        color: itemOwnerTag.isOther ? '#1d4ed8' : 'var(--color-text-secondary)',
+                                        border: itemOwnerTag.isOther
+                                          ? '1px solid #bfdbfe'
+                                          : '1px solid var(--color-border)',
+                                        flexShrink: 0,
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                    >
+                                      {itemOwnerTag.label}
+                                    </span>
+                                  )}
                                 </div>
                                 {primaryTask && (
                                   <div
@@ -957,7 +1075,7 @@ export default function Header() {
                             fontWeight: 500,
                           }}
                         >
-                          查看全部项目 →
+                          返回工作台 →
                         </button>
                       )}
                     </div>
@@ -997,7 +1115,7 @@ export default function Header() {
         )}
       </div>
 
-      {/* Right: Connection Status (Electron only), Notifications, User Menu & Window Controls */}
+      {/* Right: Connection Status (Electron only), User Menu & Window Controls */}
       <div
         style={{
           display: 'flex',
@@ -1013,7 +1131,6 @@ export default function Header() {
               type="button"
               onClick={() => {
                 setShowProjectMenu(false);
-                setShowNotif(false);
                 setShowUserMenu(false);
                 navigate('/settings?tab=connection');
               }}
@@ -1060,80 +1177,6 @@ export default function Header() {
           </>
         )}
 
-        {/* Notifications */}
-        <div style={{ position: 'relative' }}>
-          <button
-            type="button"
-            aria-label="通知"
-            onClick={() => {
-              setShowNotif(!showNotif);
-              setShowUserMenu(false);
-              setShowProjectMenu(false);
-            }}
-            className="bm-btn bm-btn-ghost bm-btn-icon"
-            style={{
-              width: '32px',
-              height: '32px',
-              position: 'relative',
-              background: showNotif ? 'var(--color-surface-muted)' : undefined,
-              color: showNotif ? 'var(--color-text)' : 'var(--color-text-secondary)',
-            }}
-          >
-            <Bell size={16} />
-          </button>
-
-          {showNotif && (
-            <div
-              className="bm-popover"
-              style={
-                isMobile
-                  ? {
-                      position: 'fixed',
-                      top: 'calc(var(--header-height) + 6px)',
-                      right: '12px',
-                      width: 'min(288px, calc(100vw - 24px))',
-                      zIndex: 120,
-                    }
-                  : {
-                      position: 'absolute',
-                      top: 'calc(100% + 8px)',
-                      right: 0,
-                      width: 'min(288px, calc(100vw - 24px))',
-                      zIndex: 110,
-                    }
-              }
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: '10px 14px',
-                  borderBottom: '1px solid var(--color-border)',
-                  background: 'var(--color-surface-subtle)',
-                }}
-              >
-                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>通知</span>
-                <button
-                  type="button"
-                  aria-label="关闭通知"
-                  onClick={() => setShowNotif(false)}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{ width: '24px', height: '24px' }}
-                >
-                  <X size={14} />
-                </button>
-              </div>
-              <div style={{ padding: '24px 16px', textAlign: 'center' }}>
-                <Bell size={22} color="var(--color-border-strong)" style={{ margin: '0 auto 8px' }} />
-                <p style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', margin: 0 }}>
-                  暂无新通知
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-
         {/* User Menu */}
         <div style={{ position: 'relative' }}>
           <button
@@ -1142,7 +1185,6 @@ export default function Header() {
             title={authRequired ? user?.name || '用户菜单' : user?.name || '本地单机'}
             onClick={() => {
               setShowUserMenu(!showUserMenu);
-              setShowNotif(false);
               setShowProjectMenu(false);
             }}
             className="bm-btn bm-btn-ghost"

@@ -2030,14 +2030,23 @@ class KeyPointsExtractSkill(Skill):
                     "topic": topic_key,
                 })
 
+        from core.llm_gateway.gateway import is_fatal_llm_error
+
+        fatal_error: str | None = None
+
         async def _extract_topic(spec: dict[str, Any]) -> tuple[str, list[dict], str | None]:
+            nonlocal fatal_error
             topic_key = spec["key"]
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("任务已取消")
+            if fatal_error is not None:
+                return topic_key, [], fatal_error
 
             async with semaphore:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("任务已取消")
+                if fatal_error is not None:
+                    return topic_key, [], fatal_error
 
                 context_text = build_topic_context(
                     text=document_text,
@@ -2075,6 +2084,8 @@ class KeyPointsExtractSkill(Skill):
                 for attempt in range(3):
                     if cancel_event is not None and cancel_event.is_set():
                         raise asyncio.CancelledError("任务已取消")
+                    if fatal_error is not None:
+                        return topic_key, [], fatal_error
                     try:
                         res = await ctx.llm.collect_json(messages=messages, temperature=0.0)
                         extracted = _extract_list_from_llm_response(res, topic_key)
@@ -2084,11 +2095,19 @@ class KeyPointsExtractSkill(Skill):
                         raise
                     except Exception as e:
                         last_error = e
+                        if is_fatal_llm_error(e):
+                            if fatal_error is None:
+                                fatal_error = str(e)
+                            break
                         if attempt < 2:
                             await asyncio.sleep(1.0 * (attempt + 1))
 
                 await _report_progress(topic_key)
-                warn_msg = f"重点提炼[{spec['title']}]失败（已重试2次）: {last_error}"
+                warn_msg = (
+                    fatal_error
+                    if fatal_error is not None
+                    else f"重点提炼[{spec['title']}]失败（已重试2次）: {last_error}"
+                )
                 logger.warning(warn_msg)
                 return topic_key, [], warn_msg
 

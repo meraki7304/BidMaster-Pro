@@ -294,7 +294,23 @@ async def generate_image(
     result = await skill.safe_execute(ctx)
 
     if not result.success:
-        raise HTTPException(status_code=500, detail=result.error)
+        err_msg = str(result.error or "AI 配图生成失败")
+        low = err_msg.lower()
+        is_client_or_config = any(
+            kw in low
+            for kw in (
+                "未配置",
+                "尚未配置",
+                "请先",
+                "不能为空",
+                "不支持",
+                "无效",
+                "缺少",
+                "api key",
+                "未设置",
+            )
+        )
+        raise HTTPException(status_code=400 if is_client_or_config else 502, detail=err_msg)
 
     resp: dict[str, Any] = {"success": True, "data": result.data}
     if bind_chapter and isinstance(result.data, dict):

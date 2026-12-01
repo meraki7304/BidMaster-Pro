@@ -11,6 +11,8 @@ import {
   Edit3,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   ZoomIn,
   X,
   Plus,
@@ -51,7 +53,24 @@ interface CompanyAssetsPanelProps {
   onOpenAdvisor?: () => void;
 }
 
-type AssetFilterMode = 'all' | 'uploaded' | 'missing' | 'expiring_soon' | 'expired' | 'sensitive';
+type AssetFilterMode = 'all' | 'uploaded' | 'valid' | 'missing' | 'expiring_soon' | 'expired' | 'sensitive';
+
+function generateAutoCustomSlotKey(chineseLabel: string): string {
+  const asciiPart = chineseLabel
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
+  const hashVal = Array.from(chineseLabel.trim()).reduce(
+    (acc, ch) => ((acc * 31 + ch.charCodeAt(0)) >>> 0),
+    7,
+  );
+  const hashStr = hashVal.toString(36).slice(0, 6);
+  const suffix = Date.now().toString(36).slice(-4);
+  const candidate = asciiPart ? `cert_${asciiPart}_${suffix}` : `cert_${hashStr}_${suffix}`;
+  return candidate.slice(0, 48);
+}
 
 const ALLOWED_ASSET_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.pdf'];
 const MAX_ASSET_BYTES = 30 * 1024 * 1024;
@@ -113,12 +132,16 @@ export default function CompanyAssetsPanel({
     initialSlotKey?.trim() || 'business_license',
   );
   const [copiedText, setCopiedText] = useState('');
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [showManualTags, setShowManualTags] = useState(false);
+  const [brokenImgKeys, setBrokenImgKeys] = useState<Record<string, boolean>>({});
 
   // 上传表单状态
   const [showUploadBox, setShowUploadBox] = useState<boolean>(Boolean(initialSlotKey?.trim()));
   const [uploadSlotSelect, setUploadSlotSelect] = useState<string>(
     initialSlotKey?.trim() || 'business_license',
   );
+  const [customSlotName, setCustomSlotName] = useState('');
   const [customSlotKey, setCustomSlotKey] = useState('');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = useState('');
@@ -156,6 +179,7 @@ export default function CompanyAssetsPanel({
     }
     setLoadingAssets(true);
     setLoadError(null);
+    setBrokenImgKeys({});
     try {
       const res = await companyApi.listAssets(profileId);
       setAssets(Array.isArray(res.data?.assets) ? res.data.assets : []);
@@ -288,6 +312,12 @@ export default function CompanyAssetsPanel({
       }
 
       if (filterMode === 'uploaded') return list.length > 0;
+      if (filterMode === 'valid') {
+        return list.some((a) => {
+          const st = formatExpiryMeta(a.expiry_status, a.expires_at, a.days_remaining).status;
+          return st === 'valid' || st === 'permanent';
+        });
+      }
       if (filterMode === 'missing') return list.length === 0;
       if (filterMode === 'sensitive') return slot.sensitive || list.some((a) => a.is_sensitive);
       if (filterMode === 'expired') {
@@ -340,15 +370,40 @@ export default function CompanyAssetsPanel({
   );
 
   const handleCopy = async (text: string) => {
+    setCopyError(null);
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
     } catch {
-      // ignore clipboard denial in headless contexts
+      ok = false;
     }
-    setCopiedText(text);
-    window.setTimeout(() => {
-      setCopiedText((prev) => (prev === text ? '' : prev));
-    }, 1600);
+    if (!ok) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        textarea.style.pointerEvents = 'none';
+        document.body.appendChild(textarea);
+        textarea.select();
+        ok = document.execCommand('copy');
+        textarea.remove();
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopiedText(text);
+      window.setTimeout(() => {
+        setCopiedText((prev) => (prev === text ? '' : prev));
+      }, 1600);
+    } else {
+      setCopyError(`自动复制失败，请手动选中复制：${text}`);
+    }
   };
 
   const handleSelectSlot = (slot: AssetSlotMeta, openUpload: boolean = false) => {
@@ -406,13 +461,26 @@ export default function CompanyAssetsPanel({
     }
 
     let finalSlotKey = uploadSlotSelect;
+    let effectiveCustomTitle = uploadTitle.trim();
     if (uploadSlotSelect === CUSTOM_SLOT_OPTION) {
-      const check = validateCustomSlotKey(customSlotKey);
-      if (!check.valid) {
-        setUploadError(check.error || '自定义槽位标识格式不正确');
+      const cleanName = customSlotName.trim() || effectiveCustomTitle;
+      if (!cleanName && !customSlotKey.trim()) {
+        setUploadError('请输入自定义证照名称，如：软件著作权登记证书');
         return;
       }
-      finalSlotKey = check.normalized;
+      if (!effectiveCustomTitle && cleanName) {
+        effectiveCustomTitle = cleanName;
+      }
+      if (customSlotKey.trim()) {
+        const check = validateCustomSlotKey(customSlotKey);
+        if (!check.valid) {
+          setUploadError(check.error || '自定义内部编号格式不正确');
+          return;
+        }
+        finalSlotKey = check.normalized;
+      } else {
+        finalSlotKey = generateAutoCustomSlotKey(cleanName);
+      }
     }
 
     setUploading(true);
@@ -422,7 +490,7 @@ export default function CompanyAssetsPanel({
     try {
       const slotMeta = slotMap.get(finalSlotKey);
       const effectiveTitle =
-        uploadTitle.trim() || slotMeta?.label || uploadFile.name.replace(/\.[^.]+$/, '');
+        effectiveCustomTitle || slotMeta?.label || uploadFile.name.replace(/\.[^.]+$/, '');
 
       const res = await companyApi.uploadAsset(selectedProfileId, {
         file: uploadFile,
@@ -439,6 +507,8 @@ export default function CompanyAssetsPanel({
 
       const uploaded = res.data?.asset;
       setUploadFile(null);
+      setCustomSlotName('');
+      setCustomSlotKey('');
       setUploadCertNo('');
       setUploadIssuedBy('');
       setUploadIssueDate('');
@@ -447,7 +517,7 @@ export default function CompanyAssetsPanel({
       setUploadNotes('');
       setSelectedSlotKey(finalSlotKey);
       setUploadSuccess(
-        `已上传「${uploaded?.title || effectiveTitle}」（共 ${uploaded?.page_count || 1} 页高清原件，仅存本机不入向量库）`,
+        `已上传「${uploaded?.title || effectiveTitle}」（共 ${uploaded?.page_count || 1} 页高清原件，独立保密保存）`,
       );
       await loadAssets(selectedProfileId);
       await onProfilesChanged(selectedProfileId);
@@ -474,6 +544,16 @@ export default function CompanyAssetsPanel({
 
   const handleSaveEditAsset = async (assetId: string) => {
     if (!canWrite) return;
+    const rawExpiry = (editDraft.expires_at || '').trim();
+    if (
+      rawExpiry &&
+      rawExpiry !== '长期' &&
+      rawExpiry !== '长期有效' &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(rawExpiry)
+    ) {
+      setLoadError('有效期格式不正确，请选择具体日期（YYYY-MM-DD）或勾选「长期有效」');
+      return;
+    }
     setSavingEdit(true);
     setLoadError(null);
     try {
@@ -509,15 +589,17 @@ export default function CompanyAssetsPanel({
       <section className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
         <FileImage size={42} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
         <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-          请先创建企业基础档案，再上传证照原件
+          {canWrite ? '请先创建企业基础档案，再上传证照原件' : '尚未建立企业证照库'}
         </div>
         <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '18px' }}>
-          每份营业执照、身份证正反面、ISO 资质证书均归属于具体的投标主体企业档案。
+          {canWrite
+            ? '每份营业执照、身份证正反面、ISO 资质证书均归属于具体的投标主体企业档案。'
+            : '管理员维护企业基础档案并上传证照原件后，您在编写与导出标书时即可直接引用自动贴图。'}
         </div>
         {onSwitchToProfile && (
           <button type="button" onClick={onSwitchToProfile} className="bm-btn bm-btn-primary">
             <Building2 size={14} />
-            <span>前往创建企业档案</span>
+            <span>{canWrite ? '前往创建企业档案' : '查看企业基础档案'}</span>
           </button>
         )}
       </section>
@@ -555,7 +637,7 @@ export default function CompanyAssetsPanel({
             </select>
             <span className="bm-badge bm-badge-success">
               <ShieldCheck size={11} />
-              仅存本机原件 · 导出自动贴图与加水印
+              原件独立保存 · 导出自动贴图与加水印
             </span>
           </div>
 
@@ -603,6 +685,15 @@ export default function CompanyAssetsPanel({
         </div>
       </section>
 
+      {!canWrite && (
+        <div className="bm-callout bm-callout-info">
+          <Lock size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <div>
+            企业公共资料库（只读）：编写与导出标书时可直接复制标签引用证照，系统会自动贴图与加水印；如需新增或变更证照请联系管理员。
+          </div>
+        </div>
+      )}
+
       {/* KPI 状态概览卡片（可点击筛选） */}
       <div className="bm-kpi-grid">
         <button
@@ -624,8 +715,8 @@ export default function CompanyAssetsPanel({
 
         <button
           type="button"
-          onClick={() => setFilterMode(filterMode === 'all' ? 'uploaded' : 'all')}
-          className="bm-kpi-card bm-kpi-accent-success is-interactive"
+          onClick={() => setFilterMode(filterMode === 'valid' ? 'all' : 'valid')}
+          className={`bm-kpi-card bm-kpi-accent-success is-interactive${filterMode === 'valid' ? ' is-active' : ''}`}
         >
           <div className="bm-kpi-head">
             <span className="bm-kpi-label">有效 / 长期证照</span>
@@ -679,8 +770,9 @@ export default function CompanyAssetsPanel({
       <div className="bm-toolbar">
         <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="证照状态筛选">
           {[
-            { id: 'all' as const, label: '全部槽位' },
+            { id: 'all' as const, label: '全部证照' },
             { id: 'uploaded' as const, label: '已上传' },
+            { id: 'valid' as const, label: '有效 / 长期' },
             { id: 'missing' as const, label: '待补传' },
             { id: 'sensitive' as const, label: '敏感身份原件' },
             { id: 'expiring_soon' as const, label: '即将到期' },
@@ -820,15 +912,6 @@ export default function CompanyAssetsPanel({
                             >
                               {slot.label}
                             </div>
-                            <code
-                              style={{
-                                fontSize: '11px',
-                                color: 'var(--color-text-muted)',
-                                fontFamily: 'var(--font-mono)',
-                              }}
-                            >
-                              {slot.slot_key}
-                            </code>
                           </div>
 
                           {slotList.length === 0 ? (
@@ -860,20 +943,30 @@ export default function CompanyAssetsPanel({
                                 position: 'relative',
                               }}
                             >
-                              <img
-                                src={companyApi.getAssetPageUrl(
-                                  firstAsset.id,
-                                  1,
-                                  firstAsset.updated_at || firstAsset.created_at || undefined,
-                                )}
-                                alt={firstAsset.title}
-                                style={{
-                                  maxWidth: '100%',
-                                  maxHeight: '100%',
-                                  objectFit: 'contain',
-                                }}
-                                loading="lazy"
-                              />
+                              {brokenImgKeys[`thumb:${firstAsset.id}`] ? (
+                                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', textAlign: 'center', padding: '6px' }}>
+                                  <FileImage size={18} style={{ margin: '0 auto 4px' }} />
+                                  <div>预览加载失败</div>
+                                </div>
+                              ) : (
+                                <img
+                                  src={companyApi.getAssetPageUrl(
+                                    firstAsset.id,
+                                    1,
+                                    firstAsset.updated_at || firstAsset.created_at || undefined,
+                                  )}
+                                  alt={firstAsset.title}
+                                  onError={() =>
+                                    setBrokenImgKeys((prev) => ({ ...prev, [`thumb:${firstAsset.id}`]: true }))
+                                  }
+                                  style={{
+                                    maxWidth: '100%',
+                                    maxHeight: '100%',
+                                    objectFit: 'contain',
+                                  }}
+                                  loading="lazy"
+                                />
+                              )}
                               {firstAsset.page_count > 1 && (
                                 <span
                                   style={{
@@ -908,7 +1001,7 @@ export default function CompanyAssetsPanel({
                               }}
                             >
                               <Lock size={15} />
-                              <span>敏感原件已脱敏保护</span>
+                              <span>敏感身份原件已受隐私保护</span>
                             </div>
                           )
                         ) : (
@@ -1053,10 +1146,6 @@ export default function CompanyAssetsPanel({
 
             <div
               style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                flexWrap: 'wrap',
                 marginTop: '10px',
                 paddingTop: '10px',
                 borderTop: '1px solid var(--color-surface-muted)',
@@ -1064,38 +1153,69 @@ export default function CompanyAssetsPanel({
             >
               <button
                 type="button"
-                onClick={() => void handleCopy(buildCertTag(selectedSlotMeta.slot_key))}
-                className="bm-quick-chip"
-                style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
+                onClick={() => setShowManualTags((v) => !v)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+                style={{
+                  width: '100%',
+                  justifyContent: 'space-between',
+                  padding: '2px 4px',
+                  height: 'auto',
+                  fontSize: '12px',
+                  color: 'var(--color-text-secondary)',
+                }}
               >
-                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
-                  {buildCertTag(selectedSlotMeta.slot_key)}
-                </code>
-                {copiedText === buildCertTag(selectedSlotMeta.slot_key) ? (
-                  <Check size={12} color="var(--color-success)" />
-                ) : (
-                  <Copy size={12} color="var(--color-text-muted)" />
-                )}
+                <span>高级：手动复制引用标签（导出会自动贴图，一般无需复制）</span>
+                {showManualTags ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
 
-              {getCompositeIdTag(selectedSlotMeta.slot_key) && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(getCompositeIdTag(selectedSlotMeta.slot_key)!)}
-                  className="bm-quick-chip"
-                  style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
-                  title="正反面自动同页成对贴图快捷标签"
-                >
-                  <span>正反面成对：</span>
-                  <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
-                    {getCompositeIdTag(selectedSlotMeta.slot_key)}
-                  </code>
-                  {copiedText === getCompositeIdTag(selectedSlotMeta.slot_key) ? (
-                    <Check size={12} color="var(--color-success)" />
-                  ) : (
-                    <Copy size={12} color="var(--color-text-muted)" />
+              {showManualTags && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }}>
+                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', lineHeight: 1.5 }}>
+                    如需在「第 2 步 投标生成」正文编辑器中指定位置插图，点击下方标签复制粘贴即可。
+                  </div>
+                  {copyError && (
+                    <div className="bm-callout bm-callout-warning" style={{ padding: '6px 9px', fontSize: '11.5px' }}>
+                      <span>{copyError}</span>
+                    </div>
                   )}
-                </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(buildCertTag(selectedSlotMeta.slot_key))}
+                      className="bm-quick-chip"
+                      style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
+                    >
+                      <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
+                        {buildCertTag(selectedSlotMeta.slot_key)}
+                      </code>
+                      {copiedText === buildCertTag(selectedSlotMeta.slot_key) ? (
+                        <Check size={12} color="var(--color-success)" />
+                      ) : (
+                        <Copy size={12} color="var(--color-text-muted)" />
+                      )}
+                    </button>
+
+                    {getCompositeIdTag(selectedSlotMeta.slot_key) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(getCompositeIdTag(selectedSlotMeta.slot_key)!)}
+                        className="bm-quick-chip"
+                        style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
+                        title="正反面自动同页成对贴图快捷标签"
+                      >
+                        <span>正反面成对：</span>
+                        <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
+                          {getCompositeIdTag(selectedSlotMeta.slot_key)}
+                        </code>
+                        {copiedText === getCompositeIdTag(selectedSlotMeta.slot_key) ? (
+                          <Check size={12} color="var(--color-success)" />
+                        ) : (
+                          <Copy size={12} color="var(--color-text-muted)" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           </section>
@@ -1175,7 +1295,7 @@ export default function CompanyAssetsPanel({
                       点击或拖拽证照文件至此处
                     </div>
                     <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
-                      支持 PNG / JPG / WEBP / 扫描版 PDF（≤30MB，PDF ≤20 页），绝不向量化
+                      支持 PNG / JPG / WEBP / 扫描版 PDF（≤30MB，PDF ≤20 页），独立保密保存
                     </div>
                   </>
                 )}
@@ -1183,12 +1303,19 @@ export default function CompanyAssetsPanel({
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div>
-                  <label className="bm-label">归属证照槽位</label>
+                  <label className="bm-label">归属证照分类</label>
                   <select
                     value={uploadSlotSelect}
                     onChange={(e) => {
                       const val = e.target.value;
                       setUploadSlotSelect(val);
+                      if (val === CUSTOM_SLOT_OPTION) {
+                        setCustomSlotName('');
+                        setCustomSlotKey('');
+                        setUploadSensitive(false);
+                        setUploadReplaceExisting(false);
+                        return;
+                      }
                       const m = slotMap.get(val);
                       if (m) {
                         setUploadTitle(m.label);
@@ -1200,24 +1327,46 @@ export default function CompanyAssetsPanel({
                   >
                     {allSlots.map((s) => (
                       <option key={s.slot_key} value={s.slot_key}>
-                        {s.label} ({s.slot_key}){s.sensitive ? ' [敏感]' : ''}
+                        {s.label}{s.sensitive ? ' [敏感]' : ''}
                       </option>
                     ))}
-                    <option value={CUSTOM_SLOT_OPTION}>+ 自定义新槽位...</option>
+                    <option value={CUSTOM_SLOT_OPTION}>+ 新增自定义证照类型...</option>
                   </select>
                 </div>
 
                 {uploadSlotSelect === CUSTOM_SLOT_OPTION && (
-                  <div>
-                    <label className="bm-label">自定义槽位标识 (slot_key)</label>
-                    <input
-                      type="text"
-                      value={customSlotKey}
-                      onChange={(e) => setCustomSlotKey(e.target.value)}
-                      placeholder="如：software_copyright（小写字母/数字/下划线）"
-                      className="bm-input bm-input-sm"
-                      style={{ fontFamily: 'var(--font-mono)' }}
-                    />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <div>
+                      <label className="bm-label">
+                        自定义证照类型名称 <span style={{ color: 'var(--color-danger)' }}>*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={customSlotName}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setCustomSlotName(v);
+                          if (!uploadTitle.trim() || uploadTitle === customSlotName) {
+                            setUploadTitle(v);
+                          }
+                        }}
+                        placeholder="直接填中文名称，如：软件著作权登记证书"
+                        className="bm-input bm-input-sm"
+                      />
+                    </div>
+                    <details style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                      <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+                        高级：指定自定义内部编号（可选，默认自动生成）
+                      </summary>
+                      <input
+                        type="text"
+                        value={customSlotKey}
+                        onChange={(e) => setCustomSlotKey(e.target.value)}
+                        placeholder="留空自动生成；手动填写仅支持小写字母/数字/下划线"
+                        className="bm-input bm-input-sm"
+                        style={{ marginTop: '6px', fontFamily: 'var(--font-mono)' }}
+                      />
+                    </details>
                   </div>
                 )}
 
@@ -1458,7 +1607,7 @@ export default function CompanyAssetsPanel({
                           }}
                         >
                           <Lock size={18} style={{ margin: '0 auto 6px' }} />
-                          <div>无敏感原件预览权限（缺少 company.sensitive），导出标书时仍可由服务端本地贴图</div>
+                          <div>敏感身份原件已受隐私保护，导出标书时系统将自动完成贴图</div>
                         </div>
                       ) : (
                         <div
@@ -1482,19 +1631,32 @@ export default function CompanyAssetsPanel({
                               padding: '6px',
                             }}
                           >
-                            <img
-                              src={companyApi.getAssetPageUrl(
-                                asset.id,
-                                currentPage,
-                                asset.updated_at || asset.created_at || undefined,
-                              )}
-                              alt={`${asset.title} 第 ${currentPage} 页`}
-                              style={{
-                                maxWidth: '100%',
-                                maxHeight: '100%',
-                                objectFit: 'contain',
-                              }}
-                            />
+                            {brokenImgKeys[`detail:${asset.id}:${currentPage}`] ? (
+                              <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', textAlign: 'center' }}>
+                                <FileImage size={24} style={{ margin: '0 auto 6px' }} />
+                                <div>图片预览暂时无法加载，请点击上方刷新重试</div>
+                              </div>
+                            ) : (
+                              <img
+                                src={companyApi.getAssetPageUrl(
+                                  asset.id,
+                                  currentPage,
+                                  asset.updated_at || asset.created_at || undefined,
+                                )}
+                                alt={`${asset.title} 第 ${currentPage} 页`}
+                                onError={() =>
+                                  setBrokenImgKeys((prev) => ({
+                                    ...prev,
+                                    [`detail:${asset.id}:${currentPage}`]: true,
+                                  }))
+                                }
+                                style={{
+                                  maxWidth: '100%',
+                                  maxHeight: '100%',
+                                  objectFit: 'contain',
+                                }}
+                              />
+                            )}
                             <span
                               style={{
                                 position: 'absolute',
@@ -1600,20 +1762,49 @@ export default function CompanyAssetsPanel({
                             />
                           </div>
                           <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '6px' }}>
-                            <input
-                              type="text"
-                              value={editDraft.issue_date || ''}
-                              onChange={(e) => setEditDraft((p) => ({ ...p, issue_date: e.target.value }))}
-                              placeholder="发证日期 YYYY-MM-DD"
-                              className="bm-input bm-input-sm"
-                            />
-                            <input
-                              type="text"
-                              value={editDraft.expires_at || ''}
-                              onChange={(e) => setEditDraft((p) => ({ ...p, expires_at: e.target.value }))}
-                              placeholder="有效期 YYYY-MM-DD 或 长期"
-                              className="bm-input bm-input-sm"
-                            />
+                            <div>
+                              <label className="bm-label" style={{ fontSize: '11px', marginBottom: '3px' }}>发证日期</label>
+                              <input
+                                type="date"
+                                value={/^\d{4}-\d{2}-\d{2}$/.test(editDraft.issue_date || '') ? editDraft.issue_date || '' : ''}
+                                onChange={(e) => setEditDraft((p) => ({ ...p, issue_date: e.target.value }))}
+                                className="bm-input bm-input-sm"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                className="bm-label"
+                                style={{
+                                  fontSize: '11px',
+                                  marginBottom: '3px',
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                }}
+                              >
+                                <span>有效期至</span>
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontWeight: 400, cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={editDraft.expires_at === '长期' || editDraft.expires_at === '长期有效'}
+                                    onChange={(e) =>
+                                      setEditDraft((p) => ({
+                                        ...p,
+                                        expires_at: e.target.checked ? '长期' : '',
+                                      }))
+                                    }
+                                  />
+                                  <span>长期有效</span>
+                                </label>
+                              </label>
+                              <input
+                                type="date"
+                                disabled={editDraft.expires_at === '长期' || editDraft.expires_at === '长期有效'}
+                                value={/^\d{4}-\d{2}-\d{2}$/.test(editDraft.expires_at || '') ? editDraft.expires_at || '' : ''}
+                                onChange={(e) => setEditDraft((p) => ({ ...p, expires_at: e.target.value }))}
+                                className="bm-input bm-input-sm"
+                              />
+                            </div>
                           </div>
                           <input
                             type="text"
@@ -1622,6 +1813,14 @@ export default function CompanyAssetsPanel({
                             placeholder="备注"
                             className="bm-input bm-input-sm"
                           />
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--color-text-body)', cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(editDraft.is_sensitive)}
+                              onChange={(e) => setEditDraft((p) => ({ ...p, is_sensitive: e.target.checked }))}
+                            />
+                            <span>标记为敏感身份原件（团队模式下限制无权成员预览）</span>
+                          </label>
                           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
                             <button
                               type="button"

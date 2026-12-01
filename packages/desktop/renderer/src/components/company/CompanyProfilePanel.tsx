@@ -222,10 +222,20 @@ export default function CompanyProfilePanel({
   const [showLegalId, setShowLegalId] = useState(false);
   const [showAuthId, setShowAuthId] = useState(false);
   const [showExtraFields, setShowExtraFields] = useState(false);
+  const [showPlaceholders, setShowPlaceholders] = useState(false);
   const [copiedToken, setCopiedToken] = useState<string>('');
+  const [copyErrorMsg, setCopyErrorMsg] = useState<string | null>(null);
   const [highlightSensitive, setHighlightSensitive] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [pendingSwitchAction, setPendingSwitchAction] = useState<
+    | { type: 'select'; profileId: string }
+    | { type: 'create' }
+    | null
+  >(null);
 
   const sensitiveSectionRef = useRef<HTMLElement | null>(null);
+  const loadedProfileIdRef = useRef<string>('');
+  const detailSeqRef = useRef(0);
 
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || null,
@@ -238,33 +248,44 @@ export default function CompanyProfilePanel({
   );
 
   const loadSelectedDetail = useCallback(async (profileId: string) => {
+    const seq = ++detailSeqRef.current;
     setDetailLoading(true);
     setErrorMsg(null);
     try {
       const res = await companyApi.getProfile(profileId);
+      if (seq !== detailSeqRef.current) return;
       const profile = res.data?.profile;
       if (profile) {
         const nextForm = profileToForm(profile);
         setForm(nextForm);
+        setIsDirty(false);
         setShowExtraFields(nextForm.extraFields.length > 0);
       }
     } catch (err: unknown) {
+      if (seq !== detailSeqRef.current) return;
       setErrorMsg(getApiErrorMessage(err, '加载企业档案详情失败'));
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeqRef.current) {
+        setDetailLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (creatingNew) return;
     if (selectedProfileId) {
+      if (loadedProfileIdRef.current === selectedProfileId) return;
+      loadedProfileIdRef.current = selectedProfileId;
       const cached = profiles.find((p) => p.id === selectedProfileId);
       if (cached) {
         setForm(profileToForm(cached));
+        setIsDirty(false);
       }
       void loadSelectedDetail(selectedProfileId);
     } else if (profiles.length === 0 && !loadingProfiles) {
+      loadedProfileIdRef.current = '';
       setForm(createEmptyForm(true));
+      setIsDirty(false);
     }
   }, [selectedProfileId, creatingNew, loadingProfiles, loadSelectedDetail, profiles]);
 
@@ -284,41 +305,108 @@ export default function CompanyProfilePanel({
   }, [focusSection, selectedProfileId, creatingNew]);
 
   const handleCopyToken = async (token: string) => {
+    setCopyErrorMsg(null);
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(token);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(token);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = token;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        textarea.style.pointerEvents = 'none';
+        document.body.appendChild(textarea);
+        textarea.select();
+        ok = document.execCommand('copy');
+        textarea.remove();
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopiedToken(token);
       window.setTimeout(() => {
         setCopiedToken((prev) => (prev === token ? '' : prev));
       }, 1600);
-    } catch {
-      setCopiedToken(token);
+    } else {
+      setCopyErrorMsg(`自动复制失败，请手动选中复制：${token}`);
     }
   };
 
-  const handleStartCreate = () => {
+  const applyStartCreate = () => {
+    setPendingSwitchAction(null);
     setCreatingNew(true);
     setConfirmDelete(false);
     setErrorMsg(null);
     setSuccessMsg(null);
     setForm(createEmptyForm(profiles.length === 0));
+    setIsDirty(false);
     setShowExtraFields(false);
   };
 
+  const handleStartCreate = () => {
+    if (isDirty) {
+      setPendingSwitchAction({ type: 'create' });
+      return;
+    }
+    applyStartCreate();
+  };
+
+  const handleRequestSelectProfile = (nextId: string) => {
+    if (nextId === selectedProfileId) return;
+    if (isDirty) {
+      setPendingSwitchAction({ type: 'select', profileId: nextId });
+      return;
+    }
+    setPendingSwitchAction(null);
+    setConfirmDelete(false);
+    setSuccessMsg(null);
+    onSelectProfile(nextId);
+  };
+
+  const handleConfirmDiscardAndSwitch = () => {
+    const action = pendingSwitchAction;
+    setPendingSwitchAction(null);
+    setIsDirty(false);
+    if (!action) return;
+    if (action.type === 'create') {
+      applyStartCreate();
+    } else {
+      setConfirmDelete(false);
+      setSuccessMsg(null);
+      loadedProfileIdRef.current = '';
+      onSelectProfile(action.profileId);
+    }
+  };
+
   const handleCancelCreate = () => {
+    setPendingSwitchAction(null);
     setCreatingNew(false);
     setErrorMsg(null);
     setSuccessMsg(null);
+    setIsDirty(false);
     if (selectedProfileId) {
+      loadedProfileIdRef.current = selectedProfileId;
       void loadSelectedDetail(selectedProfileId);
     }
   };
 
   const updateField = <K extends keyof ProfileFormState>(key: K, value: ProfileFormState[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
+    setIsDirty(true);
     if (successMsg) setSuccessMsg(null);
   };
 
   const handleAddShareholder = () => {
+    setIsDirty(true);
     setForm((prev) => ({
       ...prev,
       shareholders: [
@@ -329,6 +417,7 @@ export default function CompanyProfilePanel({
   };
 
   const handleUpdateShareholder = (index: number, field: keyof ShareholderItem, value: string) => {
+    setIsDirty(true);
     setForm((prev) => ({
       ...prev,
       shareholders: prev.shareholders.map((item, idx) =>
@@ -338,6 +427,7 @@ export default function CompanyProfilePanel({
   };
 
   const handleRemoveShareholder = (index: number) => {
+    setIsDirty(true);
     setForm((prev) => ({
       ...prev,
       shareholders: prev.shareholders.filter((_, idx) => idx !== index),
@@ -345,6 +435,7 @@ export default function CompanyProfilePanel({
   };
 
   const handleAddExtraField = () => {
+    setIsDirty(true);
     setShowExtraFields(true);
     setForm((prev) => ({
       ...prev,
@@ -353,6 +444,7 @@ export default function CompanyProfilePanel({
   };
 
   const handleUpdateExtraField = (index: number, part: 'key' | 'value', val: string) => {
+    setIsDirty(true);
     setForm((prev) => ({
       ...prev,
       extraFields: prev.extraFields.map((row, idx) =>
@@ -362,6 +454,7 @@ export default function CompanyProfilePanel({
   };
 
   const handleRemoveExtraField = (index: number) => {
+    setIsDirty(true);
     setForm((prev) => ({
       ...prev,
       extraFields: prev.extraFields.filter((_, idx) => idx !== index),
@@ -442,8 +535,13 @@ export default function CompanyProfilePanel({
       if (saved) {
         setForm(profileToForm(saved));
       }
+      if (savedId) {
+        loadedProfileIdRef.current = savedId;
+      }
+      setIsDirty(false);
+      setPendingSwitchAction(null);
       setCreatingNew(false);
-      setSuccessMsg(isCreate ? '已新建企业档案并保存至本地数据库' : '企业档案修改已保存');
+      setSuccessMsg(isCreate ? '已新建企业档案并保存' : '企业档案修改已保存');
       await onProfilesChanged(savedId || undefined);
       if (savedId) {
         onSelectProfile(savedId);
@@ -494,7 +592,7 @@ export default function CompanyProfilePanel({
       { id: 'basic' as const, label: '基础工商信息' },
       { id: 'bank' as const, label: '开户银行' },
       { id: 'reps' as const, label: '法人与授权代表' },
-      { id: 'sensitive' as const, label: '本地敏感专属（绝不发 LLM）' },
+      { id: 'sensitive' as const, label: '隐私保密字段（绝不发送外部 AI）' },
     ],
     [],
   );
@@ -505,8 +603,16 @@ export default function CompanyProfilePanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      {/* 顶部主体切换与操作栏 */}
-      <section className="bm-card bm-card-pad-sm">
+      {/* 顶部吸顶主体切换与快捷保存栏 */}
+      <section
+        className="bm-card bm-card-pad-sm"
+        style={{
+          position: isMobile ? 'static' : 'sticky',
+          top: isMobile ? undefined : '8px',
+          zIndex: 20,
+          boxShadow: isDirty ? '0 4px 16px rgba(37, 99, 235, 0.1)' : undefined,
+        }}
+      >
         <div className="bm-toolbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: isMobile ? '1 1 100%' : '1 1 320px', minWidth: 0 }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
@@ -520,11 +626,7 @@ export default function CompanyProfilePanel({
               <select
                 aria-label="选择企业档案"
                 value={selectedProfileId}
-                onChange={(e) => {
-                  setConfirmDelete(false);
-                  setSuccessMsg(null);
-                  onSelectProfile(e.target.value);
-                }}
+                onChange={(e) => handleRequestSelectProfile(e.target.value)}
                 className="bm-select bm-select-sm"
                 style={{
                   width: isMobile ? '100%' : 'auto',
@@ -544,6 +646,10 @@ export default function CompanyProfilePanel({
 
             {creatingNew && (
               <span className="bm-badge bm-badge-primary">正在新建企业档案</span>
+            )}
+
+            {canWrite && isDirty && !isEmptyState && (
+              <span className="bm-badge bm-badge-warning">有未保存修改</span>
             )}
 
             {activeProfile && !creatingNew && (
@@ -572,6 +678,21 @@ export default function CompanyProfilePanel({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            {canWrite && !isEmptyState && (
+              <button
+                type="button"
+                onClick={() => void handleSave()}
+                disabled={saving || !form.name.trim()}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                {saving ? (
+                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                ) : (
+                  <Save size={13} />
+                )}
+                <span>{saving ? '保存中...' : creatingNew || !selectedProfileId ? '创建并保存' : '保存档案'}</span>
+              </button>
+            )}
             {onSwitchToAssets && (
               <button
                 type="button"
@@ -579,7 +700,7 @@ export default function CompanyProfilePanel({
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 <FileImage size={13} />
-                <span>管理证照原件</span>
+                <span>{canWrite ? '管理证照原件' : '查看证照原件'}</span>
               </button>
             )}
             {onOpenAdvisor && (
@@ -611,7 +732,7 @@ export default function CompanyProfilePanel({
               <button
                 type="button"
                 onClick={handleStartCreate}
-                className="bm-btn bm-btn-primary bm-btn-sm"
+                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 <Plus size={13} />
                 <span>新建企业档案</span>
@@ -629,13 +750,47 @@ export default function CompanyProfilePanel({
             )}
           </div>
         </div>
+
+        {pendingSwitchAction && (
+          <div
+            className="bm-callout bm-callout-warning"
+            style={{
+              marginTop: '10px',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '8px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <ShieldAlert size={15} style={{ flexShrink: 0 }} />
+              <span>当前企业档案有未保存的修改，切换将放弃这些改动。是否继续？</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={handleConfirmDiscardAndSwitch}
+                className="bm-btn bm-btn-danger bm-btn-sm"
+              >
+                放弃修改并切换
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingSwitchAction(null)}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                留下继续编辑
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {!canWrite && (
         <div className="bm-callout bm-callout-info">
           <Lock size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
           <div>
-            当前账号仅具备企业档案只读权限（缺少 <code>company.write</code>），如需维护企业工商信息或证照请联系管理员授权。
+            企业公共资料库（只读）：编写与导出标书时可直接引用企业信息与证照；如需新增或变更资料请联系管理员。
           </div>
         </div>
       )}
@@ -669,11 +824,7 @@ export default function CompanyProfilePanel({
               marginBottom: '18px',
             }}
           >
-            录入企业工商信息、开户银行、法人及授权代表后，导出 Word/PDF 标书时将自动填充封面与
-            {' '}
-            <code>{'{{company.name}}'}</code>
-            {' '}
-            等占位符；身份证号与股东名单仅保存在本地数据库，绝不进入向量库或发送给外部 AI。
+            录入企业工商信息、开户银行、法人及授权代表后，编写与导出 Word/PDF 标书时将自动填充封面与商务表格；银行账号、身份证号与股东名单独立保密保存，绝不发送给外部 AI。
           </div>
           {canWrite && (
             <button type="button" onClick={handleStartCreate} className="bm-btn bm-btn-primary">
@@ -866,7 +1017,7 @@ export default function CompanyProfilePanel({
                   <Landmark size={15} color="var(--color-primary)" />
                   <span>开户银行与基本户信息</span>
                 </h3>
-                <span className="bm-badge bm-badge-neutral">银行账号不发送外部 LLM</span>
+                <span className="bm-badge bm-badge-neutral">银行账号绝不发送外部 AI</span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <div>
@@ -887,7 +1038,7 @@ export default function CompanyProfilePanel({
                     value={form.bank_account}
                     disabled={!canWrite}
                     onChange={(e) => updateField('bank_account', e.target.value)}
-                    placeholder="仅用于本地导出回填，不向外部大模型透传"
+                    placeholder="仅用于导出标书时自动回填，绝不发送给外部 AI"
                     className="bm-input"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   />
@@ -999,14 +1150,14 @@ export default function CompanyProfilePanel({
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <h3 className="bm-section-title">
                   <Lock size={15} color="var(--color-warning-hover)" />
-                  <span>本地敏感身份信息专区（证件号与股东结构）</span>
+                  <span>隐私身份信息专区（证件号与股东结构）</span>
                 </h3>
-                <span className="bm-badge bm-badge-warning">永不向量化 · 永不发外部 AI</span>
+                <span className="bm-badge bm-badge-warning">独立保密保存 · 绝不发送外部 AI</span>
               </div>
               {!canSensitive && (
                 <span className="bm-badge bm-badge-neutral">
                   <Lock size={11} />
-                  当前账号已自动脱敏保护
+                  隐私保护中 · 导出自动回填
                 </span>
               )}
             </div>
@@ -1014,10 +1165,8 @@ export default function CompanyProfilePanel({
             <div className="bm-callout bm-callout-warning" style={{ marginBottom: '14px' }}>
               <ShieldCheck size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
               <div>
-                <strong>隐私隔离边界：</strong>
-                本区身份证号与股东出资明细<strong>仅存储在您的本地数据库</strong>，绝不进入 ChromaDB 知识库、绝不发送给任何外部大模型；撰写章节时仅使用{' '}
-                <code>{'{{legal_rep.id_no}}'}</code>、<code>{'{{authorized_rep.id_no}}'}</code>、
-                <code>{'{{shareholders.table}}'}</code> 占位符，在导出 Word/PDF 时于本机确定性替换（技术标暗标模板下将自动完全屏蔽）。
+                <strong>隐私保护说明：</strong>
+                本区身份证号与股东出资明细<strong>独立保存在系统安全库中</strong>，绝不进入文档知识库、绝不发送给任何外部 AI；导出 Word/PDF 标书时由系统自动安全回填（选择「技术标暗标」时会自动完全屏蔽）。
               </div>
             </div>
 
@@ -1032,9 +1181,9 @@ export default function CompanyProfilePanel({
               <div style={{ minWidth: 0 }}>
                 <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
                   <span>法定代表人身份证号</span>
-                  <code style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                    {'{{legal_rep.id_no}}'}
-                  </code>
+                  <span style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontWeight: 400 }}>
+                    导出时自动回填
+                  </span>
                 </label>
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <input
@@ -1042,7 +1191,7 @@ export default function CompanyProfilePanel({
                     value={form.legal_rep_id_no}
                     disabled={!canWrite || !canSensitive}
                     onChange={(e) => updateField('legal_rep_id_no', e.target.value)}
-                    placeholder={canSensitive ? '18 位居民身份证号（仅本地保存）' : '无敏感字段查看权限（已脱敏）'}
+                    placeholder={canSensitive ? '18 位居民身份证号（独立保密保存）' : '已受隐私保护（导出标书时自动回填）'}
                     className="bm-input"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   />
@@ -1062,9 +1211,9 @@ export default function CompanyProfilePanel({
               <div style={{ minWidth: 0 }}>
                 <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
                   <span>授权代表身份证号</span>
-                  <code style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                    {'{{authorized_rep.id_no}}'}
-                  </code>
+                  <span style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontWeight: 400 }}>
+                    导出时自动回填
+                  </span>
                 </label>
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <input
@@ -1072,7 +1221,7 @@ export default function CompanyProfilePanel({
                     value={form.authorized_rep_id_no}
                     disabled={!canWrite || !canSensitive}
                     onChange={(e) => updateField('authorized_rep_id_no', e.target.value)}
-                    placeholder={canSensitive ? '18 位居民身份证号（仅本地保存）' : '无敏感字段查看权限（已脱敏）'}
+                    placeholder={canSensitive ? '18 位居民身份证号（独立保密保存）' : '已受隐私保护（导出标书时自动回填）'}
                     className="bm-input"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   />
@@ -1107,9 +1256,6 @@ export default function CompanyProfilePanel({
                   <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
                     股东名单及出资结构
                   </span>
-                  <code style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
-                    {'{{shareholders.table}}'}
-                  </code>
                   <span className="bm-tab-count">{form.shareholders.length}</span>
                 </div>
 
@@ -1137,7 +1283,7 @@ export default function CompanyProfilePanel({
                     textAlign: 'center',
                   }}
                 >
-                  暂无股东信息。填写后，标书中写入 <code>{'{{shareholders.table}}'}</code> 将在导出时自动生成规范的 Word 股东结构表。
+                  暂无股东信息。填写后，导出标书时将在股东结构章节自动生成规范的 Word 表格。
                 </div>
               ) : isMobile ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -1464,100 +1610,123 @@ export default function CompanyProfilePanel({
             )}
           </section>
 
-          {/* 5. 占位符速查条（点击即复制） */}
-          <section className="bm-card bm-card-pad">
-            <div className="bm-card-header">
-              <h3 className="bm-section-title">
-                <Sparkles size={15} color="var(--color-primary)" />
-                <span>标书正文占位符速查（点击一键复制）</span>
-              </h3>
-              <span className="bm-section-meta">
-                绿点 = 当前档案已填值；导出标书时自动精确替换，未填项会标记为【待补】
-              </span>
+          {/* 5. 高级：手动复制引用标签（默认折叠） */}
+          <section className={showPlaceholders ? 'bm-card bm-card-pad' : 'bm-card bm-card-pad-sm'}>
+            <div
+              className="bm-card-header"
+              style={{ marginBottom: showPlaceholders ? '12px' : 0, alignItems: 'center' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
+                  <Sparkles size={14} color="var(--color-primary)" />
+                  <span>高级：手动复制引用标签</span>
+                </h3>
+                <span className="bm-section-meta">
+                  AI 写标书和导出时会自动套用，一般无需手动复制
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPlaceholders((v) => !v)}
+                className="bm-btn bm-btn-ghost bm-btn-sm"
+              >
+                {showPlaceholders ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                <span>{showPlaceholders ? '收起' : '展开标签'}</span>
+              </button>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              {placeholderGroups.map((group) => {
-                const items = effectivePlaceholders.filter((p) => p.group === group.id);
-                if (items.length === 0) return null;
-                return (
-                  <div key={group.id}>
-                    <div
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        color:
-                          group.id === 'sensitive'
-                            ? 'var(--color-warning-hover)'
-                            : 'var(--color-text-secondary)',
-                        marginBottom: '6px',
-                      }}
-                    >
-                      {group.label}
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '7px' }}>
-                      {items.map((spec) => {
-                        const filled = isPlaceholderFilled(spec, form);
-                        const isCopied = copiedToken === spec.token;
-                        return (
-                          <button
-                            key={spec.token}
-                            type="button"
-                            onClick={() => void handleCopyToken(spec.token)}
-                            title={`${spec.label} — 点击复制 ${spec.token}`}
-                            className="bm-quick-chip"
-                            style={{
-                              padding: '5px 10px',
-                              fontSize: '12px',
-                              gap: '6px',
-                              maxWidth: '100%',
-                              flexWrap: 'wrap',
-                              borderColor: isCopied
-                                ? 'var(--color-success-border)'
-                                : spec.sensitive
-                                  ? 'var(--color-warning-border)'
-                                  : undefined,
-                              background: isCopied
-                                ? 'var(--color-success-light)'
-                                : spec.sensitive
-                                  ? 'var(--color-warning-light)'
-                                  : undefined,
-                            }}
-                          >
-                            <span
+            {showPlaceholders && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                  如需在「第 2 步 投标生成」正文编辑器中手动插入某项企业信息，点击下方标签复制并粘贴到目标位置即可（绿点表示当前档案已填值）。
+                </div>
+                {copyErrorMsg && (
+                  <div className="bm-callout bm-callout-warning" style={{ padding: '8px 10px', fontSize: '12px' }}>
+                    <span>{copyErrorMsg}</span>
+                  </div>
+                )}
+                {placeholderGroups.map((group) => {
+                  const items = effectivePlaceholders.filter((p) => p.group === group.id);
+                  if (items.length === 0) return null;
+                  return (
+                    <div key={group.id}>
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color:
+                            group.id === 'sensitive'
+                              ? 'var(--color-warning-hover)'
+                              : 'var(--color-text-secondary)',
+                          marginBottom: '6px',
+                        }}
+                      >
+                        {group.label}
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '7px' }}>
+                        {items.map((spec) => {
+                          const filled = isPlaceholderFilled(spec, form);
+                          const isCopied = copiedToken === spec.token;
+                          return (
+                            <button
+                              key={spec.token}
+                              type="button"
+                              onClick={() => void handleCopyToken(spec.token)}
+                              title={`${spec.label} — 点击复制 ${spec.token}`}
+                              className="bm-quick-chip"
                               style={{
-                                width: '7px',
-                                height: '7px',
-                                borderRadius: '50%',
-                                background: filled ? 'var(--color-success)' : 'var(--color-border-strong)',
-                                flexShrink: 0,
-                              }}
-                            />
-                            <span style={{ color: 'var(--color-text)' }}>{spec.label}</span>
-                            <code
-                              style={{
-                                fontFamily: 'var(--font-mono)',
-                                fontSize: '11px',
-                                color: spec.sensitive
-                                  ? 'var(--color-warning-hover)'
-                                  : 'var(--color-primary)',
+                                padding: '5px 10px',
+                                fontSize: '12px',
+                                gap: '6px',
+                                maxWidth: '100%',
+                                flexWrap: 'wrap',
+                                borderColor: isCopied
+                                  ? 'var(--color-success-border)'
+                                  : spec.sensitive
+                                    ? 'var(--color-warning-border)'
+                                    : undefined,
+                                background: isCopied
+                                  ? 'var(--color-success-light)'
+                                  : spec.sensitive
+                                    ? 'var(--color-warning-light)'
+                                    : undefined,
                               }}
                             >
-                              {spec.token}
-                            </code>
-                            {isCopied ? (
-                              <Check size={12} color="var(--color-success)" />
-                            ) : (
-                              <Copy size={12} color="var(--color-text-muted)" />
-                            )}
-                          </button>
-                        );
-                      })}
+                              <span
+                                style={{
+                                  width: '7px',
+                                  height: '7px',
+                                  borderRadius: '50%',
+                                  background: filled ? 'var(--color-success)' : 'var(--color-border-strong)',
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span style={{ color: 'var(--color-text)' }}>{spec.label}</span>
+                              <code
+                                style={{
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: '11px',
+                                  color: spec.sensitive
+                                    ? 'var(--color-warning-hover)'
+                                    : 'var(--color-primary)',
+                                }}
+                              >
+                                {spec.token}
+                              </code>
+                              {isCopied ? (
+                                <Check size={12} color="var(--color-success)" />
+                              ) : (
+                                <Copy size={12} color="var(--color-text-muted)" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {/* 6. 底部保存与删除操作栏 */}

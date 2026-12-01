@@ -52,6 +52,8 @@ def get_engine():
                 "echo": settings.debug,
                 "pool_size": 20,
                 "max_overflow": 10,
+                "pool_pre_ping": True,
+                "pool_recycle": 1800,
             }
             _engine = create_async_engine(database_url, **engine_kwargs)
     return _engine

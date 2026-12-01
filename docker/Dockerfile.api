@@ -10,7 +10,7 @@ ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
 COPY packages/desktop/package.json packages/desktop/package-lock.json ./
 COPY packages/desktop/scripts/ scripts/
 RUN REGISTRY_CLEAN="${NPM_REGISTRY%/}" \
-    && sed -i "s|https://registry.npmjs.org/|${REGISTRY_CLEAN}/|g" package-lock.json \
+    && sed -i -E "s|https://registry\.(npmjs\.org|npmmirror\.com)/|${REGISTRY_CLEAN}/|g" package-lock.json \
     && npm ci --registry="${REGISTRY_CLEAN}"
 
 COPY packages/desktop/tsconfig.json packages/desktop/vite.config.ts ./
@@ -59,7 +59,8 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
       '  <alias><family>Arial</family><prefer><family>Liberation Sans</family></prefer></alias>' \
       '</fontconfig>' > /etc/fonts/local.conf \
     && fc-cache -fv \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 # 2) 安装 uv 并把虚拟环境隔离在 /opt/venv（避免宿主机整目录挂载 .:/app 覆盖依赖）
 RUN pip install --no-cache-dir -i "${PYPI_INDEX_URL}" uv
@@ -101,7 +102,6 @@ COPY services/ services/
 COPY skills/ skills/
 COPY templates/ templates/
 COPY db/ db/
-COPY alembic.ini ./
 
 # 5) 前端静态产物同样隔离在 /opt/web_dist（整目录挂载 .:/app 不会被盖空）
 COPY --from=web-builder /web/dist /opt/web_dist

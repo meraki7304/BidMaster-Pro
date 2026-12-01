@@ -59,9 +59,7 @@ class CheckType(str, enum.Enum):
 
 class UserRole(str, enum.Enum):
     ADMIN = "admin"
-    PROJECT_MANAGER = "project_manager"
-    WRITER = "writer"
-    REVIEWER = "reviewer"
+    MEMBER = "member"
 
 
 def _uuid_default():
@@ -74,7 +72,7 @@ class User(Base):
     id = Column(String(36), primary_key=True, default=_uuid_default)
     email = Column(String(255), unique=True, nullable=False, index=True)
     name = Column(String(100), nullable=False)
-    role = Column(String(20), default=UserRole.WRITER.value)
+    role = Column(String(20), default=UserRole.MEMBER.value)
     avatar = Column(String(500), nullable=True)
     password_hash = Column(String(255), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)

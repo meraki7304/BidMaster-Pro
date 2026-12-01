@@ -26,7 +26,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
-import {
+import api, {
   knowledgeApi,
   llmApi,
   tasksApi,
@@ -48,6 +48,7 @@ import {
 } from '../services/companyApi';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
+import { hasPermission } from '../utils/permissions';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
@@ -95,6 +96,45 @@ function patchKnowledgeUploadSnapshot(
   });
 }
 
+interface KbDocumentItem {
+  doc_name: string;
+  chunks_count: number;
+  uploaded_at?: string | null;
+}
+
+function normalizeKbDocuments(raw: unknown): KbDocumentItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object'
+      ? ((raw as { documents?: unknown; items?: unknown }).documents ??
+        (raw as { items?: unknown }).items ??
+        [])
+      : [];
+  if (!Array.isArray(list)) return [];
+  const items: KbDocumentItem[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const docName = String(obj.doc_name ?? obj.filename ?? obj.source ?? obj.name ?? '').trim();
+    if (!docName) continue;
+    const chunksRaw = obj.chunks_count ?? obj.chunk_count ?? obj.chunks ?? obj.count ?? 0;
+    const chunksCount = typeof chunksRaw === 'number' && Number.isFinite(chunksRaw) ? chunksRaw : Number(chunksRaw) || 0;
+    const uploadedAt =
+      typeof obj.uploaded_at === 'string'
+        ? obj.uploaded_at
+        : typeof obj.created_at === 'string'
+          ? obj.created_at
+          : null;
+    items.push({ doc_name: docName, chunks_count: chunksCount, uploaded_at: uploadedAt });
+  }
+  return items;
+}
+
+function isEmbeddingConfigError(msg?: string | null): boolean {
+  if (!msg) return false;
+  return /embedding|向量|检索模型|密钥|api\s*key|未配置/i.test(msg);
+}
+
 async function pollKbUploadTaskInBackground(
   taskId: string,
   itemId: string,
@@ -104,20 +144,39 @@ async function pollKbUploadTaskInBackground(
     return { status: 'completed' };
   }
   activeKbPollTaskIds.add(taskId);
+  let consecutiveErrors = 0;
   try {
     while (true) {
       let task: BackgroundTaskResponse;
       try {
         const res = await tasksApi.get(taskId);
+        consecutiveErrors = 0;
         task = res.data;
       } catch (err: unknown) {
         const status = (err as { response?: { status?: number } })?.response?.status;
-        if (status === 404) {
+        if (status === 401 || status === 403 || status === 404) {
+          const errMsg =
+            status === 404
+              ? '上传任务已失效或被清理'
+              : '登录状态已失效或暂无权限查询该入库任务，请重新登录';
           patchKnowledgeUploadSnapshot((prev) => ({
             ...prev,
             uploadQueue: (prev.uploadQueue || []).map((q) =>
               q.id === itemId || q.taskId === taskId
-                ? { ...q, status: 'error', error: '上传任务已失效或被清理' }
+                ? { ...q, status: 'error', error: errMsg, progressMessage: errMsg }
+                : q,
+            ),
+          }));
+          return { status: 'failed' };
+        }
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          const errMsg = getApiErrorMessage(err, '无法获取文档入库进度，请检查网络或服务状态');
+          patchKnowledgeUploadSnapshot((prev) => ({
+            ...prev,
+            uploadQueue: (prev.uploadQueue || []).map((q) =>
+              q.id === itemId || q.taskId === taskId
+                ? { ...q, status: 'error', error: errMsg, progressMessage: errMsg }
                 : q,
             ),
           }));
@@ -232,6 +291,13 @@ export default function KnowledgePage() {
 
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
+  const user = useAppStore((s) => s.user);
+  const authRequired = useAppStore((s) => s.authRequired);
+  const canCreateKb = hasPermission(user, 'knowledge.create', authRequired);
+  const canUploadKb = hasPermission(user, 'knowledge.upload', authRequired);
+  const canDeleteKb = hasPermission(user, 'knowledge.delete', authRequired);
+  const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
+  const isKbReadOnly = !canCreateKb && !canUploadKb && !canDeleteKb;
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const generateStepAccess = getProjectWorkflowState(currentProject).getStep(2);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -251,10 +317,18 @@ export default function KnowledgePage() {
   const [companyProfiles, setCompanyProfiles] = useState<CompanyProfile[]>([]);
   const [selectedCompanyProfileId, setSelectedCompanyProfileId] = useState<string>('');
   const [companyProfilesLoading, setCompanyProfilesLoading] = useState(false);
+  const [companyProfilesError, setCompanyProfilesError] = useState<string | null>(null);
   const [companySlots, setCompanySlots] = useState<AssetSlotMeta[]>(FALLBACK_STANDARD_ASSET_SLOTS);
   const [companyPlaceholders, setCompanyPlaceholders] = useState<PlaceholderSpec[]>(
     FALLBACK_PLACEHOLDER_SPECS,
   );
+
+  const [kbDocuments, setKbDocuments] = useState<KbDocumentItem[]>([]);
+  const [kbDocsLoading, setKbDocsLoading] = useState(false);
+  const [kbDocsError, setKbDocsError] = useState<string | null>(null);
+  const [deleteDocConfirmName, setDeleteDocConfirmName] = useState<string>('');
+  const [deletingDocName, setDeletingDocName] = useState<string>('');
+  const kbDocsSeqRef = useRef(0);
 
   const [embeddingConfig, setEmbeddingConfig] = useState<EmbeddingConfigResponse | null>(null);
 
@@ -330,7 +404,13 @@ export default function KnowledgePage() {
       prevIsMobileRef.current = isMobile;
     }
   }, [isMobile]);
-  const [showSearchTest, setShowSearchTest] = useState(false);
+  const [showSearchTest, setShowSearchTest] = useState<boolean>(() => !canUploadKb);
+
+  useEffect(() => {
+    if (!canUploadKb) {
+      setShowSearchTest(true);
+    }
+  }, [canUploadKb]);
 
   const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId) || null;
   const totalChunks = useMemo(
@@ -381,6 +461,7 @@ export default function KnowledgePage() {
 
   const loadCompanyProfiles = useCallback(async (preferredId?: string) => {
     setCompanyProfilesLoading(true);
+    setCompanyProfilesError(null);
     try {
       const res = await companyApi.listProfiles();
       const list = Array.isArray(res.data?.profiles) ? res.data.profiles : [];
@@ -392,12 +473,91 @@ export default function KnowledgePage() {
         if (defaultId && list.some((p) => p.id === defaultId)) return defaultId;
         return list[0]?.id || '';
       });
-    } catch {
-      // 企业档案接口受限或暂未就绪时不阻塞知识库浏览
+    } catch (err: unknown) {
+      setCompanyProfilesError(getApiErrorMessage(err, '加载企业档案列表失败'));
     } finally {
       setCompanyProfilesLoading(false);
     }
   }, []);
+
+  const loadKbDocuments = useCallback(async (kbId: string) => {
+    const seq = ++kbDocsSeqRef.current;
+    if (!kbId) {
+      setKbDocuments([]);
+      setKbDocsError(null);
+      setKbDocsLoading(false);
+      return;
+    }
+    setKbDocsLoading(true);
+    setKbDocsError(null);
+    try {
+      const res = await api.get(`/knowledge/${encodeURIComponent(kbId)}/documents`);
+      if (seq !== kbDocsSeqRef.current || !mountedRef.current) return;
+      setKbDocuments(normalizeKbDocuments(res.data));
+    } catch (err: unknown) {
+      if (seq !== kbDocsSeqRef.current || !mountedRef.current) return;
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status === 404) {
+        setKbDocuments([]);
+        setKbDocsError(null);
+      } else {
+        setKbDocsError(getApiErrorMessage(err, '加载已收录文档清单失败'));
+      }
+    } finally {
+      if (seq === kbDocsSeqRef.current && mountedRef.current) {
+        setKbDocsLoading(false);
+      }
+    }
+  }, []);
+
+  const handleDeleteKbDocument = async (kbId: string, docName: string) => {
+    if (!canDeleteKb || !kbId || !docName || deletingDocName) return;
+    setDeletingDocName(docName);
+    setKbDocsError(null);
+    try {
+      const res = await api.delete(`/knowledge/${encodeURIComponent(kbId)}/documents`, {
+        params: { doc_name: docName },
+      });
+      setDeleteDocConfirmName('');
+      const body = (res.data || {}) as { total_docs?: number; doc_count?: number };
+      const nextCount =
+        typeof body.total_docs === 'number'
+          ? body.total_docs
+          : typeof body.doc_count === 'number'
+            ? body.doc_count
+            : undefined;
+      if (typeof nextCount === 'number') {
+        setKnowledgeBases((prev) =>
+          prev.map((kb) => (kb.id === kbId ? { ...kb, doc_count: nextCount } : kb)),
+        );
+      }
+      await Promise.all([loadKbDocuments(kbId), loadKnowledgeBases(kbId)]);
+    } catch (err: unknown) {
+      setKbDocsError(getApiErrorMessage(err, `删除文档「${docName}」失败`));
+    } finally {
+      if (mountedRef.current) {
+        setDeletingDocName('');
+      }
+    }
+  };
+
+  useEffect(() => {
+    setDeleteDocConfirmName('');
+    if (selectedKbId) {
+      void loadKbDocuments(selectedKbId);
+    } else {
+      setKbDocuments([]);
+      setKbDocsError(null);
+    }
+  }, [selectedKbId, loadKbDocuments]);
+
+  // 当后台上传使当前选中知识库段落数变化时，自动刷新已收录文档清单
+  const selectedKbLatestDocCount = selectedKbId ? uploadSnapshot?.latestDocCountByKb?.[selectedKbId] : undefined;
+  useEffect(() => {
+    if (selectedKbId && typeof selectedKbLatestDocCount === 'number') {
+      void loadKbDocuments(selectedKbId);
+    }
+  }, [selectedKbId, selectedKbLatestDocCount, loadKbDocuments]);
 
   const loadEmbeddingConfig = useCallback(async () => {
     try {
@@ -562,15 +722,21 @@ export default function KnowledgePage() {
     if (matched) {
       setSelectedKbId(matched.id);
       setShowCreateForm(false);
-      setSuggestKbNotice(`归类助手已为您定位到推荐知识库「${matched.name}」，可直接拖拽文档入库。`);
-    } else {
+      setSuggestKbNotice(
+        canUploadKb
+          ? `归类助手已为您定位到推荐知识库「${matched.name}」，可直接拖拽文档入库。`
+          : `归类助手已为您定位到企业知识库「${matched.name}」，可直接浏览与检索资料。`,
+      );
+    } else if (canCreateKb) {
       setKbSidebarCollapsed(false);
       setShowCreateForm(true);
       setNewKbName(suggest);
       setCreateError(null);
       setSuggestKbNotice(`归类助手建议新建知识库「${suggest}」，已在左侧为您预填名称，确认创建后即可上传文档。`);
+    } else {
+      setSuggestKbNotice(`暂未找到名为「${suggest}」的企业知识库，如需新增请联系管理员维护。`);
     }
-  }, [activeTab, kbListLoaded, parsedQuery.suggestKb, knowledgeBases]);
+  }, [activeTab, kbListLoaded, parsedQuery.suggestKb, knowledgeBases, canCreateKb, canUploadKb]);
 
   const handleTabChange = (nextTab: KnowledgeTab) => {
     setSearchParams({ tab: nextTab });
@@ -599,6 +765,7 @@ export default function KnowledgePage() {
   };
 
   const handleCreateKb = async () => {
+    if (!canCreateKb) return;
     const trimmed = newKbName.trim();
     if (!trimmed) {
       setCreateError('请输入知识库名称');
@@ -629,6 +796,7 @@ export default function KnowledgePage() {
   };
 
   const handleDeleteKb = async (kbId: string) => {
+    if (!canDeleteKb) return;
     setDeletingId(kbId);
     setListError(null);
     try {
@@ -665,7 +833,7 @@ export default function KnowledgePage() {
   }, []);
 
   const processUploadFiles = async (files: FileList | File[]) => {
-    if (!selectedKb) return;
+    if (!canUploadKb || !selectedKb) return;
     const currentSnap = useTaskStore
       .getState()
       .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
@@ -817,6 +985,7 @@ export default function KnowledgePage() {
       updateUploadSnapshot({ uploading: false });
       if (latestTotalDocs !== null && mountedRef.current) {
         void loadKnowledgeBases(targetKbId);
+        void loadKbDocuments(targetKbId);
       }
     }
   };
@@ -900,19 +1069,21 @@ export default function KnowledgePage() {
                     : '未配置检索模型'}
                 </span>
               </span>
-              <Tooltip
-                title="配置资料检索模型"
-                content="前往「平台设置 → 模型配置」配置检索模型与密钥"
-              >
-                <button
-                  type="button"
-                  onClick={() => navigate('/settings?tab=llm')}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
+              {canManageLlm && (
+                <Tooltip
+                  title="配置资料检索模型"
+                  content="前往「平台设置 → 模型配置」配置检索模型与密钥"
                 >
-                  <Settings size={13} />
-                  <span>配置资料检索模型</span>
-                </button>
-              </Tooltip>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/settings?tab=llm')}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    <Settings size={13} />
+                    <span>配置资料检索模型</span>
+                  </button>
+                </Tooltip>
+              )}
             </>
           ) : (
             <>
@@ -950,7 +1121,7 @@ export default function KnowledgePage() {
           className={`bm-tab-underline${activeTab === 'kb' ? ' is-active' : ''}`}
         >
           <BookOpen size={14} />
-          <span>文档知识库 (RAG)</span>
+          <span>文档知识库</span>
           <span className="bm-tab-count">{knowledgeBases.length}</span>
         </button>
 
@@ -991,6 +1162,27 @@ export default function KnowledgePage() {
         </button>
       </div>
 
+      {(activeTab === 'profile' || activeTab === 'assets') && companyProfilesError && (
+        <div
+          className="bm-callout bm-callout-danger"
+          style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+            <span>{companyProfilesError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadCompanyProfiles()}
+            disabled={companyProfilesLoading}
+            className="bm-btn bm-btn-secondary bm-btn-sm"
+          >
+            <RefreshCw size={12} style={companyProfilesLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
+            <span>重试加载</span>
+          </button>
+        </div>
+      )}
+
       {activeTab === 'profile' && (
         <CompanyProfilePanel
           profiles={companyProfiles}
@@ -1020,6 +1212,15 @@ export default function KnowledgePage() {
         <>
           {/* 渐进式披露：本页操作步骤指引 */}
           <PageHelpGuide id="knowledge-help-guide" moduleKey="knowledge" />
+
+          {isKbReadOnly && (
+            <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
+              <BookOpen size={15} style={{ flexShrink: 0 }} />
+              <span>
+                企业共享知识库：您可在此检索参考资料，编写标书时系统也会自动检索引用（资料维护由管理员负责）。
+              </span>
+            </div>
+          )}
 
           {suggestKbNotice && (
             <div
@@ -1057,18 +1258,22 @@ export default function KnowledgePage() {
             <div>
               <strong>未配置资料检索模型密钥：</strong>
               {embeddingConfig?.model ? `当前模型 ${embeddingConfig.model}，` : ''}
-              请前往「平台设置 → 模型配置」填写密钥后再上传文档。
+              {canManageLlm
+                ? '请前往「平台设置 → 模型配置」填写密钥后再上传文档。'
+                : '请联系管理员在平台设置中完成检索模型密钥配置。'}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => navigate('/settings?tab=llm')}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-            style={{ flexShrink: 0 }}
-          >
-            <span>去配置</span>
-            <ArrowRight size={13} />
-          </button>
+          {canManageLlm && (
+            <button
+              type="button"
+              onClick={() => navigate('/settings?tab=llm')}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+              style={{ flexShrink: 0 }}
+            >
+              <span>去配置</span>
+              <ArrowRight size={13} />
+            </button>
+          )}
         </div>
       )}
 
@@ -1105,17 +1310,19 @@ export default function KnowledgePage() {
                     >
                       <RefreshCw size={13} style={listLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowCreateForm((prev) => !prev);
-                        setCreateError(null);
-                      }}
-                      className="bm-btn bm-btn-soft bm-btn-sm"
-                    >
-                      <Plus size={13} />
-                      <span>新建</span>
-                    </button>
+                    {canCreateKb && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowCreateForm((prev) => !prev);
+                          setCreateError(null);
+                        }}
+                        className="bm-btn bm-btn-soft bm-btn-sm"
+                      >
+                        <Plus size={13} />
+                        <span>新建</span>
+                      </button>
+                    )}
                     {selectedKb && (
                       <button
                         type="button"
@@ -1146,7 +1353,7 @@ export default function KnowledgePage() {
                 )}
 
           {/* 新建知识库内联表单 */}
-          {showCreateForm && (
+          {canCreateKb && showCreateForm && (
             <div
               style={{
                 marginBottom: '12px',
@@ -1242,17 +1449,21 @@ export default function KnowledgePage() {
               <div style={{ fontWeight: 600, color: 'var(--color-text-body)', marginBottom: '4px', fontSize: '14px' }}>
                 暂无企业知识库
               </div>
-              <div style={{ fontSize: '12px', marginBottom: '14px' }}>
-                创建第一个知识库并上传企业资质或历史标书
+              <div style={{ fontSize: '12px', marginBottom: canCreateKb ? '14px' : 0 }}>
+                {canCreateKb
+                  ? '创建第一个知识库并上传企业资质或历史标书'
+                  : '管理员尚未建立企业知识库，建立后您可在此检索参考资料'}
               </div>
-              <button
-                type="button"
-                onClick={() => setShowCreateForm(true)}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <Plus size={14} />
-                <span>新建知识库</span>
-              </button>
+              {canCreateKb && (
+                <button
+                  type="button"
+                  onClick={() => setShowCreateForm(true)}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <Plus size={14} />
+                  <span>新建知识库</span>
+                </button>
+              )}
             </div>
           ) : filteredKnowledgeBases.length === 0 ? (
             <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '13px' }}>
@@ -1300,7 +1511,7 @@ export default function KnowledgePage() {
                       >
                         {kb.name}
                       </div>
-                      {!confirmingDelete && (
+                      {canDeleteKb && !confirmingDelete && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1333,7 +1544,7 @@ export default function KnowledgePage() {
                       </span>
                     </div>
 
-                    {confirmingDelete && (
+                    {canDeleteKb && confirmingDelete && (
                       <div
                         onClick={(e) => e.stopPropagation()}
                         style={{
@@ -1410,11 +1621,7 @@ export default function KnowledgePage() {
                       <select
                         aria-label="切换知识库"
                         value={selectedKb.id}
-                        onChange={(e) => {
-                          setSelectedKbId(e.target.value);
-                          setSearchResults(null);
-                          setSearchError(null);
-                        }}
+                        onChange={(e) => handleSelectKb(e.target.value)}
                         className="bm-select bm-select-sm"
                         style={{
                           width: isMobile ? '100%' : 'auto',
@@ -1466,7 +1673,8 @@ export default function KnowledgePage() {
               </div>
             </section>
 
-            {/* a) 文档上传入库卡片 */}
+            {/* a) 文档上传入库卡片（仅具备上传权限的管理员可见） */}
+            {canUploadKb && (
             <section className="bm-card bm-card-pad">
               <div className="bm-card-header">
                 <h3 className="bm-section-title">
@@ -1762,7 +1970,7 @@ export default function KnowledgePage() {
                                 }}
                               >
                                 <span>{item.error}</span>
-                                {item.error?.includes('Embedding') && (
+                                {canManageLlm && isEmbeddingConfigError(item.error) && (
                                   <button
                                     type="button"
                                     onClick={() => navigate('/settings?tab=llm')}
@@ -1782,8 +1990,149 @@ export default function KnowledgePage() {
                 </div>
               )}
             </section>
+            )}
 
-            {/* b) 搜索效果测试卡片（默认折叠，按需展开验证） */}
+            {/* 已收录文档清单（支持查看库内文件与单篇删除） */}
+            <section className="bm-card bm-card-pad">
+              <div className="bm-card-header" style={{ marginBottom: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <h3 className="bm-section-title">
+                    <FileText size={15} color="var(--color-primary)" />
+                    <span>已收录文档清单</span>
+                  </h3>
+                  <span className="bm-tab-count">{kbDocuments.length}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadKbDocuments(selectedKb.id)}
+                  disabled={kbDocsLoading}
+                  className="bm-btn bm-btn-ghost bm-btn-sm"
+                  title="刷新文档清单"
+                >
+                  <RefreshCw size={12} style={kbDocsLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
+                  <span>刷新</span>
+                </button>
+              </div>
+
+              {kbDocsError && (
+                <div
+                  className="bm-callout bm-callout-danger"
+                  style={{ marginBottom: '10px', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}
+                >
+                  <span>{kbDocsError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadKbDocuments(selectedKb.id)}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    重试
+                  </button>
+                </div>
+              )}
+
+              {kbDocsLoading && kbDocuments.length === 0 ? (
+                <div className="bm-empty" style={{ padding: '24px 12px' }}>
+                  <Loader2 size={18} style={{ marginBottom: '6px', animation: 'spin 1s linear infinite' }} />
+                  <span style={{ fontSize: '12.5px' }}>正在读取已收录文档清单...</span>
+                </div>
+              ) : kbDocuments.length === 0 ? (
+                <div
+                  className="bm-empty"
+                  style={{
+                    padding: '22px 14px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-surface-subtle)',
+                    border: '1px dashed var(--color-border-strong)',
+                    fontSize: '12.5px',
+                  }}
+                >
+                  {selectedKb.doc_count > 0
+                    ? `当前知识库已收录 ${selectedKb.doc_count} 段资料（历史导入未记录独立文件名）`
+                    : canUploadKb
+                      ? '暂无已收录文档，请在上方上传企业资质、历史标书或产品手册'
+                      : '当前知识库暂未上传资料，请联系管理员补充文档'}
+                </div>
+              ) : (
+                <div
+                  className="bm-table-wrap"
+                  style={{ maxHeight: '280px', overflowY: 'auto', overflowX: 'auto', maxWidth: '100%' }}
+                >
+                  <table className="bm-table">
+                    <thead>
+                      <tr>
+                        <th>文档文件名</th>
+                        <th style={{ width: '110px', textAlign: 'right' }}>收录段落</th>
+                        {canDeleteKb && <th style={{ width: '150px', textAlign: 'right' }}>操作</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {kbDocuments.map((doc) => {
+                        const confirming = deleteDocConfirmName === doc.doc_name;
+                        const isDeletingThis = deletingDocName === doc.doc_name;
+                        return (
+                          <tr key={doc.doc_name}>
+                            <td>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
+                                <FileText size={13} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />
+                                <span
+                                  style={{ fontWeight: 500, color: 'var(--color-text)', wordBreak: 'break-all' }}
+                                  title={doc.doc_name}
+                                >
+                                  {doc.doc_name}
+                                </span>
+                              </div>
+                            </td>
+                            <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                              <span className="bm-badge bm-badge-neutral">{doc.chunks_count} 段</span>
+                            </td>
+                            {canDeleteKb && (
+                              <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                {confirming ? (
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(deletingDocName)}
+                                      onClick={() => void handleDeleteKbDocument(selectedKb.id, doc.doc_name)}
+                                      className="bm-btn bm-btn-danger bm-btn-sm"
+                                      style={{ height: '24px', padding: '0 8px' }}
+                                    >
+                                      {isDeletingThis ? '删除中' : '确认删除'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(deletingDocName)}
+                                      onClick={() => setDeleteDocConfirmName('')}
+                                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                                      style={{ height: '24px', padding: '0 8px' }}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(deletingDocName)}
+                                    onClick={() => setDeleteDocConfirmName(doc.doc_name)}
+                                    className="bm-btn bm-btn-ghost bm-btn-sm"
+                                    style={{ height: '24px', padding: '0 8px', color: 'var(--color-danger)' }}
+                                    title="从知识库中删除此文档"
+                                  >
+                                    <Trash2 size={12} />
+                                    <span>删除</span>
+                                  </button>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* b) 资料检索卡片（只读成员默认展开，管理员按需展开验证） */}
             <section className={showSearchTest ? 'bm-card bm-card-pad' : 'bm-card bm-card-pad-sm'}>
               <div
                 className="bm-card-header"
@@ -1792,20 +2141,22 @@ export default function KnowledgePage() {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <h3 className="bm-section-title">
                     <Search size={15} color="var(--color-primary)" />
-                    <span>资料检索效果测试（可选验证）</span>
+                    <span>{canUploadKb ? '资料检索效果测试（可选验证）' : '知识库内容检索'}</span>
                   </h3>
                   {!showSearchTest && searchResults !== null && (
                     <span className="bm-badge bm-badge-neutral">上次命中 {searchResults.length} 段</span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowSearchTest((prev) => !prev)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  {showSearchTest ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                  <span>{showSearchTest ? '收起' : '展开测试'}</span>
-                </button>
+                {canUploadKb && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSearchTest((prev) => !prev)}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                  >
+                    {showSearchTest ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    <span>{showSearchTest ? '收起' : '展开测试'}</span>
+                  </button>
+                )}
               </div>
 
               {showSearchTest && (
@@ -1883,7 +2234,7 @@ export default function KnowledgePage() {
                   ) : (
                     <Search size={14} />
                   )}
-                  <span>{searching ? '搜索中...' : '搜索测试'}</span>
+                  <span>{searching ? '搜索中...' : canUploadKb ? '搜索测试' : '检索资料'}</span>
                 </button>
               </div>
 
@@ -1917,7 +2268,7 @@ export default function KnowledgePage() {
                   }}
                 >
                   <span>{searchError}</span>
-                  {searchError.includes('Embedding') && (
+                  {canManageLlm && isEmbeddingConfigError(searchError) && (
                     <button
                       type="button"
                       onClick={() => navigate('/settings?tab=llm')}
@@ -1958,8 +2309,12 @@ export default function KnowledgePage() {
                       }}
                     >
                       {selectedKb.doc_count === 0
-                        ? '当前知识库还没有上传过资料，请先在上方上传文件后再试'
-                        : '没找到匹配度较高的段落，可换个关键词试试，或补充上传相关资料'}
+                        ? canUploadKb
+                          ? '当前知识库还没有上传过资料，请先在上方上传文件后再试'
+                          : '当前知识库暂未录入资料，请联系管理员上传文档'
+                        : canUploadKb
+                          ? '没找到匹配度较高的段落，可换个关键词试试，或补充上传相关资料'
+                          : '没找到匹配度较高的段落，可换个关键词试试'}
                     </div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -2039,19 +2394,31 @@ export default function KnowledgePage() {
           <section className="bm-card bm-empty" style={{ padding: isMobile ? '36px 16px' : '64px 24px' }}>
             <BookOpen size={40} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
             <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              {isMobile ? '请先在上方选择或新建一个企业知识库' : '请先在左侧选择或新建一个企业知识库'}
+              {canCreateKb
+                ? isMobile
+                  ? '请先在上方选择或新建一个企业知识库'
+                  : '请先在左侧选择或新建一个企业知识库'
+                : knowledgeBases.length > 0
+                  ? isMobile
+                    ? '请在上方选择一个企业知识库'
+                    : '请在左侧选择一个企业知识库'
+                  : '企业知识库暂未建立'}
             </div>
-            <div style={{ fontSize: '13px', marginBottom: '18px' }}>
-              按资质、业绩或历史标书分类创建，便于写作时引用
+            <div style={{ fontSize: '13px', marginBottom: canCreateKb ? '18px' : 0 }}>
+              {canCreateKb
+                ? '按资质、业绩或历史标书分类创建，便于写作时引用'
+                : '管理员上传企业资质、业绩与技术方案后，您可在此检索并在编标时自动引用'}
             </div>
-            <button
-              type="button"
-              onClick={() => setShowCreateForm(true)}
-              className="bm-btn bm-btn-primary"
-            >
-              <Plus size={15} />
-              <span>立即新建知识库</span>
-            </button>
+            {canCreateKb && (
+              <button
+                type="button"
+                onClick={() => setShowCreateForm(true)}
+                className="bm-btn bm-btn-primary"
+              >
+                <Plus size={15} />
+                <span>立即新建知识库</span>
+              </button>
+            )}
           </section>
         )}
       </div>

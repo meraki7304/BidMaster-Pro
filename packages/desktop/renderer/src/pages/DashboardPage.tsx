@@ -22,17 +22,23 @@ import {
   RefreshCw,
   Trash2,
   RotateCcw,
+  Archive,
+  Settings,
+  Sparkles,
+  User,
 } from 'lucide-react';
 import {
   getApiErrorMessage,
   getValidStoredToken,
+  llmApi,
   projectApi,
   type BackgroundTaskResponse,
   type Project,
 } from '../services/api';
-import { useAppStore } from '../stores/appStore';
+import { canReadAllProjects, useAppStore, type ProjectScope } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { useResponsive } from '../hooks/useResponsive';
+import { hasPermission } from '../utils/permissions';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
@@ -223,6 +229,28 @@ function formatRecentActivity(value?: string | null): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+function getProjectOwnerBadge(
+  project: Project,
+  currentUserId: string | null | undefined,
+  scope: ProjectScope,
+  authRequired: boolean,
+): { label: string; isOther: boolean } | null {
+  if (!authRequired) return null;
+  const isOther = Boolean(project.user_id && currentUserId && project.user_id !== currentUserId);
+  if (scope !== 'all' && !isOther) return null;
+  const rawName = (project.owner_name || project.owner_email || '').trim();
+  if (!isOther) {
+    return {
+      label: rawName ? `负责人：${rawName}（我）` : '我的项目',
+      isOther: false,
+    };
+  }
+  return {
+    label: `负责人：${rawName || '其他成员'}`,
+    isOther: true,
+  };
+}
+
 export default function DashboardPage() {
   const { isMobile } = useResponsive();
   const {
@@ -230,12 +258,20 @@ export default function DashboardPage() {
     projectsLoaded,
     projectsLoading,
     projectsError,
+    projectScope,
+    user,
+    authRequired,
     refreshProjects,
     upsertProject,
     removeProject,
     setCurrentProject,
     currentProjectId,
   } = useAppStore();
+  const canSwitchScope = canReadAllProjects(user, authRequired);
+  const canDeleteProject = hasPermission(user, 'project.delete', authRequired);
+  const canCreateProject = hasPermission(user, 'project.create', authRequired);
+  const canUpdateProject = hasPermission(user, 'project.update', authRequired);
+  const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
   const [showCreate, setShowCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -244,8 +280,11 @@ export default function DashboardPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
+  const [llmReady, setLlmReady] = useState<boolean | null>(null);
+  const [llmGuideDismissed, setLlmGuideDismissed] = useState(false);
   const activeTasks = useTaskStore((s) => s.activeTasks);
   const navigate = useNavigate();
 
@@ -267,10 +306,20 @@ export default function DashboardPage() {
 
   const loadProjects = async () => {
     try {
-      await refreshProjects('mine');
+      await refreshProjects();
     } catch (e) {
       console.error('加载项目列表失败', e);
     }
+  };
+
+  const handleSwitchScope = (nextScope: ProjectScope) => {
+    if (!canSwitchScope) return;
+    if (nextScope === projectScope && projectsLoaded) return;
+    setConfirmDeleteId(null);
+    setActionError('');
+    void refreshProjects(nextScope).catch((e) => {
+      console.error('切换项目视角失败', e);
+    });
   };
 
   useEffect(() => {
@@ -282,17 +331,29 @@ export default function DashboardPage() {
     if (!state.projectsLoading) {
       void loadProjects();
     }
+    let cancelled = false;
+    llmApi
+      .getReadiness()
+      .then((res) => {
+        if (!cancelled && typeof res.data?.llm_ready === 'boolean') {
+          setLlmReady(res.data.llm_ready);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleDeleteProject = async (projectId: string) => {
-    if (deletingId) return;
+    if (!canDeleteProject || deletingId) return;
     setDeletingId(projectId);
     setActionError('');
     try {
       await projectApi.delete(projectId);
       removeProject(projectId);
       setConfirmDeleteId(null);
-      void refreshProjects('mine').catch(() => undefined);
+      void refreshProjects().catch(() => undefined);
     } catch (e) {
       setActionError(getApiErrorMessage(e, '删除项目失败'));
     } finally {
@@ -300,13 +361,27 @@ export default function DashboardPage() {
     }
   };
 
+  const handleArchiveProject = async (projectId: string) => {
+    if (!canUpdateProject || archivingId || restoringId || deletingId) return;
+    setArchivingId(projectId);
+    setActionError('');
+    try {
+      await projectApi.updateStatus(projectId, 'archived');
+      await refreshProjects();
+    } catch (e) {
+      setActionError(getApiErrorMessage(e, '归档项目失败'));
+    } finally {
+      setArchivingId(null);
+    }
+  };
+
   const handleRestoreArchivedProject = async (projectId: string) => {
-    if (restoringId) return;
+    if (!canUpdateProject || restoringId || archivingId || deletingId) return;
     setRestoringId(projectId);
     setActionError('');
     try {
       await projectApi.updateStatus(projectId, 'created');
-      await refreshProjects('mine');
+      await refreshProjects();
     } catch (e) {
       setActionError(getApiErrorMessage(e, '恢复归档项目失败'));
     } finally {
@@ -316,7 +391,7 @@ export default function DashboardPage() {
 
   const handleCreateProject = async () => {
     const trimmed = newProjectName.trim();
-    if (!trimmed || creating) return;
+    if (!canCreateProject || !trimmed || creating) return;
     setCreating(true);
     setCreateError('');
     try {
@@ -328,13 +403,16 @@ export default function DashboardPage() {
           name: res.data?.name || trimmed,
           status: res.data?.status || 'created',
           created_at: res.data?.created_at || new Date().toISOString(),
+          user_id: res.data?.user_id ?? user?.id ?? null,
+          owner_name: res.data?.owner_name || user?.name,
+          owner_email: res.data?.owner_email || user?.email,
           workflow: res.data?.workflow,
         });
         setCurrentProject(newId);
       }
       setNewProjectName('');
       setShowCreate(false);
-      void refreshProjects('mine').catch(() => undefined);
+      void refreshProjects().catch(() => undefined);
     } catch (e) {
       console.error('创建项目失败', e);
       setCreateError(getApiErrorMessage(e, '创建项目失败，请检查服务连接'));
@@ -344,6 +422,9 @@ export default function DashboardPage() {
   };
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
+  const currentProjectOwnerBadge = currentProject
+    ? getProjectOwnerBadge(currentProject, user?.id, projectScope, authRequired)
+    : null;
   const currentProjectTasks = currentProject ? activeTasksByProject.get(currentProject.id) || [] : [];
   const currentProjectPrimaryTask = pickPrimaryTask(currentProjectTasks);
   const currentWorkflow = getProjectWorkflowState(currentProject);
@@ -366,10 +447,17 @@ export default function DashboardPage() {
     const q = searchQuery.trim().toLowerCase();
     return projects.filter((p) => {
       if (!matchesStatusFilter(p, statusFilter)) return false;
-      if (q && !p.name.toLowerCase().includes(q)) return false;
+      if (q) {
+        const nameHit = p.name.toLowerCase().includes(q);
+        const ownerHit =
+          projectScope === 'all' &&
+          ((p.owner_name || '').toLowerCase().includes(q) ||
+            (p.owner_email || '').toLowerCase().includes(q));
+        if (!nameHit && !ownerHit) return false;
+      }
       return true;
     });
-  }, [projects, statusFilter, searchQuery]);
+  }, [projects, statusFilter, searchQuery, projectScope]);
 
   const kpiCards: Array<{
     key: StatusFilter;
@@ -433,24 +521,99 @@ export default function DashboardPage() {
             管理投标项目与实时进度
           </p>
         </div>
-        <div className="bm-page-header-actions">
-          <button
-            type="button"
-            onClick={() => {
-              setShowCreate(true);
-              setNewProjectName('');
-              setCreateError('');
-            }}
-            className="bm-btn bm-btn-primary"
-          >
-            <Plus size={15} />
-            <span>新建项目</span>
-          </button>
+        <div className="bm-page-header-actions" style={{ gap: '10px', flexWrap: 'wrap' }}>
+          {canSwitchScope && (
+            <div
+              className="bm-segmented"
+              role="tablist"
+              aria-label="项目视角切换"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={projectScope === 'mine'}
+                disabled={projectsLoading && projectScope === 'mine'}
+                onClick={() => handleSwitchScope('mine')}
+                className={`bm-segmented-item${projectScope === 'mine' ? ' is-active' : ''}`}
+                style={{ height: '30px', padding: '0 12px', fontSize: '12.5px' }}
+              >
+                我的项目
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={projectScope === 'all'}
+                disabled={projectsLoading && projectScope === 'all'}
+                onClick={() => handleSwitchScope('all')}
+                className={`bm-segmented-item${projectScope === 'all' ? ' is-active' : ''}`}
+                style={{ height: '30px', padding: '0 12px', fontSize: '12.5px' }}
+              >
+                全部项目
+              </button>
+            </div>
+          )}
+          {canCreateProject && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowCreate(true);
+                setNewProjectName('');
+                setCreateError('');
+              }}
+              className="bm-btn bm-btn-primary"
+            >
+              <Plus size={15} />
+              <span>新建项目</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* 2. Top-Pinned Focused Current Project Card */}
       <PageHelpGuide moduleKey="dashboard" />
+
+      {llmReady === false && !llmGuideDismissed && (
+        <div
+          className="bm-callout bm-callout-warning"
+          style={{
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 280px' }}>
+            <Sparkles size={16} style={{ flexShrink: 0 }} />
+            <span>
+              {canManageLlm
+                ? '还差一步即可启用 AI 编标：当前尚未配置对话模型，填入 1 个 AI 平台的密钥即可开始自动解读与撰写标书。'
+                : '当前尚未配置对话模型，暂时无法使用 AI 解读与撰写标书，请联系管理员完成配置。'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            {canManageLlm && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=llm')}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Settings size={13} />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLlmGuideDismissed(true)}
+              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              title="暂时收起"
+              aria-label="暂时收起模型配置提示"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {currentProject && (
         <section
@@ -554,6 +717,15 @@ export default function DashboardPage() {
                     </span>
                   );
                 })()}
+                {currentProjectOwnerBadge && (
+                  <span
+                    className={`bm-badge ${currentProjectOwnerBadge.isOther ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                    style={{ height: '21px', fontSize: '11.5px', gap: '4px' }}
+                  >
+                    <User size={11} />
+                    <span>{currentProjectOwnerBadge.label}</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -566,7 +738,7 @@ export default function DashboardPage() {
                 width: isMobile ? '100%' : undefined,
               }}
             >
-              {isCurrentArchived && (
+              {isCurrentArchived && canUpdateProject && (
                 <button
                   type="button"
                   disabled={restoringId === currentProject.id}
@@ -886,7 +1058,7 @@ export default function DashboardPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <h3 className="bm-section-title">
               <FolderOpen size={16} color="var(--color-primary)" />
-              <span>项目列表</span>
+              <span>{canSwitchScope && projectScope === 'all' ? '全部项目' : '项目列表'}</span>
             </h3>
             <div
               className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
@@ -925,7 +1097,7 @@ export default function DashboardPage() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜索项目名称..."
+                placeholder={projectScope === 'all' ? '搜索项目名称或负责人...' : '搜索项目名称...'}
                 className="bm-input bm-input-sm"
                 style={{ paddingRight: searchQuery ? '28px' : '10px' }}
               />
@@ -1134,23 +1306,25 @@ export default function DashboardPage() {
               <FolderOpen size={20} />
             </div>
             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '4px' }}>
-              还没有投标项目
+              {canSwitchScope && projectScope === 'all' ? '团队还没有投标项目' : '还没有投标项目'}
             </div>
             <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
               新建项目后即可上传招标文件开始编标
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setShowCreate(true);
-                setNewProjectName('');
-                setCreateError('');
-              }}
-              className="bm-btn bm-btn-primary"
-            >
-              <Plus size={15} />
-              <span>创建第一个项目</span>
-            </button>
+            {canCreateProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreate(true);
+                  setNewProjectName('');
+                  setCreateError('');
+                }}
+                className="bm-btn bm-btn-primary"
+              >
+                <Plus size={15} />
+                <span>创建第一个项目</span>
+              </button>
+            )}
           </div>
         ) : filteredProjects.length === 0 ? (
           <div className="bm-empty" style={{ padding: '36px 20px' }}>
@@ -1181,8 +1355,10 @@ export default function DashboardPage() {
               const createdDate = formatCreatedDate(project.created_at);
               const recentActivity = formatRecentActivity(project.updated_at);
               const isArchived = project.status === 'archived';
-              const isConfirmingDelete = confirmDeleteId === project.id;
+              const ownerBadge = getProjectOwnerBadge(project, user?.id, projectScope, authRequired);
+              const isConfirmingDelete = canDeleteProject && confirmDeleteId === project.id;
               const isDeleting = deletingId === project.id;
+              const isArchiving = archivingId === project.id;
               const isRestoring = restoringId === project.id;
               const projTasks = activeTasksByProject.get(project.id) || [];
               const primaryTask = pickPrimaryTask(projTasks);
@@ -1258,6 +1434,22 @@ export default function DashboardPage() {
                         {isActive && (
                           <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>
                             当前项目
+                          </span>
+                        )}
+                        {ownerBadge && (
+                          <span
+                            className={`bm-badge ${ownerBadge.isOther ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                            style={{
+                              height: '20px',
+                              fontSize: '11px',
+                              gap: '4px',
+                              background: ownerBadge.isOther ? '#eff6ff' : undefined,
+                              color: ownerBadge.isOther ? '#1d4ed8' : undefined,
+                              borderColor: ownerBadge.isOther ? '#bfdbfe' : undefined,
+                            }}
+                          >
+                            <User size={10} />
+                            <span>{ownerBadge.label}</span>
                           </span>
                         )}
                       </div>
@@ -1512,19 +1704,36 @@ export default function DashboardPage() {
                       </>
                     ) : (
                       <>
-                        {isArchived && (
+                        {isArchived && canUpdateProject && (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleRestoreArchivedProject(project.id);
                             }}
-                            disabled={Boolean(restoringId) || Boolean(deletingId)}
+                            disabled={Boolean(restoringId) || Boolean(archivingId) || Boolean(deletingId)}
                             className="bm-btn bm-btn-secondary bm-btn-sm"
                             title="恢复归档项目为正常推进状态"
                           >
                             <RotateCcw size={12} />
                             <span>{isRestoring ? '恢复中...' : '恢复'}</span>
+                          </button>
+                        )}
+
+                        {!isArchived && canUpdateProject && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleArchiveProject(project.id);
+                            }}
+                            disabled={Boolean(archivingId) || Boolean(restoringId) || Boolean(deletingId)}
+                            className="bm-btn bm-btn-ghost bm-btn-sm"
+                            style={{ color: 'var(--color-text-secondary)' }}
+                            title="归档项目（移入已完成/已归档，随时可恢复）"
+                          >
+                            <Archive size={13} />
+                            <span>{isArchiving ? '归档中...' : '归档'}</span>
                           </button>
                         )}
 
@@ -1541,21 +1750,23 @@ export default function DashboardPage() {
                           <ArrowRight size={13} />
                         </button>
 
-                        <button
-                          type="button"
-                          aria-label={`删除项目 ${project.name}`}
-                          title="删除项目"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActionError('');
-                            setConfirmDeleteId(project.id);
-                          }}
-                          disabled={Boolean(deletingId)}
-                          className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
-                          style={{ color: 'var(--color-text-muted)' }}
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                        {canDeleteProject && (
+                          <button
+                            type="button"
+                            aria-label={`删除项目 ${project.name}`}
+                            title="删除项目"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActionError('');
+                              setConfirmDeleteId(project.id);
+                            }}
+                            disabled={Boolean(deletingId)}
+                            className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
+                            style={{ color: 'var(--color-text-muted)' }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
                       </>
                     )}
                   </div>

@@ -57,11 +57,14 @@ _LOGIN_RATE_LIMIT_MAX_BUCKETS = 10_000
 _login_failures_by_ip: dict[str, list[float]] = defaultdict(list)
 _login_failures_by_email: dict[str, list[float]] = defaultdict(list)
 
-# 自动建号禁止通过配置误赋 admin 权限，防止外网租户全员提权
+# 自动建号禁止通过配置误赋 admin 权限，防止外网租户全员提权；双角色体系统一落位为 member
 _ALLOWED_AUTO_PROVISION_ROLES = {
-    UserRole.PROJECT_MANAGER.value,
-    UserRole.WRITER.value,
-    UserRole.REVIEWER.value,
+    UserRole.MEMBER.value,
+}
+_LEGACY_AUTO_PROVISION_ROLE_ALIASES = {
+    "project_manager",
+    "writer",
+    "reviewer",
 }
 
 
@@ -397,12 +400,15 @@ def _build_feishu_placeholder_email(open_id: str) -> str:
 
 
 def _resolve_feishu_default_role_name() -> str:
-    raw = (get_settings().feishu_default_role or UserRole.WRITER.value).strip().lower()
+    raw = (get_settings().feishu_default_role or UserRole.MEMBER.value).strip().lower()
     if raw in _ALLOWED_AUTO_PROVISION_ROLES:
         return raw
+    if raw in _LEGACY_AUTO_PROVISION_ROLE_ALIASES:
+        logger.info("BMP_FEISHU_DEFAULT_ROLE=%s 已按双角色体系归一化为 member", raw)
+        return UserRole.MEMBER.value
     if raw == UserRole.ADMIN.value:
-        logger.warning("BMP_FEISHU_DEFAULT_ROLE 不允许设为 admin，已安全回退为 writer")
-    return UserRole.WRITER.value
+        logger.warning("BMP_FEISHU_DEFAULT_ROLE 不允许设为 admin，已安全回退为 member")
+    return UserRole.MEMBER.value
 
 
 async def _find_or_provision_feishu_user(
@@ -542,9 +548,9 @@ async def _find_or_provision_feishu_user(
     ).scalar_one_or_none()
     if role_obj is None:
         role_obj = (
-            await db.execute(select(RBACRole).where(RBACRole.name == UserRole.WRITER.value))
+            await db.execute(select(RBACRole).where(RBACRole.name == UserRole.MEMBER.value))
         ).scalar_one_or_none()
-        default_role_name = UserRole.WRITER.value
+        default_role_name = UserRole.MEMBER.value
 
     user_email = real_email or _build_feishu_placeholder_email(open_id)
     final_name = display_name or f"飞书用户_{open_id[-6:]}"

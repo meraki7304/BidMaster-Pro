@@ -410,23 +410,28 @@ async def _do_parse(task, project_id: str) -> dict:
             from services.routers.projects import advance_project_status
 
             advance_project_status(project, ProjectStatus.INTERPRETING.value)
-            await db.flush()
-
             combined = "\n\n".join(d.parsed_content for d in parsed_docs if d.parsed_content)
-            # 章节检测失败不应连累已解析文本（此前异常会导致整个事务回滚）
+            first_doc_metadata = parsed_docs[0].doc_metadata if parsed_docs else {}
+            parsed_docs_count = len(parsed_docs)
+            # 先提交已解析文档并释放 SQLite WAL 写锁，避免在后续章节检测（可能触发 LLM 调用）期间长期持锁
+            await db.commit()
+
+            # 章节检测失败不应连累已解析文本；未配置对话模型时仅使用纯正则检测，避免触发无效 LLM 调用
             try:
-                detector = SectionDetector(llm_gateway=get_llm_gateway())
+                gw = get_llm_gateway()
+                has_creds = bool(
+                    getattr(gw, "has_valid_credentials", lambda: True)()
+                )
+                detector = SectionDetector(llm_gateway=gw if has_creds else None)
                 sections = await detector.detect_async(combined)
             except Exception as e:
                 logger.warning(f"[标书解析] 章节检测失败，已跳过: {e}")
                 sections = []
 
             if task.cancel_event.is_set():
-                await db.rollback()
                 return {"success": False, "error": "任务已取消"}
 
-            # 章节检测结果落库：此前只放在任务返回值里，刷新后 /analysis 的
-            # sections 恒为空；若本轮未检测到章节且已有 analysis，则清空旧 sections
+            # 章节检测结果单独短事务落库
             analysis_result = await db.execute(
                 select(Analysis).where(Analysis.project_id == project.id)
             )
@@ -448,8 +453,8 @@ async def _do_parse(task, project_id: str) -> dict:
                 "tables_count": tables_count,
                 "sections_count": len(sections),
                 "sections": sections,
-                "doc_metadata": parsed_docs[0].doc_metadata if parsed_docs else {},
-                "documents_parsed": len(parsed_docs),
+                "doc_metadata": first_doc_metadata,
+                "documents_parsed": parsed_docs_count,
                 "warnings": errors,
             }
         except Exception:

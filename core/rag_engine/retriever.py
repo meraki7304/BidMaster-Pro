@@ -72,12 +72,15 @@ class HybridRetriever:
 
     def _tokenize(self, text: str) -> list[str]:
         tokens: list[str] = []
-        for char in text:
-            if "\u4e00" <= char <= "\u9fff":
-                tokens.append(char)
+        for match in re.finditer(
+            r"[\u4e00-\u9fff]|[a-zA-Z0-9]+(?:[._/-][a-zA-Z0-9]+)*",
+            text or "",
+        ):
+            tok = match.group(0)
+            if len(tok) == 1 and "\u4e00" <= tok <= "\u9fff":
+                tokens.append(tok)
             else:
-                for word in re.findall(r"[a-zA-Z0-9]+", char):
-                    tokens.append(word.lower())
+                tokens.append(tok.lower())
         return tokens
 
     def _build_tfidf(self, docs: list[str]) -> None:

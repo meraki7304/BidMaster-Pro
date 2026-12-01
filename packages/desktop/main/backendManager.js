@@ -467,6 +467,29 @@ class BackendManager {
     this.recentLogs = [];
     this.generation = 0;
     this.startPromise = null;
+    this._statusListeners = new Set();
+  }
+
+  onStatusChange(listener) {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    this._statusListeners.add(listener);
+    return () => {
+      this._statusListeners.delete(listener);
+    };
+  }
+
+  _notifyStatus() {
+    if (!this._statusListeners || this._statusListeners.size === 0) return;
+    const snapshot = this.getStatus();
+    for (const listener of this._statusListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // 忽略单个监听异常，避免影响后端主生命周期
+      }
+    }
   }
 
   hasManagedProcess() {
@@ -805,7 +828,7 @@ class BackendManager {
       return this.refreshStatus();
     }
 
-    if ((configuredPortChanged || hostChanged) && this.hasManagedProcess()) {
+    if (this.hasManagedProcess()) {
       await this.stop();
     }
 
@@ -833,6 +856,7 @@ class BackendManager {
     this.webDistDir = this.resolveWebDistDir();
     this.state = 'starting';
     this.error = null;
+    this._notifyStatus();
 
     const run = async () => {
       // 1. 探测/分配实际可用端口（自动避让 Docker PostgreSQL 服务端或其他端口占用）
@@ -855,6 +879,7 @@ class BackendManager {
         this.source = 'external';
         this.health = resolved.existingHealth || { status: 'ok' };
         this.error = null;
+        this._notifyStatus();
         return this.getStatus();
       }
 
@@ -866,6 +891,7 @@ class BackendManager {
         this.source = 'none';
         this.health = null;
         this.error = '已通过 BMP_NO_AUTO_BACKEND=1 禁用自动启动本地后端';
+        this._notifyStatus();
         return this.getStatus();
       }
 
@@ -878,6 +904,7 @@ class BackendManager {
         this.source = 'none';
         this.health = null;
         this.error = '未检测到内置本地服务，请检查安装目录或切换到远程服务器模式';
+        this._notifyStatus();
         return this.getStatus();
       }
 
@@ -896,6 +923,7 @@ class BackendManager {
           cwd: launch.cwd,
           env: childEnv,
           windowsHide: true,
+          detached: process.platform !== 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -903,6 +931,7 @@ class BackendManager {
         this.managed = false;
         this.pid = null;
         this.error = `启动本地后端失败: ${err instanceof Error ? err.message : String(err)}`;
+        this._notifyStatus();
         return this.getStatus();
       }
 
@@ -929,6 +958,7 @@ class BackendManager {
           if (gen === this.generation) {
             this.state = 'error';
             this.error = `无法启动本地后端进程（${launch.command}）: ${err.message}`;
+            this._notifyStatus();
           }
         }
       });
@@ -943,6 +973,7 @@ class BackendManager {
             this.state = 'error';
             const tail = this.recentLogs.slice(-3).join(' | ');
             this.error = `本地后端进程异常退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}）${tail ? `：${tail}` : ''}`;
+            this._notifyStatus();
           }
         }
       });
@@ -965,6 +996,7 @@ class BackendManager {
           this.state = 'running';
           this.health = probe.data || { status: 'ok' };
           this.error = null;
+          this._notifyStatus();
           return this.getStatus();
         }
 
@@ -972,8 +1004,17 @@ class BackendManager {
       }
 
       if (gen === this.generation && this.state === 'starting') {
+        // 启动超时前先彻底终止残留子进程，避免后续重试泄漏僵尸后端锁死 SQLite
+        const timedOutChild = this.child;
+        const wasManaged = this.managed;
+        this.child = null;
+        this.pid = null;
+        this.managed = false;
+        this.health = null;
         this.state = 'error';
         this.error = '本地后端启动超时（25秒内未响应健康检查），请检查端口占用或依赖环境';
+        await this._terminateChildProcess(timedOutChild, wasManaged);
+        this._notifyStatus();
       }
       return this.getStatus();
     };
@@ -1000,6 +1041,7 @@ class BackendManager {
     this.source = 'remote';
     this.health = null;
     this.error = null;
+    this._notifyStatus();
     return this.getStatus();
   }
 
@@ -1056,22 +1098,12 @@ class BackendManager {
   }
 
   /**
-   * 异步可靠终止托管的子进程树（Windows 下使用 taskkill /T /F 兜底）。
+   * 终止指定的托管子进程及其进程组（Windows 使用 taskkill /T /F，POSIX 使用进程组信号兜底）。
+   * @param {import('child_process').ChildProcess | null} child
+   * @param {boolean} wasManaged
    */
-  async stop() {
-    this.generation += 1;
-    const child = this.child;
+  async _terminateChildProcess(child, wasManaged) {
     const pid = child ? child.pid : null;
-    const wasManaged = this.managed;
-
-    this.child = null;
-    this.pid = null;
-    this.managed = false;
-    this.health = null;
-    if (this.mode === 'local') {
-      this.state = 'stopped';
-    }
-
     if (!wasManaged || !child || !pid || child.exitCode !== null) {
       return;
     }
@@ -1085,6 +1117,20 @@ class BackendManager {
       return;
     }
 
+    const sendPosixSignal = (sig) => {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // 非进程组领头或已退出时回退单进程 kill
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+
     await new Promise((resolve) => {
       let finished = false;
       const done = () => {
@@ -1094,11 +1140,7 @@ class BackendManager {
         }
       };
       const timer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        sendPosixSignal('SIGKILL');
         done();
       }, 2000);
 
@@ -1108,12 +1150,32 @@ class BackendManager {
       });
 
       try {
-        child.kill('SIGTERM');
+        sendPosixSignal('SIGTERM');
       } catch {
         clearTimeout(timer);
         done();
       }
     });
+  }
+
+  /**
+   * 异步可靠终止托管的子进程树（Windows 下使用 taskkill /T /F，POSIX 下终止整个进程组）。
+   */
+  async stop() {
+    this.generation += 1;
+    const child = this.child;
+    const wasManaged = this.managed;
+
+    this.child = null;
+    this.pid = null;
+    this.managed = false;
+    this.health = null;
+    if (this.mode === 'local') {
+      this.state = 'stopped';
+    }
+
+    await this._terminateChildProcess(child, wasManaged);
+    this._notifyStatus();
   }
 
   /**
@@ -1144,9 +1206,13 @@ class BackendManager {
       }
     } else {
       try {
-        child.kill('SIGKILL');
+        process.kill(-pid, 'SIGKILL');
       } catch {
-        // ignore
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
       }
     }
   }

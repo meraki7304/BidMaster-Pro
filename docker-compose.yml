@@ -15,9 +15,10 @@ services:
     environment:
       POSTGRES_DB: bidmaster
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}
     ports:
-      - "15432:5432"
+      # 仅绑定本机回环地址，防止数据库端口直接暴露公网
+      - "127.0.0.1:15432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -35,7 +36,7 @@ services:
       - "8000:8000"
     environment:
       BMP_DB_TYPE: postgresql
-      BMP_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/bidmaster
+      BMP_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}@postgres:5432/bidmaster
       BMP_DEBUG: ${BMP_DEBUG:-false}
       BMP_ADMIN_EMAIL: ${BMP_ADMIN_EMAIL:-}
       BMP_ADMIN_PASSWORD: ${BMP_ADMIN_PASSWORD:-}
@@ -50,7 +51,7 @@ services:
       BMP_FEISHU_ALLOWED_TENANT_KEY: ${BMP_FEISHU_ALLOWED_TENANT_KEY:-}
       BMP_FEISHU_AUTO_PROVISION: ${BMP_FEISHU_AUTO_PROVISION:-true}
       BMP_FEISHU_AUTO_LINK_EMAIL: ${BMP_FEISHU_AUTO_LINK_EMAIL:-false}
-      BMP_FEISHU_DEFAULT_ROLE: ${BMP_FEISHU_DEFAULT_ROLE:-writer}
+      BMP_FEISHU_DEFAULT_ROLE: ${BMP_FEISHU_DEFAULT_ROLE:-member}
       BMP_FEISHU_SCOPE: ${BMP_FEISHU_SCOPE:-}
       BMP_FEISHU_AUTHORIZE_URL: ${BMP_FEISHU_AUTHORIZE_URL:-https://accounts.feishu.cn/open-apis/authen/v1/authorize}
       BMP_FEISHU_API_BASE: ${BMP_FEISHU_API_BASE:-https://open.feishu.cn}
@@ -59,6 +60,7 @@ services:
       BMP_UPLOADS_DIR: /app/uploads
       BMP_EXPORTS_DIR: /app/exports
       BMP_CHECKPOINTS_DIR: /app/checkpoints
+      BMP_COMPANY_ASSETS_DIR: /app/data/company_assets
     depends_on:
       postgres:
         condition: service_healthy
@@ -70,6 +72,7 @@ services:
       retries: 3
       start_period: 30s
     volumes:
+      - ./data:/app/data
       - ./projects:/app/projects
       - ./chroma_db:/app/chroma_db
       - ./exports:/app/exports

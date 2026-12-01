@@ -5,6 +5,46 @@ export interface PermissionUserLike {
   permissions?: string[] | null;
 }
 
+export const SYSTEM_ROLES = {
+  ADMIN: 'admin',
+  MEMBER: 'member',
+} as const;
+
+export type SystemRoleName = (typeof SYSTEM_ROLES)[keyof typeof SYSTEM_ROLES];
+
+export const MEMBER_DEFAULT_PERMISSIONS: readonly string[] = [
+  'project.create',
+  'project.update',
+  'knowledge.search',
+  'company.read',
+] as const;
+
+export interface SystemRoleMeta {
+  name: SystemRoleName;
+  display_name: string;
+  description: string;
+}
+
+export const SYSTEM_ROLE_META: Record<SystemRoleName, SystemRoleMeta> = {
+  admin: {
+    name: 'admin',
+    display_name: '管理员',
+    description: '系统管理员，可查看与修改全部项目，管理公共资料库、资讯中心与系统配置',
+  },
+  member: {
+    name: 'member',
+    display_name: '普通成员',
+    description: '独立创建与编写个人标书项目，共享查看采集资讯，检索引用企业公开资料库',
+  },
+};
+
+export function getRoleDisplayLabel(roleName?: string | null): string {
+  const normalized = String(roleName || '').trim().toLowerCase();
+  if (normalized === SYSTEM_ROLES.ADMIN) return SYSTEM_ROLE_META.admin.display_name;
+  if (normalized === SYSTEM_ROLES.MEMBER || !normalized) return SYSTEM_ROLE_META.member.display_name;
+  return String(roleName).trim();
+}
+
 export const ADMIN_PERMISSIONS = {
   CONSOLE_VIEW: 'admin.console.view',
   PROJECTS_READ: 'admin.projects.read',
@@ -110,56 +150,38 @@ export const PERMISSION_CATEGORY_META: Record<string, PermissionCategoryMeta> = 
   project: {
     key: 'project',
     label: '标书项目管理',
-    description: '个人项目的创建、查看、状态更新与删除',
+    description: '个人项目的创建、状态更新与删除',
     order: 2,
-  },
-  interpret: {
-    key: 'interpret',
-    label: '招标文件解读',
-    description: '招标文件上传、解析与 AI 解读结果查看',
-    order: 3,
-  },
-  generate: {
-    key: 'generate',
-    label: '投标内容生成',
-    description: '标书大纲编排、正文生成与内容审阅',
-    order: 4,
-  },
-  check: {
-    key: 'check',
-    label: '标书合规审查',
-    description: '合规审查执行、结果导出与检查报告生成',
-    order: 5,
-  },
-  format: {
-    key: 'format',
-    label: 'Word 版式排版',
-    description: '文档自动排版、样式模板与格式化配置',
-    order: 6,
-  },
-  knowledge: {
-    key: 'knowledge',
-    label: '企业知识库',
-    description: '知识库创建、文档上传、检索与删除',
-    order: 7,
-  },
-  company: {
-    key: 'company',
-    label: '企业档案与证照库',
-    description: '企业基础信息、资质证照维护及敏感身份原件访问',
-    order: 8,
   },
   news: {
     key: 'news',
     label: '资讯与商机监控',
-    description: '招投标资讯浏览、采集与商机监控任务管理',
-    order: 9,
+    description: '共享招投标资讯与定时监控任务的删除管理',
+    order: 3,
+  },
+  knowledge: {
+    key: 'knowledge',
+    label: '企业知识库',
+    description: '企业共享知识库的创建、文档上传、检索引用与删除',
+    order: 4,
+  },
+  company: {
+    key: 'company',
+    label: '企业档案与证照库',
+    description: '企业公共档案、证照原件的查看引用、维护及敏感身份信息保护',
+    order: 5,
+  },
+  format: {
+    key: 'format',
+    label: 'Word 排版模板',
+    description: '自定义标书排版样式模板的新建、编辑与删除',
+    order: 6,
   },
   settings: {
     key: 'settings',
     label: '平台系统设置',
-    description: '模型供应商密钥、单价配置、智能体配置与账号角色 RBAC 管理',
-    order: 10,
+    description: '模型供应商密钥与单价配置、智能体与 Skill 配置、成员账号与权限管理',
+    order: 7,
   },
 };
 
@@ -313,4 +335,80 @@ export function resolveAdminTab(
     return normalized;
   }
   return visible[0].key;
+}
+
+export type SettingsTabKey =
+  | 'users'
+  | 'rbac'
+  | 'agents'
+  | 'preferences'
+  | 'templates'
+  | 'llm'
+  | 'usage'
+  | 'connection';
+
+export interface SettingsTabAccess {
+  authRequired: boolean;
+  isElectron: boolean;
+  canManageLlm: boolean;
+  canViewUsage: boolean;
+  canManageAgents: boolean;
+  canManageRbac: boolean;
+}
+
+export function getSettingsTabAccess(
+  user: PermissionUserLike | null | undefined,
+  authRequired: boolean,
+  isElectron: boolean,
+): SettingsTabAccess {
+  const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
+  const canManageAgents = hasPermission(user, 'settings.agent', authRequired);
+  const canManageRbac = authRequired && hasPermission(user, 'settings.rbac', authRequired);
+  const canViewUsage =
+    !authRequired || canManageLlm || hasPermission(user, ADMIN_PERMISSIONS.USAGE_READ, authRequired);
+  return {
+    authRequired,
+    isElectron,
+    canManageLlm,
+    canViewUsage,
+    canManageAgents,
+    canManageRbac,
+  };
+}
+
+export function getDefaultSettingsTab(access: SettingsTabAccess): SettingsTabKey {
+  if (access.canManageLlm) return 'llm';
+  if (access.canViewUsage) return 'usage';
+  if (access.canManageAgents) return 'agents';
+  if (access.canManageRbac) return 'users';
+  return 'preferences';
+}
+
+export function resolveSettingsTabParam(
+  param: string | null,
+  access: SettingsTabAccess,
+): SettingsTabKey | null {
+  const fallback = getDefaultSettingsTab(access);
+  if (param === 'preferences' || param === 'templates') {
+    return param;
+  }
+  if (param === 'llm') {
+    return access.canManageLlm ? 'llm' : fallback;
+  }
+  if (param === 'usage') {
+    return access.canViewUsage ? 'usage' : fallback;
+  }
+  if (param === 'agents' || param === 'skills') {
+    return access.canManageAgents ? 'agents' : fallback;
+  }
+  if (param === 'users') {
+    return access.canManageRbac ? 'users' : fallback;
+  }
+  if (param === 'rbac') {
+    return access.canManageRbac ? 'rbac' : fallback;
+  }
+  if (param === 'connection') {
+    return access.isElectron ? 'connection' : fallback;
+  }
+  return null;
 }

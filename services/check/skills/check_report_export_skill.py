@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html as html_lib
 import io
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -49,7 +51,17 @@ _STATUS_LABELS = {
 
 
 def _find_cjk_font() -> tuple[str, str] | None:
-    """返回首个可用的本地中文字体 (目录路径, 文件名)。"""
+    """优先复用 watermark 跨平台字体发现，返回首个可用的本地中文字体 (目录路径, 文件名)。"""
+    try:
+        from services.format.watermark import _discover_system_cjk_font_path
+
+        discovered = _discover_system_cjk_font_path()
+        if discovered and os.path.isfile(discovered):
+            p = Path(discovered)
+            return str(p.parent), p.name
+    except Exception:
+        pass
+
     for candidate in _CJK_FONT_CANDIDATES:
         if os.path.exists(candidate):
             p = Path(candidate)
@@ -62,6 +74,7 @@ def _render_html_to_pdf_bytes(html_content: str) -> bytes:
     import pymupdf
 
     font_info = _find_cjk_font()
+    tmp_font_dir: tempfile.TemporaryDirectory | None = None
     archive = None
     font_css = "body { font-family: sans-serif; font-size: 10pt; line-height: 1.5; color: #1f2937; }"
     if font_info:
@@ -72,6 +85,23 @@ def _render_html_to_pdf_bytes(html_content: str) -> bytes:
             "body, table, th, td, h1, h2, h3, p, li { font-family: BidCJK, sans-serif; }\n"
             "body { font-size: 10pt; line-height: 1.5; color: #1f2937; }"
         )
+    else:
+        # 零系统 CJK 字体容器兜底：提取 PyMuPDF 内置 china-ss 字体写入临时目录供 Story 加载
+        try:
+            from services.format.watermark import _load_pymupdf_cjk_font_bytes
+
+            font_bytes = _load_pymupdf_cjk_font_bytes()
+            tmp_font_dir = tempfile.TemporaryDirectory(prefix="bid_cjk_font_")
+            fallback_name = "china_ss.ttf"
+            (Path(tmp_font_dir.name) / fallback_name).write_bytes(font_bytes)
+            archive = pymupdf.Archive(tmp_font_dir.name)
+            font_css = (
+                f"@font-face {{ font-family: BidCJK; src: url({fallback_name}); }}\n"
+                "body, table, th, td, h1, h2, h3, p, li { font-family: BidCJK, sans-serif; }\n"
+                "body { font-size: 10pt; line-height: 1.5; color: #1f2937; }"
+            )
+        except Exception as exc:
+            logger.warning("加载内置 PyMuPDF china-ss 兜底字体失败，回退默认字体: %s", exc)
 
     user_css = (
         font_css
@@ -90,33 +120,37 @@ def _render_html_to_pdf_bytes(html_content: str) -> bytes:
         + ".footer { color: #6b7280; font-size: 8pt; margin-top: 16pt; border-top: 0.5pt solid #e5e7eb; padding-top: 6pt; }\n"
     )
 
-    story = pymupdf.Story(html=html_content, user_css=user_css, archive=archive)
-    buf = io.BytesIO()
-    writer = pymupdf.DocumentWriter(buf)
-    mediabox = pymupdf.paper_rect("a4")
-    where = mediabox + (36, 40, -36, -40)
-
-    more = 1
-    page_guard = 0
-    while more and page_guard < 100:
-        dev = writer.begin_page(mediabox)
-        more, _ = story.place(where)
-        story.draw(dev)
-        writer.end_page()
-        page_guard += 1
-    writer.close()
-
-    raw_bytes = buf.getvalue()
-    # 子集化嵌入字体并压缩，大幅减小 PDF 体积（避免嵌入整颗 10MB 字体）
-    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
     try:
+        story = pymupdf.Story(html=html_content, user_css=user_css, archive=archive)
+        buf = io.BytesIO()
+        writer = pymupdf.DocumentWriter(buf)
+        mediabox = pymupdf.paper_rect("a4")
+        where = mediabox + (36, 40, -36, -40)
+
+        more = 1
+        page_guard = 0
+        while more and page_guard < 100:
+            dev = writer.begin_page(mediabox)
+            more, _ = story.place(where)
+            story.draw(dev)
+            writer.end_page()
+            page_guard += 1
+        writer.close()
+
+        raw_bytes = buf.getvalue()
+        # 子集化嵌入字体并压缩，大幅减小 PDF 体积（避免嵌入整颗 10MB 字体）
+        doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
         try:
-            doc.subset_fonts()
-        except Exception:
-            pass
-        return doc.tobytes(garbage=4, deflate=True)
+            try:
+                doc.subset_fonts()
+            except Exception:
+                pass
+            return doc.tobytes(garbage=4, deflate=True)
+        finally:
+            doc.close()
     finally:
-        doc.close()
+        if tmp_font_dir is not None:
+            tmp_font_dir.cleanup()
 
 
 class CheckReportExportSkill(Skill):
@@ -180,7 +214,7 @@ class CheckReportExportSkill(Skill):
             return_bytes = bool(ctx.parameters.get("return_bytes", False))
             html_content = self._to_html(report_data, project_name, for_pdf=True)
             try:
-                pdf_bytes = _render_html_to_pdf_bytes(html_content)
+                pdf_bytes = await asyncio.to_thread(_render_html_to_pdf_bytes, html_content)
             except Exception as exc:
                 logger.exception("检查报告 PDF 导出失败: %s", exc)
                 return SkillResult(success=False, error=f"PDF 报告生成失败: {exc}")

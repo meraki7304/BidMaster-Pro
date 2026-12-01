@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { AlertTriangle, Loader2, RefreshCw, Server } from 'lucide-react';
 import AppLayout from './components/layout/AppLayout';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import DashboardPage from './pages/DashboardPage';
@@ -19,23 +20,167 @@ import {
   authApi,
   checkHealth,
   getApiBase,
+  getApiErrorMessage,
   getValidStoredToken,
   isElectronApp,
   isLocalApiBase,
   setApiBase,
   subscribeApiBase,
+  type BackendStatus,
   type HealthCheckResponse,
 } from './services/api';
 
+type ExtendedElectronAPI = NonNullable<Window['electronAPI']> & {
+  onBackendStatusChange?: (callback: (status: BackendStatus) => void) => (() => void) | void;
+};
+
+function formatFriendlyBackendError(rawError?: string | null): string {
+  const msg = String(rawError || '').trim();
+  if (!msg) {
+    return '本地服务启动异常或已意外退出，请点击右侧「一键重启本地服务」尝试恢复。';
+  }
+  if (/timeout|超时/i.test(msg)) {
+    return '本地服务启动超时（25 秒内未响应），可能是首次启动较慢或端口被占用，请点击「一键重启本地服务」重试。';
+  }
+  if (/ENOENT|无法启动本地后端进程/i.test(msg)) {
+    return `本地服务程序未能启动：${msg}`;
+  }
+  return msg;
+}
+
 function useBackendAuthSync() {
   const [apiBase, setCurrentApiBase] = useState<string>(() => getApiBase());
+  const [localBackendError, setLocalBackendError] = useState<string | null>(null);
+  const [restartingBackend, setRestartingBackend] = useState(false);
   const configSyncedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const restartPollTimerRef = useRef<number | null>(null);
+
+  const clearRestartPollTimer = useCallback(() => {
+    if (restartPollTimerRef.current !== null) {
+      window.clearInterval(restartPollTimerRef.current);
+      restartPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearRestartPollTimer();
+    };
+  }, [clearRestartPollTimer]);
 
   useEffect(() => {
     return subscribeApiBase((nextBase) => {
       setCurrentApiBase(nextBase);
+      if (!isLocalApiBase(nextBase)) {
+        setLocalBackendError(null);
+      }
     });
   }, []);
+
+  const applyHealthResult = useCallback((data: HealthCheckResponse, targetBase: string) => {
+    if (!mountedRef.current) return;
+    const isLocalTarget = isLocalApiBase(targetBase);
+    const resolvedDbType = data.db_type || (isLocalTarget ? 'sqlite' : 'postgresql');
+    const required =
+      typeof data.auth_required === 'boolean'
+        ? data.auth_required
+        : resolvedDbType.toLowerCase() !== 'sqlite';
+
+    if (isLocalTarget) {
+      setLocalBackendError(null);
+    }
+
+    const store = useAppStore.getState();
+    store.setAuthRequired(required);
+    store.setDbType(resolvedDbType);
+
+    if (!required) {
+      if (!store.user) {
+        store.setUser(DEFAULT_LOCAL_USER);
+      }
+      authApi
+        .me()
+        .then((res) => {
+          if (!mountedRef.current) return;
+          const latest = useAppStore.getState();
+          if (!latest.authRequired && res.data?.id) {
+            latest.setUser(res.data);
+          }
+        })
+        .catch(() => {
+          if (!mountedRef.current) return;
+          const latest = useAppStore.getState();
+          if (!latest.authRequired && !latest.user) {
+            latest.setUser(DEFAULT_LOCAL_USER);
+          }
+        });
+    } else if (!store.token && !getValidStoredToken() && store.user) {
+      store.setUser(null);
+    } else if (store.token || getValidStoredToken()) {
+      // 鉴权模式下刷新最新用户信息与权限码，停用或会话吊销时由 401 拦截器自动退出
+      authApi
+        .me()
+        .then((res) => {
+          if (!mountedRef.current) return;
+          const latest = useAppStore.getState();
+          if (latest.authRequired && res.data?.id) {
+            latest.setUser(res.data);
+            try {
+              localStorage.setItem('bidmaster_user', JSON.stringify(res.data));
+            } catch {
+              // 忽略存储异常
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    const latest = useAppStore.getState();
+    const hasValidToken = Boolean(latest.token || getValidStoredToken());
+    if (
+      (!required || hasValidToken) &&
+      (!latest.projectsLoaded || Boolean(latest.projectsError))
+    ) {
+      void latest.refreshProjects().catch(() => undefined);
+    }
+  }, []);
+
+  // 监听主进程主动推送的后端状态变更（含运行中意外崩溃与重启恢复）
+  useEffect(() => {
+    const electronApi = window.electronAPI as ExtendedElectronAPI | undefined;
+    if (!electronApi?.onBackendStatusChange) return;
+    const unsubscribe = electronApi.onBackendStatusChange((status) => {
+      if (!mountedRef.current || !status) return;
+      if (status.mode !== 'local') {
+        setLocalBackendError(null);
+        return;
+      }
+      let nextBase = getApiBase();
+      if (status.apiBase) {
+        nextBase = setApiBase(status.apiBase);
+      }
+      if (status.state === 'error') {
+        setLocalBackendError(formatFriendlyBackendError(status.error));
+      } else if (status.state === 'running' || status.state === 'external') {
+        setLocalBackendError(null);
+        if (status.health && typeof status.health.auth_required === 'boolean') {
+          applyHealthResult(status.health, nextBase);
+        } else {
+          void checkHealth(nextBase)
+            .then((data) => applyHealthResult(data, nextBase))
+            .catch(() => undefined);
+        }
+      }
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, [applyHealthResult]);
 
   useEffect(() => {
     let cancelled = false;
@@ -50,70 +195,6 @@ function useBackendAuthSync() {
       if (timeoutId !== null) {
         window.clearTimeout(timeoutId);
         timeoutId = null;
-      }
-    };
-
-    const applyHealthResult = (data: HealthCheckResponse, targetBase: string) => {
-      if (cancelled) return;
-      const isLocalTarget = isLocalApiBase(targetBase);
-      const resolvedDbType = data.db_type || (isLocalTarget ? 'sqlite' : 'postgresql');
-      const required =
-        typeof data.auth_required === 'boolean'
-          ? data.auth_required
-          : resolvedDbType.toLowerCase() !== 'sqlite';
-
-      const store = useAppStore.getState();
-      store.setAuthRequired(required);
-      store.setDbType(resolvedDbType);
-
-      if (!required) {
-        if (!store.user) {
-          store.setUser(DEFAULT_LOCAL_USER);
-        }
-        authApi
-          .me()
-          .then((res) => {
-            if (cancelled) return;
-            const latest = useAppStore.getState();
-            if (!latest.authRequired && res.data?.id) {
-              latest.setUser(res.data);
-            }
-          })
-          .catch(() => {
-            if (cancelled) return;
-            const latest = useAppStore.getState();
-            if (!latest.authRequired && !latest.user) {
-              latest.setUser(DEFAULT_LOCAL_USER);
-            }
-          });
-      } else if (!store.token && !getValidStoredToken() && store.user) {
-        store.setUser(null);
-      } else if (store.token || getValidStoredToken()) {
-        // 鉴权模式下刷新最新用户信息与权限码，停用或会话吊销时由 401 拦截器自动退出
-        authApi
-          .me()
-          .then((res) => {
-            if (cancelled) return;
-            const latest = useAppStore.getState();
-            if (latest.authRequired && res.data?.id) {
-              latest.setUser(res.data);
-              try {
-                localStorage.setItem('bidmaster_user', JSON.stringify(res.data));
-              } catch {
-                // 忽略存储异常
-              }
-            }
-          })
-          .catch(() => undefined);
-      }
-
-      const latest = useAppStore.getState();
-      const hasValidToken = Boolean(latest.token || getValidStoredToken());
-      if (
-        (!required || hasValidToken) &&
-        (!latest.projectsLoaded || Boolean(latest.projectsError))
-      ) {
-        void latest.refreshProjects().catch(() => undefined);
       }
     };
 
@@ -146,11 +227,16 @@ function useBackendAuthSync() {
               const syncedBase = setApiBase(status.apiBase);
               targetBase = syncedBase;
             }
+            if (status.state === 'error') {
+              setLocalBackendError(formatFriendlyBackendError(status.error));
+              return;
+            }
             if (
               (status.state === 'running' || status.state === 'external') &&
               status.health &&
               typeof status.health.auth_required === 'boolean'
             ) {
+              setLocalBackendError(null);
               applyHealthResult(status.health, targetBase);
               return;
             }
@@ -175,6 +261,7 @@ function useBackendAuthSync() {
                   }
                   if (nextStatus.state === 'running' || nextStatus.state === 'external') {
                     clearTimers();
+                    setLocalBackendError(null);
                     if (nextStatus.health && typeof nextStatus.health.auth_required === 'boolean') {
                       applyHealthResult(nextStatus.health, targetBase);
                     } else {
@@ -187,14 +274,23 @@ function useBackendAuthSync() {
                     }
                     return;
                   }
+                  if (nextStatus.state === 'error') {
+                    clearTimers();
+                    setLocalBackendError(formatFriendlyBackendError(nextStatus.error));
+                    return;
+                  }
                   if (nextStatus.state !== 'starting' || attempts >= 25) {
                     clearTimers();
-                    if (nextStatus.state !== 'error') {
-                      try {
-                        const data = await checkHealth(targetBase);
-                        applyHealthResult(data, targetBase);
-                      } catch {
-                        // 保持当前默认状态
+                    try {
+                      const data = await checkHealth(targetBase);
+                      applyHealthResult(data, targetBase);
+                    } catch {
+                      if (!cancelled) {
+                        setLocalBackendError(
+                          nextStatus.error
+                            ? formatFriendlyBackendError(nextStatus.error)
+                            : '本地服务启动超时，暂未就绪，请点击「一键重启本地服务」重试。',
+                        );
                       }
                     }
                   }
@@ -229,6 +325,8 @@ function useBackendAuthSync() {
             }, 1500);
           } else if (isExplicitRemoteDesktop) {
             useAppStore.getState().setAuthRequired(true);
+          } else if (isElectronApp() && isLocalTarget) {
+            setLocalBackendError('当前无法连接到本地内置服务，请点击「一键重启本地服务」恢复。');
           }
         }
       };
@@ -242,7 +340,118 @@ function useBackendAuthSync() {
       cancelled = true;
       clearTimers();
     };
-  }, [apiBase]);
+  }, [apiBase, applyHealthResult]);
+
+  const handleRestartLocalBackend = useCallback(async () => {
+    if (!window.electronAPI?.restartBackend || restartingBackend) return;
+    clearRestartPollTimer();
+    setRestartingBackend(true);
+    try {
+      const status = await window.electronAPI.restartBackend();
+      if (!mountedRef.current) return;
+      let nextBase = getApiBase();
+      if (status.mode === 'local' && status.apiBase) {
+        nextBase = setApiBase(status.apiBase);
+      }
+
+      if (status.state === 'running' || status.state === 'external') {
+        setLocalBackendError(null);
+        if (status.health && typeof status.health.auth_required === 'boolean') {
+          applyHealthResult(status.health, nextBase);
+        } else {
+          try {
+            const data = await checkHealth(nextBase);
+            applyHealthResult(data, nextBase);
+          } catch {
+            // 已恢复运行，忽略补充探测异常
+          }
+        }
+        setRestartingBackend(false);
+        return;
+      }
+
+      if (status.state === 'error') {
+        setLocalBackendError(formatFriendlyBackendError(status.error));
+        setRestartingBackend(false);
+        return;
+      }
+
+      if (status.state === 'starting') {
+        let attempts = 0;
+        restartPollTimerRef.current = window.setInterval(async () => {
+          attempts += 1;
+          try {
+            const nextStatus = await window.electronAPI!.getBackendStatus();
+            if (!mountedRef.current) {
+              clearRestartPollTimer();
+              return;
+            }
+            if (nextStatus.mode === 'local' && nextStatus.apiBase) {
+              nextBase = setApiBase(nextStatus.apiBase);
+            }
+            if (nextStatus.state === 'running' || nextStatus.state === 'external') {
+              clearRestartPollTimer();
+              setLocalBackendError(null);
+              setRestartingBackend(false);
+              if (nextStatus.health && typeof nextStatus.health.auth_required === 'boolean') {
+                applyHealthResult(nextStatus.health, nextBase);
+              } else {
+                try {
+                  const data = await checkHealth(nextBase);
+                  applyHealthResult(data, nextBase);
+                } catch {
+                  // ignore
+                }
+              }
+              return;
+            }
+            if (nextStatus.state === 'error' || nextStatus.state !== 'starting' || attempts >= 25) {
+              clearRestartPollTimer();
+              setRestartingBackend(false);
+              setLocalBackendError(
+                formatFriendlyBackendError(
+                  nextStatus.error || '本地服务重启超时，请检查端口占用或前往「服务连接」查看状态',
+                ),
+              );
+            }
+          } catch {
+            if (attempts >= 25) {
+              clearRestartPollTimer();
+              if (mountedRef.current) {
+                setRestartingBackend(false);
+                setLocalBackendError('重启本地服务失败，请检查安装环境后重试');
+              }
+            }
+          }
+        }, 1000);
+        return;
+      }
+
+      // 其他未知状态兜底探测一次
+      try {
+        const data = await checkHealth(nextBase);
+        applyHealthResult(data, nextBase);
+        setLocalBackendError(null);
+      } catch (err: unknown) {
+        setLocalBackendError(getApiErrorMessage(err, '本地服务暂未响应，请重试重启'));
+      } finally {
+        if (mountedRef.current) {
+          setRestartingBackend(false);
+        }
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setLocalBackendError(getApiErrorMessage(err, '重启本地服务失败，请稍后重试'));
+        setRestartingBackend(false);
+      }
+    }
+  }, [applyHealthResult, clearRestartPollTimer, restartingBackend]);
+
+  return {
+    localBackendError,
+    restartingBackend,
+    handleRestartLocalBackend,
+  };
 }
 
 function PublicOnlyRoute({ children }: { children: React.ReactNode }) {
@@ -337,10 +546,80 @@ function WorkflowStepGuard({
 }
 
 export default function App() {
-  useBackendAuthSync();
+  const navigate = useNavigate();
+  const { localBackendError, restartingBackend, handleRestartLocalBackend } = useBackendAuthSync();
 
   return (
     <TooltipProvider delayDuration={150} skipDelayDuration={250}>
+      {localBackendError && isElectronApp() && (
+        <div
+          role="alert"
+          style={{
+            position: 'fixed',
+            top: '56px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 1200,
+            width: 'min(760px, calc(100vw - 32px))',
+            background: '#fef2f2',
+            border: '1px solid #fca5a5',
+            borderLeft: '4px solid #dc2626',
+            borderRadius: '10px',
+            padding: '12px 16px',
+            boxShadow: '0 12px 32px rgba(15, 23, 42, 0.16)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '14px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: '1 1 320px', minWidth: 0 }}>
+            <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0, marginTop: '2px' }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#991b1b', lineHeight: 1.4 }}>
+                本地内置服务异常，暂时无法加载或保存数据
+              </div>
+              <div
+                style={{
+                  fontSize: '12px',
+                  color: '#b91c1c',
+                  marginTop: '2px',
+                  lineHeight: 1.5,
+                  wordBreak: 'break-word',
+                }}
+              >
+                {localBackendError}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => void handleRestartLocalBackend()}
+              disabled={restartingBackend}
+              className="bm-btn bm-btn-danger bm-btn-sm"
+            >
+              {restartingBackend ? (
+                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              <span>{restartingBackend ? '正在重启...' : '一键重启本地服务'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/settings?tab=connection')}
+              className="bm-btn bm-btn-secondary bm-btn-sm"
+            >
+              <Server size={13} />
+              <span>服务连接</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       <Routes>
         <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
         <Route element={<AppLayout />}>

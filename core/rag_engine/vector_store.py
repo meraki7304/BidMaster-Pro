@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import List
+import asyncio
+from collections import OrderedDict
+from typing import Any, List
 
 import chromadb
 
@@ -17,16 +19,14 @@ class VectorStore:
             metadata={"hnsw:space": "cosine"},
         )
 
-    async def add_documents(
+    def _add_documents_sync(
         self,
         collection_name: str,
         ids: List[str],
         texts: List[str],
         embeddings: List[List[float]],
         metadatas: List[dict] | None = None,
-    ):
-        if not ids:
-            return
+    ) -> None:
         collection = self.get_or_create_collection(collection_name)
         batch_size = DEFAULT_CHROMA_ADD_BATCH_SIZE
         get_max_batch = getattr(self.client, "get_max_batch_size", None)
@@ -47,7 +47,26 @@ class VectorStore:
                 metadatas=metadatas[start:end] if metadatas is not None else None,
             )
 
-    async def query(
+    async def add_documents(
+        self,
+        collection_name: str,
+        ids: List[str],
+        texts: List[str],
+        embeddings: List[List[float]],
+        metadatas: List[dict] | None = None,
+    ):
+        if not ids:
+            return
+        await asyncio.to_thread(
+            self._add_documents_sync,
+            collection_name,
+            ids,
+            texts,
+            embeddings,
+            metadatas,
+        )
+
+    def _query_sync(
         self,
         collection_name: str,
         query_embedding: List[float],
@@ -55,16 +74,111 @@ class VectorStore:
         where: dict | None = None,
     ) -> dict:
         collection = self.get_or_create_collection(collection_name)
-        kwargs: dict = {"query_embeddings": [query_embedding], "n_results": top_k}
+        count = int(collection.count() or 0)
+        if count <= 0:
+            return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
+        effective_n = max(1, min(int(top_k or 1), count))
+        kwargs: dict[str, Any] = {"query_embeddings": [query_embedding], "n_results": effective_n}
         if where:
             kwargs["where"] = where
         return collection.query(**kwargs)
 
+    async def query(
+        self,
+        collection_name: str,
+        query_embedding: List[float],
+        top_k: int = 10,
+        where: dict | None = None,
+    ) -> dict:
+        return await asyncio.to_thread(
+            self._query_sync,
+            collection_name,
+            query_embedding,
+            top_k,
+            where,
+        )
+
+    def _list_document_summaries_sync(self, collection_name: str) -> list[dict[str, Any]]:
+        collection = self.get_or_create_collection(collection_name)
+        if int(collection.count() or 0) <= 0:
+            return []
+        raw = collection.get(include=["metadatas"])
+        metadatas = (raw.get("metadatas") if isinstance(raw, dict) else None) or []
+        counts: OrderedDict[str, int] = OrderedDict()
+        for meta in metadatas:
+            m = meta if isinstance(meta, dict) else {}
+            doc_name = str(
+                m.get("source") or m.get("filename") or m.get("doc_name") or "未命名文档"
+            ).strip() or "未命名文档"
+            counts[doc_name] = counts.get(doc_name, 0) + 1
+        from pathlib import Path
+
+        return [
+            {
+                "doc_name": name,
+                "chunks_count": cnt,
+                "file_type": Path(name).suffix.lower() or None,
+            }
+            for name, cnt in counts.items()
+        ]
+
+    async def list_document_summaries(self, collection_name: str) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_document_summaries_sync, collection_name)
+
+    def _delete_document_by_name_sync(
+        self,
+        collection_name: str,
+        doc_name: str,
+        kb_id: str | None = None,
+    ) -> tuple[int, int]:
+        collection = self.get_or_create_collection(collection_name)
+        if int(collection.count() or 0) <= 0:
+            return 0, 0
+        raw = collection.get(include=["metadatas"])
+        ids = (raw.get("ids") if isinstance(raw, dict) else None) or []
+        metadatas = (raw.get("metadatas") if isinstance(raw, dict) else None) or []
+        target_ids: list[str] = []
+        for idx, cid in enumerate(ids):
+            meta = metadatas[idx] if idx < len(metadatas) and isinstance(metadatas[idx], dict) else {}
+            name = str(
+                meta.get("source") or meta.get("filename") or meta.get("doc_name") or "未命名文档"
+            ).strip() or "未命名文档"
+            if name != doc_name:
+                continue
+            if kb_id and meta.get("kb_id") and str(meta.get("kb_id")) != str(kb_id):
+                continue
+            target_ids.append(str(cid))
+
+        if not target_ids:
+            return 0, int(collection.count() or 0)
+
+        for start in range(0, len(target_ids), DEFAULT_CHROMA_ADD_BATCH_SIZE):
+            collection.delete(ids=target_ids[start : start + DEFAULT_CHROMA_ADD_BATCH_SIZE])
+
+        remaining = int(collection.count() or 0)
+        return len(target_ids), remaining
+
+    async def delete_document_by_name(
+        self,
+        collection_name: str,
+        doc_name: str,
+        kb_id: str | None = None,
+    ) -> tuple[int, int]:
+        return await asyncio.to_thread(
+            self._delete_document_by_name_sync,
+            collection_name,
+            doc_name,
+            kb_id,
+        )
+
     async def delete_collection(self, name: str):
-        try:
-            self.client.delete_collection(name)
-        except Exception:
-            pass
+        def _del() -> None:
+            try:
+                self.client.delete_collection(name)
+            except Exception:
+                pass
+
+        await asyncio.to_thread(_del)
 
     def list_collections(self) -> list[str]:
         return [c.name for c in self.client.list_collections()]

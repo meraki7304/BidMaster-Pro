@@ -283,7 +283,7 @@ def build_smoke_test_env(
 ) -> dict[str, str]:
     """构造与 Electron 打包态一致的隔离 SQLite 运行环境变量，并创建临时目录。"""
     env = dict(os.environ if base_env is None else base_env)
-    # 清除外部数据库连接串与分散路径覆写，确保测试完全通过 BMP_DATA_DIR 隔离在临时目录中
+    # 清除外部数据库连接串、认证开关与分散路径覆写，确保测试完全通过 BMP_DATA_DIR 隔离在临时目录中
     for key in (
         "BMP_DATABASE_URL",
         "BMP_SQLITE_PATH",
@@ -292,10 +292,13 @@ def build_smoke_test_env(
         "BMP_UPLOADS_DIR",
         "BMP_EXPORTS_DIR",
         "BMP_CHECKPOINTS_DIR",
+        "BMP_COMPANY_ASSETS_DIR",
+        "BMP_AUTH_ENABLED",
     ):
         env.pop(key, None)
 
     data_dir = user_data_dir / "data"
+    company_assets_dir = data_dir / "company_assets"
     chroma_dir = user_data_dir / "chroma_db"
     projects_root = user_data_dir / "projects"
     uploads_dir = user_data_dir / "uploads"
@@ -305,6 +308,7 @@ def build_smoke_test_env(
     for directory in (
         user_data_dir,
         data_dir,
+        company_assets_dir,
         chroma_dir,
         projects_root,
         uploads_dir,
@@ -318,6 +322,7 @@ def build_smoke_test_env(
             "BMP_HOST": host,
             "BMP_PORT": str(port),
             "BMP_DB_TYPE": "sqlite",
+            "BMP_AUTH_ENABLED": "false",
             "BMP_DATA_DIR": str(user_data_dir),
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
@@ -635,14 +640,36 @@ def _run_checked(cmd: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None
         raise RuntimeError(f"{step} 失败（退出码 {result.returncode}）: {format_cmd(cmd)}")
 
 
+def _platform_installer_labels(platform_name: str = sys.platform) -> tuple[str, str, str]:
+    """按当前平台返回（安装包模式名, 安装包示例描述, 免安装目录示例描述）。"""
+    if platform_name == "darwin":
+        return (
+            "macOS 安装包 (.dmg/.zip)",
+            "macOS 单机安装包（如 BidMaster-Pro-*-mac-*.dmg / .zip）",
+            "免安装应用目录（如 mac-arm64/ 或 mac/）",
+        )
+    if platform_name == "win32":
+        return (
+            "Windows NSIS 安装包 (.exe)",
+            "Windows 单机安装包（如 BidMaster-Pro-*-win-x64.exe）",
+            "免安装绿色目录（如 win-unpacked/）",
+        )
+    return (
+        "Linux 安装包 (.AppImage)",
+        "Linux 安装包（如 BidMaster-Pro-*-linux-*.AppImage）",
+        "免安装目录（如 linux-unpacked/）",
+    )
+
+
 def run_build(args: argparse.Namespace) -> int:
     python_exe = resolve_python_executable(REPO_ROOT)
     npm_cmd = resolve_npm_executable()
     backend_exe = BACKEND_DIST_DIR / BACKEND_EXE_NAME
+    installer_mode_label, installer_example, unpacked_example = _platform_installer_labels()
 
     print("=" * 64)
     print("  BidMaster Pro 单机完整安装包一键构建")
-    print(f"  模式: {'DRY-RUN 预览' if args.dry_run else ('免安装目录版 (--dir-only)' if args.dir_only else 'NSIS 安装包')}")
+    print(f"  模式: {'DRY-RUN 预览' if args.dry_run else ('免安装目录版 (--dir-only)' if args.dir_only else installer_mode_label)}")
     print(f"  仓库根目录: {REPO_ROOT}")
     print("=" * 64)
 
@@ -782,7 +809,7 @@ def run_build(args: argparse.Namespace) -> int:
     # ===== Step 5: 产物清单打印 =====
     print("\n[Step 5/5] 产物清单")
     if args.dry_run:
-        target_desc = "免安装绿色目录（如 win-unpacked/）" if args.dir_only else "完整单机安装包（如 BidMaster Pro Setup *.exe）"
+        target_desc = unpacked_example if args.dir_only else installer_example
         print(f"  [dry-run] 实际构建完成后将扫描 {DESKTOP_RELEASE_DIR}，输出 {target_desc} 的绝对路径与体积 (MB)")
         return 0
 

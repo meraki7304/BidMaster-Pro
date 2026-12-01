@@ -6,7 +6,6 @@ import {
   ListTree,
   FileText,
   AlertTriangle,
-  Shield,
   Play,
   Square,
   ChevronRight,
@@ -60,10 +59,10 @@ import {
 } from '@dnd-kit/sortable';
 import api, {
   generateApi,
-  projectApi,
   aiImageApi,
   tasksApi,
   getApiErrorMessage,
+  isLlmConfigErrorMessage,
   parseInlineRichTokens,
   matchStandaloneCertLine,
   matchStandaloneShareholdersTableLine,
@@ -89,6 +88,7 @@ import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { usePreferencesStore } from '../stores/preferencesStore';
 import { useResponsive } from '../hooks/useResponsive';
+import { hasPermission } from '../utils/permissions';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip, { InfoTip } from '../components/common/Tooltip';
@@ -475,8 +475,8 @@ function renderInlineRichText(text: string): React.ReactNode {
           key={idx}
           title={
             isSensitive
-              ? `本地敏感企业字段（${token.label}）：导出 Word/PDF 时从本地企业档案直接写入，永不入向量库或发送大模型`
-              : `企业档案占位符（${token.label}）：导出 Word/PDF 时自动本地填充，技术标暗标模式下自动屏蔽`
+              ? `隐私保护企业字段（${token.label}）：导出 Word/PDF 时从本地企业档案直接填充，不发送给 AI 或知识库`
+              : `企业信息自动填充项（${token.label}）：导出 Word/PDF 时自动填充，技术标暗标模式下自动屏蔽`
           }
           style={{
             display: 'inline-flex',
@@ -497,15 +497,6 @@ function renderInlineRichText(text: string): React.ReactNode {
         >
           {isSensitive ? <Lock size={10} style={{ flexShrink: 0 }} /> : <Building2 size={10} style={{ flexShrink: 0 }} />}
           <span>{token.label}</span>
-          <code
-            style={{
-              fontSize: '0.88em',
-              fontFamily: 'var(--font-mono)',
-              opacity: 0.78,
-            }}
-          >
-            {token.raw}
-          </code>
         </span>
       );
     }
@@ -515,8 +506,8 @@ function renderInlineRichText(text: string): React.ReactNode {
           key={idx}
           title={
             token.sensitive
-              ? `本地敏感证照贴图标签（${token.label}）：导出时自动嵌入原件并叠加防盗用水印，永不上传大模型`
-              : `企业证照原件贴图标签（${token.label}）：导出时自动从证照库插图并叠加防盗用水印`
+              ? `隐私保护证照原件（${token.label}）：导出时自动嵌入原件并叠加防盗用水印，不发送给 AI`
+              : `企业证照原件贴图位（${token.label}）：导出时自动从证照库插图并叠加防盗用水印`
           }
           style={{
             display: 'inline-flex',
@@ -538,15 +529,6 @@ function renderInlineRichText(text: string): React.ReactNode {
           <Stamp size={10} style={{ flexShrink: 0 }} />
           {token.sensitive && <Lock size={10} style={{ flexShrink: 0 }} />}
           <span>证照：{token.caption || token.label}</span>
-          <code
-            style={{
-              fontSize: '0.86em',
-              fontFamily: 'var(--font-mono)',
-              opacity: 0.78,
-            }}
-          >
-            {token.slotKey}
-          </code>
         </span>
       );
     }
@@ -559,6 +541,7 @@ function ChapterRichPreview({
   chapterTitle,
   illustrationUrl,
   aiImageLoading,
+  canWriteCompany = true,
   onGenerateForPlaceholder,
   onOpenIllustrationSettings,
   onOpenAssetSlot,
@@ -568,6 +551,7 @@ function ChapterRichPreview({
   chapterTitle: string;
   illustrationUrl: string;
   aiImageLoading: boolean;
+  canWriteCompany?: boolean;
   onGenerateForPlaceholder: (suggestedTitle: string) => void;
   onOpenIllustrationSettings: () => void;
   onOpenAssetSlot?: (slotKey: string) => void;
@@ -754,20 +738,6 @@ function ChapterRichPreview({
                 <strong style={{ color: 'var(--color-text)' }}>
                   证照原件贴图位：{standaloneCert.caption || standaloneCert.label}
                 </strong>
-                <code
-                  style={{
-                    fontSize: '11.5px',
-                    padding: '1px 6px',
-                    borderRadius: '4px',
-                    background: '#ffffff',
-                    border: '1px solid var(--color-teal-border)',
-                    color: 'var(--color-teal)',
-                    fontFamily: 'var(--font-mono)',
-                    wordBreak: 'break-all',
-                  }}
-                >
-                  {standaloneCert.raw}
-                </code>
                 {standaloneCert.sensitive && (
                   <span
                     className="bm-badge"
@@ -778,7 +748,7 @@ function ChapterRichPreview({
                     }}
                   >
                     <Lock size={10} />
-                    <span>本地敏感原件</span>
+                    <span>隐私保护原件</span>
                   </span>
                 )}
               </div>
@@ -794,7 +764,7 @@ function ChapterRichPreview({
               className="bm-btn bm-btn-secondary bm-btn-sm"
               style={{ height: '26px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
             >
-              <span>查看 / 上传该证照</span>
+              <span>{canWriteCompany ? '查看 / 上传该证照' : '查看该证照'}</span>
               <ArrowRight size={11} />
             </button>
           )}
@@ -825,19 +795,6 @@ function ChapterRichPreview({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '13px' }}>
                 <strong style={{ color: 'var(--color-text)' }}>股东名单及出资结构表</strong>
-                <code
-                  style={{
-                    fontSize: '11.5px',
-                    padding: '1px 6px',
-                    borderRadius: '4px',
-                    background: '#ffffff',
-                    border: '1px solid #ddd6fe',
-                    color: '#6d28d9',
-                    fontFamily: 'var(--font-mono)',
-                  }}
-                >
-                  {'{{shareholders.table}}'}
-                </code>
                 <span
                   className="bm-badge"
                   style={{
@@ -847,11 +804,11 @@ function ChapterRichPreview({
                   }}
                 >
                   <Lock size={10} />
-                  <span>本地直出 Word 表格 · 不传 AI</span>
+                  <span>导出自动生成表格 · 不传 AI</span>
                 </span>
               </div>
               <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                导出时直接从本地企业档案生成标准股东信息表格（暗标模式下自动屏蔽）
+                导出时直接从企业档案生成标准股东信息表格（暗标模式下自动屏蔽）
               </div>
             </div>
           </div>
@@ -862,7 +819,7 @@ function ChapterRichPreview({
               className="bm-btn bm-btn-secondary bm-btn-sm"
               style={{ height: '26px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
             >
-              <span>维护股东名单</span>
+              <span>{canWriteCompany ? '维护股东名单' : '查看企业档案'}</span>
               <ArrowRight size={11} />
             </button>
           )}
@@ -1469,23 +1426,24 @@ export default function GeneratePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get('tab');
   const requestedDrawer = searchParams.get('drawer');
-  const { currentProjectId, projects, refreshProjects } = useAppStore();
+  const { currentProjectId, projects, refreshProjects, user, authRequired } = useAppStore();
+  const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
+  const canWriteCompany = hasPermission(user, 'company.write', authRequired);
   const selectedProjectId = currentProjectId || '';
   const currentProjectWorkflow = useMemo<ProjectWorkflow | null>(
     () => projects.find((p) => p.id === selectedProjectId)?.workflow || null,
     [projects, selectedProjectId],
   );
-  const [activeSection, setActiveSection] = useState<'outline' | 'generate' | 'gate'>(() =>
+  const [activeSection, setActiveSection] = useState<'outline' | 'generate'>(() =>
     requestedTab === 'generate' || requestedDrawer === 'supplement'
       ? 'generate'
-      : requestedTab === 'gate'
-        ? 'gate'
-        : 'outline',
+      : 'outline',
   );
   const [error, setError] = useState<string>('');
 
   // Tab 1: Outline & Template Library & Live Score Coverage
   const [loading, setLoading] = useState(false);
+  const [outlineTaskId, setOutlineTaskId] = useState<string | null>(null);
   const [generatingProgress, setGeneratingProgress] = useState<string>('');
   const [outlineMode, setOutlineMode] = useState<string>('aligned');
   const outlineModeRef = useRef(outlineMode);
@@ -1522,7 +1480,7 @@ export default function GeneratePage() {
     | { type: 'save_outline'; nodes: OutlineNode[] }
     | { type: 'replace_structure'; structureType: string; tplLabel: string; nodes: OutlineNode[] }
     | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
-    | { type: 'switch_section'; targetSection: 'outline' | 'generate' | 'gate' }
+    | { type: 'switch_section'; targetSection: 'outline' | 'generate' }
     | { type: 'switch_chapter'; chapterId: string }
     | { type: 'batch_force_regenerate' }
     | null
@@ -1610,6 +1568,7 @@ export default function GeneratePage() {
   // 全流程自动生成（流水线）
   const [showPipelinePanel, setShowPipelinePanel] = useState(false);
   const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [pipelineTaskId, setPipelineTaskId] = useState<string | null>(null);
   const [pipelineSkipGates, setPipelineSkipGates] = useState(true);
   const [pipelineProgress, setPipelineProgress] = useState<{ progress: number; message: string; status: string } | null>(null);
   const [pipelineGates, setPipelineGates] = useState<GateInfo[]>([]);
@@ -1840,7 +1799,7 @@ export default function GeneratePage() {
         ? `${aiImageActiveBinding.provider_name || aiImageActiveBinding.provider_id}${
             aiImageActiveBinding.model ? ` · ${aiImageActiveBinding.model}` : ''
           }`
-        : '未配置配图模型';
+        : '未配置 AI 配图';
     const selectedProviderInfo = aiImageProvider
       ? aiImageProviders.find((p) => p.id === aiImageProvider) || null
       : null;
@@ -1849,9 +1808,6 @@ export default function GeneratePage() {
       : Boolean(aiImageActiveBinding?.provider_id && aiImageActiveBinding?.configured);
     return { activeSummary, selectedProviderInfo, effectiveConfigured };
   }, [aiImageActiveBinding, aiImageProvider, aiImageProviders]);
-
-  // Secondary Gate Review
-  const [gates, setGates] = useState<GateInfo[]>([]);
 
   const sectionScoreMap = useMemo(() => buildSectionScoreMap(scoreCoverage), [scoreCoverage]);
   const liveCoverageRate = useMemo(() => parseCoverageRate(scoreCoverage), [scoreCoverage]);
@@ -1957,19 +1913,6 @@ export default function GeneratePage() {
     }
   }, [activeSection, loadAiImageProviders]);
 
-  const loadGates = useCallback(async (projectId: string) => {
-    if (!projectId) return;
-    const reqSeq = projectSeqRef.current;
-    try {
-      const res = await projectApi.listGates(projectId);
-      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      setGates(res.data.gates || []);
-    } catch (e) {
-      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      console.error('加载闸门信息失败', e);
-    }
-  }, []);
-
   const loadPipelineGates = useCallback(async (projectId: string) => {
     if (!projectId) return;
     const reqSeq = projectSeqRef.current;
@@ -1981,7 +1924,7 @@ export default function GeneratePage() {
         setPipelineGates(rawGates);
       }
     } catch {
-      // 若流水线闸门尚未初始化则回退项目闸门
+      // 若流水线阶段确认尚未初始化则忽略
     }
   }, []);
 
@@ -2395,6 +2338,7 @@ export default function GeneratePage() {
       let isRewriteTask = Boolean(isRewriteHint || initialMeta?.rewritten);
 
       setLoading(true);
+      setOutlineTaskId(taskId);
       setOutlineRewriteRunning(isRewriteTask);
       setError('');
       setGeneratingProgress(
@@ -2457,7 +2401,6 @@ export default function GeneratePage() {
 
               processOutlineResult(projectId, result, true, reqSeq);
               void refreshChapterNodeIdMap(projectId, reqSeq);
-              void loadGates(projectId);
               void loadPipelineGates(projectId);
               void refreshProjects().catch(() => undefined);
 
@@ -2515,12 +2458,35 @@ export default function GeneratePage() {
       } finally {
         if (!isStale()) {
           setLoading(false);
+          setOutlineTaskId(null);
           setOutlineRewriteRunning(false);
         }
       }
     },
-    [processOutlineResult, refreshChapterNodeIdMap, loadGates, loadPipelineGates, refreshProjects],
+    [processOutlineResult, refreshChapterNodeIdMap, loadPipelineGates, refreshProjects],
   );
+
+  const handleCancelOutlineTask = async () => {
+    const tid = outlineTaskId;
+    const wasRewrite = outlineRewriteRunning;
+    outlinePollTokenRef.current += 1;
+    setOutlineTaskId(null);
+    setLoading(false);
+    setOutlineRewriteRunning(false);
+    setGeneratingProgress('');
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+    setOutlineSaveMsg({
+      type: 'error',
+      text: wasRewrite ? '已取消按意见重写目录' : '已取消 AI 生成目录',
+    });
+  };
 
   const pollPipelineTask = useCallback(
     async (
@@ -2543,6 +2509,7 @@ export default function GeneratePage() {
 
       setShowPipelinePanel(true);
       setPipelineRunning(true);
+      setPipelineTaskId(taskId);
       setPipelineProgress({
         progress: Math.max(5, toPct(initialTask?.progress)),
         message: String(initialTask?.progress_message || '智能流水线推进中...'),
@@ -2667,14 +2634,18 @@ export default function GeneratePage() {
               if (isStale()) return;
               await loadChapters(projectId);
               if (isStale()) return;
-              await loadGates(projectId);
-              if (isStale()) return;
               void refreshProjects().catch(() => undefined);
               return;
             }
             if (t.status === 'failed' || t.status === 'cancelled') {
               useTaskStore.getState().markTaskConsumed(taskId);
-              setPipelineMsg({ type: 'error', text: t.error || '智能流水线执行失败' });
+              setPipelineMsg({
+                type: t.status === 'cancelled' ? 'info' : 'error',
+                text:
+                  t.status === 'cancelled'
+                    ? '已停止全流程自动生成，已生成的目录与章节内容已保留。'
+                    : t.error || '全流程自动生成失败，请重试',
+              });
               return;
             }
           } catch {
@@ -2691,11 +2662,32 @@ export default function GeneratePage() {
       } finally {
         if (!isStale()) {
           setPipelineRunning(false);
+          setPipelineTaskId(null);
         }
       }
     },
-    [loadPipelineGates, loadOutline, loadChapters, loadGates, refreshProjects, refreshSelectedChapterContent],
+    [loadPipelineGates, loadOutline, loadChapters, refreshProjects, refreshSelectedChapterContent],
   );
+
+  const handleCancelPipelineTask = async () => {
+    const tid = pipelineTaskId;
+    pipelineRunTokenRef.current += 1;
+    setPipelineTaskId(null);
+    setPipelineRunning(false);
+    setPipelineProgress(null);
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+    setPipelineMsg({
+      type: 'info',
+      text: '已停止全流程自动生成，已生成的目录与章节内容已自动保留。',
+    });
+  };
 
   const pollBatchTask = useCallback(
     async (
@@ -2942,10 +2934,17 @@ export default function GeneratePage() {
             // 轮询瞬时错误继续重试
           }
         }
-      } finally {
         if (!isStale()) {
-          // 超时退出循环但未进入终态时保持提示
+          batchTaskIdRef.current = null;
+          setBatchTaskId(null);
+          setBatchRunning(false);
+          setBatchCurrentChapterId(null);
+          setBatchActiveChapters([]);
+          setBatchProgress(null);
+          setError('批量生成等待超时，任务可能仍在后台运行，请稍后刷新页面查看最新进度。');
         }
+      } finally {
+        // 终态或超时分支均已清理状态
       }
     },
     [loadChapters, refreshSelectedChapterContent, refreshProjects],
@@ -3045,7 +3044,6 @@ export default function GeneratePage() {
               await loadChapters(projectId);
               if (isStale()) return;
               void refreshChapterNodeIdMap(projectId, reqSeq);
-              void loadGates(projectId);
               void loadPipelineGates(projectId);
               void refreshProjects().catch(() => undefined);
 
@@ -3080,13 +3078,17 @@ export default function GeneratePage() {
             // 瞬时轮询错误继续重试
           }
         }
-      } finally {
         if (!isStale()) {
-          // 保持当前状态
+          setStructureTaskId(null);
+          setStructureLoadingKey(null);
+          setStructureProgress(null);
+          setError('套用标准目录模板等待超时，请稍后刷新查看或重试。');
         }
+      } finally {
+        // 终态或超时分支均已清理状态
       }
     },
-    [loadOutline, loadChapters, refreshChapterNodeIdMap, loadGates, loadPipelineGates, refreshProjects],
+    [loadOutline, loadChapters, refreshChapterNodeIdMap, loadPipelineGates, refreshProjects],
   );
 
   const pollExpandTask = useCallback(
@@ -3210,10 +3212,15 @@ export default function GeneratePage() {
             // 瞬时轮询错误继续重试
           }
         }
-      } finally {
         if (!isStale()) {
-          // 保持当前状态
+          setExpandTaskId(null);
+          setExpandTaskChapterId(null);
+          setExpandLoading(false);
+          setExpandProgress(null);
+          setError('AI 章节精修等待超时，请稍后重试。');
         }
+      } finally {
+        // 终态或超时分支均已清理状态
       }
     },
     [],
@@ -3414,10 +3421,12 @@ export default function GeneratePage() {
             // 瞬时轮询错误继续重试
           }
         }
-      } finally {
         if (!isStale()) {
-          // 保持状态由终态分支清理
+          clearChapterTask();
+          setError('AI 配图生成等待超时，请稍后重试。');
         }
+      } finally {
+        // 终态或超时分支均已清理状态
       }
     },
     [
@@ -4141,8 +4150,10 @@ export default function GeneratePage() {
     chapterNodeIdMapRef.current = {};
     savedOutlineNodeIdByTitleRef.current = {};
     setPipelineRunning(false);
+    setPipelineTaskId(null);
     setPipelineResumeStage(null);
     setLoading(false);
+    setOutlineTaskId(null);
     setGeneratingProgress('');
     setExpandLoading(false);
     setExpandApplying(false);
@@ -4194,7 +4205,6 @@ export default function GeneratePage() {
     setRestoringVersionId(null);
     setRevisionBusy(false);
     setChapterSaveMsg(null);
-    setGates([]);
     setPipelineGates([]);
     setPipelineGateNotes({});
     setPipelineProgress(null);
@@ -4205,7 +4215,7 @@ export default function GeneratePage() {
 
     const snap = selectedProjectId
       ? useTaskStore.getState().getPageSnapshot<{
-          activeSection?: 'outline' | 'generate' | 'gate';
+          activeSection?: 'outline' | 'generate';
           selectedChapterId?: string;
           expandPreview?: ChapterExpandData | null;
           expandSelectionRange?: { start: number; end: number } | null;
@@ -4232,8 +4242,8 @@ export default function GeneratePage() {
           }
         : null;
 
-    if (!requestedTab && requestedDrawer !== 'supplement' && snap?.activeSection) {
-      setActiveSection(snap.activeSection);
+    if (!requestedTab && requestedDrawer !== 'supplement') {
+      setActiveSection(snap?.activeSection === 'generate' ? 'generate' : 'outline');
     }
     const latestPrefs = usePreferencesStore.getState();
     const snapFreshForPrefs = Boolean(snap) && (snap?.prefsUpdatedAt ?? 0) >= latestPrefs.updatedAt;
@@ -4266,7 +4276,6 @@ export default function GeneratePage() {
     snapshotHydratedProjectRef.current = selectedProjectId;
 
     if (selectedProjectId) {
-      void loadGates(selectedProjectId);
       void loadPipelineGates(selectedProjectId);
       void loadChapters(selectedProjectId);
       void loadOutline(selectedProjectId);
@@ -4381,12 +4390,12 @@ export default function GeneratePage() {
     refreshSelectedChapterContent,
   ]);
 
-  // 响应 URL ?tab=generate / ?tab=outline / ?tab=gate 及 ?drawer=supplement 参数（如从归类助手直达章节补充素材抽屉）
+  // 响应 URL ?tab=generate / ?tab=outline 及 ?drawer=supplement 参数（如从归类助手直达章节补充素材抽屉）
   useEffect(() => {
     if (!requestedTab && !requestedDrawer) return;
     const wantsSupplementDrawer = requestedDrawer === 'supplement';
-    if (!wantsSupplementDrawer && (requestedTab === 'outline' || requestedTab === 'gate')) {
-      setActiveSection(requestedTab);
+    if (!wantsSupplementDrawer && requestedTab !== 'generate') {
+      setActiveSection('outline');
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('tab');
       setSearchParams(nextParams, { replace: true });
@@ -4417,8 +4426,12 @@ export default function GeneratePage() {
     setSearchParams,
   ]);
 
-  // 点击菜单外部或按 Esc 关闭企业占位符快捷插入菜单
+  // 点击菜单外部或按 Esc 关闭企业信息快捷插入菜单；退出编辑态时自动关闭
   useEffect(() => {
+    if (!manualEditMode && showPlaceholderMenu) {
+      setShowPlaceholderMenu(false);
+      return;
+    }
     if (!showPlaceholderMenu || !manualEditMode) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (placeholderMenuRef.current && !placeholderMenuRef.current.contains(e.target as Node)) {
@@ -4436,7 +4449,7 @@ export default function GeneratePage() {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [showPlaceholderMenu]);
+  }, [showPlaceholderMenu, manualEditMode]);
 
   // 视口切换回桌面端或按 Esc 时自动收起手机端章节目录抽屉
   useEffect(() => {
@@ -4732,7 +4745,6 @@ export default function GeneratePage() {
         const chapterCount = extractOutlineChapterCount(submitRes.data);
         processOutlineResult(projectId, submitRes.data, true, reqSeq);
         void refreshChapterNodeIdMap(projectId, reqSeq);
-        void loadGates(projectId);
         void loadPipelineGates(projectId);
         setOutlineRewriteRunning(false);
         if (effectiveRewrite) {
@@ -4890,7 +4902,6 @@ export default function GeneratePage() {
       await loadChapters(projectId);
       if (isStale()) return;
       void refreshChapterNodeIdMap(projectId, reqSeq);
-      void loadGates(projectId);
       void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, nextNodes, false, true);
       if (isStale()) return;
@@ -5020,7 +5031,6 @@ export default function GeneratePage() {
       await loadChapters(projectId);
       if (isStale()) return;
       void refreshChapterNodeIdMap(projectId, reqSeq);
-      void loadGates(projectId);
       void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, nextNodes, false, true);
       if (isStale()) return;
@@ -5104,7 +5114,6 @@ export default function GeneratePage() {
       await loadChapters(projectId);
       if (isStale()) return;
       void refreshChapterNodeIdMap(projectId, reqSeq);
-      void loadGates(projectId);
       void loadPipelineGates(projectId);
       const nextRate = parseCoverageRate(nextPayload);
       const rateDelta =
@@ -5178,7 +5187,6 @@ export default function GeneratePage() {
       await loadChapters(projectId);
       if (isStale()) return;
       void refreshChapterNodeIdMap(projectId, reqSeq);
-      void loadGates(projectId);
       void loadPipelineGates(projectId);
       const nextRate = parseCoverageRate(nextPayload);
       const rateDelta =
@@ -5235,7 +5243,6 @@ export default function GeneratePage() {
       await loadChapters(projectId);
       if (isStale()) return;
       void refreshChapterNodeIdMap(projectId, reqSeq);
-      void loadGates(projectId);
       void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, nodesToSave, false, true);
     } catch (e: unknown) {
@@ -5890,13 +5897,13 @@ export default function GeneratePage() {
     }
   };
 
-  const requestSectionChange = (target: 'outline' | 'generate' | 'gate') => {
+  const requestSectionChange = (target: 'outline' | 'generate') => {
     if (target === activeSection) return;
     if (target === 'generate' && !chaptersLoading && chapters.length === 0) return;
     if (activeSection === 'outline' && target === 'generate' && (outlineDirty || Boolean(editingNode))) {
       setPendingConfirmAction({ type: 'switch_section', targetSection: target });
       setOverwriteMsg(
-        '当前大纲存在尚未保存的修改，直接进入「② 章节正文生成与精修」不会同步这些修改（仍将使用上次保存的章节列表）。\n\n确定要直接切换吗？',
+        '当前目录存在尚未保存的修改，直接进入「② 撰写章节正文」不会同步这些修改（仍将使用上次保存的章节列表）。\n\n确定要直接切换吗？',
       );
       setShowOverwriteConfirm(true);
       return;
@@ -5930,19 +5937,19 @@ export default function GeneratePage() {
           ? Boolean(currentProjectWorkflow.interpret_completed)
           : outlineNodes.length > 0 || chapters.length > 0;
         if (!hasInterpret) {
-          return '当前项目尚未完成有效的招标解读，请先在「Step 1 招标解读」完成解读后再确认此闸门';
+          return '当前项目尚未完成有效的招标解读，请先在「招标解读」完成解读后再进行阶段确认';
         }
       } else if (stage === 'outline_review') {
         if (outlineNodes.length === 0) {
-          return '当前项目暂无大纲节点，请先在「① 大纲编排与评分覆盖」生成或保存标书大纲后再确认此闸门';
+          return '当前项目暂无目录章节，请先在「① 编排标书目录」生成或保存目录后再进行阶段确认';
         }
       } else if (stage === 'content_review') {
         if (completedChaptersCount === 0) {
-          return '当前项目尚无已生成正文的章节，请先在「② 章节正文生成与精修」生成正文后再确认此闸门';
+          return '当前项目尚无已生成正文的章节，请先在「② 撰写章节正文」生成正文后再进行阶段确认';
         }
       } else if (stage === 'check_review' || stage === 'format_review' || stage === 'final_review') {
         if (completedChaptersCount === 0) {
-          return '当前项目尚无已生成正文的章节，请先完成章节正文生成后再确认此闸门';
+          return '当前项目尚无已生成正文的章节，请先完成章节正文生成后再进行阶段确认';
         }
       }
       return null;
@@ -5950,77 +5957,8 @@ export default function GeneratePage() {
     [currentProjectWorkflow, outlineNodes.length, chapters.length, completedChaptersCount],
   );
 
-  const handleConfirmGate = async (stage: string) => {
-    if (!selectedProjectId) return;
-    const readinessError = getGateReadinessError(stage);
-    if (readinessError) {
-      setError(readinessError);
-      return;
-    }
-    const projectId = selectedProjectId;
-    const reqSeq = projectSeqRef.current;
-    setError('');
-    try {
-      await projectApi.confirmGate(projectId, stage);
-      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      await Promise.all([loadGates(projectId), loadPipelineGates(projectId)]);
-    } catch (e: unknown) {
-      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      setError(getApiErrorMessage(e, '闸门确认失败'));
-    }
-  };
-
   const countOutlineNodes = (nodes: OutlineNode[]): number =>
     nodes.reduce((acc, n) => acc + 1 + countOutlineNodes(n.children || []), 0);
-
-  const getGatePreview = (
-    stage: string,
-  ): { text: string; jumpTo?: 'outline' | 'generate'; jumpLabel?: string } | null => {
-    if (stage === 'interpret_review') {
-      return { text: '审核对象：招标文件解读结果（关键信息、评分办法、实质性要求），请在「招标解读」页核对' };
-    }
-    if (stage === 'outline_review') {
-      if (outlineNodes.length === 0) {
-        return { text: '尚未生成大纲 —— 请先在「① 大纲编排与评分覆盖」页生成或导入大纲' };
-      }
-      const total = countOutlineNodes(outlineNodes);
-      const titles = outlineNodes
-        .slice(0, 4)
-        .map((n) => n.title)
-        .filter(Boolean)
-        .join(' / ');
-      return {
-        text: `当前大纲：${outlineNodes.length} 个一级章节、共 ${total} 个节点（${titles}${outlineNodes.length > 4 ? ' …' : ''}）`,
-        jumpTo: 'outline',
-        jumpLabel: '去查看大纲',
-      };
-    }
-    if (stage === 'content_review') {
-      if (chapters.length === 0) {
-        return { text: '尚无章节 —— 大纲落库后即可逐章生成正文' };
-      }
-      return {
-        text: `正文进度：${completedChaptersCount}/${chapters.length} 章已生成，合计约 ${totalGeneratedWords} 字`,
-        jumpTo: 'generate',
-        jumpLabel: '去查看正文',
-      };
-    }
-    if (stage === 'check_review') {
-      return {
-        text:
-          liveCoverageRate !== null
-            ? `审核对象：评分覆盖率 ${liveCoverageRate}%（可在「① 大纲编排与评分覆盖」与独立工具「标书合规审查」中核验）`
-            : '审核对象：合规性与质量检查报告，建议完成覆盖诊断与合规审查',
-      };
-    }
-    if (stage === 'format_review') {
-      return { text: '审核对象：排版后的 Word 文档（目录、页码、样式是否符合招标要求）' };
-    }
-    if (stage === 'final_review') {
-      return { text: '审核对象：最终完整标书，确认无误后在「Step 3 标书导出」下载提交' };
-    }
-    return null;
-  };
 
   const handleGenerateAiImage = async (promptOverride?: string) => {
     const reqChapterId = selectedChapterId;
@@ -6599,11 +6537,11 @@ export default function GeneratePage() {
   const nextPipelineStartStage = useMemo(
     () =>
       inferPipelineStartStage(
-        pipelineGates.length > 0 ? pipelineGates : gates,
+        pipelineGates,
         pipelineResumeStage,
         currentProjectWorkflow,
       ),
-    [inferPipelineStartStage, pipelineGates, gates, pipelineResumeStage, currentProjectWorkflow],
+    [inferPipelineStartStage, pipelineGates, pipelineResumeStage, currentProjectWorkflow],
   );
 
   const handleStartPipeline = async (startStage?: string) => {
@@ -6671,7 +6609,7 @@ export default function GeneratePage() {
     try {
       await generateApi.approvePipelineGate(projectId, stage, pipelineGateNotes[stage] || '');
       if (isStale()) return;
-      await Promise.all([loadPipelineGates(projectId), loadGates(projectId)]);
+      await loadPipelineGates(projectId);
       if (isStale()) return;
       setPipelineMsg({
         type: 'success',
@@ -6679,7 +6617,7 @@ export default function GeneratePage() {
       });
     } catch (e: unknown) {
       if (isStale()) return;
-      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '确认阶段审核失败') });
+      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '阶段确认失败') });
     }
   };
 
@@ -6693,11 +6631,11 @@ export default function GeneratePage() {
     try {
       const stagesToReset = stage
         ? [stage]
-        : (pipelineGates.length > 0 ? pipelineGates : gates)
+        : pipelineGates
             .filter((g) => g.status === 'confirmed')
             .map((g) => g.stage);
       if (stagesToReset.length === 0) {
-        setPipelineMsg({ type: 'info', text: '当前所有审核节点均处于待审核状态，无需重置' });
+        setPipelineMsg({ type: 'info', text: '当前所有阶段确认节点均处于待确认状态，无需重置' });
         return;
       }
       for (const st of stagesToReset) {
@@ -6708,17 +6646,15 @@ export default function GeneratePage() {
       setPipelineResumeStage(null);
       await loadPipelineGates(projectId);
       if (isStale()) return;
-      await loadGates(projectId);
-      if (isStale()) return;
       setPipelineMsg({
         type: 'info',
         text: stage
-          ? `已将「${getPipelineGateLabel(stage)}」重置为待审核`
-          : `已重置 ${stagesToReset.length} 个阶段审核状态`,
+          ? `已将「${getPipelineGateLabel(stage)}」重置为待确认`
+          : `已重置 ${stagesToReset.length} 个阶段确认状态`,
       });
     } catch (e: unknown) {
       if (isStale()) return;
-      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置阶段审核失败') });
+      setPipelineMsg({ type: 'error', text: getApiErrorMessage(e, '重置阶段确认失败') });
     }
   };
 
@@ -6918,7 +6854,6 @@ export default function GeneratePage() {
   };
 
   const pendingChaptersCount = chapters.filter((c) => !isChapterCompleted(c.status)).length;
-  const confirmedGatesCount = gates.filter((g) => g.status === 'confirmed').length;
 
   return (
     <div className="bm-page">
@@ -7085,21 +7020,29 @@ export default function GeneratePage() {
                 />
                 <span>每完成一阶段暂停，经人工确认后再继续</span>
               </label>
-              <button
-                type="button"
-                disabled={pipelineRunning}
-                onClick={() => void handleStartPipeline()}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                {pipelineRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
-                <span>
-                  {pipelineRunning
-                    ? '自动生成中...'
-                    : nextPipelineStartStage === 'interpret'
+              {pipelineRunning ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCancelPipelineTask()}
+                  className="bm-btn bm-btn-danger bm-btn-sm"
+                >
+                  <Square size={11} />
+                  <span>停止自动生成</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleStartPipeline()}
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <Play size={13} />
+                  <span>
+                    {nextPipelineStartStage === 'interpret'
                       ? '开始全流程自动生成'
                       : `从「${getPipelineStageLabel(nextPipelineStartStage)}」继续自动生成`}
-                </span>
-              </button>
+                  </span>
+                </button>
+              )}
               {(!pipelineSkipGates || Boolean(pipelineResumeStage)) && (
                 <button
                   type="button"
@@ -7682,15 +7625,34 @@ export default function GeneratePage() {
             {loading && (
               <div
                 className="bm-callout bm-callout-info"
-                style={{ alignItems: 'center', padding: '9px 12px', marginBottom: '12px', gap: '8px' }}
+                style={{
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  padding: '9px 12px',
+                  marginBottom: '12px',
+                  gap: '8px',
+                }}
               >
-                <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
-                <span>
-                  {generatingProgress ||
-                    (outlineRewriteRunning
-                      ? '正在按修改意见重写标书大纲，请耐心等待...'
-                      : '正在生成标书大纲，请耐心等待...')}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+                  <span>
+                    {generatingProgress ||
+                      (outlineRewriteRunning
+                        ? '正在按修改意见重写标书目录，请耐心等待...'
+                        : '正在生成标书目录，请耐心等待...')}
+                  </span>
+                </div>
+                {outlineTaskId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelOutlineTask()}
+                    className="bm-btn bm-btn-danger bm-btn-sm"
+                    style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                  >
+                    <Square size={10} /> 取消生成
+                  </button>
+                )}
               </div>
             )}
 
@@ -8295,14 +8257,14 @@ export default function GeneratePage() {
                   lineHeight: 1.6,
                 }}
               >
-                请先在「① 大纲编排与评分覆盖」中生成并保存标书大纲。
+                请先在「① 编排标书目录」中生成并保存标书目录。
               </p>
               <button
                 type="button"
                 onClick={() => setActiveSection('outline')}
                 className="bm-btn bm-btn-primary"
               >
-                前往「① 大纲编排与评分覆盖」 <ArrowRight size={14} />
+                前往「① 编排标书目录」 <ArrowRight size={14} />
               </button>
             </div>
           ) : (
@@ -8666,25 +8628,31 @@ export default function GeneratePage() {
                                         aiImageStatus.selectedProviderInfo.name
                                       : aiImageStatus.activeSummary
                                   }`
-                                : '未配置配图模型'}
+                                : '未配置 AI 配图'}
                           </span>
                           {!aiImageProvidersLoading && !aiImageStatus.effectiveConfigured ? (
-                            <button
-                              type="button"
-                              onClick={() => navigate('/settings?tab=llm')}
-                              style={{
-                                border: 'none',
-                                background: 'transparent',
-                                padding: 0,
-                                color: 'var(--color-primary)',
-                                fontSize: '11px',
-                                fontWeight: 600,
-                                cursor: 'pointer',
-                                textDecoration: 'underline',
-                              }}
-                            >
-                              前往模型配置
-                            </button>
+                            canManageLlm ? (
+                              <button
+                                type="button"
+                                onClick={() => navigate('/settings?tab=llm')}
+                                style={{
+                                  border: 'none',
+                                  background: 'transparent',
+                                  padding: 0,
+                                  color: 'var(--color-primary)',
+                                  fontSize: '11px',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  textDecoration: 'underline',
+                                }}
+                              >
+                                前往模型配置
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                请联系管理员配置
+                              </span>
+                            )
                           ) : (
                             <button
                               type="button"
@@ -10188,28 +10156,28 @@ export default function GeneratePage() {
                       </div>
 
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                        {([
-                          { key: 'expand' as const, label: '扩写充实', desc: '补充技术细节与实施步骤' },
-                          { key: 'polish' as const, label: '专业润色', desc: '提升标书规范表达与可读性' },
-                          { key: 'condense' as const, label: '精简去水', desc: '去除冗余套话，保留干货' },
-                          { key: 'quantify' as const, label: '量化指标', desc: '补充 SLA/数字/标准号承诺' },
-                        ]).map((m) => (
-                          <button
-                            key={m.key}
-                            type="button"
-                            disabled={expandLoading || !streamContent.trim()}
-                            onClick={() => void handleRunChapterExpand(m.key)}
-                            className={`bm-btn bm-btn-sm ${expandMode === m.key ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
-                            title={m.desc}
-                          >
-                            {expandLoading && expandMode === m.key ? (
-                              <Loader2 size={12} className="animate-spin" />
-                            ) : (
-                              <Sparkles size={12} />
-                            )}
-                            <span>{m.label}</span>
-                          </button>
-                        ))}
+                        <div className="bm-segmented" role="tablist" aria-label="选择精修方式">
+                          {([
+                            { key: 'expand' as const, label: '扩写充实', desc: '补充技术细节与实施步骤' },
+                            { key: 'polish' as const, label: '专业润色', desc: '提升标书规范表达与可读性' },
+                            { key: 'condense' as const, label: '精简去水', desc: '去除冗余套话，保留干货' },
+                            { key: 'quantify' as const, label: '量化指标', desc: '补充响应时效、数据指标与标准号承诺' },
+                          ]).map((m) => (
+                            <button
+                              key={m.key}
+                              type="button"
+                              role="tab"
+                              aria-selected={expandMode === m.key}
+                              disabled={expandLoading}
+                              onClick={() => setExpandMode(m.key)}
+                              className={`bm-segmented-item ${expandMode === m.key ? 'is-active' : ''}`}
+                              style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                              title={m.desc}
+                            >
+                              <span>{m.label}</span>
+                            </button>
+                          ))}
+                        </div>
                         <input
                           type="number"
                           min={200}
@@ -10228,6 +10196,20 @@ export default function GeneratePage() {
                           className="bm-input bm-input-sm"
                           style={{ flex: isMobile ? '1 1 100%' : '1 1 220px', minWidth: 0 }}
                         />
+                        <button
+                          type="button"
+                          disabled={expandLoading || !streamContent.trim()}
+                          onClick={() => void handleRunChapterExpand(expandMode)}
+                          className="bm-btn bm-btn-primary bm-btn-sm"
+                          style={{ flexShrink: 0 }}
+                        >
+                          {expandLoading ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Sparkles size={12} />
+                          )}
+                          <span>{expandLoading ? '精修中...' : '开始精修'}</span>
+                        </button>
                       </div>
 
                       {!streamContent.trim() && (
@@ -10448,13 +10430,15 @@ export default function GeneratePage() {
                                 </span>
                               </div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                                <button
-                                  type="button"
-                                  onClick={() => navigate('/settings?tab=llm')}
-                                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                                >
-                                  <Settings size={12} /> 前往模型配置
-                                </button>
+                                {canManageLlm && (
+                                  <button
+                                    type="button"
+                                    onClick={() => navigate('/settings?tab=llm')}
+                                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                                  >
+                                    <Settings size={12} /> 前往模型配置
+                                  </button>
+                                )}
                                 <label
                                   style={{
                                     display: 'inline-flex',
@@ -10522,7 +10506,7 @@ export default function GeneratePage() {
                                   {aiImageProviders.map((p) => (
                                     <option key={p.id} value={p.id}>
                                       {p.display_name || p.name}
-                                      {p.configured ? '' : '（未配置 Key）'}
+                                      {p.configured ? '' : '（未配置 AI 配图）'}
                                     </option>
                                   ))}
                                 </select>
@@ -10534,7 +10518,9 @@ export default function GeneratePage() {
                                       marginTop: '4px',
                                     }}
                                   >
-                                    该供应商尚未配置 Key，请前往模型配置完成设置
+                                    {canManageLlm
+                                      ? '尚未配置 AI 配图服务，请前往「平台设置 → 模型配置」完成设置'
+                                      : '尚未配置 AI 配图服务，请联系管理员在平台设置中完成配置'}
                                   </div>
                                 )}
                               </div>
@@ -10812,9 +10798,11 @@ export default function GeneratePage() {
                           <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
                             <button
                               type="button"
+                              disabled={expandLoading || !streamContent.trim()}
                               onClick={() => {
                                 setActiveToolDrawer('expand');
                                 setExpandMode('quantify');
+                                void handleRunChapterExpand('quantify');
                               }}
                               className="bm-btn bm-btn-soft bm-btn-sm"
                             >
@@ -11163,7 +11151,7 @@ export default function GeneratePage() {
                         }}
                       >
                         <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                          编辑正文源码；可将光标定位到目标处，快捷插入企业占位符、证照原件贴图位或配图标记。
+                          编辑正文内容；可将光标定位到目标处，快捷插入企业信息项、证照原件贴图位或配图标记。
                         </span>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                           <div ref={placeholderMenuRef} style={{ position: 'relative' }}>
@@ -11243,7 +11231,7 @@ export default function GeneratePage() {
                                       className={`bm-segmented-item${placeholderMenuTab === 'company' ? ' is-active' : ''}`}
                                       style={{ flex: 1, height: '26px', fontSize: '12px' }}
                                     >
-                                      企业字段 {'{{...}}'}
+                                      企业信息项
                                     </button>
                                     <button
                                       type="button"
@@ -11251,7 +11239,7 @@ export default function GeneratePage() {
                                       className={`bm-segmented-item${placeholderMenuTab === 'cert' ? ' is-active' : ''}`}
                                       style={{ flex: 1, height: '26px', fontSize: '12px' }}
                                     >
-                                      证照原件 [[证照:...]]
+                                      证照原件贴图位
                                     </button>
                                   </div>
                                   <button
@@ -11299,9 +11287,6 @@ export default function GeneratePage() {
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
                                                 {item.label}
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: 'var(--color-primary)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-                                                {item.snippet}
-                                              </code>
                                             </button>
                                           ))}
                                         </div>
@@ -11310,7 +11295,7 @@ export default function GeneratePage() {
                                       <div>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', fontWeight: 600, color: '#6d28d9', marginBottom: '5px' }}>
                                           <Lock size={11} />
-                                          <span>本地敏感身份信息（永不传 AI / 向量库，仅导出本地写入）</span>
+                                          <span>本地敏感身份信息（永不传 AI / 知识库，仅导出自动填充）</span>
                                         </div>
                                         <div
                                           style={{
@@ -11341,9 +11326,6 @@ export default function GeneratePage() {
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: '#5b21b6' }}>
                                                 {item.label}
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: '#6d28d9', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-                                                {item.snippet}
-                                              </code>
                                             </button>
                                           ))}
                                         </div>
@@ -11379,9 +11361,9 @@ export default function GeneratePage() {
                                                 {item.sensitive ? <Lock size={11} color="#6d28d9" /> : <Stamp size={11} color="var(--color-teal)" />}
                                                 <span>{item.label}</span>
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: item.sensitive ? '#6d28d9' : 'var(--color-teal)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-                                                {item.snippet}
-                                              </code>
+                                              <span style={{ fontSize: '11px', color: item.sensitive ? '#6d28d9' : 'var(--color-teal)' }}>
+                                                点击插入
+                                              </span>
                                             </button>
                                           ))}
                                         </div>
@@ -11414,9 +11396,9 @@ export default function GeneratePage() {
                                               <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text)' }}>
                                                 {item.label}
                                               </span>
-                                              <code style={{ fontSize: '10.5px', color: 'var(--color-teal)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-                                                {item.snippet}
-                                              </code>
+                                              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                                                点击插入
+                                              </span>
                                             </button>
                                           ))}
                                         </div>
@@ -11438,7 +11420,7 @@ export default function GeneratePage() {
                                     color: 'var(--color-text-secondary)',
                                   }}
                                 >
-                                  <span>暗标模式下导出时自动屏蔽全部企业占位符与证照</span>
+                                  <span>暗标模式下导出时自动屏蔽全部企业信息项与证照</span>
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -11450,7 +11432,7 @@ export default function GeneratePage() {
                                     className="bm-btn bm-btn-ghost bm-btn-sm"
                                     style={{ height: '22px', padding: '0 6px', fontSize: '11.5px', color: 'var(--color-primary)' }}
                                   >
-                                    <span>管理档案/证照</span>
+                                    <span>{canWriteCompany ? '管理档案/证照' : '查看档案/证照'}</span>
                                     <ArrowRight size={11} />
                                   </button>
                                 </div>
@@ -11526,6 +11508,7 @@ export default function GeneratePage() {
                         chapterTitle={selectedChapter?.title || ''}
                         illustrationUrl={chapterIllustrationUrl}
                         aiImageLoading={aiImageLoading}
+                        canWriteCompany={canWriteCompany}
                         onGenerateForPlaceholder={(title) => {
                           setActiveToolDrawer('illustration');
                           void handleGenerateAiImage(title);
@@ -11545,214 +11528,6 @@ export default function GeneratePage() {
         </>
       )}
 
-      {/* ══════════════════════════════════════════════════════════════════
-          次要视图: 阶段闸门确认（高级流程放行）
-      ══════════════════════════════════════════════════════════════════ */}
-      {activeSection === 'gate' && (
-        <div className="bm-card bm-card-pad">
-          <div className="bm-card-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <h3 className="bm-section-title">
-                <Shield size={16} color="var(--color-primary)" />
-                阶段闸门确认
-              </h3>
-              {gates.length > 0 && (
-                <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                  已确认 {confirmedGatesCount}/{gates.length}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveSection('outline')}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              返回标书工作台
-            </button>
-          </div>
-          <p
-            style={{
-              fontSize: '13px',
-              color: 'var(--color-text-secondary)',
-              marginBottom: '16px',
-              lineHeight: 1.6,
-            }}
-          >
-            人工核对各阶段成果后点击「确认通过」留痕。
-          </p>
-
-          {gates.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {gates.map((gate, idx) => {
-                const isConfirmed = gate.status === 'confirmed';
-                const isBlocked = gate.status === 'blocked';
-                const accentColor = isConfirmed
-                  ? 'var(--color-success)'
-                  : isBlocked
-                  ? 'var(--color-danger)'
-                  : 'var(--color-border-strong)';
-
-                return (
-                  <div
-                    key={gate.stage}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '15px 18px',
-                      border: '1px solid var(--color-border)',
-                      borderLeft: `3px solid ${accentColor}`,
-                      borderRadius: '10px',
-                      background: 'var(--color-surface)',
-                      gap: '14px',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: isMobile ? '1 1 100%' : '1 1 360px', minWidth: 0 }}>
-                      <div
-                        style={{
-                          width: '30px',
-                          height: '30px',
-                          borderRadius: '50%',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          background: isConfirmed
-                            ? 'var(--color-success-light)'
-                            : isBlocked
-                            ? 'var(--color-danger-light)'
-                            : 'var(--color-surface-muted)',
-                          color: isConfirmed
-                            ? 'var(--color-success)'
-                            : isBlocked
-                            ? 'var(--color-danger)'
-                            : 'var(--color-text-secondary)',
-                          border: `1px solid ${
-                            isConfirmed
-                              ? 'var(--color-success-border)'
-                              : isBlocked
-                              ? 'var(--color-danger-border)'
-                              : 'var(--color-border)'
-                          }`,
-                          fontSize: '13px',
-                          fontWeight: 700,
-                          fontVariantNumeric: 'tabular-nums',
-                          flexShrink: 0,
-                          marginTop: '1px',
-                        }}
-                      >
-                        {isConfirmed ? <Check size={14} strokeWidth={2.5} /> : idx + 1}
-                      </div>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
-                          {gate.label}
-                        </div>
-                        {gate.items && gate.items.length > 0 && (
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--color-text-secondary)',
-                              marginTop: '4px',
-                              lineHeight: 1.5,
-                            }}
-                          >
-                            检查项：{gate.items.join('、')}
-                          </div>
-                        )}
-                        {(() => {
-                          const preview = getGatePreview(gate.stage);
-                          if (!preview) return null;
-                          return (
-                            <div
-                              style={{
-                                marginTop: '6px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '10px',
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <span style={{ fontSize: '12.5px', color: 'var(--color-text-body)' }}>
-                                {preview.text}
-                              </span>
-                              {preview.jumpTo && gate.status === 'pending' && (
-                                <button
-                                  type="button"
-                                  disabled={preview.jumpTo === 'generate' && chapters.length === 0}
-                                  title={
-                                    preview.jumpTo === 'generate' && chapters.length === 0
-                                      ? '请先在「① 大纲编排与评分覆盖」中生成或保存标书大纲'
-                                      : undefined
-                                  }
-                                  onClick={() => {
-                                    if (preview.jumpTo === 'generate' && chapters.length === 0) return;
-                                    requestSectionChange(preview.jumpTo!);
-                                  }}
-                                  className="bm-btn bm-btn-soft bm-btn-sm"
-                                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                                >
-                                  {preview.jumpLabel}
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })()}
-                        {isConfirmed && gate.review?.timestamp && (
-                          <div
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--color-success)',
-                              marginTop: '5px',
-                            }}
-                          >
-                            {gate.review.reviewer ? `${gate.review.reviewer} ` : ''}于{' '}
-                            {new Date(gate.review.timestamp).toLocaleString()} 确认
-                            {gate.review.notes ? `：${gate.review.notes}` : ''}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                      <span
-                        className={`bm-badge ${
-                          isConfirmed
-                            ? 'bm-badge-success'
-                            : isBlocked
-                            ? 'bm-badge-danger'
-                            : 'bm-badge-neutral'
-                        }`}
-                      >
-                        {isConfirmed ? '已确认' : isBlocked ? '已阻断' : '待确认'}
-                      </span>
-                      {gate.status === 'pending' && (() => {
-                        const readinessError = getGateReadinessError(gate.stage);
-                        return (
-                          <button
-                            type="button"
-                            disabled={Boolean(readinessError)}
-                            title={readinessError || '确认该阶段产出审核通过'}
-                            onClick={() => void handleConfirmGate(gate.stage)}
-                            className="bm-btn bm-btn-primary bm-btn-sm"
-                          >
-                            {readinessError ? '待产出就绪' : '确认通过'}
-                          </button>
-                        );
-                      })()}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="bm-empty" style={{ padding: '40px 20px' }}>
-              <Shield size={28} color="var(--color-text-muted)" style={{ marginBottom: '8px' }} />
-              <span style={{ fontSize: '13px' }}>暂无闸门信息，请先选择项目并生成大纲</span>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* 全局错误提示条 */}
       {error && (
         <div
@@ -11760,21 +11535,41 @@ export default function GeneratePage() {
           style={{
             alignItems: 'center',
             justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 260px' }}>
             <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-            <span>{error}</span>
+            <span>
+              {error}
+              {isLlmConfigErrorMessage(error) && !canManageLlm
+                ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
+                : ''}
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setError('')}
-            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-            style={{ color: 'var(--color-danger)' }}
-            title="关闭提示"
-          >
-            <X size={14} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+            {isLlmConfigErrorMessage(error) && canManageLlm && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=llm')}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+              >
+                <Settings size={13} />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setError('')}
+              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              style={{ color: 'var(--color-danger)' }}
+              title="关闭提示"
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
 

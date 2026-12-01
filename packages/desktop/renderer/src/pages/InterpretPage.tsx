@@ -34,12 +34,15 @@ import {
   Trash2,
   StopCircle,
   ArrowRight,
+  Settings,
 } from 'lucide-react';
 import {
   interpretApi,
   generateApi,
+  llmApi,
   tasksApi,
   getApiErrorMessage,
+  isLlmConfigErrorMessage,
   type BackgroundTaskResponse,
   type InterpretResult,
   type TenderKeyPoints,
@@ -58,6 +61,7 @@ import {
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { useResponsive } from '../hooks/useResponsive';
+import { hasPermission } from '../utils/permissions';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
@@ -105,6 +109,56 @@ const STEP_CONFIG: Array<{ key: Step; label: string; icon: typeof Upload }> = [
   { key: 'interpret', label: 'AI解读', icon: FileSearch },
   { key: 'done', label: '完成', icon: CheckCircle2 },
 ];
+
+const DOC_METADATA_LABELS: Record<string, string> = {
+  file_name: '文件名',
+  filename: '文件名',
+  file_type: '文件格式',
+  format: '文件格式',
+  ext: '文件格式',
+  page_count: '总页数',
+  pages: '总页数',
+  tables_count: '识别表格',
+  table_count: '识别表格',
+  sections_count: '识别章节',
+  section_count: '识别章节',
+  text_length: '提取字数',
+  char_count: '提取字数',
+  word_count: '提取字数',
+  paragraphs_count: '段落数',
+  paragraph_count: '段落数',
+  ocr_used: '图片文字识别',
+  ocr_pages: '图片识别页数',
+  title: '文档标题',
+  author: '作者',
+  subject: '主题',
+  created: '创建时间',
+  modified: '修改时间',
+};
+
+function formatDocMetadataEntries(
+  metadata: Record<string, unknown>,
+): Array<{ key: string; label: string; value: string }> {
+  const result: Array<{ key: string; label: string; value: string }> = [];
+  for (const [rawKey, rawVal] of Object.entries(metadata || {})) {
+    if (!rawKey || rawKey.startsWith('_')) continue;
+    const label = DOC_METADATA_LABELS[rawKey.toLowerCase()];
+    if (!label) continue;
+    if (rawVal === null || rawVal === undefined || rawVal === '') continue;
+    if (typeof rawVal === 'object') continue;
+    const value =
+      typeof rawVal === 'boolean'
+        ? rawVal
+          ? '已启用'
+          : '未启用'
+        : typeof rawVal === 'number'
+          ? rawVal.toLocaleString()
+          : String(rawVal).trim();
+    if (!value) continue;
+    result.push({ key: rawKey, label, value });
+  }
+  return result;
+}
 
 const KP_SECTIONS = [
   { key: 'mandatory_technical', label: '技术与服务参数', shortLabel: '★/▲ 技术参数', color: '#dc2626' },
@@ -1158,7 +1212,8 @@ export default function InterpretPage() {
   const location = useLocation();
   const { isMobile } = useResponsive();
   const [files, setFiles] = useState<File[]>([]);
-  const { currentProjectId, projects, refreshProjects } = useAppStore();
+  const { currentProjectId, projects, refreshProjects, user, authRequired } = useAppStore();
+  const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
   const selectedProjectId = currentProjectId || '';
   const [currentStep, setCurrentStep] = useState<Step>('upload');
   const [loading, setLoading] = useState(false);
@@ -1198,8 +1253,11 @@ export default function InterpretPage() {
   const [riskLoading, setRiskLoading] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<'markdown' | 'html' | null>(null);
   const [cancellingTask, setCancellingTask] = useState(false);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
   const [replaceInterpret, setReplaceInterpret] = useState(false);
+  const [llmReady, setLlmReady] = useState<boolean | null>(null);
+  const [llmGuideDismissed, setLlmGuideDismissed] = useState(false);
 
   const [error, setError] = useState<string>('');
   const [restoreError, setRestoreError] = useState<string>('');
@@ -1226,7 +1284,17 @@ export default function InterpretPage() {
 
   useEffect(() => {
     pollCancelRef.current = false;
+    let cancelled = false;
+    llmApi
+      .getReadiness()
+      .then((res) => {
+        if (!cancelled && typeof res.data?.llm_ready === 'boolean') {
+          setLlmReady(res.data.llm_ready);
+        }
+      })
+      .catch(() => undefined);
     return () => {
+      cancelled = true;
       pollCancelRef.current = true;
       projectSeqRef.current += 1;
       restoreSeqRef.current += 1;
@@ -1262,6 +1330,7 @@ export default function InterpretPage() {
     setRiskLoading(false);
     setExportingFormat(null);
     setCancellingTask(false);
+    setConfirmDeleteDocId(null);
     setDeletingDocId(null);
     setReplaceInterpret(false);
     setPreviewDoc(null);
@@ -2141,11 +2210,11 @@ export default function InterpretPage() {
     }
   };
 
-  const handleDeleteDocument = async (docId: string, docName: string) => {
+  const handleDeleteDocument = async (docId: string) => {
     if (!selectedProjectId || deletingDocId || loading) return;
-    if (!window.confirm(`确定删除招标文件「${docName}」吗？删除后不可恢复。`)) return;
     const reqSeq = projectSeqRef.current;
     const reqProjectId = selectedProjectId;
+    setConfirmDeleteDocId(null);
     setDeletingDocId(docId);
     setError('');
     try {
@@ -2174,6 +2243,123 @@ export default function InterpretPage() {
         setDeletingDocId(null);
       }
     }
+  };
+
+  /** 一键解析并立即启动全量 AI 解读（从解析页或上传后连续推进，中途取消自动中止） */
+  const runParseAndInterpretChain = async (options?: { uploadFiles?: File[] }) => {
+    if (!selectedProjectId) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const reqReplace = replaceInterpret;
+    const myRunToken = ++taskRunSeqRef.current;
+    const prevHasValidResult =
+      Boolean(interpretResult?.success) &&
+      (hasValidDimensions(dimensions) || hasValidKeyPoints(keyPoints));
+    const prevDimensions = dimensions;
+    const prevKeyPoints = keyPoints;
+    const prevScoringMatrix = scoringMatrix;
+    const prevRiskFlags = riskFlags;
+
+    setLoading(true);
+    setError('');
+    setNotices([]);
+    setConfirmDeleteDocId(null);
+
+    try {
+      // 阶段 1：如携带待上传文件，先上传
+      if (options?.uploadFiles && options.uploadFiles.length > 0) {
+        setCurrentStep('parse');
+        setTaskInfo({
+          taskId: '',
+          progress: 0.05,
+          message: `正在上传 ${options.uploadFiles.length} 份招标文件...`,
+        });
+        await interpretApi.upload(reqProjectId, options.uploadFiles);
+        if (projectSeqRef.current !== reqSeq) return;
+        setFiles([]);
+        setParseResult(null);
+        await loadDocuments(reqProjectId, reqSeq);
+        if (projectSeqRef.current !== reqSeq) return;
+        void refreshProjects().catch(() => undefined);
+      } else {
+        setCurrentStep('parse');
+      }
+
+      // 阶段 2：解析文件提取文本和表格
+      const parseRes = await interpretApi.parse(reqProjectId);
+      if (projectSeqRef.current !== reqSeq) return;
+      if (parseRes.data.task_type && parseRes.data.task_type !== 'tender_parse') {
+        setError('当前项目正在执行 AI 解读任务，请等待完成或取消后再重试');
+        return;
+      }
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: parseRes.data.task_id,
+        task_type: parseRes.data.task_type || 'tender_parse',
+        project_id: reqProjectId,
+        status: 'running',
+      });
+      const parseSnap = parseRes.data.already_running
+        ? getReconnectSnapshot(parseRes.data.task_id)
+        : { progress: 0.1, message: '文件已上传，正在解析正文与表格...' };
+      const parseOutcome = (await pollTask(parseRes.data.task_id, reqSeq, parseSnap)) as
+        | (ParseResult & { success?: boolean; error?: string; warnings?: string[] })
+        | null;
+      if (parseOutcome === null || projectSeqRef.current !== reqSeq) return;
+      await applyParseCompletion(reqProjectId, reqSeq, parseOutcome);
+      if (projectSeqRef.current !== reqSeq || parseOutcome.success === false) return;
+
+      // 阶段 3：无缝转入全量 AI 解读
+      setCurrentStep('interpret');
+      setTaskInfo({
+        taskId: '',
+        progress: 0.05,
+        message: '解析完成，正在启动全量 AI 解读...',
+      });
+      const interpRes = await interpretApi.interpret(reqProjectId, reqReplace);
+      if (projectSeqRef.current !== reqSeq) return;
+      if (interpRes.data.task_type && interpRes.data.task_type !== 'tender_interpret') {
+        setError('当前项目存在进行中的解析任务，请稍后重试');
+        return;
+      }
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: interpRes.data.task_id,
+        task_type: interpRes.data.task_type || 'tender_interpret',
+        project_id: reqProjectId,
+        status: 'running',
+      });
+      const interpSnap = interpRes.data.already_running
+        ? getReconnectSnapshot(interpRes.data.task_id)
+        : { progress: 0.08, message: '正在执行全量 AI 解读，提炼红线与评分细则...' };
+      const interpOutcome = (await pollTask(interpRes.data.task_id, reqSeq, interpSnap)) as InterpretResult | null;
+      await applyInterpretCompletion(reqProjectId, reqSeq, interpOutcome, {
+        reqReplace,
+        prevHasValidResult,
+        prevDimensions,
+        prevKeyPoints,
+        prevScoringMatrix,
+        prevRiskFlags,
+      });
+    } catch (e: unknown) {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setError(getApiErrorMessage(e, '一键上传解读失败'));
+      }
+    } finally {
+      if (projectSeqRef.current === reqSeq && taskRunSeqRef.current === myRunToken) {
+        setLoading(false);
+        setTaskInfo(null);
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  const handleUploadAndInterpret = async () => {
+    if (files.length === 0 || !selectedProjectId || loading) return;
+    await runParseAndInterpretChain({ uploadFiles: [...files] });
+  };
+
+  const handleParseAndInterpret = async () => {
+    if (!selectedProjectId || loading) return;
+    await runParseAndInterpretChain();
   };
 
   const handleCancelTask = async () => {
@@ -5938,12 +6124,39 @@ export default function InterpretPage() {
     if (interpretResult && !interpretResult.success && !anyBusy) {
       return (
         <>
-          <div className="bm-callout bm-callout-danger">
-            <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <div>
-              <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '4px' }}>解读失败</div>
-              <p style={{ fontSize: '13px', margin: 0 }}>{interpretResult.error || '未知错误'}</p>
+          <div
+            className="bm-callout bm-callout-danger"
+            style={{
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flex: '1 1 260px' }}>
+              <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '4px' }}>解读失败</div>
+                <p style={{ fontSize: '13px', margin: 0 }}>
+                  {interpretResult.error || '未知错误'}
+                  {isLlmConfigErrorMessage(interpretResult.error) && !canManageLlm
+                    ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
+                    : ''}
+                </p>
+              </div>
             </div>
+            {isLlmConfigErrorMessage(interpretResult.error) && canManageLlm && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=llm')}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+                style={{ flexShrink: 0 }}
+              >
+                <Settings size={13} />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
           </div>
           <div className="bm-toolbar" style={{ marginTop: '20px' }}>
             <button
@@ -6359,6 +6572,49 @@ export default function InterpretPage() {
 
       <PageHelpGuide id="interpret-help-guide" moduleKey="interpret" />
 
+      {llmReady === false && !llmGuideDismissed && (
+        <div
+          className="bm-callout bm-callout-warning"
+          style={{
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 280px' }}>
+            <Sparkles size={16} style={{ flexShrink: 0 }} />
+            <span>
+              {canManageLlm
+                ? '当前尚未配置默认对话模型，上传解析后执行 AI 解读前请先填写 AI 平台密钥。'
+                : '当前尚未配置对话模型，暂时无法启动 AI 解读，请联系管理员完成配置。'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            {canManageLlm && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=llm')}
+                className="bm-btn bm-btn-primary bm-btn-sm"
+              >
+                <Settings size={13} />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLlmGuideDismissed(true)}
+              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+              title="暂时收起"
+              aria-label="暂时收起模型配置提示"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 未进入完成结果页时才显示上传/解析/AI解读子步骤条，避免完成页导航堆叠 */}
       {currentStep !== 'done' && (
         <div className="bm-toolbar">
@@ -6648,20 +6904,35 @@ export default function InterpretPage() {
                       </div>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleUpload}
-                    disabled={loading || !selectedProjectId}
-                    className="bm-btn bm-btn-primary bm-btn-lg"
-                    style={{ marginTop: '12px', width: '100%' }}
-                  >
-                    {loading ? (
-                      <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
-                    ) : (
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '12px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => void handleUploadAndInterpret()}
+                      disabled={loading || !selectedProjectId}
+                      className="bm-btn bm-btn-primary bm-btn-lg"
+                      style={{ flex: '2 1 240px' }}
+                    >
+                      {loading ? (
+                        <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <Sparkles size={15} />
+                      )}
+                      <span>
+                        {loading ? '正在上传并解读...' : `上传并一键 AI 解读（${files.length} 个文件）`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUpload()}
+                      disabled={loading || !selectedProjectId}
+                      className="bm-btn bm-btn-secondary bm-btn-lg"
+                      style={{ flex: '1 1 140px' }}
+                      title="仅上传文件，稍后手动分步解析与解读"
+                    >
                       <Upload size={15} />
-                    )}
-                    <span>{loading ? '上传中...' : `上传 ${files.length} 个文件`}</span>
-                  </button>
+                      <span>仅上传文件</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -6733,17 +7004,40 @@ export default function InterpretPage() {
                         ) : (
                           <span className="bm-badge bm-badge-warning">待解析</span>
                         )}
-                        <button
-                          type="button"
-                          aria-label={`删除 ${d.file_name}`}
-                          disabled={loading || deletingDocId === d.id}
-                          onClick={() => void handleDeleteDocument(d.id, d.file_name)}
-                          className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
-                          style={{ color: 'var(--color-danger)', flexShrink: 0 }}
-                          title="删除该招标文件"
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        {confirmDeleteDocId === d.id ? (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              disabled={loading || deletingDocId === d.id}
+                              onClick={() => void handleDeleteDocument(d.id)}
+                              className="bm-btn bm-btn-danger bm-btn-sm"
+                              style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                            >
+                              {deletingDocId === d.id ? '删除中...' : '确认删除'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingDocId === d.id}
+                              onClick={() => setConfirmDeleteDocId(null)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                              style={{ height: '24px', padding: '0 7px', fontSize: '11.5px' }}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label={`删除 ${d.file_name}`}
+                            disabled={loading || deletingDocId === d.id}
+                            onClick={() => setConfirmDeleteDocId(d.id)}
+                            className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
+                            style={{ color: 'var(--color-danger)', flexShrink: 0 }}
+                            title="删除该招标文件"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -6806,17 +7100,38 @@ export default function InterpretPage() {
                       <Eye size={13} />
                       <span>预览</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteDocument(d.id, d.file_name)}
-                      disabled={loading || deletingDocId === d.id}
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ color: 'var(--color-danger)' }}
-                      title="删除该招标文件"
-                    >
-                      <Trash2 size={13} />
-                      <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
-                    </button>
+                    {confirmDeleteDocId === d.id ? (
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          disabled={loading || deletingDocId === d.id}
+                          onClick={() => void handleDeleteDocument(d.id)}
+                          className="bm-btn bm-btn-danger bm-btn-sm"
+                        >
+                          {deletingDocId === d.id ? '删除中...' : '确认删除'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingDocId === d.id}
+                          onClick={() => setConfirmDeleteDocId(null)}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteDocId(d.id)}
+                        disabled={loading || deletingDocId === d.id}
+                        className="bm-btn bm-btn-ghost bm-btn-sm"
+                        style={{ color: 'var(--color-danger)' }}
+                        title="删除该招标文件"
+                      >
+                        <Trash2 size={13} />
+                        <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -6863,16 +7178,18 @@ export default function InterpretPage() {
                       <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: 0, textAlign: 'left' }}>
                         {taskInfo.message || '处理中...'}
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => void handleCancelTask()}
-                        disabled={cancellingTask}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
-                      >
-                        <StopCircle size={12} />
-                        <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
-                      </button>
+                      {taskInfo.taskId && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelTask()}
+                          disabled={cancellingTask}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
+                        >
+                          <StopCircle size={12} />
+                          <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -7007,11 +7324,19 @@ export default function InterpretPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={handleParse}
+                    onClick={() => void handleParseAndInterpret()}
                     className="bm-btn bm-btn-primary"
                   >
+                    <Sparkles size={15} />
+                    <span>一键解析并 AI 解读</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleParse}
+                    className="bm-btn bm-btn-secondary"
+                  >
                     <FileSearch size={15} />
-                    <span>开始解析</span>
+                    <span>仅解析文件</span>
                   </button>
                 </div>
               </div>
@@ -7090,17 +7415,38 @@ export default function InterpretPage() {
                           <Eye size={13} />
                           <span>查看内容</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteDocument(d.id, d.file_name)}
-                          disabled={loading || deletingDocId === d.id}
-                          className="bm-btn bm-btn-ghost bm-btn-sm"
-                          style={{ color: 'var(--color-danger)' }}
-                          title="删除该招标文件"
-                        >
-                          <Trash2 size={13} />
-                          <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
-                        </button>
+                        {confirmDeleteDocId === d.id ? (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              disabled={loading || deletingDocId === d.id}
+                              onClick={() => void handleDeleteDocument(d.id)}
+                              className="bm-btn bm-btn-danger bm-btn-sm"
+                            >
+                              {deletingDocId === d.id ? '删除中...' : '确认删除'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingDocId === d.id}
+                              onClick={() => setConfirmDeleteDocId(null)}
+                              className="bm-btn bm-btn-secondary bm-btn-sm"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteDocId(d.id)}
+                            disabled={loading || deletingDocId === d.id}
+                            className="bm-btn bm-btn-ghost bm-btn-sm"
+                            style={{ color: 'var(--color-danger)' }}
+                            title="删除该招标文件"
+                          >
+                            <Trash2 size={13} />
+                            <span>{deletingDocId === d.id ? '删除中...' : '删除'}</span>
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -7149,16 +7495,18 @@ export default function InterpretPage() {
                       <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: 0, textAlign: 'left' }}>
                         {taskInfo.message || '处理中...'}
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => void handleCancelTask()}
-                        disabled={cancellingTask}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
-                      >
-                        <StopCircle size={12} />
-                        <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
-                      </button>
+                      {taskInfo.taskId && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelTask()}
+                          disabled={cancellingTask}
+                          className="bm-btn bm-btn-secondary bm-btn-sm"
+                          style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
+                        >
+                          <StopCircle size={12} />
+                          <span>{cancellingTask ? '取消中...' : '取消任务'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -7251,9 +7599,37 @@ export default function InterpretPage() {
         )}
 
         {error && (
-          <div className="bm-callout bm-callout-danger" style={{ marginTop: '16px' }}>
-            <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{error}</span>
+          <div
+            className="bm-callout bm-callout-danger"
+            style={{
+              marginTop: '16px',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flex: '1 1 260px' }}>
+              <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                {error}
+                {isLlmConfigErrorMessage(error) && !canManageLlm
+                  ? '（请联系管理员在平台设置中检查或配置 AI 模型）'
+                  : ''}
+              </span>
+            </div>
+            {isLlmConfigErrorMessage(error) && canManageLlm && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=llm')}
+                className="bm-btn bm-btn-secondary bm-btn-sm"
+                style={{ flexShrink: 0 }}
+              >
+                <Settings size={13} />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -7318,24 +7694,28 @@ export default function InterpretPage() {
                 <X size={17} />
               </button>
             </div>
-            {Object.keys(previewDoc.metadata).length > 0 && (
-              <div
-                style={{
-                  padding: '10px 18px',
-                  background: 'var(--color-surface-subtle)',
-                  borderBottom: '1px solid var(--color-border)',
-                  display: 'flex',
-                  gap: '8px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                {Object.entries(previewDoc.metadata).map(([k, v]) => (
-                  <span key={k} className="bm-badge bm-badge-neutral">
-                    {k}: {String(v)}
-                  </span>
-                ))}
-              </div>
-            )}
+            {(() => {
+              const metaEntries = formatDocMetadataEntries(previewDoc.metadata);
+              if (metaEntries.length === 0) return null;
+              return (
+                <div
+                  style={{
+                    padding: '10px 18px',
+                    background: 'var(--color-surface-subtle)',
+                    borderBottom: '1px solid var(--color-border)',
+                    display: 'flex',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  {metaEntries.map((item) => (
+                    <span key={item.key} className="bm-badge bm-badge-neutral">
+                      {item.label}：{item.value}
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
             <div style={{ flex: 1, overflow: 'auto', padding: '18px 20px' }}>
               <pre
                 style={{

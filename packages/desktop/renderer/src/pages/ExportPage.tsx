@@ -50,6 +50,7 @@ import {
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { useResponsive } from '../hooks/useResponsive';
+import { hasPermission } from '../utils/permissions';
 import { getProjectWorkflowState } from '../utils/workflow';
 import StepHeader from '../components/common/StepHeader';
 import PageHelpGuide from '../components/common/PageHelpGuide';
@@ -163,7 +164,9 @@ interface TemplateCardOption {
 export default function ExportPage() {
   const navigate = useNavigate();
   const { isMobile } = useResponsive();
-  const { currentProjectId, projects, setCurrentProject, refreshProjects } = useAppStore();
+  const { currentProjectId, projects, user, authRequired, setCurrentProject, refreshProjects } = useAppStore();
+  const canManageTemplates = hasPermission(user, 'format.template', authRequired);
+  const canWriteCompany = hasPermission(user, 'company.write', authRequired);
   const selectedProjectId = currentProjectId || '';
 
   const [chapters, setChapters] = useState<ChapterInfo[]>([]);
@@ -1946,17 +1949,109 @@ export default function ExportPage() {
                 </span>
               </div>
               {generatedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowChapterDetails((prev) => !prev)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                  style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
-                >
-                  {showChapterDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <span>{showChapterDetails ? '收起章节明细' : `展开章节明细 (${totalChapters}章)`}</span>
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleExportProjectFile('docx')}
+                    disabled={exportDisabled}
+                    className="bm-btn bm-btn-primary bm-btn-sm"
+                    title={
+                      expiredCertBlocked
+                        ? '正文引用了已过期证照，请先在下方确认或更新后再导出'
+                        : needsRiskConfirm && !ackRiskBeforeExport
+                          ? '废标自查存在待确认风险，请先在下方勾选确认后再导出'
+                          : `按当前样式「${exportTemplate}」快速导出 Word 正式标书`
+                    }
+                  >
+                    {exportingType === 'docx' ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Download size={13} />
+                    )}
+                    <span>{exportingType === 'docx' ? '导出 Word 中...' : '快捷导出 Word'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportProjectFile('pdf')}
+                    disabled={exportDisabled}
+                    className="bm-btn bm-btn-soft bm-btn-sm"
+                    title={
+                      expiredCertBlocked
+                        ? '正文引用了已过期证照，请先在下方确认或更新后再导出'
+                        : needsRiskConfirm && !ackRiskBeforeExport
+                          ? '废标自查存在待确认风险，请先在下方勾选确认后再导出'
+                          : `按当前样式「${exportTemplate}」快速导出 PDF 定稿`
+                    }
+                  >
+                    {exportingType === 'pdf' ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <FileText size={13} />
+                    )}
+                    <span>{exportingType === 'pdf' ? '导出 PDF 中...' : '导出 PDF'}</span>
+                  </button>
+                  {(expiredCertBlocked || (needsRiskConfirm && !ackRiskBeforeExport)) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        document.getElementById('export-delivery-section')?.scrollIntoView({ behavior: 'smooth' });
+                      }}
+                      className="bm-badge bm-badge-warning"
+                      style={{ cursor: 'pointer', border: 'none' }}
+                    >
+                      <AlertTriangle size={11} />
+                      <span>待下方确认风险项</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowChapterDetails((prev) => !prev)}
+                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    {showChapterDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>{showChapterDetails ? '收起章节明细' : `展开章节明细 (${totalChapters}章)`}</span>
+                  </button>
+                </div>
               )}
             </div>
+
+            {readyExportDownload && readyExportDownload.projectId === selectedProjectId && !exportingType && (
+              <div
+                className="bm-callout bm-callout-success"
+                style={{
+                  marginBottom: '12px',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                  padding: '8px 12px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
+                  <span style={{ overflowWrap: 'anywhere' }}>
+                    《{readyExportDownload.filename}》已生成就绪
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={downloadingReadyFile}
+                  onClick={() =>
+                    void downloadExportTaskFile(
+                      readyExportDownload.projectId,
+                      readyExportDownload.taskId,
+                      readyExportDownload.filename,
+                      readyExportDownload.exportType,
+                    )
+                  }
+                  className="bm-btn bm-btn-primary bm-btn-sm"
+                >
+                  <Download size={13} />
+                  <span>{downloadingReadyFile ? '正在下载...' : '立即下载'}</span>
+                </button>
+              </div>
+            )}
 
             {generatedCount === 0 ? (
               <div
@@ -2110,7 +2205,7 @@ export default function ExportPage() {
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 <Building2 size={12} />
-                <span>维护企业档案</span>
+                <span>{canWriteCompany ? '维护企业档案' : '查看企业档案'}</span>
               </button>
               <button
                 type="button"
@@ -2118,7 +2213,7 @@ export default function ExportPage() {
                 className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 <Upload size={12} />
-                <span>去上传证照</span>
+                <span>{canWriteCompany ? '去上传证照' : '查看证照库'}</span>
               </button>
             </div>
           </div>
@@ -2127,7 +2222,7 @@ export default function ExportPage() {
             <div className="bm-callout bm-callout-warning" style={{ padding: '10px 12px' }}>
               <EyeOff size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
               <span>
-                已选用「技术标暗标」：导出时将强制屏蔽全部企业档案占位符与证照扫描件（0 张证照嵌入），并自动关闭封面与水印，避免盲评阶段因泄露投标人信息导致废标。
+                已选用「技术标暗标」：导出时将强制屏蔽全部企业信息自动填充项与证照扫描件（0 张证照嵌入），并自动关闭封面与水印，避免盲评阶段因泄露投标人信息导致废标。
               </span>
             </div>
           ) : (
@@ -2197,15 +2292,21 @@ export default function ExportPage() {
                     </select>
                   ) : (
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-                      <span>尚未创建企业档案，创建后可自动本地填充正文占位符与证照原件。</span>
-                      <button
-                        type="button"
-                        onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
-                        className="bm-btn bm-btn-primary bm-btn-sm"
-                      >
-                        <span>前往创建企业档案</span>
-                        <ArrowRight size={12} />
-                      </button>
+                      <span>
+                        {canWriteCompany
+                          ? '尚未创建企业档案，创建后可自动填充企业信息与证照原件。'
+                          : '当前尚未配置企业档案，请联系管理员在「企业资料与知识库」中完成配置。'}
+                      </span>
+                      {canWriteCompany && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
+                          className="bm-btn bm-btn-primary bm-btn-sm"
+                        >
+                          <span>前往创建企业档案</span>
+                          <ArrowRight size={12} />
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2510,7 +2611,12 @@ export default function ExportPage() {
       )}
 
       {/* Section B: 版式模板选择与导出操作 */}
-      <section aria-label="版式模板选择与导出操作" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
+      <section
+        id="export-delivery-section"
+        aria-label="版式模板选择与导出操作"
+        className="bm-card bm-card-pad"
+        style={{ minWidth: 0, maxWidth: '100%' }}
+      >
         <div className="bm-card-header" style={{ marginBottom: '8px' }}>
           <h3 className="bm-section-title">
             <Download size={16} color="var(--color-primary)" />
@@ -2555,20 +2661,6 @@ export default function ExportPage() {
                 </button>
               </Tooltip>
             )}
-            <Tooltip
-              title="管理 / 修改样式模板"
-              content="前往「平台设置 → 样式模板」查看、修改当前模板参数或新建自定义样式模板"
-            >
-              <button
-                type="button"
-                onClick={() => handleOpenTemplateSettings()}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-              >
-                <Settings size={13} />
-                <span>管理 / 修改样式模板</span>
-                <ArrowRight size={12} />
-              </button>
-            </Tooltip>
           </div>
         </div>
 
@@ -2629,7 +2721,11 @@ export default function ExportPage() {
                     style={{ color: 'var(--color-primary)', borderColor: 'var(--color-primary-border)' }}
                   >
                     <Settings size={12} />
-                    <span>{exportTemplate !== 'none' ? '修改此样式' : '管理样式模板'}</span>
+                    <span>
+                      {canManageTemplates
+                        ? '管理 / 修改样式模板'
+                        : '查看样式参数'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -2740,17 +2836,11 @@ export default function ExportPage() {
                     color: 'var(--color-text-body)',
                   }}
                 >
-                  <span>需要调整字体、字号、行距、页边距或新建企业专属样式模板？模板统一在「平台设置 → 样式模板」管理。</span>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenTemplateSettings()}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                    style={{ background: 'var(--color-surface)' }}
-                  >
-                    <Settings size={12} />
-                    <span>前往管理 / 修改样式模板</span>
-                    <ArrowRight size={12} />
-                  </button>
+                  <span>
+                    {canManageTemplates
+                      ? '需要调整字体、字号、行距、页边距或新建企业专属样式模板？可点击上方「管理 / 修改样式模板」前往统一维护。'
+                      : '想查看各样式模板的字体、字号、行距与页边距规范？可点击上方「查看样式参数」预览（新增或修改请联系管理员）。'}
+                  </span>
                 </div>
                 </>
               )}
@@ -3007,11 +3097,11 @@ export default function ExportPage() {
                     <EyeOff size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
                     <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
                       <strong>技术标暗标防护已开启：</strong>
-                      导出时自动省略封面、页眉页脚与文档作者，并拦截全部企业信息占位符与证照原件贴图（保证 0 张证照嵌入）。
+                      导出时自动省略封面、页眉页脚与文档作者，并拦截全部企业信息自动填充项与证照原件贴图（保证 0 张证照嵌入）。
                       {darkBidGuard && (darkBidGuard.blocked_placeholder_count > 0 || darkBidGuard.blocked_cert_count > 0) && (
                         <span>
-                          {' '}本次正文共检测到 <strong>{darkBidGuard.blocked_placeholder_count}</strong> 处企业占位符、
-                          <strong>{darkBidGuard.blocked_cert_count}</strong> 处证照标签，导出时将自动脱敏/剥离。
+                          {' '}本次正文共检测到 <strong>{darkBidGuard.blocked_placeholder_count}</strong> 处企业信息填充项、
+                          <strong>{darkBidGuard.blocked_cert_count}</strong> 处证照贴图位，导出时将自动脱敏/剥离。
                         </span>
                       )}
                     </div>
@@ -3076,7 +3166,7 @@ export default function ExportPage() {
                           onClick={() => navigate(buildKnowledgeJumpRoute('assets'))}
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
-                          <span>前往证照库管理</span>
+                          <span>{canWriteCompany ? '前往证照库管理' : '查看证照库'}</span>
                           <ArrowRight size={12} />
                         </button>
                       </div>
@@ -3115,15 +3205,21 @@ export default function ExportPage() {
                                   </span>
                                 )}
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
-                              >
-                                <Upload size={11} />
-                                <span>立即更新证照</span>
-                              </button>
+                              {canWriteCompany ? (
+                                <button
+                                  type="button"
+                                  onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
+                                  className="bm-btn bm-btn-secondary bm-btn-sm"
+                                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                                >
+                                  <Upload size={11} />
+                                  <span>立即更新证照</span>
+                                </button>
+                              ) : (
+                                <span style={{ fontSize: '11.5px', color: 'var(--color-danger)', flexShrink: 0 }}>
+                                  请联系管理员更新
+                                </span>
+                              )}
                             </div>
                           );
                         })}
@@ -3192,15 +3288,21 @@ export default function ExportPage() {
                                 · <strong>{cert.title || slotLabel}</strong>
                                 {cert.referenced ? '（正文已引用）' : ''}：将于 {cert.expires_at} 到期（剩余 {cert.days_remaining} 天）
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
-                                className="bm-btn bm-btn-ghost bm-btn-sm"
-                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-warning-hover)' }}
-                              >
-                                <span>提前更新</span>
-                                <ArrowRight size={11} />
-                              </button>
+                              {canWriteCompany ? (
+                                <button
+                                  type="button"
+                                  onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
+                                  className="bm-btn bm-btn-ghost bm-btn-sm"
+                                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-warning-hover)' }}
+                                >
+                                  <span>提前更新</span>
+                                  <ArrowRight size={11} />
+                                </button>
+                              ) : (
+                                <span style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', flexShrink: 0 }}>
+                                  可提醒管理员提前更新
+                                </span>
+                              )}
                             </div>
                           );
                         })}
@@ -3224,25 +3326,40 @@ export default function ExportPage() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)' }}>
                           <AlertTriangle size={14} />
-                          <span>缺少 {missingFields.length} 项企业档案字段（导出时将保留为【待补】标记）</span>
+                          <span>
+                            缺少 {missingFields.length} 项企业档案字段（导出时将保留为【待补】标记
+                            {canWriteCompany ? '' : '，如需补全请联系管理员'}）
+                          </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            navigate(
-                              buildKnowledgeJumpRoute(
-                                missingFields.some((f) => isSensitivePlaceholderKey(f.placeholder))
-                                  ? 'profile_sensitive'
-                                  : 'profile',
-                              ),
-                            )
-                          }
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                          style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
-                        >
-                          <span>去补充企业档案</span>
-                          <ArrowRight size={11} />
-                        </button>
+                        {canWriteCompany ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate(
+                                buildKnowledgeJumpRoute(
+                                  missingFields.some((f) => isSensitivePlaceholderKey(f.placeholder))
+                                    ? 'profile_sensitive'
+                                    : 'profile',
+                                ),
+                              )
+                            }
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                            style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                          >
+                            <span>去补充企业档案</span>
+                            <ArrowRight size={11} />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => navigate(buildKnowledgeJumpRoute('profile'))}
+                            className="bm-btn bm-btn-secondary bm-btn-sm"
+                            style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                          >
+                            <span>查看企业档案</span>
+                            <ArrowRight size={11} />
+                          </button>
+                        )}
                       </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
                         {missingFields.map((field) => {
@@ -3254,7 +3371,7 @@ export default function ExportPage() {
                               onClick={() =>
                                 navigate(buildKnowledgeJumpRoute(sensitive ? 'profile_sensitive' : 'profile'))
                               }
-                              title={`点击前往补充「${field.label}」${field.chapters?.length ? `（引用章节：${field.chapters.join('、')}）` : ''}`}
+                              title={`${canWriteCompany ? '点击前往补充' : '查看企业档案（如需补充请联系管理员）：'}「${field.label}」${field.chapters?.length ? `（引用章节：${field.chapters.join('、')}）` : ''}`}
                               style={{
                                 display: 'inline-flex',
                                 alignItems: 'center',
@@ -3273,9 +3390,6 @@ export default function ExportPage() {
                             >
                               {sensitive && <Lock size={11} />}
                               <span style={{ fontWeight: 500 }}>{field.label}</span>
-                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)', wordBreak: 'break-all' }}>
-                                {field.placeholder}
-                              </code>
                               {field.chapters && field.chapters.length > 0 && (
                                 <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
                                   ({field.chapters.length}章)
@@ -3288,7 +3402,7 @@ export default function ExportPage() {
                     </div>
                   )}
 
-                  {/* 4. 缺失的证照原件槽位 */}
+                  {/* 4. 缺失的证照原件项 */}
                   {missingCerts.length > 0 && (
                     <div
                       style={{
@@ -3304,7 +3418,11 @@ export default function ExportPage() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 600, color: 'var(--color-warning-hover)' }}>
                           <AlertTriangle size={14} />
-                          <span>缺少 {missingCerts.length} 项正文引用的证照原件（点击即可直达对应槽位上传）</span>
+                          <span>
+                            {canWriteCompany
+                              ? `缺少 ${missingCerts.length} 项正文引用的证照原件（点击即可直达对应证照项上传）`
+                              : `缺少 ${missingCerts.length} 项正文引用的证照原件（请联系管理员在证照库中补充上传）`}
+                          </span>
                         </div>
                         <button
                           type="button"
@@ -3312,7 +3430,7 @@ export default function ExportPage() {
                           className="bm-btn bm-btn-secondary bm-btn-sm"
                           style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
                         >
-                          <span>打开证照原件库</span>
+                          <span>{canWriteCompany ? '打开证照原件库' : '查看证照库'}</span>
                           <ArrowRight size={11} />
                         </button>
                       </div>
@@ -3337,9 +3455,6 @@ export default function ExportPage() {
                               <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>
                                 {cert.label || CERT_SLOT_LABELS[cert.slot_key]?.label || cert.slot_key}
                               </span>
-                              <code style={{ fontSize: '11px', color: 'var(--color-text-secondary)', wordBreak: 'break-all' }}>
-                                [[证照:{cert.slot_key}]]
-                              </code>
                               {cert.chapters && cert.chapters.length > 0 && (
                                 <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
                                   引用章节：{cert.chapters.slice(0, 3).join('、')}
@@ -3347,15 +3462,21 @@ export default function ExportPage() {
                                 </span>
                               )}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
-                              className="bm-btn bm-btn-soft bm-btn-sm"
-                              style={{ height: '24px', padding: '0 9px', fontSize: '11.5px', flexShrink: 0 }}
-                            >
-                              <Upload size={11} />
-                              <span>去上传</span>
-                            </button>
+                            {canWriteCompany ? (
+                              <button
+                                type="button"
+                                onClick={() => navigate(buildKnowledgeJumpRoute('assets', cert.slot_key))}
+                                className="bm-btn bm-btn-soft bm-btn-sm"
+                                style={{ height: '24px', padding: '0 9px', fontSize: '11.5px', flexShrink: 0 }}
+                              >
+                                <Upload size={11} />
+                                <span>去上传</span>
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', flexShrink: 0 }}>
+                                请联系管理员补充
+                              </span>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -3384,15 +3505,15 @@ export default function ExportPage() {
                               {refPlaceholders.length > 0 || refCertSlots.length > 0 ? (
                                 <>
                                   {' '}· 已核验正文引用的 <strong>{refPlaceholders.length}</strong> 项企业字段与{' '}
-                                  <strong>{refCertSlots.length}</strong> 项证照原件，导出时将自动本地填充与贴图
+                                  <strong>{refCertSlots.length}</strong> 项证照原件，导出时将自动填充与贴图
                                   {enableWatermark ? '（含防盗用水印）' : ''}。
                                 </>
                               ) : (
-                                <> · 正文暂未引用企业占位符或证照标签，封面与基础版式已就绪。</>
+                                <> · 正文暂未引用企业信息项或证照贴图位，封面与基础版式已就绪。</>
                               )}
                             </>
                           ) : (
-                            <>当前未绑定企业档案，正文未检测到待填充的企业占位符或证照标签。</>
+                            <>当前未绑定企业档案，正文未检测到待填充的企业信息项或证照贴图位。</>
                           )}
                         </span>
                       </div>
@@ -3747,7 +3868,7 @@ export default function ExportPage() {
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
             <ShieldCheck size={15} color="var(--color-warning)" style={{ flexShrink: 0 }} />
-            <span>交标前可选体检：核查强制参数响应、废标红线与跨章一致性（不阻塞直接导出）</span>
+            <span>交标前建议体检：核查强制参数响应、废标红线与跨章一致性（若自查存在高风险项，导出前需人工确认）</span>
           </div>
           <button
             type="button"

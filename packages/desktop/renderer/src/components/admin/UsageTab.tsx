@@ -129,6 +129,10 @@ export default function UsageTab() {
   }, [canReadMembers]);
 
   const loadUsageOverview = useCallback(async () => {
+    if (fromDate && toDate && fromDate > toDate) {
+      setError('开始日期不能晚于结束日期，请调整时间范围');
+      return;
+    }
     setLoading(true);
     setError('');
     try {
@@ -160,6 +164,10 @@ export default function UsageTab() {
   }, [loadUsageOverview]);
 
   const loadLogs = useCallback(async () => {
+    if (fromDate && toDate && fromDate > toDate) {
+      setLogsError('开始日期不能晚于结束日期，请调整时间范围');
+      return;
+    }
     setLogsLoading(true);
     setLogsError('');
     try {
@@ -454,7 +462,10 @@ export default function UsageTab() {
           </div>
           <div className="bm-kpi-value">{formatLatencyMs(totals?.avg_latency_ms)}</div>
           <div className="bm-kpi-meta">
-            估算占比 {formatPercent(totals?.estimated_ratio ?? 0, 1)} · 生图 {formatExactNumber(totals?.images)} 张
+            <span title="当模型接口未返回精确 Token 数时，系统按字数自动估算的占比">
+              估算占比 {formatPercent(totals?.estimated_ratio ?? 0, 1)}
+            </span>{' '}
+            · 生图 {formatExactNumber(totals?.images)} 张
           </div>
         </div>
       </div>
@@ -529,7 +540,14 @@ export default function UsageTab() {
                 <th style={{ textAlign: 'right' }}>合计 Token</th>
                 <th style={{ textAlign: 'right' }}>参考费用</th>
                 {groupBy === 'model' && <th style={{ textAlign: 'right' }}>平均耗时</th>}
-                {groupBy === 'model' && <th style={{ textAlign: 'right' }}>估算占比</th>}
+                {groupBy === 'model' && (
+                  <th
+                    style={{ textAlign: 'right' }}
+                    title="当模型接口未返回精确 Token 数时，系统按字数自动估算的占比"
+                  >
+                    估算占比
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -705,9 +723,9 @@ export default function UsageTab() {
                   aria-label="筛选能力类型"
                 >
                   <option value="">全部能力</option>
-                  <option value="llm">对话 LLM</option>
-                  <option value="embedding">向量检索</option>
-                  <option value="image">AI 生图</option>
+                  <option value="llm">对话模型</option>
+                  <option value="embedding">知识库检索</option>
+                  <option value="image">AI 配图</option>
                 </select>
 
                 <div className="bm-search-box" style={{ width: '180px' }}>
@@ -888,7 +906,7 @@ export default function UsageTab() {
         footer={
           <>
             <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
-              {canEditPricing ? '单价留空表示暂不计费，保存后立即按新单价重新折算' : '当前账号无模型配置权限（settings.llm），仅可查看'}
+              {canEditPricing ? '单价留空表示暂不计费，保存后立即按新单价重新折算' : '当前账号仅可查看用量与单价，如需修改单价请联系管理员'}
             </span>
             <div style={{ display: 'flex', gap: '8px' }}>
               <button type="button" onClick={() => setPricingOpen(false)} className="bm-btn bm-btn-secondary bm-btn-sm">

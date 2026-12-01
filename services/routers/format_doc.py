@@ -30,6 +30,9 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 MAX_FILE_SIZE = 100 * 1024 * 1024
 
 
+_DOCX_ZIP_MAGICS: tuple[bytes, ...] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
 async def _read_upload_limited(file: UploadFile, max_size: int | None = None) -> bytes:
     """读取上传文件并执行上限校验，防止超大文件耗尽内存或磁盘。"""
     limit = MAX_FILE_SIZE if max_size is None else max_size
@@ -40,6 +43,23 @@ async def _read_upload_limited(file: UploadFile, max_size: int | None = None) ->
             detail=f"文件大小超过限制({limit // 1024 // 1024}MB)",
         )
     return content
+
+
+def _validate_docx_upload(filename: str | None, content: bytes, label: str = "上传文件") -> str:
+    """前置校验上传文件必须为合法 .docx（扩展名 + ZIP 魔数），避免向磁盘落盘非法文件或触发底层异常。"""
+    orig_name = (filename or "").strip()
+    ext = Path(orig_name).suffix.lower() if orig_name else ""
+    if ext != ".docx":
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label}仅支持 .docx 格式（Word 2007+），请先将 .doc/.wps/.pdf 等文件另存为 .docx 后再试",
+        )
+    if not content or len(content) < 4 or content[:4] not in _DOCX_ZIP_MAGICS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label}不是有效的 .docx 文档（文件可能已损坏或仅修改了扩展名），请检查后重试",
+        )
+    return orig_name
 
 
 async def _get_format_llm(db: AsyncSession):
@@ -524,15 +544,11 @@ async def format_document(
     current_user: User = Depends(get_current_user),
 ):
     content = await _read_upload_limited(file)
+    orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
-    orig_name = file.filename or "upload.docx"
-    temp_path = _safe_upload_path(orig_name, user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    gateway = await _get_format_llm(db)
     if async_mode:
         tm = TaskManager.instance()
         existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
@@ -543,6 +559,9 @@ async def format_document(
                 "status": existing.status.value,
                 "already_running": True,
             }
+        temp_path = _safe_upload_path(orig_name, user_id=uid)
+        with open(temp_path, "wb") as f:
+            f.write(content)
         bg_task = await tm.submit(
             "doc_format",
             _do_doc_format_task,
@@ -562,11 +581,15 @@ async def format_document(
             "already_running": False,
         }
 
+    temp_path = _safe_upload_path(orig_name, user_id=uid)
+    with open(temp_path, "wb") as f:
+        f.write(content)
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
         db=db,
-        llm=gateway,
+        llm=None,
         parameters={
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
@@ -602,15 +625,11 @@ async def check_format(
     current_user: User = Depends(get_current_user),
 ):
     content = await _read_upload_limited(file)
+    orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
-    orig_name = file.filename or "upload.docx"
-    temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    gateway = await _get_format_llm(db)
     if async_mode:
         tm = TaskManager.instance()
         existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
@@ -621,6 +640,9 @@ async def check_format(
                 "status": existing.status.value,
                 "already_running": True,
             }
+        temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
+        with open(temp_path, "wb") as f:
+            f.write(content)
         bg_task = await tm.submit(
             "doc_format",
             _do_doc_format_task,
@@ -640,11 +662,15 @@ async def check_format(
             "already_running": False,
         }
 
+    temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
+    with open(temp_path, "wb") as f:
+        f.write(content)
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
         db=db,
-        llm=gateway,
+        llm=None,
         parameters={
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
@@ -669,15 +695,11 @@ async def diff_format(
     current_user: User = Depends(get_current_user),
 ):
     content = await _read_upload_limited(file)
+    orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
-    orig_name = file.filename or "upload.docx"
-    temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
-    gateway = await _get_format_llm(db)
     if async_mode:
         tm = TaskManager.instance()
         existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
@@ -688,6 +710,9 @@ async def diff_format(
                 "status": existing.status.value,
                 "already_running": True,
             }
+        temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
+        with open(temp_path, "wb") as f:
+            f.write(content)
         bg_task = await tm.submit(
             "doc_format",
             _do_doc_format_task,
@@ -707,11 +732,15 @@ async def diff_format(
             "already_running": False,
         }
 
+    temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
+    with open(temp_path, "wb") as f:
+        f.write(content)
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
         db=db,
-        llm=gateway,
+        llm=None,
         parameters={
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
@@ -735,15 +764,11 @@ async def beautify_document(
     current_user: User = Depends(get_current_user),
 ):
     content = await _read_upload_limited(file)
+    orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
-    orig_name = file.filename or "upload.docx"
-    temp_path = _safe_upload_path(orig_name, user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill
 
-    gateway = await _get_format_llm(db)
     if async_mode:
         tm = TaskManager.instance()
         existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
@@ -754,6 +779,9 @@ async def beautify_document(
                 "status": existing.status.value,
                 "already_running": True,
             }
+        temp_path = _safe_upload_path(orig_name, user_id=uid)
+        with open(temp_path, "wb") as f:
+            f.write(content)
         bg_task = await tm.submit(
             "doc_format",
             _do_doc_format_task,
@@ -773,11 +801,15 @@ async def beautify_document(
             "already_running": False,
         }
 
+    temp_path = _safe_upload_path(orig_name, user_id=uid)
+    with open(temp_path, "wb") as f:
+        f.write(content)
+
     skill = DocxFormatSkill()
     ctx = SkillContext(
         project_id="",
         db=db,
-        llm=gateway,
+        llm=None,
         parameters={
             "file_path": str(temp_path),
             "mode": "beautify",
@@ -803,17 +835,9 @@ async def export_uploaded_docx_to_pdf(
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
     content = await _read_upload_limited(file)
+    orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
-    orig_name = file.filename or "upload.docx"
-    temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
-
     normalized_template = normalize_template_name(template)
-    if normalized_template and normalized_template != "none":
-        gateway = await _get_format_llm(db)
-    else:
-        gateway = None
 
     if async_mode:
         tm = TaskManager.instance()
@@ -825,6 +849,9 @@ async def export_uploaded_docx_to_pdf(
                 "status": existing.status.value,
                 "already_running": True,
             }
+        temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
+        with open(temp_path, "wb") as f:
+            f.write(content)
         bg_task = await tm.submit(
             "doc_format",
             _do_export_pdf_task,
@@ -844,13 +871,17 @@ async def export_uploaded_docx_to_pdf(
             "already_running": False,
         }
 
+    temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
+    with open(temp_path, "wb") as f:
+        f.write(content)
+
     target_docx = str(temp_path)
     if normalized_template and normalized_template != "none":
         fmt_res = await DocxFormatSkill().safe_execute(
             SkillContext(
                 project_id="",
                 db=db,
-                llm=gateway,
+                llm=None,
                 parameters={
                     "file_path": str(temp_path),
                     "template": normalized_template,
@@ -1190,14 +1221,10 @@ async def compare_docx_revisions(
     rev_bytes = await _read_upload_limited(revised)
     if not orig_bytes or not rev_bytes:
         raise HTTPException(status_code=400, detail="请同时上传原版与修改版 .docx 文档")
+    orig_name = _validate_docx_upload(original.filename, orig_bytes, label="原版文档")
+    rev_name = _validate_docx_upload(revised.filename, rev_bytes, label="修改版文档")
 
     uid = str(current_user.id)
-    orig_name = original.filename or "original.docx"
-    rev_name = revised.filename or "revised.docx"
-    orig_path = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
-    rev_path = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
-    orig_path.write_bytes(orig_bytes)
-    rev_path.write_bytes(rev_bytes)
 
     if async_mode:
         tm = TaskManager.instance()
@@ -1209,6 +1236,10 @@ async def compare_docx_revisions(
                 "status": existing.status.value,
                 "already_running": True,
             }
+        orig_path = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
+        rev_path = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
+        orig_path.write_bytes(orig_bytes)
+        rev_path.write_bytes(rev_bytes)
         bg_task = await tm.submit(
             "doc_revision",
             _do_revision_task,
@@ -1233,6 +1264,11 @@ async def compare_docx_revisions(
             "status": bg_task.status.value,
             "already_running": False,
         }
+
+    orig_path = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
+    rev_path = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
+    orig_path.write_bytes(orig_bytes)
+    rev_path.write_bytes(rev_bytes)
 
     skill = RevisionSkill()
     res = await skill.safe_execute(

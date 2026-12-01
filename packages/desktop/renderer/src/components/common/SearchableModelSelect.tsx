@@ -20,8 +20,11 @@ interface SearchableModelSelectProps {
   fallbackLabel?: string;
   placeholder?: string;
   emptyPlaceholder?: string;
+  emptyActionLabel?: string;
+  onEmptyAction?: () => void;
   searchPlaceholder?: string;
   disabled?: boolean;
+  isInvalidSelection?: boolean;
   ariaLabel?: string;
   onChange: (value: string) => void;
   renderProviderIcon?: (providerId: string, isBuiltin?: boolean) => React.ReactNode;
@@ -37,14 +40,18 @@ export default function SearchableModelSelect({
   groups,
   fallbackLabel = '',
   placeholder = '请选择可用模型',
-  emptyPlaceholder = '请先在下方配置供应商并拉取/添加模型',
-  searchPlaceholder = '按供应商或模型名称筛选...',
+  emptyPlaceholder = '暂无可选模型，请先配置平台密钥并拉取模型',
+  emptyActionLabel,
+  onEmptyAction,
+  searchPlaceholder = '按平台或模型名称筛选...',
   disabled = false,
+  isInvalidSelection = false,
   ariaLabel,
   onChange,
   renderProviderIcon,
 }: SearchableModelSelectProps) {
   const [open, setOpen] = useState(false);
+  const [openUpward, setOpenUpward] = useState(false);
   const [query, setQuery] = useState('');
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
 
@@ -112,6 +119,14 @@ export default function SearchableModelSelect({
   useEffect(() => {
     if (!open) return;
 
+    const updateDirection = () => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setOpenUpward(spaceBelow < 280 && rect.top > spaceBelow);
+    };
+    updateDirection();
+
     const handleMouseDown = (event: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
         closePopover(false);
@@ -122,14 +137,18 @@ export default function SearchableModelSelect({
       if (event.key === 'Escape') {
         event.preventDefault();
         closePopover(true);
+      } else if (event.key === 'Tab') {
+        closePopover(false);
       }
     };
 
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', updateDirection);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', updateDirection);
     };
   }, [open]);
 
@@ -217,6 +236,7 @@ export default function SearchableModelSelect({
     : triggerDisplayText;
 
   const isPlaceholder = !selectedEntry && !(value && fallbackLabel);
+  const showWarningStyle = Boolean(isInvalidSelection && value && !selectedEntry);
 
   let runningOptionIndex = 0;
 
@@ -240,6 +260,11 @@ export default function SearchableModelSelect({
         }}
         onKeyDown={handleNavigationKeyDown}
         className={`bm-combobox-trigger${open ? ' is-open' : ''}${isPlaceholder ? ' is-placeholder' : ''}`}
+        style={
+          showWarningStyle
+            ? { borderColor: 'var(--color-warning-border)', color: 'var(--color-warning-hover)' }
+            : undefined
+        }
       >
         <span className="bm-combobox-value">
           {selectedEntry && renderProviderIcon && (
@@ -257,7 +282,10 @@ export default function SearchableModelSelect({
       </button>
 
       {open && (
-        <div className="bm-popover bm-combobox-popover">
+        <div
+          className="bm-popover bm-combobox-popover"
+          style={openUpward ? { top: 'auto', bottom: 'calc(100% + 6px)' } : undefined}
+        >
           {totalCount > 0 && (
             <div className="bm-combobox-search-wrap">
               <div className="bm-search-box" style={{ width: '100%' }}>
@@ -271,7 +299,7 @@ export default function SearchableModelSelect({
                   onChange={(e) => setQuery(e.target.value)}
                   onKeyDown={handleNavigationKeyDown}
                   placeholder={searchPlaceholder}
-                  aria-label="筛选供应商或模型"
+                  aria-label="筛选平台或模型"
                   className="bm-input bm-input-sm"
                   style={{ paddingRight: query ? '62px' : '10px' }}
                 />
@@ -300,7 +328,21 @@ export default function SearchableModelSelect({
 
           <div ref={listRef} role="listbox" className="bm-combobox-list">
             {totalCount === 0 ? (
-              <div className="bm-combobox-empty">{emptyPlaceholder}</div>
+              <div className="bm-combobox-empty">
+                <span>{emptyPlaceholder}</span>
+                {emptyActionLabel && onEmptyAction && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closePopover(false);
+                      onEmptyAction();
+                    }}
+                    className="bm-combobox-empty-reset"
+                  >
+                    {emptyActionLabel}
+                  </button>
+                )}
+              </div>
             ) : flatFilteredOptions.length === 0 ? (
               <div className="bm-combobox-empty">
                 <span>无匹配「{query.trim()}」的模型</span>

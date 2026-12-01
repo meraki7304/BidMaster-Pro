@@ -191,7 +191,7 @@ async def execute_skill(
     parameters: dict,
     project_id: str = "",
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("settings.agent")),
 ):
     registry = SkillRegistry.instance()
     if not registry.has(skill_name):

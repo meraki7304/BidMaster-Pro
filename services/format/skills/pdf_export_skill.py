@@ -133,7 +133,7 @@ class PdfExportSkill(Skill):
         if not input_path.lower().endswith(".docx"):
             return SkillResult(success=False, error="输入文件必须是.docx格式")
 
-        docx_bookmarks = self._extract_bookmarks(input_path)
+        docx_bookmarks = await asyncio.to_thread(self._extract_bookmarks, input_path)
 
         conversion_result = await self._convert_to_pdf(
             input_path=input_path,
@@ -152,7 +152,8 @@ class PdfExportSkill(Skill):
         output_path = conversion_result["output_path"]
         method_used = conversion_result["method"]
 
-        page_count, pdf_bookmarks = self._inspect_or_backfill_pdf(
+        page_count, pdf_bookmarks = await asyncio.to_thread(
+            self._inspect_or_backfill_pdf,
             output_path,
             docx_bookmarks,
             strip_metadata=strip_metadata,
@@ -282,6 +283,7 @@ class PdfExportSkill(Skill):
         soffice_paths = [
             "soffice",
             "libreoffice",
+            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
             "/usr/bin/libreoffice",
             "/usr/bin/soffice",
             r"C:\Program Files\LibreOffice\program\soffice.exe",

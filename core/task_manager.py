@@ -235,6 +235,7 @@ class TaskManager:
         *,
         project_id: str | None = None,
         owner_id: str | None = None,
+        include_shared: bool = False,
         task_types: set[str] | None = None,
         active_only: bool = False,
         terminal_only: bool = False,
@@ -254,7 +255,8 @@ class TaskManager:
             if projectless_only and task.project_id:
                 continue
             if oid is not None and task.owner_id != oid:
-                continue
+                if not (include_shared and task.owner_id is None and task.project_id is None):
+                    continue
             if task_types and task.task_type not in task_types:
                 continue
             if active_only and task.status not in active_statuses:

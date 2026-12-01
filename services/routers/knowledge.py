@@ -18,6 +18,7 @@ from services.models import KnowledgeBase as KnowledgeBaseModel, User
 from services.llm_factory import get_llm_gateway
 from services.model_hub import resolve_capability
 from core.rag_engine import Embedder, VectorStore, HybridRetriever
+from core.rag_engine.embedder import EmbeddingError
 from core.settings import get_settings, normalize_embedding_protocol
 
 logger = logging.getLogger(__name__)
@@ -302,6 +303,101 @@ async def delete_knowledge_base(
     return {"success": True}
 
 
+@router.get("/{kb_id}/documents")
+async def list_knowledge_documents(
+    kb_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """列出指定知识库内已入库的文档清单（按文件名聚合切片数，所有登录用户可读）。"""
+    result = await db.execute(
+        select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
+    )
+    kb = result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+
+    docs: list[dict] = []
+    if kb.collection_name:
+        vs = _get_vector_store()
+        try:
+            docs = await vs.list_document_summaries(kb.collection_name)
+        except Exception as exc:
+            logger.warning("读取知识库文档列表失败 [kb_id=%s]: %s", kb_id, exc)
+            raise HTTPException(status_code=502, detail=f"读取知识库文档列表失败：{exc}") from exc
+
+    total_chunks = sum(int(d.get("chunks_count") or 0) for d in docs)
+    return {
+        "kb_id": str(kb.id),
+        "documents": docs,
+        "total": len(docs),
+        "doc_count": int(kb.doc_count or total_chunks),
+        "total_chunks": total_chunks,
+    }
+
+
+@router.delete("/{kb_id}/documents")
+async def delete_knowledge_document(
+    kb_id: str,
+    request: Request,
+    doc_name: str = Query(..., description="要删除的文档名称（与上传文件名一致）"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("knowledge.delete")),
+):
+    """删除知识库中单篇文档的全部向量切片（仅具备 knowledge.delete 权限的管理员可操作）。"""
+    target_name = (doc_name or "").strip()
+    if not target_name:
+        raise HTTPException(status_code=400, detail="文档名称不能为空")
+
+    result = await db.execute(
+        select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
+    )
+    kb = result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+
+    vs = _get_vector_store()
+    try:
+        deleted_chunks, remaining_chunks = await vs.delete_document_by_name(
+            kb.collection_name,
+            target_name,
+            kb_id=str(kb.id),
+        )
+    except Exception as exc:
+        logger.error("删除知识库文档失败 [kb_id=%s, doc=%s]: %s", kb_id, target_name, exc, exc_info=True)
+        raise HTTPException(status_code=502, detail=f"删除知识库文档失败：{exc}") from exc
+
+    if deleted_chunks <= 0:
+        raise HTTPException(status_code=404, detail=f"知识库中未找到文档「{target_name}」")
+
+    kb.doc_count = max(0, int(remaining_chunks))
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="knowledge",
+        action="knowledge.document.delete",
+        target_type="knowledge_document",
+        target_id=f"{kb.id}:{target_name}",
+        target_name=target_name,
+        result="success",
+        detail={
+            "kb_id": str(kb.id),
+            "kb_name": kb.name or "",
+            "deleted_chunks": deleted_chunks,
+            "remaining_chunks": kb.doc_count,
+        },
+    )
+    await db.flush()
+    return {
+        "success": True,
+        "kb_id": str(kb.id),
+        "doc_name": target_name,
+        "deleted_chunks": deleted_chunks,
+        "doc_count": kb.doc_count,
+        "total_docs": kb.doc_count,
+    }
+
+
 def _find_existing_source_chunk_ids(
     vector_store: VectorStore,
     collection_name: str,
@@ -454,7 +550,9 @@ async def _do_kb_upload_task(
         task.progress_message = "正在保存检索索引并更新同名文件..."
         await asyncio.sleep(0)
 
-        existing_ids = _find_existing_source_chunk_ids(vs, collection_name, kb_id, source_name)
+        existing_ids = await asyncio.to_thread(
+            _find_existing_source_chunk_ids, vs, collection_name, kb_id, source_name
+        )
         await vs.add_documents(
             collection_name=collection_name,
             ids=chunk_ids,
@@ -464,7 +562,9 @@ async def _do_kb_upload_task(
         )
         removed_old_count = 0
         if existing_ids:
-            removed_old_count = _delete_chunk_ids(vs, collection_name, existing_ids)
+            removed_old_count = await asyncio.to_thread(
+                _delete_chunk_ids, vs, collection_name, existing_ids
+            )
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -587,7 +687,8 @@ async def upload_documents(
     removed_old_count = 0
     try:
         retriever = _get_retriever()
-        existing_ids = _find_existing_source_chunk_ids(
+        existing_ids = await asyncio.to_thread(
+            _find_existing_source_chunk_ids,
             retriever.vector_store,
             kb.collection_name,
             kb_id,
@@ -600,14 +701,20 @@ async def upload_documents(
             ids=chunk_ids,
         )
         if existing_ids:
-            removed_old_count = _delete_chunk_ids(
+            removed_old_count = await asyncio.to_thread(
+                _delete_chunk_ids,
                 retriever.vector_store,
                 kb.collection_name,
                 existing_ids,
             )
+    except EmbeddingError as e:
+        logger.warning(f"向量化失败 [{file.filename}]: {e}")
+        raise HTTPException(status_code=e.http_status, detail=str(e)) from e
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"向量入库失败 [{file.filename}]: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"向量入库失败: {e}")
+        raise HTTPException(status_code=502, detail=f"向量入库失败: {e}") from e
 
     kb.doc_count = max(0, (kb.doc_count or 0) - removed_old_count) + len(chunks)
     await db.flush()
@@ -641,10 +748,17 @@ async def search_knowledge_base(
 
     retriever = _get_retriever()
 
-    results = await retriever.retrieve(
-        query=query,
-        collection_name=kb.collection_name,
-        top_k=top_k,
-    )
+    try:
+        results = await retriever.retrieve(
+            query=query,
+            collection_name=kb.collection_name,
+            top_k=top_k,
+        )
+    except EmbeddingError as e:
+        logger.warning("知识库检索向量化失败 [kb_id=%s]: %s", kb_id, e)
+        raise HTTPException(status_code=e.http_status, detail=str(e)) from e
+    except Exception as e:
+        logger.error("知识库检索失败 [kb_id=%s]: %s", kb_id, e, exc_info=True)
+        raise HTTPException(status_code=502, detail=f"知识库检索失败：{e}") from e
 
     return {"results": results}

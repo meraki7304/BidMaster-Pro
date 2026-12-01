@@ -434,12 +434,21 @@ class TenderInterpretSkill(Skill):
                 except Exception:
                     pass
 
+        from core.llm_gateway.gateway import is_fatal_llm_error
+
+        fatal_error: str | None = None
+
         async def interpret_dimension(dim: dict):
+            nonlocal fatal_error
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("任务已取消")
+            if fatal_error is not None:
+                return dim["id"], {"error": fatal_error}
             async with semaphore:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("任务已取消")
+                if fatal_error is not None:
+                    return dim["id"], {"error": fatal_error}
                 prompt = self._build_prompt(
                     dim,
                     document_text,
@@ -471,12 +480,14 @@ class TenderInterpretSkill(Skill):
                     },
                     {"role": "user", "content": prompt},
                 ]
-                # 单维度失败不再一次定生死：重试2次（共3次尝试），退避递增，
-                # 避免偶发超时/限流导致该维度整轮为error
+                # 单维度失败不再一次定生死：重试2次（共3次尝试），退避递增；
+                # 但命中致命配置/鉴权/额度错误时立即熔断，不再无意义等待或消耗重试
                 last_error: Exception | None = None
                 for attempt in range(3):
                     if cancel_event is not None and cancel_event.is_set():
                         raise asyncio.CancelledError("任务已取消")
+                    if fatal_error is not None:
+                        return dim["id"], {"error": fatal_error}
                     try:
                         result = await ctx.llm.collect_json(
                             messages=messages, temperature=0.0,
@@ -487,6 +498,10 @@ class TenderInterpretSkill(Skill):
                         raise
                     except Exception as e:
                         last_error = e
+                        if is_fatal_llm_error(e):
+                            if fatal_error is None:
+                                fatal_error = str(e)
+                            break
                         if attempt < 2:
                             delay = 1.5 * (attempt + 1)
                             if cancel_event is not None:
@@ -508,7 +523,7 @@ class TenderInterpretSkill(Skill):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("任务已取消")
 
-        first_error: str | None = None
+        first_error: str | None = fatal_error
         for item in completed:
             if isinstance(item, asyncio.CancelledError):
                 raise item
@@ -527,7 +542,7 @@ class TenderInterpretSkill(Skill):
             err_detail = first_error or "未提取到任何有效维度字段"
             return SkillResult(
                 success=False,
-                error=f"招标解读全部维度调用失败：{err_detail}",
+                error=err_detail if fatal_error else f"招标解读全部维度调用失败：{err_detail}",
                 data={"dimensions": results},
             )
 

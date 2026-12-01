@@ -717,7 +717,7 @@ class AiImageSkill(Skill):
             if not image_bytes:
                 return result
 
-            cleaned = self._remove_watermark_from_bytes(image_bytes)
+            cleaned = await asyncio.to_thread(self._remove_watermark_from_bytes, image_bytes)
             if cleaned:
                 result.data["base64"] = base64.b64encode(cleaned).decode("ascii")
                 result.data["watermark_removed"] = True

@@ -10,6 +10,29 @@ import {
   type Project,
   type LoginUser,
 } from '../services/api';
+import { ADMIN_PERMISSIONS, hasPermission, type PermissionUserLike } from '../utils/permissions';
+
+export type ProjectScope = 'mine' | 'all';
+
+export function canReadAllProjects(
+  user: PermissionUserLike | null | undefined,
+  authRequired: boolean,
+): boolean {
+  return authRequired && hasPermission(user, ADMIN_PERMISSIONS.PROJECTS_READ, authRequired);
+}
+
+export function resolveEffectiveProjectScope(
+  requestedScope: ProjectScope | undefined,
+  currentScope: ProjectScope,
+  user: PermissionUserLike | null | undefined,
+  authRequired: boolean,
+): ProjectScope {
+  if (!canReadAllProjects(user, authRequired)) {
+    return 'mine';
+  }
+  const target = requestedScope ?? currentScope;
+  return target === 'all' ? 'all' : 'mine';
+}
 
 export const DEFAULT_LOCAL_USER: LoginUser = {
   id: 'local-admin',
@@ -34,6 +57,7 @@ export function resolveCurrentProjectId(
 
 export interface AppState {
   currentProjectId: string | null;
+  projectScope: ProjectScope;
   projects: Project[];
   projectsLoaded: boolean;
   projectsLoading: boolean;
@@ -46,11 +70,12 @@ export interface AppState {
   dbType: string;
   _hydrated: boolean;
   setCurrentProject: (id: string | null) => void;
+  setProjectScope: (scope: ProjectScope) => void;
   setProjects: (projects: Project[]) => void;
   upsertProject: (project: Project) => void;
   removeProject: (projectId: string) => void;
   resetProjects: () => void;
-  refreshProjects: (scope?: 'mine' | 'all') => Promise<Project[]>;
+  refreshProjects: (explicitScope?: ProjectScope) => Promise<Project[]>;
   toggleSidebar: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setMobileSidebarOpen: (open: boolean) => void;
@@ -77,8 +102,9 @@ let refreshSeq = 0;
 
 export const useAppStore = create<AppState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       currentProjectId: null,
+      projectScope: 'mine',
       projects: [],
       projectsLoaded: false,
       projectsLoading: false,
@@ -91,6 +117,10 @@ export const useAppStore = create<AppState>()(
       dbType: 'sqlite',
       _hydrated: false,
       setCurrentProject: (id) => set({ currentProjectId: id }),
+      setProjectScope: (scope) =>
+        set((state) => ({
+          projectScope: resolveEffectiveProjectScope(scope, state.projectScope, state.user, state.authRequired),
+        })),
       setProjects: (projects) => set({ projects, projectsLoaded: true, projectsLoading: false, projectsError: null }),
       upsertProject: (project) =>
         set((state) => {
@@ -121,18 +151,75 @@ export const useAppStore = create<AppState>()(
         refreshSeq += 1;
         set({
           projects: [],
+          projectScope: 'mine',
           currentProjectId: null,
           projectsLoaded: false,
           projectsLoading: false,
           projectsError: null,
         });
       },
-      refreshProjects: async (scope) => {
+      refreshProjects: async (explicitScope) => {
         const seq = ++refreshSeq;
-        set({ projectsLoading: true, projectsError: null });
+        const before = get();
+        const canReadAll = canReadAllProjects(before.user, before.authRequired);
+        const effectiveScope = resolveEffectiveProjectScope(
+          explicitScope,
+          before.projectScope,
+          before.user,
+          before.authRequired,
+        );
+        set({
+          projectScope: effectiveScope,
+          projectsLoading: true,
+          projectsError: null,
+        });
         try {
-          const res = await projectApi.list(scope);
-          const list = res.data.projects || [];
+          const res = await projectApi.list(effectiveScope);
+          let list: Project[] = Array.isArray(res.data?.projects) ? [...res.data.projects] : [];
+          if (seq !== refreshSeq) {
+            return list;
+          }
+
+          // 跨用户项目防踢丢保护：管理员在默认 mine 视角下查看/编辑成员项目（如从管理中心进入）时，
+          // 业务页无参调用 refreshProjects() 刷新 mine 列表，保住当前正在处理的跨用户项目。
+          if (!explicitScope && effectiveScope === 'mine' && canReadAll) {
+            const latest = get();
+            const activeId = latest.currentProjectId;
+            if (activeId && !list.some((p) => p.id === activeId)) {
+              const prevProject = latest.projects.find((p) => p.id === activeId) || null;
+              const isKnownOwnProject = Boolean(
+                prevProject &&
+                  prevProject.user_id &&
+                  latest.user?.id &&
+                  prevProject.user_id === latest.user.id,
+              );
+              if (!isKnownOwnProject) {
+                let preserved: Project | null = null;
+                try {
+                  const detailRes = await projectApi.get(activeId);
+                  if (seq !== refreshSeq) {
+                    return list;
+                  }
+                  const fetched = detailRes?.data;
+                  if (fetched && typeof fetched.id === 'string' && fetched.id) {
+                    preserved = prevProject ? { ...prevProject, ...fetched } : fetched;
+                  }
+                } catch (detailErr: unknown) {
+                  if (seq !== refreshSeq) {
+                    return list;
+                  }
+                  const status = (detailErr as { response?: { status?: number } })?.response?.status;
+                  if (status !== 404 && status !== 403 && prevProject) {
+                    preserved = prevProject;
+                  }
+                }
+                if (preserved && !list.some((p) => p.id === preserved.id)) {
+                  list = [preserved, ...list];
+                }
+              }
+            }
+          }
+
           if (seq !== refreshSeq) {
             return list;
           }
@@ -140,6 +227,7 @@ export const useAppStore = create<AppState>()(
             const nextCurrentId = resolveCurrentProjectId(list, state.currentProjectId);
             return {
               projects: list,
+              projectScope: effectiveScope,
               projectsLoaded: true,
               projectsLoading: false,
               projectsError: null,
@@ -173,6 +261,7 @@ export const useAppStore = create<AppState>()(
         set({
           user: null,
           token: null,
+          projectScope: 'mine',
           currentProjectId: null,
           mobileSidebarOpen: false,
           projects: [],
@@ -204,6 +293,7 @@ registerUnauthorizedHandler(() => {
     user: null,
     token: null,
     authRequired: true,
+    projectScope: 'mine',
     currentProjectId: null,
     mobileSidebarOpen: false,
     projects: [],

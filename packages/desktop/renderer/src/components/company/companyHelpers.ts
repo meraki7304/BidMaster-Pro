@@ -831,6 +831,13 @@ function toSearchParams(search?: string | URLSearchParams | null): URLSearchPara
   return new URLSearchParams();
 }
 
+const ADMIN_TAB_LABELS: Record<string, string> = {
+  overview: '数据总览',
+  projects: '全部项目',
+  usage: '用量与费用',
+  members: '成员与日志',
+};
+
 const SETTINGS_TAB_LABELS: Record<string, string> = {
   llm: '模型配置',
   agents: '智能体配置',
@@ -936,6 +943,13 @@ export function getAssistantPageContext(
     return { route, tab: '', label: '资讯中心' };
   }
 
+  if (route === '/admin') {
+    if (rawTab && ADMIN_TAB_LABELS[rawTab]) {
+      return { route, tab: rawTab, label: `管理中心 · ${ADMIN_TAB_LABELS[rawTab]}` };
+    }
+    return { route, tab: '', label: '管理中心' };
+  }
+
   if (route === '/settings') {
     if (rawTab === 'agents' && rawView === 'skills') {
       return { route, tab: 'skills', label: '平台设置 · 技能库' };
@@ -1029,10 +1043,18 @@ export function getRouteStarterQuestions(
     ];
   }
 
+  if (ctx.route === '/admin') {
+    return [
+      '如何查看全团队项目进度与截标提醒？',
+      '费用账单里的模型单价在哪里配置？',
+      '普通成员和管理员的权限有什么区别？',
+    ];
+  }
+
   if (ctx.route === '/settings') {
     return [
-      '对话 LLM、向量 Embedding 和 AI 配图分别在哪里配置？',
-      '更换向量模型后知识库检索报错怎么办？',
+      '对话模型、知识库检索模型和 AI 配图分别在哪里配置？',
+      '更换知识库检索模型后搜不到资料怎么办？',
       '团队模式下谁能查看法人身份证号和股东敏感信息？',
       '样式模板和默认生成并发数在哪里调整？',
     ];

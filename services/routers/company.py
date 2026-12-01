@@ -224,6 +224,7 @@ async def create_company_profile(
     has_sensitive_input = bool(
         payload.legal_rep_id_no.strip()
         or payload.authorized_rep_id_no.strip()
+        or payload.bank_account.strip()
         or any(sh.get("id_no") for sh in cleaned_shareholders)
     )
     if has_sensitive_input and not can_sensitive:
@@ -324,9 +325,10 @@ async def update_company_profile(
     incoming_auth_id = payload.authorized_rep_id_no.strip()
     new_auth_id = old_auth_id if is_masked_placeholder(incoming_auth_id) else incoming_auth_id
 
+    old_bank_acct = str(profile.bank_account or "").strip()
     incoming_bank_acct = payload.bank_account.strip()
     new_bank_acct = (
-        str(profile.bank_account or "").strip()
+        old_bank_acct
         if is_masked_placeholder(incoming_bank_acct)
         else incoming_bank_acct
     )
@@ -337,6 +339,7 @@ async def update_company_profile(
     sensitive_changed = (
         new_legal_id != old_legal_id
         or new_auth_id != old_auth_id
+        or new_bank_acct != old_bank_acct
         or [s.get("id_no", "") for s in new_shareholders]
         != [s.get("id_no", "") for s in old_shareholders]
     )
@@ -524,6 +527,20 @@ async def upload_company_asset(
     if resolved_sensitive and not can_sensitive:
         raise HTTPException(status_code=403, detail="权限不足: 需要 company.sensitive")
 
+    try:
+        normalized_issue_date = (
+            normalize_expiry_str(issue_date, strict=True, field_label="发证日期")
+            if issue_date.strip()
+            else ""
+        )
+        normalized_expires_at = (
+            normalize_expiry_str(expires_at, strict=True, field_label="有效期")
+            if expires_at.strip()
+            else ""
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     raw_bytes = await file.read()
     if len(raw_bytes) > MAX_ASSET_FILE_BYTES:
         raise HTTPException(
@@ -582,8 +599,8 @@ async def upload_company_asset(
         title=clean_title,
         cert_no=cert_no.strip(),
         issued_by=issued_by.strip(),
-        issue_date=normalize_expiry_str(issue_date) if issue_date.strip() else "",
-        expires_at=normalize_expiry_str(expires_at) if expires_at.strip() else "",
+        issue_date=normalized_issue_date,
+        expires_at=normalized_expires_at,
         is_sensitive=resolved_sensitive,
         notes=notes.strip(),
         original_filename=ingest_info["original_filename"],
@@ -663,9 +680,23 @@ async def update_company_asset(
     if payload.issued_by is not None:
         asset.issued_by = payload.issued_by.strip()
     if payload.issue_date is not None:
-        asset.issue_date = normalize_expiry_str(payload.issue_date) if payload.issue_date.strip() else ""
+        try:
+            asset.issue_date = (
+                normalize_expiry_str(payload.issue_date, strict=True, field_label="发证日期")
+                if payload.issue_date.strip()
+                else ""
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if payload.expires_at is not None:
-        asset.expires_at = normalize_expiry_str(payload.expires_at) if payload.expires_at.strip() else ""
+        try:
+            asset.expires_at = (
+                normalize_expiry_str(payload.expires_at, strict=True, field_label="有效期")
+                if payload.expires_at.strip()
+                else ""
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if payload.is_sensitive is not None:
         asset.is_sensitive = bool(payload.is_sensitive)
     if payload.notes is not None:

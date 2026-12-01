@@ -300,18 +300,33 @@ def default_slot_multi_allowed(slot_key: str) -> bool:
     return True
 
 
-def normalize_expiry_str(raw: str | None) -> str:
-    """将日期字符串规范化为 YYYY-MM-DD 或空/长期。"""
+def normalize_expiry_str(
+    raw: str | None,
+    *,
+    strict: bool = False,
+    field_label: str = "有效期",
+) -> str:
+    """将日期字符串规范化为 YYYY-MM-DD 或空/长期。strict=True 时对非法格式或非法日期抛 ValueError。"""
     s = (raw or "").strip()
-    if not s or s.lower() in _PERMANENT_KEYWORDS:
-        return "" if not s else ("长期" if s != "" else "")
+    if not s:
+        return ""
+    if s.lower() in _PERMANENT_KEYWORDS:
+        return "长期"
     m = _EXPIRY_DATE_RE.match(s)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
         try:
             return date(y, mo, d).strftime("%Y-%m-%d")
-        except ValueError:
+        except ValueError as exc:
+            if strict:
+                raise ValueError(
+                    f"{field_label}日期无效（{s}），请输入有效的 YYYY-MM-DD 日期（如 2027-12-31）或留空/填写“长期”"
+                ) from exc
             return s
+    if strict:
+        raise ValueError(
+            f"{field_label}格式无效（{s}），请输入 YYYY-MM-DD（如 2027-12-31）或留空/填写“长期”"
+        )
     return s
 
 
@@ -518,8 +533,13 @@ def ingest_asset_file_sync(
         if ext == ".pdf":
             import pymupdf
 
-            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
             try:
+                doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+            except Exception as exc:
+                raise ValueError("无法解析 PDF 文件，文件可能已损坏或格式无效，请检查后重新上传") from exc
+            try:
+                if getattr(doc, "needs_pass", False):
+                    raise ValueError("该 PDF 文件已加密，无法自动解析，请先解除密码保护后重新上传")
                 page_count = len(doc)
                 if page_count <= 0:
                     raise ValueError("PDF 文件不包含有效页面，请检查后重新上传")
@@ -552,6 +572,10 @@ def ingest_asset_file_sync(
                     if idx == 0:
                         first_w, first_h = pw, ph
                     page_images.append(f"{pid}/{aid}/page_{idx + 1}.png")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError("PDF 文件渲染失败，文件可能已损坏或包含异常结构，请检查后重新上传") from exc
             finally:
                 doc.close()
             mime_type = "application/pdf"
@@ -761,7 +785,11 @@ def serialize_profile(
         "website": str(profile.website or ""),
         "postal_code": str(profile.postal_code or ""),
         "bank_name": str(profile.bank_name or ""),
-        "bank_account": str(profile.bank_account or ""),
+        "bank_account": (
+            str(profile.bank_account or "")
+            if include_sensitive
+            else mask_sensitive_value(profile.bank_account)
+        ),
         "legal_rep_name": str(profile.legal_rep_name or ""),
         "legal_rep_title": str(profile.legal_rep_title or "法定代表人"),
         "legal_rep_phone": str(profile.legal_rep_phone or ""),

@@ -33,7 +33,7 @@ import {
   type AdminSessionItem,
 } from '../../services/api';
 import { useAppStore } from '../../stores/appStore';
-import { ADMIN_PERMISSIONS, hasPermission } from '../../utils/permissions';
+import { ADMIN_PERMISSIONS, getRoleDisplayLabel, hasPermission } from '../../utils/permissions';
 import AdminDrawer from './AdminDrawer';
 import { HorizontalShareBars, MiniSparkline } from './AdminCharts';
 import {
@@ -52,6 +52,65 @@ import {
 } from './adminFormatters';
 
 type MembersLogsSubTab = 'members' | 'sessions' | 'audit';
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  'auth.login.success': '账号登录成功',
+  'auth.login.failure': '账号登录失败',
+  'auth.feishu.login.success': '飞书登录成功',
+  'auth.feishu.login.failure': '飞书登录失败',
+  'auth.logout': '退出登录',
+  'auth.password.change': '修改登录密码',
+  'permission.denied': '越权访问拦截',
+  'session.revoke': '强制下线单个会话',
+  'session.revoke_all': '吊销成员全部会话',
+  'project.create': '新建标书项目',
+  'project.update': '更新标书项目',
+  'project.transfer': '变更项目负责人',
+  'project.archive': '归档标书项目',
+  'project.restore': '恢复归档项目',
+  'project.delete': '删除标书项目',
+  'usage.pricing.update': '更新模型单价',
+  'role.create': '新建角色',
+  'role.update': '更新角色信息',
+  'role.delete': '删除角色',
+  'role.permissions.assign': '授予角色权限',
+  'role.permissions.remove': '收回角色权限',
+  'user.create': '新建成员账号',
+  'user.update': '更新成员资料',
+  'user.enable': '启用成员账号',
+  'user.disable': '停用成员账号',
+  'user.delete': '删除成员账号',
+  'user.roles.update': '调整成员角色',
+  'user.identity.unbind': '解绑飞书账号',
+  'company.profile.create': '新建企业档案',
+  'company.profile.update': '更新企业档案',
+  'company.profile.delete': '删除企业档案',
+  'company.asset.upload': '上传企业证照原件',
+  'company.asset.update': '更新企业证照信息',
+  'company.asset.delete': '删除企业证照原件',
+  'knowledge.create': '新建企业知识库',
+  'knowledge.upload': '上传知识库文档',
+  'knowledge.delete': '删除知识库或文档',
+  'llm.provider.create': '新增模型服务商',
+  'llm.provider.update': '更新模型服务商',
+  'llm.provider.delete': '删除模型服务商',
+  'llm.binding.update': '切换默认 AI 模型',
+  'llm.embedding.update': '更新知识库检索模型',
+  'llm.agent.update': '更新智能体配置',
+  'llm.agent.reset': '重置智能体配置',
+  'llm.usage.reset': '清空用量统计',
+  'monitor.task.create': '新建资讯监控任务',
+  'monitor.task.update': '修改资讯监控任务',
+  'monitor.task.toggle': '启停资讯监控任务',
+  'monitor.task.delete': '删除资讯监控任务',
+  'notice.delete': '删除招投标资讯',
+};
+
+function getAuditActionLabel(action?: string | null): string {
+  const key = String(action || '').trim().toLowerCase();
+  if (!key) return '未知操作';
+  return AUDIT_ACTION_LABELS[key] || action || '未知操作';
+}
 
 interface MembersAndLogsTabProps {
   initialSubTab?: string;
@@ -74,10 +133,12 @@ export default function MembersAndLogsTab({
   const availableSubTabs = useMemo(() => {
     const list: Array<{ key: MembersLogsSubTab; label: string; icon: React.ReactNode }> = [];
     if (canReadMembers) list.push({ key: 'members', label: '团队成员', icon: <Users size={14} /> });
-    if (canManageSessions) list.push({ key: 'sessions', label: '在线会话', icon: <MonitorSmartphone size={14} /> });
+    if (canManageSessions && authRequired) {
+      list.push({ key: 'sessions', label: '在线会话', icon: <MonitorSmartphone size={14} /> });
+    }
     if (canReadAudit) list.push({ key: 'audit', label: '操作日志', icon: <ScrollText size={14} /> });
     return list;
-  }, [canReadMembers, canManageSessions, canReadAudit]);
+  }, [canReadMembers, canManageSessions, canReadAudit, authRequired]);
 
   const resolveSub = useCallback(
     (raw?: string): MembersLogsSubTab => {
@@ -112,6 +173,7 @@ export default function MembersAndLogsTab({
   const [membersError, setMembersError] = useState('');
   const [memberSearch, setMemberSearch] = useState('');
   const [debouncedMemberSearch, setDebouncedMemberSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'' | 'admin' | 'member'>('');
   const [activeFilter, setActiveFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [memberSort, setMemberSort] = useState<'tokens' | 'words' | 'projects' | 'last_active'>('tokens');
   const [memberRangeDays, setMemberRangeDays] = useState(30);
@@ -130,6 +192,7 @@ export default function MembersAndLogsTab({
   const [sessionUserFilter, setSessionUserFilter] = useState('');
   const [onlineOnly, setOnlineOnly] = useState(false);
   const [revokingId, setRevokingId] = useState('');
+  const [confirmRevokeKey, setConfirmRevokeKey] = useState<string | null>(null);
 
   // ==================== 3. AUDIT LOGS STATE ====================
   const initialAuditRange = useMemo(() => getDateRangeStrings(30), []);
@@ -174,6 +237,7 @@ export default function MembersAndLogsTab({
         from: range.from,
         to: range.to,
         q: debouncedMemberSearch || undefined,
+        role: roleFilter || undefined,
         is_active: activeFilter === 'all' ? undefined : activeFilter === 'active',
         sort: memberSort,
         order: 'desc',
@@ -187,7 +251,7 @@ export default function MembersAndLogsTab({
     } finally {
       setMembersLoading(false);
     }
-  }, [canReadMembers, memberRangeDays, debouncedMemberSearch, activeFilter, memberSort, membersPage]);
+  }, [canReadMembers, memberRangeDays, debouncedMemberSearch, roleFilter, activeFilter, memberSort, membersPage]);
 
   const loadSessions = useCallback(async () => {
     if (!canManageSessions || !authRequired) return;
@@ -208,6 +272,10 @@ export default function MembersAndLogsTab({
 
   const loadAuditLogs = useCallback(async () => {
     if (!canReadAudit) return;
+    if (auditFrom && auditTo && auditFrom > auditTo) {
+      setAuditError('日志开始日期不能晚于结束日期，请调整时间范围');
+      return;
+    }
     setAuditLoading(true);
     setAuditError('');
     try {
@@ -263,6 +331,7 @@ export default function MembersAndLogsTab({
 
   const handleRevokeSession = async (session: AdminSessionItem) => {
     if (session.is_current || revokingId) return;
+    setConfirmRevokeKey(null);
     setRevokingId(session.session_id);
     setFeedback(null);
     try {
@@ -278,6 +347,7 @@ export default function MembersAndLogsTab({
 
   const handleRevokeAllUserSessions = async (userId: string, userName: string) => {
     if (revokingId) return;
+    setConfirmRevokeKey(null);
     setRevokingId(`all:${userId}`);
     setFeedback(null);
     try {
@@ -393,6 +463,21 @@ export default function MembersAndLogsTab({
                   className="bm-input bm-input-sm"
                 />
               </div>
+
+              <select
+                value={roleFilter}
+                onChange={(e) => {
+                  setRoleFilter(e.target.value as '' | 'admin' | 'member');
+                  setMembersPage(1);
+                }}
+                className="bm-select bm-select-sm"
+                style={{ width: '112px' }}
+                aria-label="角色筛选"
+              >
+                <option value="">全部角色</option>
+                <option value="admin">管理员</option>
+                <option value="member">普通成员</option>
+              </select>
 
               <select
                 value={activeFilter}
@@ -536,16 +621,28 @@ export default function MembersAndLogsTab({
                           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
                             {roleList.length > 0 ? (
                               roleList.map((r, idx) => {
-                                const label = typeof r === 'string' ? r : r.display_name || r.name;
+                                const rawName = typeof r === 'string' ? r : r.name || r.display_name;
+                                const isAdminRole = String(rawName || '').trim().toLowerCase() === 'admin';
+                                const label =
+                                  typeof r === 'string'
+                                    ? getRoleDisplayLabel(r)
+                                    : r.display_name || getRoleDisplayLabel(r.name);
                                 return (
-                                  <span key={idx} className="bm-badge bm-badge-primary" style={{ height: '19px', fontSize: '11px' }}>
+                                  <span
+                                    key={idx}
+                                    className={`bm-badge ${isAdminRole ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                                    style={{ height: '19px', fontSize: '11px' }}
+                                  >
                                     {label}
                                   </span>
                                 );
                               })
                             ) : (
-                              <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
-                                {m.role || '成员'}
+                              <span
+                                className={`bm-badge ${String(m.role || '').toLowerCase() === 'admin' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
+                                style={{ height: '19px', fontSize: '11px' }}
+                              >
+                                {getRoleDisplayLabel(m.role)}
                               </span>
                             )}
                             {hasPwd && (
@@ -643,7 +740,7 @@ export default function MembersAndLogsTab({
       )}
 
       {/* ==================== SEGMENT 2: ONLINE SESSIONS ==================== */}
-      {subTab === 'sessions' && canManageSessions && (
+      {subTab === 'sessions' && canManageSessions && authRequired && (
         <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           {!authRequired ? (
             <div className="bm-callout bm-callout-info" style={{ alignItems: 'center', padding: '14px 16px' }}>
@@ -773,27 +870,69 @@ export default function MembersAndLogsTab({
                             </div>
                           </td>
                           <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                            <div style={{ display: 'inline-flex', gap: '6px' }}>
-                              <button
-                                type="button"
-                                disabled={s.is_current || Boolean(revokingId)}
-                                title={s.is_current ? '当前会话请通过右上角退出登录' : '踢出该条会话'}
-                                onClick={() => void handleRevokeSession(s)}
-                                className="bm-btn bm-btn-danger bm-btn-sm"
-                              >
-                                <LogOut size={12} />
-                                <span>{revokingId === s.session_id ? '处理中...' : '踢出'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(revokingId)}
-                                title="吊销该成员全部其他活跃会话"
-                                onClick={() => void handleRevokeAllUserSessions(s.user_id, s.user_name)}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                <Shield size={12} />
-                                <span>吊销全部</span>
-                              </button>
+                            <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                              {confirmRevokeKey === `one:${s.session_id}` ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(revokingId)}
+                                    onClick={() => void handleRevokeSession(s)}
+                                    className="bm-btn bm-btn-danger bm-btn-sm"
+                                  >
+                                    <span>{revokingId === s.session_id ? '处理中...' : '确认踢出'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(revokingId)}
+                                    onClick={() => setConfirmRevokeKey(null)}
+                                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : confirmRevokeKey === `all:${s.session_id}` ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(revokingId)}
+                                    onClick={() => void handleRevokeAllUserSessions(s.user_id, s.user_name)}
+                                    className="bm-btn bm-btn-danger bm-btn-sm"
+                                  >
+                                    <span>{revokingId === `all:${s.user_id}` ? '处理中...' : '确认全部下线'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(revokingId)}
+                                    onClick={() => setConfirmRevokeKey(null)}
+                                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={s.is_current || Boolean(revokingId)}
+                                    title={s.is_current ? '当前会话请通过右上角退出登录' : '踢出该条会话'}
+                                    onClick={() => setConfirmRevokeKey(`one:${s.session_id}`)}
+                                    className="bm-btn bm-btn-danger bm-btn-sm"
+                                  >
+                                    <LogOut size={12} />
+                                    <span>{revokingId === s.session_id ? '处理中...' : '踢出'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(revokingId)}
+                                    title="吊销该成员全部其他活跃会话"
+                                    onClick={() => setConfirmRevokeKey(`all:${s.session_id}`)}
+                                    className="bm-btn bm-btn-secondary bm-btn-sm"
+                                  >
+                                    <Shield size={12} />
+                                    <span>吊销全部</span>
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -965,18 +1104,16 @@ export default function MembersAndLogsTab({
                             </span>
                           </td>
                           <td>
-                            <code
+                            <span
+                              title={item.action}
                               style={{
-                                fontSize: '12px',
-                                fontFamily: 'var(--font-mono)',
-                                background: 'var(--color-surface-muted)',
-                                padding: '2px 6px',
-                                borderRadius: '5px',
+                                fontSize: '12.5px',
+                                fontWeight: 500,
                                 color: 'var(--color-text)',
                               }}
                             >
-                              {item.action}
-                            </code>
+                              {getAuditActionLabel(item.action)}
+                            </span>
                           </td>
                           <td>
                             {item.target_name || item.target_id ? (
@@ -1109,15 +1246,39 @@ export default function MembersAndLogsTab({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
             <div>
               {detailUser && canManageSessions && authRequired && (
-                <button
-                  type="button"
-                  disabled={Boolean(revokingId)}
-                  onClick={() => void handleRevokeAllUserSessions(detailUser.user_id, detailUser.name)}
-                  className="bm-btn bm-btn-danger bm-btn-sm"
-                >
-                  <LogOut size={13} />
-                  <span>吊销全部会话</span>
-                </button>
+                confirmRevokeKey === `drawer:${detailUser.user_id}` ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '12px', color: 'var(--color-danger)', fontWeight: 500 }}>
+                      确认下线该成员全部活跃会话？
+                    </span>
+                    <button
+                      type="button"
+                      disabled={Boolean(revokingId)}
+                      onClick={() => void handleRevokeAllUserSessions(detailUser.user_id, detailUser.name)}
+                      className="bm-btn bm-btn-danger bm-btn-sm"
+                    >
+                      <span>{revokingId === `all:${detailUser.user_id}` ? '处理中...' : '确认吊销'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(revokingId)}
+                      onClick={() => setConfirmRevokeKey(null)}
+                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(revokingId)}
+                    onClick={() => setConfirmRevokeKey(`drawer:${detailUser.user_id}`)}
+                    className="bm-btn bm-btn-danger bm-btn-sm"
+                  >
+                    <LogOut size={13} />
+                    <span>吊销全部会话</span>
+                  </button>
+                )
               )}
             </div>
             <button type="button" onClick={() => setDetailUser(null)} className="bm-btn bm-btn-secondary bm-btn-sm">

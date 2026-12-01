@@ -6,8 +6,13 @@ import {
   ADMIN_PERMISSIONS,
   ADMIN_PERMISSION_CODES,
   ADMIN_PERMISSION_META,
+  MEMBER_DEFAULT_PERMISSIONS,
+  PERMISSION_CATEGORY_META,
+  SYSTEM_ROLES,
+  SYSTEM_ROLE_META,
   canAccessAdminConsole,
   getPermissionCategoryMeta,
+  getRoleDisplayLabel,
   getVisibleAdminTabs,
   hasAnyPermission,
   hasPermission,
@@ -46,11 +51,30 @@ describe('Admin Console v2 细粒度权限判定（7 码 + 2 组隐含）', () =
     assert.strictEqual(ADMIN_PERMISSION_CODES.includes('admin.resources.read' as never), false);
     assert.strictEqual(ADMIN_PERMISSION_CODES.includes('admin.resources.manage' as never), false);
     assert.strictEqual(getPermissionCategoryMeta('admin').label, '管理中心');
+
+    // 精简后的 7 个有效权限分类：彻底移除 interpret / generate / check 冗余分类
+    const categoryKeys = Object.keys(PERMISSION_CATEGORY_META);
+    assert.deepStrictEqual(
+      categoryKeys.sort(),
+      ['admin', 'company', 'format', 'knowledge', 'news', 'project', 'settings'],
+    );
+    assert.strictEqual('interpret' in PERMISSION_CATEGORY_META, false);
+    assert.strictEqual('generate' in PERMISSION_CATEGORY_META, false);
+    assert.strictEqual('check' in PERMISSION_CATEGORY_META, false);
+
+    // 双角色元数据与展示文案
+    assert.strictEqual(SYSTEM_ROLES.ADMIN, 'admin');
+    assert.strictEqual(SYSTEM_ROLES.MEMBER, 'member');
+    assert.strictEqual(SYSTEM_ROLE_META.admin.display_name, '管理员');
+    assert.strictEqual(SYSTEM_ROLE_META.member.display_name, '普通成员');
+    assert.strictEqual(getRoleDisplayLabel('admin'), '管理员');
+    assert.strictEqual(getRoleDisplayLabel('member'), '普通成员');
+    assert.strictEqual(getRoleDisplayLabel(''), '普通成员');
   });
 
   it('免登录单机模式（authRequired=false）全放行并返回全部 4 个核心板块', () => {
     assert.strictEqual(hasPermission(null, ADMIN_PERMISSIONS.AUDIT_READ, false), true);
-    assert.strictEqual(hasPermission({ role: 'writer', permissions: [] }, ADMIN_PERMISSIONS.USAGE_READ, false), true);
+    assert.strictEqual(hasPermission({ role: 'member', permissions: [] }, ADMIN_PERMISSIONS.USAGE_READ, false), true);
     assert.strictEqual(canAccessAdminConsole(null, false), true);
     assert.deepStrictEqual(
       getVisibleAdminTabs(null, false).map((t) => t.key),
@@ -61,14 +85,14 @@ describe('Admin Console v2 细粒度权限判定（7 码 + 2 组隐含）', () =
   });
 
   it('仅保留 2 组权限隐含关系（projects.manage→read、sessions.manage→members.read）且无反向越权', () => {
-    const projManager = { role: 'user', permissions: [ADMIN_PERMISSIONS.PROJECTS_MANAGE] };
+    const projManager = { role: 'member', permissions: [ADMIN_PERMISSIONS.PROJECTS_MANAGE] };
     assert.strictEqual(hasPermission(projManager, ADMIN_PERMISSIONS.PROJECTS_READ, true), true);
-    const projReader = { role: 'user', permissions: [ADMIN_PERMISSIONS.PROJECTS_READ] };
+    const projReader = { role: 'member', permissions: [ADMIN_PERMISSIONS.PROJECTS_READ] };
     assert.strictEqual(hasPermission(projReader, ADMIN_PERMISSIONS.PROJECTS_MANAGE, true), false);
 
-    const sessionManager = { role: 'user', permissions: [ADMIN_PERMISSIONS.SESSIONS_MANAGE] };
+    const sessionManager = { role: 'member', permissions: [ADMIN_PERMISSIONS.SESSIONS_MANAGE] };
     assert.strictEqual(hasPermission(sessionManager, ADMIN_PERMISSIONS.MEMBERS_READ, true), true);
-    const memberReader = { role: 'user', permissions: [ADMIN_PERMISSIONS.MEMBERS_READ] };
+    const memberReader = { role: 'member', permissions: [ADMIN_PERMISSIONS.MEMBERS_READ] };
     assert.strictEqual(hasPermission(memberReader, ADMIN_PERMISSIONS.SESSIONS_MANAGE, true), false);
   });
 
@@ -76,23 +100,23 @@ describe('Admin Console v2 细粒度权限判定（7 码 + 2 组隐含）', () =
     assert.strictEqual(hasPermission({ role: 'admin' }, ADMIN_PERMISSIONS.CONSOLE_VIEW, true), true);
     assert.strictEqual(hasPermission({ role: 'admin', permissions: [] }, 'company.sensitive', true), true);
     assert.strictEqual(
-      hasPermission({ role: 'user', roles: [{ name: 'admin' }], permissions: [] }, ADMIN_PERMISSIONS.AUDIT_READ, true),
+      hasPermission({ role: 'member', roles: [{ name: 'admin' }], permissions: [] }, ADMIN_PERMISSIONS.AUDIT_READ, true),
       true,
     );
-    assert.strictEqual(hasPermission({ role: 'writer', permissions: [] }, ADMIN_PERMISSIONS.CONSOLE_VIEW, true), false);
+    assert.strictEqual(hasPermission({ role: 'member', permissions: [] }, ADMIN_PERMISSIONS.CONSOLE_VIEW, true), false);
     assert.strictEqual(hasPermission(null, ADMIN_PERMISSIONS.CONSOLE_VIEW, true), false);
     assert.strictEqual(
-      hasPermission({ role: 'admin', permissions: ['project.read'] }, ADMIN_PERMISSIONS.AUDIT_READ, true),
+      hasPermission({ role: 'admin', permissions: ['project.create'] }, ADMIN_PERMISSIONS.AUDIT_READ, true),
       false,
     );
     assert.strictEqual(
-      hasPermission({ role: 'writer', permissions: ['*'] }, ADMIN_PERMISSIONS.AUDIT_READ, true),
+      hasPermission({ role: 'member', permissions: ['*'] }, ADMIN_PERMISSIONS.AUDIT_READ, true),
       true,
     );
   });
 
   it('hasAnyPermission 正确处理空列表与多码命中', () => {
-    const user = { role: 'user', permissions: [ADMIN_PERMISSIONS.AUDIT_READ] };
+    const user = { role: 'member', permissions: [ADMIN_PERMISSIONS.AUDIT_READ] };
     assert.strictEqual(hasAnyPermission(user, [], true), false);
     assert.strictEqual(
       hasAnyPermission(user, [ADMIN_PERMISSIONS.USAGE_READ, ADMIN_PERMISSIONS.AUDIT_READ], true),
@@ -106,7 +130,7 @@ describe('Admin Console v2 细粒度权限判定（7 码 + 2 组隐含）', () =
 });
 
 describe('Admin Console v2 四大核心板块动态可见性与默认激活', () => {
-  it('超级管理员可见全部 4 个板块，默认进入 overview', () => {
+  it('管理员可见全部 4 个板块，默认进入 overview', () => {
     const superAdmin = { role: 'admin', permissions: [...ADMIN_PERMISSION_CODES] };
     assert.strictEqual(canAccessAdminConsole(superAdmin, true), true);
     assert.deepStrictEqual(
@@ -116,27 +140,27 @@ describe('Admin Console v2 四大核心板块动态可见性与默认激活', ()
     assert.strictEqual(resolveAdminTab(undefined, superAdmin, true), 'overview');
   });
 
-  it('项目经理默认仅可见总览、全部项目、成员与日志 3 个板块，越权访问 usage 自动回落到 overview', () => {
-    const pm = {
-      role: 'project_manager',
+  it('被额外授予部分管理权限的普通成员仅可见对应板块，越权访问 usage 自动回落', () => {
+    const delegatedMember = {
+      role: 'member',
       permissions: [
-        'project.read',
+        ...MEMBER_DEFAULT_PERMISSIONS,
         ADMIN_PERMISSIONS.CONSOLE_VIEW,
         ADMIN_PERMISSIONS.PROJECTS_READ,
         ADMIN_PERMISSIONS.MEMBERS_READ,
       ],
     };
-    assert.strictEqual(canAccessAdminConsole(pm, true), true);
+    assert.strictEqual(canAccessAdminConsole(delegatedMember, true), true);
     assert.deepStrictEqual(
-      getVisibleAdminTabs(pm, true).map((t) => t.key),
+      getVisibleAdminTabs(delegatedMember, true).map((t) => t.key),
       ['overview', 'projects', 'members'],
     );
-    assert.strictEqual(resolveAdminTab('usage', pm, true), 'overview');
-    assert.strictEqual(resolveAdminTab('projects', pm, true), 'projects');
+    assert.strictEqual(resolveAdminTab('usage', delegatedMember, true), 'overview');
+    assert.strictEqual(resolveAdminTab('projects', delegatedMember, true), 'projects');
   });
 
-  it('仅有单一权限的专职角色可进入管理中心并自动激活对应板块', () => {
-    const auditor = { role: 'user', permissions: [ADMIN_PERMISSIONS.AUDIT_READ] };
+  it('仅有单一管理权限的成员可进入管理中心并自动激活对应板块', () => {
+    const auditor = { role: 'member', permissions: [ADMIN_PERMISSIONS.AUDIT_READ] };
     assert.strictEqual(canAccessAdminConsole(auditor, true), true);
     assert.deepStrictEqual(
       getVisibleAdminTabs(auditor, true).map((t) => t.key),
@@ -144,14 +168,14 @@ describe('Admin Console v2 四大核心板块动态可见性与默认激活', ()
     );
     assert.strictEqual(resolveAdminTab(null, auditor, true), 'members');
 
-    const finance = { role: 'user', permissions: [ADMIN_PERMISSIONS.USAGE_READ] };
+    const finance = { role: 'member', permissions: [ADMIN_PERMISSIONS.USAGE_READ] };
     assert.deepStrictEqual(
       getVisibleAdminTabs(finance, true).map((t) => t.key),
       ['usage'],
     );
     assert.strictEqual(resolveAdminTab('overview', finance, true), 'usage');
 
-    const projMgr = { role: 'user', permissions: [ADMIN_PERMISSIONS.PROJECTS_MANAGE] };
+    const projMgr = { role: 'member', permissions: [ADMIN_PERMISSIONS.PROJECTS_MANAGE] };
     assert.deepStrictEqual(
       getVisibleAdminTabs(projMgr, true).map((t) => t.key),
       ['projects'],
@@ -159,14 +183,14 @@ describe('Admin Console v2 四大核心板块动态可见性与默认激活', ()
     assert.strictEqual(resolveAdminTab(undefined, projMgr, true), 'projects');
   });
 
-  it('普通撰写员无管理中心入口且 resolveAdminTab 返回 null', () => {
-    const writer = {
-      role: 'writer',
-      permissions: ['project.create', 'project.read', 'generate.content', 'company.read'],
+  it('默认普通成员无管理中心入口且 resolveAdminTab 返回 null', () => {
+    const member = {
+      role: 'member',
+      permissions: [...MEMBER_DEFAULT_PERMISSIONS],
     };
-    assert.strictEqual(canAccessAdminConsole(writer, true), false);
-    assert.deepStrictEqual(getVisibleAdminTabs(writer, true), []);
-    assert.strictEqual(resolveAdminTab('overview', writer, true), null);
+    assert.strictEqual(canAccessAdminConsole(member, true), false);
+    assert.deepStrictEqual(getVisibleAdminTabs(member, true), []);
+    assert.strictEqual(resolveAdminTab('overview', member, true), null);
   });
 });
 
@@ -253,6 +277,14 @@ describe('v2 招投标管理格式化工具与精简架构契约检查', () => {
     const projectsTabSrc = fs.readFileSync(path.join(adminDir, 'ProjectsTab.tsx'), 'utf-8');
     assert.strictEqual(projectsTabSrc.includes('离职'), false);
     assert.strictEqual(projectsTabSrc.includes('getChapterContent'), true);
+    assert.strictEqual(projectsTabSrc.includes("value: 'interpreted'"), true);
+    assert.strictEqual(projectsTabSrc.includes("value: 'generated'"), true);
+    assert.strictEqual(projectsTabSrc.includes('removeProject('), true);
+
+    const membersTabSrc = fs.readFileSync(path.join(adminDir, 'MembersAndLogsTab.tsx'), 'utf-8');
+    assert.strictEqual(membersTabSrc.includes('canManageSessions && authRequired'), true);
+    assert.strictEqual(membersTabSrc.includes('getAuditActionLabel'), true);
+    assert.strictEqual(membersTabSrc.includes('confirmRevokeKey'), true);
 
     const chartsSrc = fs.readFileSync(path.join(adminDir, 'AdminCharts.tsx'), 'utf-8');
     assert.strictEqual(chartsSrc.includes('QuotaProgressBar'), false);

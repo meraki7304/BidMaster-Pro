@@ -1,10 +1,82 @@
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
 import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_mcp_runtime_bootstrapped = False
+_mcp_bootstrap_lock: asyncio.Lock | None = None
+
+
+async def _ensure_mcp_runtime_ready() -> None:
+    """独立 MCP 进程首次执行工具前，确保 .env、内置 Skill、数据库与 Model Hub 均已初始化。"""
+    global _mcp_runtime_bootstrapped, _mcp_bootstrap_lock
+    if _mcp_runtime_bootstrapped:
+        from services.database import is_db_ready
+
+        if is_db_ready():
+            return
+    if _mcp_bootstrap_lock is None:
+        _mcp_bootstrap_lock = asyncio.Lock()
+    async with _mcp_bootstrap_lock:
+        from dotenv import load_dotenv
+
+        from core.settings import get_settings
+        from services.database import init_db, is_db_ready
+        from services.model_hub import init_model_hub
+        from services.skill_bootstrap import register_builtin_skills
+
+        settings = get_settings()
+        load_dotenv(settings.get_env_file_path())
+        register_builtin_skills()
+        if not is_db_ready():
+            await init_db()
+            await init_model_hub()
+        elif not _mcp_runtime_bootstrapped:
+            await init_model_hub()
+        _mcp_runtime_bootstrapped = True
+
+
+def _format_mcp_error(exc: Exception) -> str:
+    """将后端异常统一转为结构化中文 JSON 错误，避免 MCP 工具直接抛出未处理 traceback。"""
+    from fastapi import HTTPException
+
+    from core.exceptions import LLMGatewayError
+    from services.llm_factory import AgentDisabledError
+
+    if isinstance(exc, AgentDisabledError):
+        return json.dumps(
+            {"error": str(exc), "code": "AGENT_DISABLED", "agent": exc.agent_key},
+            ensure_ascii=False,
+        )
+    if isinstance(exc, LLMGatewayError):
+        return json.dumps(
+            {"error": str(exc), "code": exc.code or "LLM_ERROR"},
+            ensure_ascii=False,
+        )
+    if isinstance(exc, HTTPException):
+        return json.dumps(
+            {"error": str(exc.detail or "请求失败"), "status_code": exc.status_code},
+            ensure_ascii=False,
+        )
+    logger.exception("[MCP] 工具调用异常")
+    return json.dumps({"error": f"工具执行失败：{exc}"}, ensure_ascii=False)
+
+
+def _mcp_safe_async_tool(fn):
+    @functools.wraps(fn)
+    async def _wrapper(*args, **kwargs):
+        try:
+            await _ensure_mcp_runtime_ready()
+            return await fn(*args, **kwargs)
+        except Exception as exc:
+            return _format_mcp_error(exc)
+
+    return _wrapper
 
 # 兼容 mcp 2.3.0+（MCPServer）与旧版（fastmcp.FastMCP）
 FastMCP = None
@@ -111,6 +183,7 @@ _NO_ADMIN_ERROR = json.dumps({"error": "系统中不存在管理员用户"}, ens
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def interpret_tender(project_id: str) -> str:
     """直接调用解读 Skill（含 15 维度与 6 大类重点提炼）并通过 persistence 落库，返回真实结构化解读结果。"""
     from core.skill_engine.base import SkillContext
@@ -223,6 +296,7 @@ async def interpret_tender(project_id: str) -> str:
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def generate_outline(project_id: str, mode: str = "aligned") -> str:
     """直接调用大纲生成 Skill 并通过 persistence 落库，返回真实大纲结构。"""
     from sqlalchemy import select
@@ -291,6 +365,7 @@ async def generate_outline(project_id: str, mode: str = "aligned") -> str:
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def run_compliance_check(project_id: str) -> str:
     """直接调用合规检查 Skill 并落库，返回真实结构化检查结果。"""
     from core.skill_engine.base import SkillContext
@@ -337,6 +412,7 @@ async def run_compliance_check(project_id: str) -> str:
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def run_full_check(project_id: str) -> str:
     """直接调用终审聚合检查 Skill 并落库，返回真实结构化结果（含 selfcheck 与 risk_score）。"""
     from core.skill_engine.base import SkillContext
@@ -389,6 +465,7 @@ async def run_full_check(project_id: str) -> str:
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def run_selfcheck(project_id: str) -> str:
     """直接调用 20 项自查清单 Skill 并落库，返回真实结构化结果。"""
     from core.skill_engine.base import SkillContext
@@ -423,6 +500,7 @@ async def run_selfcheck(project_id: str) -> str:
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def search_knowledge(kb_id: str, query: str, top_k: int = 5) -> str:
     from core.usage_context import usage_scope
     from services.database import async_session
@@ -446,6 +524,7 @@ async def list_skills() -> str:
 
 
 @mcp.tool()
+@_mcp_safe_async_tool
 async def get_project_status(project_id: str) -> str:
     from core.usage_context import usage_scope
     from services.database import async_session
@@ -477,6 +556,7 @@ def get_skills_resource() -> str:
 
 
 @mcp.resource("bidmaster://project/{project_id}")
+@_mcp_safe_async_tool
 async def get_project_resource(project_id: str) -> str:
     from core.usage_context import usage_scope
     from services.database import async_session
@@ -500,8 +580,6 @@ async def get_project_resource(project_id: str) -> str:
 
 
 if __name__ == "__main__":
-    # 独立进程启动时注册内置 Skill，否则 registry 为空、list_skills 恒返回 []
-    from services.skill_bootstrap import register_builtin_skills
-
-    register_builtin_skills()
+    # 独立进程启动时初始化 .env、内置 Skill、数据库与 Model Hub
+    asyncio.run(_ensure_mcp_runtime_ready())
     mcp.run()

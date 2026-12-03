@@ -76,8 +76,11 @@ const QUICK_KB_SUGGESTIONS = ['公司资质与业绩库', '历史优秀标书库
 const QUICK_SEARCH_EXAMPLES = ['信息安全资质', '售后服务响应时间', '类似项目业绩'];
 
 const KNOWLEDGE_UPLOAD_SNAPSHOT_KEY = 'knowledge:upload';
+const KNOWLEDGE_UPLOAD_SESSION_KEY = 'bidmaster_kb_upload_queue_v1';
+const UPLOAD_INTERRUPTED_BY_REFRESH_MSG = '页面刷新已中断，请重新选择上传';
 
 const activeKbPollTaskIds = new Set<string>();
+const activeLocalUploadItemIds = new Set<string>();
 
 interface UploadQueueItem {
   id: string;
@@ -91,6 +94,7 @@ interface UploadQueueItem {
   progress?: number;
   progressMessage?: string;
   elapsedSeconds?: number;
+  cancelAllowed?: boolean;
 }
 
 interface KnowledgeUploadSnapshot {
@@ -100,6 +104,89 @@ interface KnowledgeUploadSnapshot {
   latestDocCountByKb?: Record<string, number>;
 }
 
+function reconcileInterruptedUploadQueue(
+  queue: UploadQueueItem[],
+  activeTaskId?: string | null,
+): UploadQueueItem[] {
+  return queue.map((q) => {
+    if (q.status === 'pending' && !activeLocalUploadItemIds.has(q.id)) {
+      return {
+        ...q,
+        status: 'error' as const,
+        error: UPLOAD_INTERRUPTED_BY_REFRESH_MSG,
+        progressMessage: UPLOAD_INTERRUPTED_BY_REFRESH_MSG,
+      };
+    }
+    if (
+      q.status === 'uploading' &&
+      !q.taskId &&
+      !activeLocalUploadItemIds.has(q.id) &&
+      (!activeTaskId || q.taskId !== activeTaskId)
+    ) {
+      return {
+        ...q,
+        status: 'error' as const,
+        error: UPLOAD_INTERRUPTED_BY_REFRESH_MSG,
+        progressMessage: UPLOAD_INTERRUPTED_BY_REFRESH_MSG,
+      };
+    }
+    return q;
+  });
+}
+
+function persistKnowledgeUploadSnapshotToSession(snapshot: KnowledgeUploadSnapshot): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const queue = Array.isArray(snapshot.uploadQueue) ? snapshot.uploadQueue : [];
+    const hasInFlightOrPending = queue.some((q) => q.status === 'uploading' || q.status === 'pending');
+    if (hasInFlightOrPending) {
+      window.sessionStorage.setItem(
+        KNOWLEDGE_UPLOAD_SESSION_KEY,
+        JSON.stringify({
+          kbId: snapshot.kbId || '',
+          uploading: Boolean(snapshot.uploading),
+          uploadQueue: queue,
+        }),
+      );
+    } else {
+      window.sessionStorage.removeItem(KNOWLEDGE_UPLOAD_SESSION_KEY);
+    }
+  } catch {
+    // 忽略受限存储环境
+  }
+}
+
+function getOrHydrateKnowledgeUploadSnapshot(): KnowledgeUploadSnapshot | undefined {
+  const existing = useTaskStore
+    .getState()
+    .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
+  if (existing && (existing.kbId || (Array.isArray(existing.uploadQueue) && existing.uploadQueue.length > 0))) {
+    return existing;
+  }
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return existing;
+    const raw = window.sessionStorage.getItem(KNOWLEDGE_UPLOAD_SESSION_KEY);
+    if (!raw) return existing;
+    const parsed = JSON.parse(raw) as KnowledgeUploadSnapshot | null;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.uploadQueue)) {
+      window.sessionStorage.removeItem(KNOWLEDGE_UPLOAD_SESSION_KEY);
+      return existing;
+    }
+    const hydratedQueue = reconcileInterruptedUploadQueue(parsed.uploadQueue, null);
+    const hasUploadingTask = hydratedQueue.some((q) => q.status === 'uploading' && Boolean(q.taskId));
+    const hydrated: KnowledgeUploadSnapshot = {
+      kbId: typeof parsed.kbId === 'string' ? parsed.kbId : '',
+      uploading: hasUploadingTask,
+      uploadQueue: hydratedQueue,
+    };
+    useTaskStore.getState().setPageSnapshot(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY, hydrated);
+    persistKnowledgeUploadSnapshotToSession(hydrated);
+    return hydrated;
+  } catch {
+    return existing;
+  }
+}
+
 function patchKnowledgeUploadSnapshot(
   updater:
     | Partial<KnowledgeUploadSnapshot>
@@ -107,7 +194,9 @@ function patchKnowledgeUploadSnapshot(
 ) {
   useTaskStore.getState().setPageSnapshot(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY, (prev) => {
     const typedPrev = prev as KnowledgeUploadSnapshot;
-    return typeof updater === 'function' ? updater(typedPrev) : { ...typedPrev, ...updater };
+    const next = typeof updater === 'function' ? updater(typedPrev) : { ...typedPrev, ...updater };
+    persistKnowledgeUploadSnapshotToSession(next);
+    return next;
   });
 }
 
@@ -260,6 +349,7 @@ async function pollKbUploadTaskInBackground(
                   progress: pct,
                   progressMessage: task.progress_message || '正在解析并建立索引...',
                   elapsedSeconds: Math.max(0, Math.round(task.elapsed_seconds || 0)),
+                  cancelAllowed: task.cancel_allowed !== false,
                 }
               : q,
           ),
@@ -363,9 +453,7 @@ export default function KnowledgePage() {
   const generateStepAccess = getProjectWorkflowState(currentProject).getStep(2);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const initialUploadSnap = useTaskStore
-    .getState()
-    .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
+  const initialUploadSnap = getOrHydrateKnowledgeUploadSnapshot();
 
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseItem[]>([]);
   const [kbListLoaded, setKbListLoaded] = useState(false);
@@ -429,10 +517,7 @@ export default function KnowledgePage() {
         | Partial<KnowledgeUploadSnapshot>
         | ((prev: KnowledgeUploadSnapshot) => KnowledgeUploadSnapshot),
     ) => {
-      useTaskStore.getState().setPageSnapshot(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY, (prev) => {
-        const typedPrev = prev as KnowledgeUploadSnapshot;
-        return typeof updater === 'function' ? updater(typedPrev) : { ...typedPrev, ...updater };
-      });
+      patchKnowledgeUploadSnapshot(updater);
     },
     [],
   );
@@ -792,9 +877,13 @@ export default function KnowledgePage() {
             setSelectedKbId(kbId);
           }
           patchKnowledgeUploadSnapshot((prev) => {
-            const existing = (prev.uploadQueue || []).find((q) => q.taskId === activeTask.task_id);
+            const reconciledPrev = reconcileInterruptedUploadQueue(
+              prev.uploadQueue || [],
+              activeTask.task_id,
+            );
+            const existing = reconciledPrev.find((q) => q.taskId === activeTask.task_id);
             const nextQueue = existing
-              ? (prev.uploadQueue || []).map((q) =>
+              ? reconciledPrev.map((q) =>
                   q.taskId === activeTask.task_id
                     ? {
                         ...q,
@@ -802,6 +891,7 @@ export default function KnowledgePage() {
                         progress: Math.max(0.05, Math.min(0.99, activeTask.progress || 0.1)),
                         progressMessage: activeTask.progress_message || '正在解析并建立索引...',
                         elapsedSeconds: Math.max(0, Math.round(activeTask.elapsed_seconds || 0)),
+                        cancelAllowed: activeTask.cancel_allowed !== false,
                       }
                     : q,
                 )
@@ -815,8 +905,9 @@ export default function KnowledgePage() {
                     progress: Math.max(0.05, Math.min(0.99, activeTask.progress || 0.1)),
                     progressMessage: activeTask.progress_message || '正在解析并建立索引...',
                     elapsedSeconds: Math.max(0, Math.round(activeTask.elapsed_seconds || 0)),
+                    cancelAllowed: activeTask.cancel_allowed !== false,
                   },
-                  ...(prev.uploadQueue || []),
+                  ...reconciledPrev,
                 ];
             return {
               ...prev,
@@ -833,7 +924,11 @@ export default function KnowledgePage() {
                 .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY)
                 ?.uploadQueue?.find((q) => q.taskId === activeTask.task_id)?.id || recoveredItemId;
             void pollKbUploadTaskInBackground(activeTask.task_id, itemId, kbId).finally(() => {
-              patchKnowledgeUploadSnapshot({ uploading: false });
+              patchKnowledgeUploadSnapshot((prev) => ({
+                ...prev,
+                uploading: false,
+                uploadQueue: reconcileInterruptedUploadQueue(prev.uploadQueue || [], null),
+              }));
               if (mountedRef.current) {
                 void loadKnowledgeBases(kbId || undefined);
               }
@@ -859,7 +954,7 @@ export default function KnowledgePage() {
               patchKnowledgeUploadSnapshot((prev) => ({
                 ...prev,
                 uploading: false,
-                uploadQueue: (prev.uploadQueue || []).map((q) =>
+                uploadQueue: reconcileInterruptedUploadQueue(prev.uploadQueue || [], null).map((q) =>
                   q.taskId === latestTask.task_id
                     ? {
                         ...q,
@@ -883,20 +978,68 @@ export default function KnowledgePage() {
             } catch {
               // 忽略终态拉取异常
             }
+          } else if (latestTask.status === 'failed' || latestTask.status === 'cancelled') {
+            const errMsg =
+              latestTask.status === 'cancelled'
+                ? '已取消入库'
+                : latestTask.error || '文档解析或向量入库失败';
+            patchKnowledgeUploadSnapshot((prev) => ({
+              ...prev,
+              uploading: false,
+              uploadQueue: reconcileInterruptedUploadQueue(prev.uploadQueue || [], null).map((q) =>
+                q.taskId === latestTask.task_id
+                  ? {
+                      ...q,
+                      status: 'error',
+                      error: errMsg,
+                      progressMessage: errMsg,
+                    }
+                  : q,
+              ),
+            }));
+            return;
           }
         }
 
-        // 若后端无活跃任务且本地无轮询循环，清理遗留 uploading 态
-        if (activeKbPollTaskIds.size === 0) {
+        // 若后端无活跃任务且本地无轮询/批处理循环，清理遗留 uploading 态并将已丢失 File 句柄的 pending 项标为刷新中断
+        if (activeKbPollTaskIds.size === 0 && activeLocalUploadItemIds.size === 0) {
           const snap = useTaskStore
             .getState()
             .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
-          if (snap?.uploading) {
-            patchKnowledgeUploadSnapshot({ uploading: false });
+          const curQueue = Array.isArray(snap?.uploadQueue) ? snap.uploadQueue : [];
+          const hasOrphaned = curQueue.some(
+            (q) => q.status === 'pending' || q.status === 'uploading',
+          );
+          if (snap?.uploading || hasOrphaned) {
+            patchKnowledgeUploadSnapshot((prev) => ({
+              ...prev,
+              uploading: false,
+              uploadQueue: reconcileInterruptedUploadQueue(prev.uploadQueue || [], null).map((q) =>
+                q.status === 'uploading' && (!q.taskId || !activeKbPollTaskIds.has(q.taskId))
+                  ? {
+                      ...q,
+                      status: 'error',
+                      error: UPLOAD_INTERRUPTED_BY_REFRESH_MSG,
+                      progressMessage: UPLOAD_INTERRUPTED_BY_REFRESH_MSG,
+                    }
+                  : q,
+              ),
+            }));
           }
         }
       } catch {
-        // 忽略任务探测异常
+        // 即使任务探测异常，也清理本进程已丢失 File 句柄的本地 pending 队列项，避免界面永久悬挂等待态
+        if (activeLocalUploadItemIds.size === 0) {
+          const snap = useTaskStore
+            .getState()
+            .getPageSnapshot<KnowledgeUploadSnapshot>(KNOWLEDGE_UPLOAD_SNAPSHOT_KEY);
+          if (snap?.uploadQueue?.some((q) => q.status === 'pending')) {
+            patchKnowledgeUploadSnapshot((prev) => ({
+              ...prev,
+              uploadQueue: reconcileInterruptedUploadQueue(prev.uploadQueue || [], null),
+            }));
+          }
+        }
       }
     };
 
@@ -1021,7 +1164,16 @@ export default function KnowledgePage() {
   const handleCancelUploadTask = useCallback(async (taskId?: string) => {
     if (!taskId) return;
     try {
-      await tasksApi.cancel(taskId);
+      const res = await tasksApi.cancel(taskId);
+      if (res.data?.cancelled === false) {
+        patchKnowledgeUploadSnapshot((prev) => ({
+          ...prev,
+          uploadQueue: (prev.uploadQueue || []).map((q) =>
+            q.taskId === taskId ? { ...q, cancelAllowed: false } : q,
+          ),
+        }));
+        return;
+      }
       patchKnowledgeUploadSnapshot((prev) => ({
         ...prev,
         uploadQueue: (prev.uploadQueue || []).map((q) =>
@@ -1062,6 +1214,12 @@ export default function KnowledgePage() {
       };
     });
 
+    for (const item of initialItems) {
+      if (item.status === 'pending') {
+        activeLocalUploadItemIds.add(item.id);
+      }
+    }
+
     const targetKbId = selectedKb.id;
     updateUploadSnapshot((prev) => ({
       ...prev,
@@ -1081,6 +1239,7 @@ export default function KnowledgePage() {
         const item = initialItems[i];
         if (item.status === 'error') continue;
         if (batchCancelled) {
+          activeLocalUploadItemIds.delete(item.id);
           updateUploadSnapshot((prev) => ({
             ...prev,
             uploadQueue: (prev.uploadQueue || []).map((q) =>
@@ -1100,6 +1259,7 @@ export default function KnowledgePage() {
                   progress: 0.06,
                   progressMessage: '正在提交文档到后台处理...',
                   elapsedSeconds: 0,
+                  cancelAllowed: true,
                 }
               : q,
           ),
@@ -1129,6 +1289,7 @@ export default function KnowledgePage() {
                       progress: 0.08,
                       progressMessage: '正在解析文档...',
                       elapsedSeconds: 0,
+                      cancelAllowed: true,
                     }
                   : q,
               ),
@@ -1192,9 +1353,14 @@ export default function KnowledgePage() {
               q.id === item.id ? { ...q, status: 'error', error: errMsg } : q,
             ),
           }));
+        } finally {
+          activeLocalUploadItemIds.delete(item.id);
         }
       }
     } finally {
+      for (const item of initialItems) {
+        activeLocalUploadItemIds.delete(item.id);
+      }
       updateUploadSnapshot({ uploading: false });
       if (latestTotalDocs !== null && mountedRef.current) {
         void loadKnowledgeBases(targetKbId);
@@ -2032,10 +2198,11 @@ export default function KnowledgePage() {
                                                   variant="soft"
                                                   size="sm"
                                                   type="button"
+                                                  disabled={item.cancelAllowed === false}
                                                   onClick={() => void handleCancelUploadTask(item.taskId)}
                                                   className="h-5.5 px-2 py-0 text-2xs"
                                                 >
-                                                  取消
+                                                  {item.cancelAllowed === false ? '落库中' : '取消'}
                                                 </Button>
                                               )}
                                             </div>

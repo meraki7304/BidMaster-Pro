@@ -100,6 +100,14 @@ class GeneralAssistantTest(unittest.IsolatedAsyncioTestCase):
             sanitize_assistant_route("/settings?tab=agents&view=skills"),
             "/settings?tab=agents&view=skills",
         )
+        self.assertEqual(sanitize_assistant_route("/template-filler"), "/template-filler")
+        self.assertEqual(sanitize_assistant_route("/admin"), "/admin")
+        self.assertEqual(sanitize_assistant_route("/admin?tab=usage"), "/admin?tab=usage")
+        self.assertEqual(
+            sanitize_assistant_route("/admin?tab=PROJECTS&sub=audit"),
+            "/admin?tab=projects&sub=audit",
+        )
+        self.assertEqual(sanitize_assistant_route("/admin?tab=invalid"), "/admin")
         # 合法中文 suggest_kb 编码透传
         kb_route = sanitize_assistant_route("/knowledge?tab=kb&suggest_kb=%E5%8E%86%E5%8F%B2%E6%A0%87%E4%B9%A6%E5%BA%93")
         self.assertTrue(kb_route.startswith("/knowledge?tab=kb&suggest_kb="))
@@ -128,7 +136,7 @@ class GeneralAssistantTest(unittest.IsolatedAsyncioTestCase):
             "/\\evil.com",
             "/knowledge?tab=assets&slot=../../etc",
             "/knowledge?tab=assets&redirect=https://evil.com",
-            "/admin",
+            "/internal",
             "/login",
             "/api/company/profiles",
             "/dashboard#frag",
@@ -452,7 +460,7 @@ class GeneralAssistantTest(unittest.IsolatedAsyncioTestCase):
                     {"label": "脚本注入", "route": "javascript:alert(1)"},
                     {"label": "路径穿越", "route": "/knowledge/../settings"},
                     {"label": "协议相对", "route": "//evil.example/export"},
-                    {"label": "非法管理页", "route": "/admin"},
+                    {"label": "未授权内部页", "route": "/internal"},
                     {"label": "前往标书导出", "route": "/export"},
                 ],
                 "suggested_questions": ["技术标暗标怎么防泄密？", "证照过期被拦截怎么办？"],

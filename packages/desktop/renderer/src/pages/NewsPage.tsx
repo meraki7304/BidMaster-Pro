@@ -190,6 +190,18 @@ interface CompletedConvertProjectState {
   alreadyExists?: boolean;
 }
 
+type ExtendedNoticeAIPickRequest = Parameters<typeof newsApi.aiPickNotices>[0] & {
+  has_annex?: boolean;
+  budget_min?: number;
+  budget_max?: number;
+  task_id?: string;
+};
+
+type ExtendedNoticeAIPickResponse = NoticeAIPickResponse & {
+  warnings?: string[];
+  failed_batches?: number;
+};
+
 const NEWS_SNAPSHOT_KEY = 'news:workspace';
 const NEWS_TOAST_ID = 'news-toast';
 const NEWS_ERROR_TOAST_ID = 'news-error';
@@ -220,7 +232,7 @@ interface NewsWorkspaceSnapshot {
   aiPickLoading?: boolean;
   aiPickTaskId?: string | null;
   aiPickProgress?: AiPickProgressState | null;
-  aiPickResult?: NoticeAIPickResponse | null;
+  aiPickResult?: ExtendedNoticeAIPickResponse | null;
   hotRefreshing?: boolean;
   hotRefreshTaskId?: string | null;
   hotRefreshProgress?: HotRefreshProgressState | null;
@@ -881,7 +893,7 @@ export default function NewsPage() {
   const [aiPickProgress, setAiPickProgress] = useState<AiPickProgressState | null>(
     initialNewsSnap?.aiPickProgress ?? null,
   );
-  const [aiPickResult, setAiPickResult] = useState<NoticeAIPickResponse | null>(
+  const [aiPickResult, setAiPickResult] = useState<ExtendedNoticeAIPickResponse | null>(
     initialNewsSnap?.aiPickResult ?? null,
   );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -1491,7 +1503,7 @@ export default function NewsPage() {
           setAiPickProgress(null);
 
           if (task.status === 'completed') {
-            const resultData = (task.result || {}) as NoticeAIPickResponse;
+            const resultData = (task.result || {}) as ExtendedNoticeAIPickResponse;
             if (resultData.success === false) {
               patchNewsSnapshot({
                 aiPickLoading: false,
@@ -1512,7 +1524,16 @@ export default function NewsPage() {
             });
             const matched = resultData.matched_count ?? (resultData.items?.length || 0);
             const scanned = resultData.scanned_count ?? 0;
-            showToastUnlessTabVisible('notices', `AI 挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+            const failedBatches = resultData.failed_batches ?? 0;
+            const warningText = resultData.warnings?.length ? resultData.warnings.join('；') : '';
+            if (failedBatches > 0 || warningText) {
+              showToast(
+                `AI 挑标完成（部分批次失败）：评估 ${scanned} 条，命中 ${matched} 条。${warningText || `有 ${failedBatches} 个批次评分失败`}`,
+                'warning',
+              );
+            } else {
+              showToastUnlessTabVisible('notices', `AI 挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+            }
             void loadNotices();
             return;
           }
@@ -1748,6 +1769,7 @@ export default function NewsPage() {
         convertTaskId: null,
         convertProgress: null,
       });
+      void useAppStore.getState().refreshProjects().catch(() => undefined);
       showToast(alreadyEnded ? '立项任务已结束' : '已取消立项任务', 'info');
     } finally {
       setTaskCancelling('convert', false);
@@ -2290,7 +2312,7 @@ export default function NewsPage() {
               if (!mountedRef.current) return;
               setAiPickLoading(false);
               setAiPickProgress(null);
-              const resultData = (fullRes.data?.result || {}) as NoticeAIPickResponse;
+              const resultData = (fullRes.data?.result || {}) as ExtendedNoticeAIPickResponse;
               if (resultData && resultData.success !== false) {
                 setAiPickResult(resultData);
                 setShowAiPickPanel(true);
@@ -2303,7 +2325,16 @@ export default function NewsPage() {
                 });
                 const matched = resultData.matched_count ?? (resultData.items?.length || 0);
                 const scanned = resultData.scanned_count ?? 0;
-                showToastUnlessTabVisible('notices', `后台 AI 挑标已完成：评估 ${scanned} 条，命中 ${matched} 条高匹配商机`);
+                const failedBatches = resultData.failed_batches ?? 0;
+                const warningText = resultData.warnings?.length ? resultData.warnings.join('；') : '';
+                if (failedBatches > 0 || warningText) {
+                  showToast(
+                    `后台 AI 挑标完成（部分批次失败）：评估 ${scanned} 条，命中 ${matched} 条。${warningText || `有 ${failedBatches} 个批次评分失败`}`,
+                    'warning',
+                  );
+                } else {
+                  showToastUnlessTabVisible('notices', `后台 AI 挑标已完成：评估 ${scanned} 条，命中 ${matched} 条高匹配商机`);
+                }
                 void loadNotices();
               } else {
                 setError(resultData?.error || latestAiPick.error || getLlmFailureFallback('AI 挑标'));
@@ -3369,19 +3400,22 @@ export default function NewsPage() {
     });
     setError('');
     try {
-      const res = await newsApi.aiPickNotices(
-        {
-          company_profile: profile,
-          threshold: aiMatchThreshold,
-          limit: aiPickLimit,
-          q: searchQ.trim() || undefined,
-          source_id: searchSourceId || undefined,
-          notice_type: searchNoticeType || undefined,
-          area: searchArea || undefined,
-          only_unexpired: searchOnlyUnexpired,
-        },
-        { asyncMode: true },
-      );
+      const { budget_min, budget_max } = resolveBudgetRange(searchBudgetRange);
+      const aiPickPayload: ExtendedNoticeAIPickRequest = {
+        company_profile: profile,
+        threshold: aiMatchThreshold,
+        limit: aiPickLimit,
+        q: searchQ.trim() || undefined,
+        source_id: searchSourceId || undefined,
+        notice_type: searchNoticeType || undefined,
+        area: searchArea || undefined,
+        has_annex: searchHasAnnex ? true : undefined,
+        budget_min,
+        budget_max,
+        task_id: searchTaskId || undefined,
+        only_unexpired: searchOnlyUnexpired,
+      };
+      const res = await newsApi.aiPickNotices(aiPickPayload, { asyncMode: true });
       const taskId = res.data?.task_id;
       if (taskId) {
         const startedProgress: AiPickProgressState = {
@@ -3421,20 +3455,30 @@ export default function NewsPage() {
         }
         return;
       }
+      const syncPickResult = res.data as ExtendedNoticeAIPickResponse;
       patchNewsSnapshot({
         aiPickLoading: false,
         aiPickTaskId: null,
         aiPickProgress: null,
-        aiPickResult: res.data,
+        aiPickResult: syncPickResult,
         showAiPickPanel: true,
       });
       if (mountedRef.current) {
         setAiPickLoading(false);
         setAiPickProgress(null);
-        setAiPickResult(res.data);
-        const matched = res.data.matched_count ?? (res.data.items?.length || 0);
-        const scanned = res.data.scanned_count ?? 0;
-        showToastUnlessTabVisible('notices', `AI 挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+        setAiPickResult(syncPickResult);
+        const matched = syncPickResult.matched_count ?? (syncPickResult.items?.length || 0);
+        const scanned = syncPickResult.scanned_count ?? 0;
+        const failedBatches = syncPickResult.failed_batches ?? 0;
+        const warningText = syncPickResult.warnings?.length ? syncPickResult.warnings.join('；') : '';
+        if (failedBatches > 0 || warningText) {
+          showToast(
+            `AI 挑标完成（部分批次失败）：评估 ${scanned} 条，命中 ${matched} 条。${warningText || `有 ${failedBatches} 个批次评分失败`}`,
+            'warning',
+          );
+        } else {
+          showToastUnlessTabVisible('notices', `AI 挑标完成：评估 ${scanned} 条标讯，命中 ${matched} 条高匹配商机`);
+        }
         void loadNotices();
       }
     } catch (e) {
@@ -4969,10 +5013,10 @@ export default function NewsPage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
-              {/* AI 挑标请求只带关键词、来源、类型、地区与「仅看未截止」，其余筛选不生效时明确告知 */}
+              {/* 当前列表全部筛选条件（含预算区间、含附件、监控任务）均同步作用于 AI 挑标 */}
               <span className="text-xs text-muted-foreground min-w-0 flex-[1_1_240px]">
                 {searchBudgetRange || searchHasAnnex || searchTaskId
-                  ? '预算区间、含附件和监控任务筛选不参与 AI 挑标'
+                  ? '已同步当前列表的预算区间、含附件与监控任务筛选条件'
                   : ''}
               </span>
               <div className="flex flex-wrap items-center gap-2">
@@ -5045,7 +5089,13 @@ export default function NewsPage() {
             {aiPickResult && (
               <div className="mt-3.5 border-t border-t-border pt-3.5">
                 <Alert
-                  variant={(aiPickResult.items?.length || 0) > 0 ? 'success' : 'info'}
+                  variant={
+                    (aiPickResult.failed_batches ?? 0) > 0 || (aiPickResult.warnings?.length ?? 0) > 0
+                      ? 'warning'
+                      : (aiPickResult.items?.length || 0) > 0
+                        ? 'success'
+                        : 'info'
+                  }
                   className="mb-3"
                 >
                   <Sparkles />
@@ -5053,6 +5103,14 @@ export default function NewsPage() {
                     本次共评估 <strong>{aiPickResult.scanned_count ?? 0}</strong> 条标讯，命中{' '}
                     <strong>{aiPickResult.matched_count ?? aiPickResult.items?.length ?? 0}</strong> 条高匹配商机
                     （阈值 ≥ {Math.round((aiPickResult.threshold ?? aiMatchThreshold) * 100)}%）
+                    {((aiPickResult.warnings && aiPickResult.warnings.length > 0) ||
+                      (aiPickResult.failed_batches ?? 0) > 0) && (
+                      <div className="mt-1 text-xs text-warning-strong">
+                        {aiPickResult.warnings && aiPickResult.warnings.length > 0
+                          ? aiPickResult.warnings.join('；')
+                          : `其中有 ${aiPickResult.failed_batches} 个评分批次调用 AI 失败，部分标讯未完成打分，建议稍后重试`}
+                      </div>
+                    )}
                   </AlertDescription>
                   <AlertAction>
                     <Button

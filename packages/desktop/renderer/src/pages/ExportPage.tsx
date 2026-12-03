@@ -222,6 +222,51 @@ export interface ExtendedExportVolumesResponse extends Omit<ExportVolumesRespons
   volumes: ExtendedExportVolumeItem[];
 }
 
+export function buildDarkBidLeakJumpRoute(leak: {
+  chapter_id?: string;
+  chapter_title?: string;
+  field_label?: string;
+  matched_text?: string;
+  location?: string;
+}): string {
+  const params = new URLSearchParams();
+  params.set('tab', 'generate');
+  const chapterId = String(leak.chapter_id || '').trim();
+  const chapterTitle = String(leak.chapter_title || '').trim();
+  const matchedText = String(leak.matched_text || '').trim();
+  const fieldLabel = String(leak.field_label || '企业敏感身份信息').trim();
+  if (chapterId) {
+    params.set('chapterId', chapterId);
+  } else if (chapterTitle) {
+    params.set('chapterTitle', chapterTitle);
+  }
+  if (matchedText) {
+    params.set('highlight', matchedText);
+  }
+  params.set('drawer', 'revision');
+  const instruction = matchedText
+    ? `请对暗标明文泄密项「${fieldLabel}」（命中内容：「${matchedText}」）进行彻底脱敏修改，删除或替换为中性泛化表述（如“本单位”“本项目团队”），确保不含任何企业名称、人名、联系方式或可识别身份信息。`
+    : `请对暗标明文泄密项「${fieldLabel}」进行彻底脱敏修改，删除或替换为中性泛化表述（如“本单位”“本项目团队”），确保不含任何企业敏感身份信息。`;
+  params.set('revision', instruction);
+  return `/generate?${params.toString()}`;
+}
+
+export function buildUnreadyChapterJumpRoute(item: {
+  chapter_id?: string;
+  title?: string;
+}): string {
+  const params = new URLSearchParams();
+  params.set('tab', 'generate');
+  const chapterId = String(item.chapter_id || '').trim();
+  const title = String(item.title || '').trim();
+  if (chapterId) {
+    params.set('chapterId', chapterId);
+  } else if (title) {
+    params.set('chapterTitle', title);
+  }
+  return `/generate?${params.toString()}`;
+}
+
 export function isVolumeExportPartial(res: ExtendedExportVolumesResponse | null | undefined): boolean {
   if (!res) return false;
   if (res.all_completed === false || res.status === 'partial') return true;
@@ -581,6 +626,36 @@ export default function ExportPage() {
         { id: 'export-pending-manual-jump', duration: 7000 },
       );
       navigate(`/generate?${params.toString()}`);
+    },
+    [navigate, selectedProjectId, setCurrentProject],
+  );
+
+  const handleJumpToDarkBidLeak = useCallback(
+    (leak: ExtendedDarkBidLeak) => {
+      if (selectedProjectId) {
+        setCurrentProject(selectedProjectId);
+      }
+      const route = buildDarkBidLeakJumpRoute(leak);
+      toast.info(
+        `已定位至「${leak.chapter_title}」，并预填暗标脱敏修改建议`,
+        { id: 'export-dark-bid-leak-jump', duration: 6000 },
+      );
+      navigate(route);
+    },
+    [navigate, selectedProjectId, setCurrentProject],
+  );
+
+  const handleJumpToUnreadyChapter = useCallback(
+    (item: UnreadyChapterItem) => {
+      if (selectedProjectId) {
+        setCurrentProject(selectedProjectId);
+      }
+      const route = buildUnreadyChapterJumpRoute(item);
+      toast.info(
+        `已跳转至「${item.title}」，请补全该章正文`,
+        { id: 'export-unready-chapter-jump', duration: 5000 },
+      );
+      navigate(route);
     },
     [navigate, selectedProjectId, setCurrentProject],
   );
@@ -2399,14 +2474,29 @@ export default function ExportPage() {
                         </span>
                       </AlertTitle>
                     </AlertHeader>
-                    <div className="flex flex-col gap-1 text-xs">
+                    <div className="flex flex-col gap-1.5 text-xs">
                       {unreadyChapters.slice(0, 6).map((item) => (
-                        <div key={item.chapter_id || item.title} className="flex flex-wrap items-center gap-1.5">
-                          <Badge variant={item.status === 'partial' ? 'warning' : 'neutral'} size="sm">
-                            {item.status === 'partial' ? '半章草稿' : item.status === 'failed' ? '生成失败' : '未完成'}
-                          </Badge>
-                          <strong>{item.title}</strong>
-                          <span className="text-muted-foreground">· {item.reason}</span>
+                        <div
+                          key={item.chapter_id || item.title}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <Badge variant={item.status === 'partial' ? 'warning' : 'neutral'} size="sm">
+                              {item.status === 'partial' ? '半章草稿' : item.status === 'failed' ? '生成失败' : '未完成'}
+                            </Badge>
+                            <strong>{item.title}</strong>
+                            <span className="text-muted-foreground">· {item.reason}</span>
+                          </div>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            type="button"
+                            onClick={() => handleJumpToUnreadyChapter(item)}
+                            className="h-6 shrink-0 px-2 py-0 text-2xs"
+                          >
+                            <PenTool className="size-3" />
+                            <span>前往补全</span>
+                          </Button>
                         </div>
                       ))}
                       {unreadyChapters.length > 6 && (
@@ -3347,12 +3437,27 @@ export default function ExportPage() {
                           <span>前往投标生成脱敏修改</span>
                         </Button>
                       </AlertHeader>
-                      <div className="flex flex-col gap-1 text-xs">
+                      <div className="flex flex-col gap-1.5 text-xs">
                         {literalLeaks.slice(0, 8).map((leak, idx) => (
-                          <div key={`${leak.chapter_title}-${leak.field_label}-${idx}`}>
-                            · 章节「<strong>{leak.chapter_title}</strong>」
-                            {leak.location ? `（${leak.location}）` : ''}命中 <strong>{leak.field_label}</strong>
-                            {leak.matched_text ? `「${leak.matched_text}」` : ''}（出现 {leak.hit_count} 次）
+                          <div
+                            key={`${leak.chapter_id || leak.chapter_title}-${leak.field_label}-${idx}`}
+                            className="flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              · 章节「<strong>{leak.chapter_title}</strong>」
+                              {leak.location ? `（${leak.location}）` : ''}命中 <strong>{leak.field_label}</strong>
+                              {leak.matched_text ? `「${leak.matched_text}」` : ''}（出现 {leak.hit_count} 次）
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              type="button"
+                              onClick={() => handleJumpToDarkBidLeak(leak)}
+                              className="h-6 shrink-0 px-2 py-0 text-2xs"
+                            >
+                              <MapPin className="size-3" />
+                              <span>定位脱敏</span>
+                            </Button>
                           </div>
                         ))}
                         {literalLeaks.length > 8 && (
@@ -3876,14 +3981,29 @@ export default function ExportPage() {
                 <span>前往补全未就绪章节</span>
               </Button>
             </AlertHeader>
-            <div className="flex flex-col gap-1 text-xs">
+            <div className="flex flex-col gap-1.5 text-xs">
               {unreadyChapters.slice(0, 6).map((item) => (
-                <div key={item.chapter_id || item.title} className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant={item.status === 'partial' ? 'warning' : 'neutral'} size="sm">
-                    {item.status === 'partial' ? '半章草稿' : item.status === 'failed' ? '生成失败' : '缺章/未完成'}
-                  </Badge>
-                  <strong>{item.title}</strong>
-                  <span className="text-muted-foreground">· {item.reason}</span>
+                <div
+                  key={item.chapter_id || item.title}
+                  className="flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <Badge variant={item.status === 'partial' ? 'warning' : 'neutral'} size="sm">
+                      {item.status === 'partial' ? '半章草稿' : item.status === 'failed' ? '生成失败' : '缺章/未完成'}
+                    </Badge>
+                    <strong>{item.title}</strong>
+                    <span className="text-muted-foreground">· {item.reason}</span>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => handleJumpToUnreadyChapter(item)}
+                    className="h-6 shrink-0 px-2 py-0 text-2xs"
+                  >
+                    <PenTool className="size-3" />
+                    <span>前往补全</span>
+                  </Button>
                 </div>
               ))}
               {unreadyChapters.length > 6 && (

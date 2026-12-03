@@ -448,6 +448,17 @@ export default function CompanyAssetsPanel({
   // 需要有效期的分类直接展示有效期字段，不收在选填项里（自定义分类同样视为需要）
   const uploadExpiryTracked = isExpiryTrackedSlot(uploadSlotSelect);
 
+  const uploadTargetHasSensitive = useMemo(() => {
+    if (uploadSlotSelect === CUSTOM_SLOT_OPTION) return false;
+    return (assetsBySlot.get(uploadSlotSelect) || []).some((a) => a.is_sensitive);
+  }, [assetsBySlot, uploadSlotSelect]);
+
+  const uploadBlockedBySensitive =
+    !canSensitive &&
+    (uploadSensitive ||
+      Boolean(activeUploadSlotMeta?.sensitive) ||
+      (uploadReplaceExisting && uploadTargetHasSensitive));
+
   const handleCopy = async (text: string) => {
     setCopyError(null);
     let ok = false;
@@ -584,6 +595,17 @@ export default function CompanyAssetsPanel({
       }
     }
 
+    const existingInTargetSlot = assetsBySlot.get(finalSlotKey) || [];
+    const targetSlotMeta = slotMap.get(finalSlotKey);
+    const willTouchSensitive =
+      uploadSensitive ||
+      Boolean(targetSlotMeta?.sensitive) ||
+      (uploadReplaceExisting && existingInTargetSlot.some((a) => a.is_sensitive));
+    if (!canSensitive && willTouchSensitive) {
+      setUploadError('权限不足：上传或替换敏感证照原件需要敏感身份维护权限');
+      return;
+    }
+
     setUploading(true);
     setUploadError(null);
     setUploadSuccess(null);
@@ -638,6 +660,7 @@ export default function CompanyAssetsPanel({
   };
 
   const handleStartEditAsset = (asset: CompanyAsset) => {
+    if (!canWrite || (asset.is_sensitive && !canSensitive)) return;
     setEditingAssetId(asset.id);
     setDeleteConfirmId(null);
     setAssetActionError(null);
@@ -654,6 +677,11 @@ export default function CompanyAssetsPanel({
 
   const handleSaveEditAsset = async (assetId: string) => {
     if (!canWrite) return;
+    const targetAsset = assets.find((a) => a.id === assetId);
+    if (!canSensitive && (targetAsset?.is_sensitive || editDraft.is_sensitive)) {
+      setAssetActionError({ assetId, message: '权限不足：编辑敏感证照需要敏感身份维护权限' });
+      return;
+    }
     const rawExpiry = (editDraft.expires_at || '').trim();
     if (
       rawExpiry &&
@@ -683,6 +711,11 @@ export default function CompanyAssetsPanel({
 
   const handleDeleteAsset = async (assetId: string) => {
     if (!canWrite) return;
+    const targetAsset = assets.find((a) => a.id === assetId);
+    if (!canSensitive && targetAsset?.is_sensitive) {
+      setAssetActionError({ assetId, message: '权限不足：删除敏感证照需要敏感身份维护权限' });
+      return;
+    }
     setDeletingId(assetId);
     setAssetActionError(null);
     try {
@@ -1027,7 +1060,10 @@ export default function CompanyAssetsPanel({
                             </div>
                           )}
 
-                          {canWrite && (
+                          {canWrite &&
+                            (canSensitive ||
+                              (!slot.sensitive &&
+                                !(!slot.multi_allowed && slotList.some((a) => a.is_sensitive)))) && (
                             <div className="mt-auto flex justify-end">
                               <Button
                                 variant="soft"
@@ -1477,6 +1513,7 @@ export default function CompanyAssetsPanel({
                             <Checkbox
                               id="company-asset-upload-sensitive"
                               checked={uploadSensitive}
+                              disabled={!canSensitive}
                               onCheckedChange={(value) => setUploadSensitive(value === true)}
                               className="mt-0.5"
                             />
@@ -1488,6 +1525,7 @@ export default function CompanyAssetsPanel({
                             <Checkbox
                               id="company-asset-upload-replace"
                               checked={uploadReplaceExisting}
+                              disabled={!canSensitive && uploadTargetHasSensitive}
                               onCheckedChange={(value) => setUploadReplaceExisting(value === true)}
                               className="mt-0.5"
                             />
@@ -1515,7 +1553,7 @@ export default function CompanyAssetsPanel({
                       variant="primary"
                       type="button"
                       onClick={() => void handleUploadSubmit()}
-                      disabled={uploading || !uploadFile}
+                      disabled={uploading || !uploadFile || uploadBlockedBySensitive}
                       className="w-full"
                     >
                       {uploading ? (
@@ -1526,9 +1564,11 @@ export default function CompanyAssetsPanel({
                       <span>
                         {uploading
                           ? '正在处理并生成页图...'
-                          : uploadFile
-                            ? '③ 确认上传到资质证照库'
-                            : '请先在上方选择文件'}
+                          : uploadBlockedBySensitive
+                            ? '敏感证照需敏感权限方可上传或替换'
+                            : uploadFile
+                              ? '③ 确认上传到资质证照库'
+                              : '请先在上方选择文件'}
                       </span>
                     </Button>
                   </FieldGroup>
@@ -1564,8 +1604,9 @@ export default function CompanyAssetsPanel({
                       const totalPages = Math.max(1, asset.page_count || 1);
                       const currentPage = Math.min(totalPages, Math.max(1, pageByAssetId[asset.id] || 1));
                       const blockedPreview = authRequired && !canSensitive && asset.is_sensitive;
-                      const isEditing = editingAssetId === asset.id;
-                      const confirmingDelete = deleteConfirmId === asset.id;
+                      const canManageAsset = canWrite && (!asset.is_sensitive || canSensitive);
+                      const isEditing = canManageAsset && editingAssetId === asset.id;
+                      const confirmingDelete = canManageAsset && deleteConfirmId === asset.id;
 
                       return (
                         <div
@@ -1592,7 +1633,7 @@ export default function CompanyAssetsPanel({
                               </div>
                             </div>
 
-                            {canWrite && (
+                            {canManageAsset && (
                               <div className="flex shrink-0 items-center gap-1">
                                 <Tooltip content="编辑证照信息">
                                   <Button
@@ -1793,6 +1834,7 @@ export default function CompanyAssetsPanel({
                                 <Checkbox
                                   id={`company-asset-edit-sensitive-${asset.id}`}
                                   checked={Boolean(editDraft.is_sensitive)}
+                                  disabled={!canSensitive}
                                   onCheckedChange={(value) => setEditDraft((p) => ({ ...p, is_sensitive: value === true }))}
                                   className="mt-0.5"
                                 />

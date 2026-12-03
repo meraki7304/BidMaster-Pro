@@ -5,10 +5,114 @@ import logging
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
-from services.news.catalog import SOURCES
+from services.news.catalog import SOURCES, get_source, resolve_source_by_url_or_id
 from services.news.crawler_engine import TenderCrawlerEngine
 
 logger = logging.getLogger(__name__)
+
+
+def summarize_all_sources_failure(data: dict[str, Any] | None) -> str | None:
+    """判定采集结果是否属于全源失败：至少配置 1 个采集源、total_crawled == 0 且所有尝试源均报错/超时/熔断/被拦截。
+
+    若存在任意正常连通返回 200 空结果（或命中去重）的采集源，返回 None 视为正常成功。
+    """
+    if not isinstance(data, dict):
+        return None
+
+    raw_sources = data.get("sources_used")
+    if not isinstance(raw_sources, list):
+        return None
+    unique_sources = list(dict.fromkeys(str(s).strip() for s in raw_sources if str(s).strip()))
+    if not unique_sources:
+        return None
+
+    total_crawled = int(data.get("total_crawled") or 0)
+    if total_crawled > 0:
+        return None
+    if int(data.get("duplicates_skipped") or 0) > 0:
+        return None
+
+    raw_errors = [e for e in (data.get("errors") or []) if e]
+    raw_blocked = [b for b in (data.get("blocked_sites") or []) if b]
+    if not raw_errors and not raw_blocked:
+        return None
+
+    sources_set = set(unique_sources)
+    alias_to_target: dict[str, str] = {}
+    for target in unique_sources:
+        alias_to_target[target] = target
+        spec = get_source(target) or resolve_source_by_url_or_id(target)
+        if spec is not None:
+            for alias in (spec.id, spec.name, spec.home_url, spec.origin):
+                cleaned = str(alias or "").strip()
+                if cleaned and cleaned not in alias_to_target:
+                    alias_to_target[cleaned] = target
+
+    failed_targets: set[str] = set()
+    reason_parts: list[str] = []
+
+    def _consume_entry(entry: Any, *, reason_key: str, default_reason: str) -> None:
+        if isinstance(entry, dict):
+            sid = str(entry.get("source_id") or "").strip()
+            site = str(entry.get("site") or "").strip()
+            home_url = str(entry.get("home_url") or "").strip()
+            reason = str(
+                entry.get(reason_key)
+                or entry.get("error")
+                or entry.get("reason")
+                or default_reason
+            ).strip()
+
+            matched_target: str | None = None
+            if sid and sid != "custom" and sid in sources_set:
+                matched_target = sid
+            elif site and site in sources_set:
+                matched_target = site
+            elif home_url and home_url in sources_set:
+                matched_target = home_url
+            elif sid and sid != "custom" and sid in alias_to_target:
+                matched_target = alias_to_target[sid]
+            elif site and site in alias_to_target:
+                matched_target = alias_to_target[site]
+            elif home_url and home_url in alias_to_target:
+                matched_target = alias_to_target[home_url]
+            elif sid == "custom" and "custom" in sources_set:
+                matched_target = "custom"
+            elif len(unique_sources) == 1:
+                matched_target = unique_sources[0]
+
+            if matched_target is not None:
+                failed_targets.add(matched_target)
+
+            label = site or sid or home_url or matched_target or "未知站点"
+            if reason:
+                reason_parts.append(f"{label}（{reason[:80]}）")
+            else:
+                reason_parts.append(label)
+        else:
+            text = str(entry).strip()
+            if text in sources_set:
+                failed_targets.add(text)
+            elif len(unique_sources) == 1:
+                failed_targets.add(unique_sources[0])
+            if text:
+                reason_parts.append(text[:80])
+
+    for err in raw_errors:
+        _consume_entry(err, reason_key="error", default_reason="请求异常")
+    for blk in raw_blocked:
+        _consume_entry(blk, reason_key="reason", default_reason="触发访问拦截")
+
+    if not sources_set.issubset(failed_targets):
+        return None
+
+    deduped_reasons = list(dict.fromkeys(reason_parts))
+    preview = "；".join(deduped_reasons[:3])
+    suffix = f" 等 {len(deduped_reasons)} 项异常" if len(deduped_reasons) > 3 else ""
+    summary = f"全部 {len(unique_sources)} 个采集源均失败"
+    if preview:
+        summary = f"{summary}：{preview}{suffix}"
+    return summary[:500]
 
 
 class NewsCrawlerSkill(Skill):
@@ -51,6 +155,9 @@ class NewsCrawlerSkill(Skill):
             concurrency=concurrency,
             progress_callback=progress_callback,
         )
+        all_failed_error = summarize_all_sources_failure(data)
+        if all_failed_error is not None:
+            return SkillResult(success=False, error=all_failed_error, data=data)
         return SkillResult(success=True, data=data)
 
     def _get_default_sites(self) -> list[str]:
@@ -158,6 +265,13 @@ class AISemanticFilterSkill(Skill):
                 error=f"AI 模型调用失败，请检查模型配置：{last_err}",
             )
 
+        warnings: list[str] = []
+        if failed_batches > 0:
+            detail = f"（{last_err[:120]}）" if last_err else ""
+            warnings.append(
+                f"共 {len(batches)} 个 AI 评分批次中有 {failed_batches} 个批次调用失败{detail}，部分标讯未完成打分，结果可能不完整"
+            )
+
         return SkillResult(
             success=True,
             data={
@@ -166,7 +280,10 @@ class AISemanticFilterSkill(Skill):
                 "relevant": len(relevant_items),
                 "threshold": threshold,
                 "failed_batches": failed_batches,
+                "total_batches": len(batches),
+                "warnings": warnings,
             },
+            warnings=warnings,
         )
 
 

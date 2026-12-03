@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator, Coroutine
 from typing import Any, TypeVar
 
+from chromadb.errors import NotFoundError
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -442,7 +443,7 @@ async def delete_knowledge_document(
 
     vs = _get_vector_store()
     try:
-        deleted_chunks, remaining_chunks = await vs.delete_document_by_name(
+        deleted_chunks, _remaining_chunks = await vs.delete_document_by_name(
             kb.collection_name,
             target_name,
             kb_id=str(kb.id),
@@ -454,7 +455,7 @@ async def delete_knowledge_document(
     if deleted_chunks <= 0:
         raise HTTPException(status_code=404, detail=f"知识库中未找到文档「{target_name}」")
 
-    kb.doc_count = max(0, int(remaining_chunks))
+    kb.doc_count = await _get_collection_chunk_count(vs, kb.collection_name)
     await record_audit(
         db,
         actor=current_user,
@@ -522,28 +523,56 @@ def _find_existing_source_chunk_ids(
     return []
 
 
-def _delete_chunk_ids(
+async def _get_collection_chunk_count(
+    vector_store: VectorStore,
+    collection_name: str | None,
+) -> int:
+    """以向量集合真实切片数校准知识库 doc_count，消除差值推算漂移。"""
+    if not collection_name:
+        return 0
+    try:
+        return max(0, int(await vector_store.count(collection_name)))
+    except NotFoundError:
+        return 0
+
+
+def _delete_chunk_ids_raw(
     vector_store: VectorStore,
     collection_name: str,
     chunk_ids: list[str],
 ) -> int:
-    """按 ID 批量清理 ChromaDB 旧切片，返回实际请求删除条数。"""
+    """按 ID 直接批量删除切片，发生异常时原样抛出供调用方决策或回滚。"""
     if not chunk_ids or not collection_name:
         return 0
     get_col = getattr(vector_store, "get_or_create_collection", None)
     if not callable(get_col):
         return 0
+    collection = get_col(collection_name)
+    del_fn = getattr(collection, "delete", None)
+    if not callable(del_fn):
+        return 0
+    batch_size = 500
+    for start in range(0, len(chunk_ids), batch_size):
+        del_fn(ids=chunk_ids[start : start + batch_size])
+    return len(chunk_ids)
+
+
+def _delete_chunk_ids(
+    vector_store: VectorStore,
+    collection_name: str,
+    chunk_ids: list[str],
+    *,
+    raise_on_error: bool = False,
+) -> int:
+    """按 ID 批量清理 ChromaDB 旧切片，返回实际请求删除条数。"""
+    if not chunk_ids or not collection_name:
+        return 0
     try:
-        collection = get_col(collection_name)
-        del_fn = getattr(collection, "delete", None)
-        if not callable(del_fn):
-            return 0
-        batch_size = 500
-        for start in range(0, len(chunk_ids), batch_size):
-            del_fn(ids=chunk_ids[start : start + batch_size])
-        return len(chunk_ids)
+        return _delete_chunk_ids_raw(vector_store, collection_name, chunk_ids)
     except Exception as exc:
         logger.warning(f"清理同名旧切片失败 [collection={collection_name}]: {exc}")
+        if raise_on_error:
+            raise
         return 0
 
 
@@ -745,22 +774,69 @@ async def _do_kb_upload_task(
         existing_ids = await _settle_kb_write(
             asyncio.to_thread(_find_existing_source_chunk_ids, vs, collection_name, kb_id, source_name)
         )
-        await _settle_kb_write(
-            vs.add_documents(
-                collection_name=collection_name,
-                ids=chunk_ids,
-                texts=chunks,
-                embeddings=all_embeddings,
-                metadatas=chunk_metadatas,
-                embedding_model=embedder.model_name,
-                embedding_dim=embedding_dim,
-            )
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError()
+
+        async def _commit_kb_upload() -> tuple[int, int]:
+            added_to_vs = False
+            removed_old = 0
+            try:
+                await vs.add_documents(
+                    collection_name=collection_name,
+                    ids=chunk_ids,
+                    texts=chunks,
+                    embeddings=all_embeddings,
+                    metadatas=chunk_metadatas,
+                    embedding_model=embedder.model_name,
+                    embedding_dim=embedding_dim,
+                )
+                added_to_vs = True
+
+                if existing_ids:
+                    removed_old = await asyncio.to_thread(
+                        _delete_chunk_ids,
+                        vs,
+                        collection_name,
+                        existing_ids,
+                        raise_on_error=True,
+                    )
+
+                actual_count = await _get_collection_chunk_count(vs, collection_name)
+                task.progress = 0.95
+                task.progress_message = "正在更新知识库资料统计..."
+                async with async_session()() as bg_db:
+                    kb_row = (
+                        await bg_db.execute(
+                            select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id)
+                        )
+                    ).scalar_one_or_none()
+                    if kb_row is None:
+                        raise RuntimeError("知识库在入库提交期间已被删除")
+                    other_chunks = max(0, actual_count - total_chunks)
+                    if other_chunks == 0 or not (kb_row.embedding_model or "").strip():
+                        # 库内没有其他资料时，索引完全由本次所用的模型建立，同步记录以便识别后续是否换过模型
+                        kb_row.embedding_model = embedder.model_name
+                    kb_row.doc_count = actual_count
+                    await bg_db.commit()
+                return removed_old, actual_count
+            except Exception:
+                if added_to_vs:
+                    try:
+                        await asyncio.to_thread(_delete_chunk_ids_raw, vs, collection_name, chunk_ids)
+                    except Exception:
+                        logger.exception(
+                            "资料入库提交失败后回滚新增切片异常 [collection=%s, count=%d]",
+                            collection_name,
+                            len(chunk_ids),
+                        )
+                raise
+
+        # 即将进入实际写库阶段：禁止迟到取消并将 add_documents -> 删旧 -> DB 提交按不可中断原子提交完成
+        task.cancel_allowed = False
+        removed_old_count, total_docs = await _settle_kb_write(
+            _commit_kb_upload(),
+            finish_on_cancel=True,
         )
-        removed_old_count = 0
-        if existing_ids:
-            removed_old_count = await _settle_kb_write(
-                asyncio.to_thread(_delete_chunk_ids, vs, collection_name, existing_ids)
-            )
     except asyncio.CancelledError:
         raise
     except IndexModelMismatchError as e:
@@ -769,22 +845,6 @@ async def _do_kb_upload_task(
     except Exception as e:
         logger.error(f"资料建立索引失败 [{source_name}]: {e}", exc_info=True)
         raise RuntimeError(f"资料入库失败: {_explain_index_error(e)}")
-
-    task.progress = 0.95
-    task.progress_message = "正在更新知识库资料统计..."
-    total_docs = total_chunks
-    async with async_session()() as bg_db:
-        kb_row = (
-            await bg_db.execute(select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id))
-        ).scalar_one_or_none()
-        if kb_row is not None:
-            other_chunks = max(0, (kb_row.doc_count or 0) - removed_old_count)
-            if other_chunks == 0 or not (kb_row.embedding_model or "").strip():
-                # 库内没有其他资料时，索引完全由本次所用的模型建立，同步记录以便识别后续是否换过模型
-                kb_row.embedding_model = embedder.model_name
-            kb_row.doc_count = other_chunks + total_chunks
-            total_docs = kb_row.doc_count
-            await bg_db.commit()
 
     task.progress_message = f"资料入库完成（共 {total_chunks} 段内容）"
     response: dict = {
@@ -913,8 +973,9 @@ async def upload_documents(
     chunk_metadatas = [{"source": source_name, "kb_id": kb_id} for _ in chunks]
 
     removed_old_count = 0
+    added_to_vs = False
+    retriever = HybridRetriever(vector_store=_get_vector_store(), embedder=embedder)
     try:
-        retriever = HybridRetriever(vector_store=_get_vector_store(), embedder=embedder)
         existing_ids = await asyncio.to_thread(
             _find_existing_source_chunk_ids,
             retriever.vector_store,
@@ -928,13 +989,22 @@ async def upload_documents(
             metadatas=chunk_metadatas,
             ids=chunk_ids,
         )
+        added_to_vs = True
         if existing_ids:
             removed_old_count = await asyncio.to_thread(
                 _delete_chunk_ids,
                 retriever.vector_store,
                 kb.collection_name,
                 existing_ids,
+                raise_on_error=True,
             )
+
+        actual_count = await _get_collection_chunk_count(retriever.vector_store, kb.collection_name)
+        other_chunks = max(0, actual_count - len(chunks))
+        if other_chunks == 0 or not (kb.embedding_model or "").strip():
+            kb.embedding_model = retriever.embedder.model_name
+        kb.doc_count = actual_count
+        await db.commit()
     except IndexModelMismatchError as e:
         logger.warning(f"向量入库拦截（模型或维度不匹配）[{source_name}]: {e}")
         raise HTTPException(status_code=409, detail=str(e)) from e
@@ -944,17 +1014,25 @@ async def upload_documents(
     except HTTPException:
         raise
     except Exception as e:
+        if added_to_vs:
+            try:
+                await asyncio.to_thread(
+                    _delete_chunk_ids_raw,
+                    retriever.vector_store,
+                    kb.collection_name,
+                    chunk_ids,
+                )
+            except Exception:
+                logger.exception(
+                    "同步入库提交失败后回滚新增切片异常 [collection=%s, count=%d]",
+                    kb.collection_name,
+                    len(chunk_ids),
+                )
         if parse_chroma_dimension_error(e) is not None:
             logger.warning(f"向量入库拦截（维度不匹配）[{source_name}]: {e}")
             raise HTTPException(status_code=409, detail=_explain_index_error(e)) from e
         logger.error(f"向量入库失败 [{source_name}]: {e}", exc_info=True)
         raise HTTPException(status_code=502, detail=f"向量入库失败: {_explain_index_error(e)}") from e
-
-    other_chunks = max(0, (kb.doc_count or 0) - removed_old_count)
-    if other_chunks == 0 or not (kb.embedding_model or "").strip():
-        kb.embedding_model = retriever.embedder.model_name
-    kb.doc_count = other_chunks + len(chunks)
-    await db.commit()
 
     response = {
         "success": True,

@@ -38,7 +38,7 @@ _PROTOCOL_DESCRIPTIONS: dict[str, str] = {
 
 
 class ImageGenerateRequest(BaseModel):
-    prompt: str
+    prompt: str = ""
     provider: str | None = None
     provider_id: str | None = None
     model: str | None = None
@@ -47,6 +47,8 @@ class ImageGenerateRequest(BaseModel):
     volcengine_api_key: str | None = None
     project_id: str | None = None
     chapter_id: str | None = None
+    previous_prompt: str | None = None
+    refinement_instruction: str | None = None
 
 
 class ProviderConfig(BaseModel):
@@ -158,7 +160,19 @@ async def _do_generate_image_task(
         try:
             from services.routers.generate import _save_illustration_data
 
-            saved_path = await _save_illustration_data(pid, cid, result.data)
+            effective_prompt_fallback = AiImageSkill.compose_iterated_prompt(
+                str(parameters.get("prompt") or ""),
+                str(parameters.get("previous_prompt") or ""),
+                str(parameters.get("refinement_instruction") or ""),
+            )
+            saved_prompt = str(
+                result.data.get("user_prompt")
+                or result.data.get("prompt")
+                or effective_prompt_fallback
+            ).strip()
+            saved_path = await _save_illustration_data(
+                pid, cid, result.data, prompt=saved_prompt
+            )
             saved_illustration = saved_path is not None
         except Exception as exc:
             logger.warning(f"[AI配图] 异步任务自动绑定章节配图失败(project={pid}, chapter={cid}): {exc}")
@@ -208,12 +222,26 @@ async def generate_image(
         "" if selected_provider in (None, "", "default") else str(selected_provider).strip()
     )
 
+    previous_prompt = str(req.previous_prompt or "").strip()
+    refinement_instruction = str(req.refinement_instruction or "").strip()
+    effective_prompt = AiImageSkill.compose_iterated_prompt(
+        req.prompt,
+        previous_prompt,
+        refinement_instruction,
+    )
+    if not effective_prompt:
+        raise HTTPException(status_code=400, detail="缺少图片描述prompt")
+
     parameters: dict[str, Any] = {
         "prompt": req.prompt,
         "provider_id": normalized_provider,
         "provider": normalized_provider,
         "image_size": req.image_size,
     }
+    if previous_prompt:
+        parameters["previous_prompt"] = previous_prompt
+    if refinement_instruction:
+        parameters["refinement_instruction"] = refinement_instruction
     if req.remove_watermark is not None:
         parameters["remove_watermark"] = req.remove_watermark
     if req.model and req.model.strip():
@@ -223,7 +251,7 @@ async def generate_image(
 
     if async_mode:
         tm = TaskManager.instance()
-        prompt_preview = (req.prompt or "").strip()[:80]
+        prompt_preview = effective_prompt[:80]
         if pid:
             active_list = tm.list_tasks(
                 project_id=pid,
@@ -272,6 +300,8 @@ async def generate_image(
             meta={
                 "chapter_id": cid,
                 "prompt": prompt_preview,
+                "effective_prompt": effective_prompt[:240],
+                "refinement_instruction": refinement_instruction[:120],
             },
         )
         return {
@@ -281,12 +311,16 @@ async def generate_image(
             "already_running": False,
         }
 
+    # 释放短读事务后再执行外部生图调用，避免跨 HTTP/生图耗时持锁
+    if pid:
+        await db.rollback()
+
     skill = AiImageSkill()
     gateway = get_llm_gateway()
 
     ctx = SkillContext(
         project_id=pid,
-        db=db if pid else None,
+        db=None,
         llm=gateway,
         parameters=parameters,
     )
@@ -317,7 +351,19 @@ async def generate_image(
         try:
             from services.routers.generate import _save_illustration_data
 
-            saved_path = await _save_illustration_data(pid, cid, result.data)
+            effective_prompt_fallback = AiImageSkill.compose_iterated_prompt(
+                str(parameters.get("prompt") or ""),
+                str(parameters.get("previous_prompt") or ""),
+                str(parameters.get("refinement_instruction") or ""),
+            )
+            saved_prompt = str(
+                result.data.get("user_prompt")
+                or result.data.get("prompt")
+                or effective_prompt_fallback
+            ).strip()
+            saved_path = await _save_illustration_data(
+                pid, cid, result.data, prompt=saved_prompt
+            )
             if saved_path is not None:
                 resp["saved_illustration"] = True
         except Exception as exc:

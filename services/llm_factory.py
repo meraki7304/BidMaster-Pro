@@ -10,9 +10,15 @@ from typing import Any, AsyncGenerator, Callable
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.exceptions import LLMGatewayError
 from core.llm_gateway.gateway import LLMGateway
 from core.settings import normalize_llm_protocol
-from services.model_hub import DEFAULT_LLM_API_BASE, DEFAULT_LLM_MODEL, resolve_capability
+from services.model_hub import (
+    DEFAULT_LLM_API_BASE,
+    DEFAULT_LLM_MODEL,
+    normalize_capabilities,
+    resolve_capability,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -708,6 +714,28 @@ def _parse_max_retries(raw: Any, default: int = 3) -> int:
         return default
 
 
+def _ensure_resolved_llm_available(cfg: Any) -> None:
+    """强制止损校验：供应商已停用或未启用 llm 能力时立即抛出不可用配置错误。"""
+    if not getattr(cfg, "enabled", True):
+        provider_label = getattr(cfg, "provider_name", "") or getattr(cfg, "provider_id", "") or "当前默认"
+        raise LLMGatewayError(
+            f"模型供应商「{provider_label}」已停用，请前往「平台设置 → 模型配置」重新启用或切换其他供应商",
+            code="unconfigured",
+            fatal=True,
+            retryable=False,
+        )
+    provider_id = str(getattr(cfg, "provider_id", "") or "").strip()
+    raw_caps = getattr(cfg, "capabilities", None)
+    if provider_id and raw_caps is not None and "llm" not in normalize_capabilities(raw_caps):
+        provider_label = getattr(cfg, "provider_name", "") or provider_id
+        raise LLMGatewayError(
+            f"模型供应商「{provider_label}」未启用对话模型（llm）能力，请前往「平台设置 → 模型配置」调整能力配置或切换供应商",
+            code="unconfigured",
+            fatal=True,
+            retryable=False,
+        )
+
+
 def _build_gateway_for_resolved(
     provider_id: str | None = None,
     model: str | None = None,
@@ -715,6 +743,7 @@ def _build_gateway_for_resolved(
     include_fallbacks: bool = True,
 ) -> LLMGateway:
     cfg = resolve_capability("llm", provider_id=provider_id, model=model)
+    _ensure_resolved_llm_available(cfg)
     b_cfg = cfg.binding_config if isinstance(cfg.binding_config, dict) else {}
     protocol = normalize_llm_protocol(cfg.llm_protocol)
     api_base = cfg.api_base or DEFAULT_LLM_API_BASE
@@ -766,6 +795,11 @@ def get_llm_gateway_for_provider(
 
     cfg = resolve_capability("llm", provider_id=pid or None, model=mdl or None)
     cache_key = (cfg.provider_id, cfg.model or "")
+    try:
+        _ensure_resolved_llm_available(cfg)
+    except LLMGatewayError:
+        _provider_gateways.pop(cache_key, None)
+        raise
     gw = _provider_gateways.get(cache_key)
     if gw is None:
         gw = _build_gateway_for_resolved(

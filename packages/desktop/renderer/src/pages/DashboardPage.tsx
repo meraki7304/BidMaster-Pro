@@ -25,8 +25,11 @@ import {
   Settings,
   Sparkles,
   User,
+  Pencil,
+  Copy,
 } from 'lucide-react';
-import {
+import { toast } from 'sonner';
+import api, {
   getApiErrorMessage,
   getValidStoredToken,
   llmApi,
@@ -36,13 +39,31 @@ import {
 } from '../services/api';
 import { canReadAllProjects, useAppStore, type ProjectScope } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
-import { hasPermission } from '../utils/permissions';
+import { ADMIN_PERMISSIONS, hasPermission } from '../utils/permissions';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../utils/workflow';
 import { Alert, AlertAction, AlertClose, AlertDescription } from '@/components/ui/alert';
 import { Badge, BadgeDot } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+} from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Item, ItemActions, ItemButton, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
@@ -275,6 +296,31 @@ function getProjectOwnerBadge(
   };
 }
 
+interface ProjectMutationResponse {
+  id?: string;
+  project_id?: string;
+  name?: string;
+  status?: string;
+  created_at?: string;
+  updated_at?: string | null;
+  user_id?: string | null;
+  owner_name?: string;
+  owner_email?: string;
+  workflow?: Project['workflow'];
+  cloned_chapters_count?: number;
+  cloned_content_chapters_count?: number;
+  cloned_supplements_count?: number;
+}
+
+const MAX_PROJECT_NAME_LENGTH = 200;
+
+function buildDefaultCloneName(sourceName: string): string {
+  const suffix = ' - 副本';
+  const base = sourceName.trim() || '未命名项目';
+  const maxBaseLen = Math.max(1, MAX_PROJECT_NAME_LENGTH - suffix.length);
+  return `${base.slice(0, maxBaseLen)}${suffix}`;
+}
+
 export default function DashboardPage() {
   const {
     projects,
@@ -294,6 +340,7 @@ export default function DashboardPage() {
   const canDeleteProject = hasPermission(user, 'project.delete', authRequired);
   const canCreateProject = hasPermission(user, 'project.create', authRequired);
   const canUpdateProject = hasPermission(user, 'project.update', authRequired);
+  const canManageOtherProjects = hasPermission(user, ADMIN_PERMISSIONS.PROJECTS_MANAGE, authRequired);
   const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
   const [showCreate, setShowCreate] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
@@ -306,10 +353,26 @@ export default function DashboardPage() {
   const [archivingId, setArchivingId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
+  const [renameTarget, setRenameTarget] = useState<Project | null>(null);
+  const [renameName, setRenameName] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState('');
+  const [cloneTarget, setCloneTarget] = useState<Project | null>(null);
+  const [cloneName, setCloneName] = useState('');
+  const [cloneIncludeOutline, setCloneIncludeOutline] = useState(true);
+  const [cloneIncludeContent, setCloneIncludeContent] = useState(false);
+  const [cloning, setCloning] = useState(false);
+  const [cloneError, setCloneError] = useState('');
   const [llmReady, setLlmReady] = useState<boolean | null>(null);
   const [llmGuideDismissed, setLlmGuideDismissed] = useState(false);
   const activeTasks = useTaskStore((s) => s.activeTasks);
   const navigate = useNavigate();
+
+  const canRenameTargetProject = (project: Project): boolean => {
+    if (!canUpdateProject) return false;
+    const isOther = Boolean(authRequired && project.user_id && user?.id && project.user_id !== user.id);
+    return !isOther || canManageOtherProjects;
+  };
 
   const activeTasksByProject = useMemo(() => {
     const map = new Map<string, BackgroundTaskResponse[]>();
@@ -441,6 +504,152 @@ export default function DashboardPage() {
       setCreateError(getApiErrorMessage(e, '创建项目失败，请检查服务连接'));
     } finally {
       setCreating(false);
+    }
+  };
+
+  const openRenameDialog = (project: Project) => {
+    setConfirmDeleteId(null);
+    setActionError('');
+    setRenameTarget(project);
+    setRenameName(project.name);
+    setRenameError('');
+  };
+
+  const closeRenameDialog = () => {
+    if (renaming) return;
+    setRenameTarget(null);
+    setRenameName('');
+    setRenameError('');
+  };
+
+  const handleConfirmRename = async () => {
+    if (!renameTarget || renaming || !canRenameTargetProject(renameTarget)) return;
+    const trimmed = renameName.trim();
+    if (!trimmed) {
+      setRenameError('项目名称不能为空');
+      return;
+    }
+    if (trimmed.length > MAX_PROJECT_NAME_LENGTH) {
+      setRenameError(`项目名称不能超过 ${MAX_PROJECT_NAME_LENGTH} 个字符`);
+      return;
+    }
+    if (trimmed === renameTarget.name) {
+      setRenameTarget(null);
+      setRenameName('');
+      setRenameError('');
+      return;
+    }
+    setRenaming(true);
+    setRenameError('');
+    try {
+      const res = await api.patch<ProjectMutationResponse>(
+        `/projects/${encodeURIComponent(renameTarget.id)}`,
+        { name: trimmed },
+      );
+      const updated = res.data || {};
+      upsertProject({
+        ...renameTarget,
+        id: updated.id || updated.project_id || renameTarget.id,
+        name: updated.name || trimmed,
+        status: updated.status || renameTarget.status,
+        updated_at: updated.updated_at ?? new Date().toISOString(),
+        workflow: updated.workflow ?? renameTarget.workflow,
+      });
+      setRenameTarget(null);
+      setRenameName('');
+      toast.success('项目名称已更新');
+      void refreshProjects().catch(() => undefined);
+    } catch (e) {
+      setRenameError(getApiErrorMessage(e, '重命名项目失败'));
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const openCloneDialog = (project: Project) => {
+    setConfirmDeleteId(null);
+    setActionError('');
+    setCloneTarget(project);
+    setCloneName(buildDefaultCloneName(project.name));
+    setCloneIncludeOutline(true);
+    setCloneIncludeContent(false);
+    setCloneError('');
+  };
+
+  const closeCloneDialog = () => {
+    if (cloning) return;
+    setCloneTarget(null);
+    setCloneName('');
+    setCloneError('');
+  };
+
+  const handleConfirmClone = async (enterAfter: boolean) => {
+    if (!cloneTarget || cloning || !canCreateProject) return;
+    const trimmed = cloneName.trim();
+    if (!trimmed) {
+      setCloneError('新项目名称不能为空');
+      return;
+    }
+    if (trimmed.length > MAX_PROJECT_NAME_LENGTH) {
+      setCloneError(`项目名称不能超过 ${MAX_PROJECT_NAME_LENGTH} 个字符`);
+      return;
+    }
+    setCloning(true);
+    setCloneError('');
+    try {
+      const includeOutline = cloneIncludeOutline;
+      const includeContent = includeOutline && cloneIncludeContent;
+      const res = await api.post<ProjectMutationResponse>(
+        `/projects/${encodeURIComponent(cloneTarget.id)}/clone`,
+        {
+          name: trimmed,
+          include_outline: includeOutline,
+          include_chapter_content: includeContent,
+        },
+      );
+      const data = res.data || {};
+      const newId = data.id || data.project_id;
+      const clonedProject: Project | null = newId
+        ? {
+            id: newId,
+            name: data.name || trimmed,
+            status: data.status || (includeOutline ? 'outlining' : 'created'),
+            created_at: data.created_at || new Date().toISOString(),
+            updated_at: data.updated_at ?? data.created_at ?? new Date().toISOString(),
+            user_id: data.user_id ?? user?.id ?? null,
+            owner_name: data.owner_name || user?.name,
+            owner_email: data.owner_email || user?.email,
+            workflow: data.workflow,
+          }
+        : null;
+      if (clonedProject) {
+        upsertProject(clonedProject);
+        setCurrentProject(clonedProject.id);
+      }
+      setCloneTarget(null);
+      setCloneName('');
+      await refreshProjects().catch(() => undefined);
+      if (clonedProject) {
+        const targetPath = getProjectWorkflowState(clonedProject).recommendedPath;
+        if (enterAfter) {
+          toast.success(`已克隆项目「${clonedProject.name}」`);
+          navigate(targetPath);
+        } else {
+          toast.success(`已克隆项目「${clonedProject.name}」`, {
+            action: {
+              label: '进入新项目',
+              onClick: () => {
+                setCurrentProject(clonedProject.id);
+                navigate(targetPath);
+              },
+            },
+          });
+        }
+      }
+    } catch (e) {
+      setCloneError(getApiErrorMessage(e, '克隆项目失败'));
+    } finally {
+      setCloning(false);
     }
   };
 
@@ -620,6 +829,19 @@ export default function DashboardPage() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-lg leading-snug font-bold break-words text-foreground">{currentProject.name}</h3>
+                  {canRenameTargetProject(currentProject) && (
+                    <Tooltip content="重命名项目">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`重命名当前项目 ${currentProject.name}`}
+                        onClick={() => openRenameDialog(currentProject)}
+                      >
+                        <Pencil className="size-3.5" />
+                      </Button>
+                    </Tooltip>
+                  )}
                   {(() => {
                     const st = getProjectDisplayStatus(currentProject);
                     return (
@@ -643,6 +865,18 @@ export default function DashboardPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 max-md:w-full">
+                {canCreateProject && (
+                  <Tooltip content="基于当前项目的大纲与配置克隆新项目">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() => openCloneDialog(currentProject)}
+                    >
+                      <Copy className="size-3.5" />
+                      <span>克隆复用</span>
+                    </Button>
+                  </Tooltip>
+                )}
                 {isCurrentArchived && canUpdateProject && (
                   <Button
                     type="button"
@@ -1164,6 +1398,42 @@ export default function DashboardPage() {
                             </>
                           ) : (
                             <>
+                              {canRenameTargetProject(project) && (
+                                <Tooltip content="重命名项目">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label={`重命名项目 ${project.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openRenameDialog(project);
+                                    }}
+                                    disabled={Boolean(deletingId) || Boolean(archivingId) || Boolean(restoringId)}
+                                  >
+                                    <Pencil />
+                                  </Button>
+                                </Tooltip>
+                              )}
+
+                              {canCreateProject && (
+                                <Tooltip content="克隆复用历史项目">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label={`克隆复用项目 ${project.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openCloneDialog(project);
+                                    }}
+                                    disabled={Boolean(deletingId)}
+                                  >
+                                    <Copy />
+                                  </Button>
+                                </Tooltip>
+                              )}
+
                               {isArchived && canUpdateProject && (
                                 <Tooltip content="恢复归档项目为正常推进状态">
                                   <Button
@@ -1244,6 +1514,180 @@ export default function DashboardPage() {
           </CardContent>
         </section>
       </Card>
+
+      {/* 6. 重命名项目弹窗 */}
+      <Dialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(next) => {
+          if (!next) closeRenameDialog();
+        }}
+      >
+        <DialogContent size="sm" dismissible={!renaming}>
+          <DialogHeader>
+            <DialogTitle>重命名项目</DialogTitle>
+            <DialogDescription>
+              {renameTarget ? `原项目名称：${renameTarget.name}` : '输入新的项目名称'}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            <FieldGroup>
+              <Field data-invalid={Boolean(renameError) || undefined}>
+                <FieldLabel htmlFor="dashboard-rename-input">新项目名称</FieldLabel>
+                <Input
+                  id="dashboard-rename-input"
+                  type="text"
+                  value={renameName}
+                  maxLength={MAX_PROJECT_NAME_LENGTH}
+                  aria-invalid={Boolean(renameError) || undefined}
+                  onChange={(e) => {
+                    setRenameName(e.target.value);
+                    if (renameError) setRenameError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleConfirmRename();
+                    }
+                  }}
+                  placeholder="请输入项目名称（1~200 字符）"
+                  disabled={renaming}
+                  autoFocus
+                />
+                <FieldDescription>
+                  支持 1~{MAX_PROJECT_NAME_LENGTH} 个字符，未自定义封面项目名与默认水印将同步保持一致。
+                </FieldDescription>
+                <FieldError>{renameError}</FieldError>
+              </Field>
+            </FieldGroup>
+          </DialogBody>
+          <DialogFooter>
+            <Button type="button" variant="secondary" disabled={renaming} onClick={closeRenameDialog}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={renaming || !renameName.trim()}
+              onClick={() => void handleConfirmRename()}
+            >
+              {renaming ? '保存中...' : '保存名称'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 7. 克隆复用历史项目弹窗 */}
+      <Dialog
+        open={Boolean(cloneTarget)}
+        onOpenChange={(next) => {
+          if (!next) closeCloneDialog();
+        }}
+      >
+        <DialogContent size="default" dismissible={!cloning}>
+          <DialogHeader>
+            <DialogTitle>克隆复用历史项目</DialogTitle>
+            <DialogDescription>
+              {cloneTarget ? `源项目：${cloneTarget.name}` : '快速复用已有标书框架与配置'}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            <div className="flex flex-col gap-4">
+              <Alert variant="info" size="sm">
+                <AlertDescription className="leading-relaxed">
+                  自动沿用原项目的企业档案绑定、排版模板、封面与水印配置；不会复制原项目招标附件、AI 解读评分矩阵与审查报告，彻底避免串标风险。
+                </AlertDescription>
+              </Alert>
+
+              <FieldGroup>
+                <Field data-invalid={Boolean(cloneError) || undefined}>
+                  <FieldLabel htmlFor="dashboard-clone-name">新项目名称</FieldLabel>
+                  <Input
+                    id="dashboard-clone-name"
+                    type="text"
+                    value={cloneName}
+                    maxLength={MAX_PROJECT_NAME_LENGTH}
+                    aria-invalid={Boolean(cloneError) || undefined}
+                    onChange={(e) => {
+                      setCloneName(e.target.value);
+                      if (cloneError) setCloneError('');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleConfirmClone(true);
+                      }
+                    }}
+                    placeholder="请输入新项目名称..."
+                    disabled={cloning}
+                    autoFocus
+                  />
+                  <FieldError>{cloneError}</FieldError>
+                </Field>
+
+                <Field orientation="horizontal">
+                  <Checkbox
+                    id="dashboard-clone-outline"
+                    checked={cloneIncludeOutline}
+                    onCheckedChange={(checked) => {
+                      const nextVal = checked === true;
+                      setCloneIncludeOutline(nextVal);
+                      if (!nextVal) setCloneIncludeContent(false);
+                    }}
+                    disabled={cloning}
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="dashboard-clone-outline">复用大纲结构与空白章节骨架</FieldLabel>
+                    <FieldDescription>
+                      按原目录层级创建独立大纲与待写章节，并生成全新节点映射，原项目修改或删除互不影响。
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+
+                <Field
+                  orientation="horizontal"
+                  data-disabled={!cloneIncludeOutline || cloning || undefined}
+                >
+                  <Checkbox
+                    id="dashboard-clone-content"
+                    checked={cloneIncludeOutline && cloneIncludeContent}
+                    onCheckedChange={(checked) => setCloneIncludeContent(checked === true)}
+                    disabled={!cloneIncludeOutline || cloning}
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="dashboard-clone-content">连同章节正文与补充素材一并复用</FieldLabel>
+                    <FieldDescription>
+                      勾选后同时复制已撰写的章节正文内容及对应章节的补充说明素材，适合多标段或同类续标快速改写。
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+              </FieldGroup>
+            </div>
+          </DialogBody>
+          <DialogFooter>
+            <Button type="button" variant="ghost" disabled={cloning} onClick={closeCloneDialog}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={cloning || !cloneName.trim()}
+              onClick={() => void handleConfirmClone(false)}
+            >
+              {cloning ? '克隆中...' : '克隆并留在列表'}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={cloning || !cloneName.trim()}
+              onClick={() => void handleConfirmClone(true)}
+            >
+              {cloning ? '克隆中...' : '克隆并进入新项目'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageContainer>
   );
 }

@@ -310,6 +310,13 @@ async def update_agent_model(
         ).scalar_one_or_none()
         if provider is None:
             raise HTTPException(status_code=400, detail=f"指定的平台不存在: {pid}")
+        if not provider.enabled:
+            raise HTTPException(status_code=400, detail=f"平台「{provider.name}」已停用，请先启用后再绑定")
+        if "llm" not in normalize_capabilities(provider.capabilities):
+            raise HTTPException(
+                status_code=400,
+                detail=f"平台「{provider.name}」未启用「{_CAPABILITY_LABELS['llm']}」能力",
+            )
 
     if config.model is not None:
         model_val = config.model.strip()
@@ -819,6 +826,67 @@ def _http_error_message(resp: httpx.Response) -> str:
 
 _PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _RESERVED_PROVIDER_IDS: frozenset[str] = frozenset({"default", "auto", "test", "fetch-models"})
+_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "key",
+    "token",
+    "secret",
+    "cookie",
+    "pass",
+)
+_AUTH_HEADER_SCHEMES: frozenset[str] = frozenset({"bearer", "basic", "token", "apikey", "digest"})
+
+
+def _is_sensitive_header_key(key: str) -> bool:
+    low = (key or "").strip().lower()
+    return any(kw in low for kw in _SENSITIVE_HEADER_KEYWORDS)
+
+
+def _mask_header_value(val: str) -> str:
+    raw = (val or "").strip()
+    if not raw:
+        return ""
+    parts = raw.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in _AUTH_HEADER_SCHEMES:
+        return f"{parts[0]} {_mask_key(parts[1])}"
+    return _mask_key(raw)
+
+
+def _is_masked_header_value(val: str) -> bool:
+    return "****" in (val or "")
+
+
+def _mask_custom_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    normalized = normalize_custom_headers(headers)
+    masked: dict[str, str] = {}
+    for key, val in normalized.items():
+        masked[key] = _mask_header_value(val) if _is_sensitive_header_key(key) else val
+    return masked
+
+
+def _restore_masked_custom_headers(
+    incoming_headers: dict[str, str] | None,
+    existing_headers: dict[str, str] | None,
+) -> dict[str, str]:
+    """当提交的敏感自定义请求头值为未改动的脱敏掩码时，自动保留原真实 Header 值。"""
+    cleaned_incoming = normalize_custom_headers(incoming_headers)
+    if not cleaned_incoming:
+        return {}
+    cleaned_existing = normalize_custom_headers(existing_headers)
+    existing_by_lower = {k.lower(): v for k, v in cleaned_existing.items()}
+
+    restored: dict[str, str] = {}
+    for key, val in cleaned_incoming.items():
+        old_val = existing_by_lower.get(key.lower())
+        if (
+            old_val is not None
+            and _is_sensitive_header_key(key)
+            and (val == _mask_header_value(old_val) or _is_masked_header_value(val))
+        ):
+            restored[key] = old_val
+        else:
+            restored[key] = val
+    return restored
 
 
 def _has_auth_credential(api_key: str, custom_headers: dict[str, str] | None) -> bool:
@@ -833,15 +901,16 @@ def _merge_provider_extra(
     incoming_extra: dict[str, Any] | None,
     incoming_headers: dict[str, str] | None,
 ) -> dict[str, Any]:
+    existing_headers = normalize_custom_headers((existing_extra or {}).get("custom_headers"))
     merged = dict(incoming_extra) if incoming_extra is not None else dict(existing_extra or {})
     if incoming_headers is not None:
-        cleaned = normalize_custom_headers(incoming_headers)
+        cleaned = _restore_masked_custom_headers(incoming_headers, existing_headers)
         if cleaned:
             merged["custom_headers"] = cleaned
         else:
             merged.pop("custom_headers", None)
     elif "custom_headers" in merged:
-        cleaned = normalize_custom_headers(merged.get("custom_headers"))
+        cleaned = _restore_masked_custom_headers(merged.get("custom_headers"), existing_headers)
         if cleaned:
             merged["custom_headers"] = cleaned
         else:
@@ -855,9 +924,16 @@ def _resolve_effective_custom_headers(
     req_base: str | None,
     stored_base: str | None,
 ) -> dict[str, str]:
+    same_host = _is_same_host(req_base, stored_base)
     if req_headers is not None:
-        return normalize_custom_headers(req_headers)
-    if _is_same_host(req_base, stored_base):
+        if same_host:
+            return _restore_masked_custom_headers(req_headers, stored_headers)
+        return {
+            k: v
+            for k, v in normalize_custom_headers(req_headers).items()
+            if not (_is_sensitive_header_key(k) and _is_masked_header_value(v))
+        }
+    if same_host:
         return normalize_custom_headers(stored_headers)
     return {}
 
@@ -865,9 +941,10 @@ def _resolve_effective_custom_headers(
 def _serialize_provider(p: ModelProvider) -> dict[str, Any]:
     raw_key = (p.api_key or "").strip()
     extra = dict(p.extra or {})
-    custom_headers = normalize_custom_headers(extra.get("custom_headers"))
-    if custom_headers:
-        extra["custom_headers"] = custom_headers
+    raw_custom_headers = normalize_custom_headers(extra.get("custom_headers"))
+    masked_headers = _mask_custom_headers(raw_custom_headers)
+    if masked_headers:
+        extra["custom_headers"] = dict(masked_headers)
     else:
         extra.pop("custom_headers", None)
     return {
@@ -883,10 +960,10 @@ def _serialize_provider(p: ModelProvider) -> dict[str, Any]:
         "is_builtin": bool(p.is_builtin),
         "enabled": bool(p.enabled),
         "configured": is_provider_configured(
-            p.id, p.api_base, raw_key, p.image_protocol, custom_headers=custom_headers
+            p.id, p.api_base, raw_key, p.image_protocol, custom_headers=raw_custom_headers
         ),
         "sort_order": int(p.sort_order if p.sort_order is not None else 100),
-        "custom_headers": custom_headers,
+        "custom_headers": masked_headers,
         "extra": extra,
     }
 
@@ -1329,6 +1406,25 @@ async def fetch_draft_provider_models(
     }
 
 
+async def _find_provider_references(
+    db: AsyncSession,
+    provider_id: str,
+) -> tuple[list[ModelBinding], list[str]]:
+    """查询指定供应商当前被哪些默认能力绑定与智能体引用。"""
+    used_bindings = list(
+        (
+            await db.execute(select(ModelBinding).where(ModelBinding.provider_id == provider_id))
+        ).scalars().all()
+    )
+    agent_rows = (await db.execute(select(AgentConfig))).scalars().all()
+    referencing_agents = [
+        (a.config or {}).get("display_name") or a.name
+        for a in agent_rows
+        if isinstance(a.config, dict) and (a.config.get("provider_id") or "").strip() == provider_id
+    ]
+    return used_bindings, referencing_agents
+
+
 @router.put("/model-providers/{provider_id}")
 async def update_model_provider(
     provider_id: str,
@@ -1343,6 +1439,46 @@ async def update_model_provider(
     ).scalar_one_or_none()
     if provider is None:
         raise HTTPException(status_code=404, detail="平台不存在")
+
+    # 校验前置条件：停用供应商或移除能力时若仍被默认绑定 / 智能体引用，拦截并给出清晰提示（与 delete_model_provider 对齐）
+    next_caps: list[str] | None = None
+    if req.capabilities is not None:
+        next_caps = normalize_capabilities(req.capabilities)
+        if not next_caps:
+            raise HTTPException(status_code=400, detail="请至少为平台选择一项能力")
+
+    will_disable = req.enabled is False
+    if will_disable or next_caps is not None:
+        used_bindings, referencing_agents = await _find_provider_references(db, provider_id)
+        if will_disable:
+            if used_bindings:
+                labels = "、".join(
+                    _CAPABILITY_LABELS.get(b.capability, b.capability) for b in used_bindings
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"该平台正被默认「{labels}」绑定使用，请先切换默认绑定后再停用",
+                )
+            if referencing_agents:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"该平台正被智能体「{'、'.join(referencing_agents)}」引用，请先切换或清空对应智能体的平台配置后再停用",
+                )
+        if next_caps is not None:
+            removed_bindings = [b for b in used_bindings if b.capability not in next_caps]
+            if removed_bindings:
+                labels = "、".join(
+                    _CAPABILITY_LABELS.get(b.capability, b.capability) for b in removed_bindings
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"该平台正被默认「{labels}」绑定使用，请先切换默认绑定后再移除对应能力",
+                )
+            if "llm" not in next_caps and referencing_agents:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"该平台正被智能体「{'、'.join(referencing_agents)}」引用，请先切换或清空对应智能体的平台配置后再移除对话模型能力",
+                )
 
     if req.name is not None:
         cleaned_name = req.name.strip()
@@ -1364,11 +1500,8 @@ async def update_model_provider(
     if req.image_protocol is not None:
         provider.image_protocol = normalize_image_protocol(req.image_protocol)
 
-    if req.capabilities is not None:
-        caps = normalize_capabilities(req.capabilities)
-        if not caps:
-            raise HTTPException(status_code=400, detail="请至少为平台选择一项能力")
-        provider.capabilities = caps
+    if next_caps is not None:
+        provider.capabilities = next_caps
 
     if req.models is not None:
         merged_models = normalize_models_dict(provider.models)
@@ -1432,9 +1565,7 @@ async def delete_model_provider(
             detail="内置平台不可删除，如需停用请关闭启用开关",
         )
 
-    used_bindings = (
-        await db.execute(select(ModelBinding).where(ModelBinding.provider_id == provider_id))
-    ).scalars().all()
+    used_bindings, referencing_agents = await _find_provider_references(db, provider_id)
     if used_bindings:
         labels = "、".join(
             _CAPABILITY_LABELS.get(b.capability, b.capability) for b in used_bindings
@@ -1444,12 +1575,6 @@ async def delete_model_provider(
             detail=f"该平台正被默认「{labels}」绑定使用，请先切换默认绑定后再删除",
         )
 
-    agent_rows = (await db.execute(select(AgentConfig))).scalars().all()
-    referencing_agents = [
-        (a.config or {}).get("display_name") or a.name
-        for a in agent_rows
-        if isinstance(a.config, dict) and (a.config.get("provider_id") or "").strip() == provider_id
-    ]
     if referencing_agents:
         raise HTTPException(
             status_code=400,
@@ -1706,6 +1831,7 @@ async def test_model_binding(req: ModelBindingTestRequest):
             result = await gateway.chat(
                 messages=[{"role": "user", "content": "你好，请回复'连接成功'"}],
                 temperature=0.1,
+                max_tokens=32,
             )
             return {
                 "success": True,
@@ -1723,8 +1849,13 @@ async def test_model_binding(req: ModelBindingTestRequest):
             if not _has_auth_credential(effective_key, effective_headers):
                 return {"success": False, "error": "请先为该供应商配置 API Key"}
 
+            emb_protocol = normalize_embedding_protocol(
+                resolved.binding_config.get("protocol")
+                if isinstance(resolved.binding_config, dict)
+                else "openai"
+            )
             embedder = Embedder({
-                "protocol": "openai",
+                "protocol": emb_protocol,
                 "model": effective_model,
                 "api_base": _normalize_openai_base(effective_base),
                 "api_key": effective_key,
@@ -1740,7 +1871,7 @@ async def test_model_binding(req: ModelBindingTestRequest):
                 "success": True,
                 "dimension": dim,
                 "model": effective_model,
-                "protocol": "openai",
+                "protocol": emb_protocol,
                 "latency_ms": max(1, int((time.perf_counter() - t0) * 1000)),
                 "message": f"向量化成功（维度: {dim}）",
             }
@@ -2109,6 +2240,7 @@ async def test_connection(config: dict):
         result = await gateway.chat(
             messages=[{"role": "user", "content": "你好，请回复'连接成功'"}],
             temperature=0.1,
+            max_tokens=32,
         )
         return {"success": True, "response": result, "protocol": protocol}
     except Exception as e:

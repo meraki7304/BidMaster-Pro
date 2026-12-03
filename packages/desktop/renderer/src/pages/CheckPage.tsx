@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Lock, Trash2, Eye, Edit3 } from 'lucide-react';
-import api, { checkApi, tasksApi, getApiErrorMessage, summarizeErrorText, type BackgroundTaskResponse } from '../services/api';
+import api, { checkApi, generateApi, tasksApi, getApiErrorMessage, summarizeErrorText, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
@@ -784,6 +784,177 @@ export function toggleRecheckCheckType(selected: CheckType[], target: CheckType)
     return selected.filter((k) => k !== target);
   }
   return [...selected, target];
+}
+
+export interface ProjectChapterRef {
+  id: string;
+  title: string;
+  subsections?: Array<{ sub_node_id: string; title: string }>;
+}
+
+export interface CheckItemJumpInput {
+  locationClues?: Array<string | undefined | null>;
+  titleClue?: string | null;
+  suggestion?: string | null;
+  gapAnalysis?: string | null;
+  requirement?: string | null;
+  checkLabel?: string | null;
+}
+
+const GENERIC_LOCATION_NOISE_RE = /^(?:-|—|无|未知|未找到|未提供|未提及|全文|整份标书|全标书|投标文件|招标文件|不适用|n\/a)$/i;
+
+export function normalizeCheckChapterTitle(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/[《》「」【】\[\]()（）]/g, ' ')
+    .replace(/第\s*\d+\s*页|p\.?\s*\d+/gi, ' ')
+    .replace(/^第[一二三四五六七八九十百零\d]+[章节篇部分条]\s*/i, '')
+    .replace(/^(?:\d+(?:\.\d+)*|[一二三四五六七八九十百零]+)[、.．:：\s-]+/, '')
+    .replace(/[\s·•\-—_:：,，。；;]+/g, '')
+    .toLowerCase();
+}
+
+function splitLocationSegments(raw: string): string[] {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[（(]\s*(?:第\s*\d+\s*页|p\.?\s*\d+)[）)]/gi, '')
+    .trim();
+  if (!cleaned || GENERIC_LOCATION_NOISE_RE.test(cleaned)) return [];
+  const segs = [cleaned];
+  for (const part of cleaned.split(/[·/→>—\-｜|、；;，,]/)) {
+    const trimmed = part.trim();
+    if (trimmed && trimmed !== cleaned && !GENERIC_LOCATION_NOISE_RE.test(trimmed)) {
+      segs.push(trimmed);
+    }
+  }
+  return segs;
+}
+
+export function matchChapterFromCheckClues(
+  clues: Array<string | undefined | null>,
+  chapters: ProjectChapterRef[],
+): { chapter: ProjectChapterRef | null; subNodeId: string | null; fallbackTitle: string } {
+  const cleanClues: string[] = [];
+  for (const raw of clues) {
+    const s = String(raw || '').trim();
+    if (s && !GENERIC_LOCATION_NOISE_RE.test(s) && !cleanClues.includes(s)) {
+      cleanClues.push(s);
+    }
+  }
+  const fallbackTitle = cleanClues[0] || '';
+  if (chapters.length === 0 || cleanClues.length === 0) {
+    return { chapter: null, subNodeId: null, fallbackTitle };
+  }
+
+  let bestScore = 0;
+  let bestChapter: ProjectChapterRef | null = null;
+  let bestSubNodeId: string | null = null;
+
+  const evaluatePair = (seg: string, targetTitle: string, isPrimaryClue: boolean, isSubsection: boolean): number => {
+    const segLower = seg.trim().toLowerCase();
+    const targetLower = targetTitle.trim().toLowerCase();
+    if (!segLower || !targetLower) return 0;
+    const bonus = isPrimaryClue ? 12 : 0;
+    const subBonus = isSubsection ? 4 : 0;
+    if (segLower === targetLower) return 120 + bonus + subBonus;
+
+    const segNorm = normalizeCheckChapterTitle(seg);
+    const targetNorm = normalizeCheckChapterTitle(targetTitle);
+    if (!segNorm || !targetNorm) return 0;
+    if (segNorm === targetNorm) return 105 + bonus + subBonus;
+    if (targetNorm.length >= 2 && segNorm.includes(targetNorm)) {
+      return 80 + Math.min(20, targetNorm.length * 2) + bonus + subBonus;
+    }
+    if (segNorm.length >= 2 && targetNorm.includes(segNorm)) {
+      return 70 + Math.min(20, segNorm.length * 2) + bonus + subBonus;
+    }
+    // 关键词片段重叠（至少 2 个汉字以上连续子串命中）
+    const tokens = seg
+      .split(/[\s、,，。；;：:()（）【】《》「」\-—/·]+/)
+      .map((t) => normalizeCheckChapterTitle(t))
+      .filter((t) => t.length >= 2);
+    let overlap = 0;
+    for (const tok of tokens) {
+      if (targetNorm.includes(tok)) {
+        overlap += Math.min(12, tok.length * 3);
+      }
+    }
+    if (overlap >= 6) {
+      return 40 + Math.min(35, overlap) + bonus + subBonus;
+    }
+    return 0;
+  };
+
+  cleanClues.forEach((clue, clueIdx) => {
+    const segments = splitLocationSegments(clue);
+    const isPrimary = clueIdx === 0;
+    for (const seg of segments) {
+      for (const ch of chapters) {
+        const chScore = evaluatePair(seg, ch.title, isPrimary, false);
+        if (chScore > bestScore) {
+          bestScore = chScore;
+          bestChapter = ch;
+          bestSubNodeId = null;
+        }
+        if (Array.isArray(ch.subsections)) {
+          for (const sub of ch.subsections) {
+            const subScore = evaluatePair(seg, sub.title, isPrimary, true);
+            if (subScore > bestScore) {
+              bestScore = subScore;
+              bestChapter = ch;
+              bestSubNodeId = sub.sub_node_id;
+            }
+          }
+        }
+      }
+    }
+  });
+
+  if (bestScore >= 46 && bestChapter) {
+    return { chapter: bestChapter, subNodeId: bestSubNodeId, fallbackTitle };
+  }
+  return { chapter: null, subNodeId: null, fallbackTitle };
+}
+
+export function buildCheckItemJumpRoute(
+  input: CheckItemJumpInput,
+  chapters: ProjectChapterRef[] = [],
+): string {
+  const params = new URLSearchParams();
+  params.set('tab', 'generate');
+  const allClues = [...(input.locationClues || []), input.titleClue, input.requirement];
+  const matched = matchChapterFromCheckClues(allClues, chapters);
+  if (matched.chapter) {
+    params.set('chapterId', matched.chapter.id);
+    if (matched.subNodeId) {
+      params.set('subNodeId', matched.subNodeId);
+    }
+  } else if (matched.fallbackTitle) {
+    params.set('chapterTitle', matched.fallbackTitle.slice(0, 100));
+  }
+  params.set('drawer', 'revision');
+
+  const checkPrefix = input.checkLabel ? `【${String(input.checkLabel).trim()}】` : '';
+  const reqText = String(input.requirement || '').trim();
+  const gapText = String(input.gapAnalysis || '').trim();
+  const sugText = String(input.suggestion || '').trim();
+  let revisionText = '';
+  if (sugText) {
+    revisionText = reqText && !sugText.includes(reqText.slice(0, 16))
+      ? `${checkPrefix}针对「${reqText.slice(0, 60)}」整改：${sugText}`
+      : `${checkPrefix}${sugText}`;
+  } else if (gapText) {
+    revisionText = reqText
+      ? `${checkPrefix}针对「${reqText.slice(0, 60)}」差距进行补充完善：${gapText}`
+      : `${checkPrefix}请针对以下差距进行修改完善：${gapText}`;
+  } else if (reqText) {
+    revisionText = `${checkPrefix}请核查并完善「${reqText.slice(0, 120)}」相关响应内容。`;
+  }
+  if (revisionText.trim()) {
+    params.set('revision', revisionText.trim().slice(0, 500));
+  }
+  return `/generate?${params.toString()}`;
 }
 
 interface CheckOption {
@@ -1753,6 +1924,7 @@ function StructuredCheckView({
   onSaveSelfcheckManual,
   onRerunSelfcheckMissing,
   selfcheckBusy = false,
+  onJumpToChapter,
 }: {
   raw: unknown;
   checkType?: string;
@@ -1760,12 +1932,30 @@ function StructuredCheckView({
   onSaveSelfcheckManual?: (confirmations: Record<string, boolean>) => Promise<void>;
   onRerunSelfcheckMissing?: () => Promise<void>;
   selfcheckBusy?: boolean;
+  onJumpToChapter?: (input: CheckItemJumpInput) => void;
 }) {
   const { isMobile } = useResponsive();
   const [statusFilter, setStatusFilter] = useState<'all' | StatusBucket>('all');
   const [selfcheckFilter, setSelfcheckFilter] = useState<'all' | 'pass' | 'fail' | 'pending' | 'manual'>('all');
   const [manualChecked, setManualChecked] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
+  const checkTypeLabel = getReportTypeLabel(checkType);
+
+  const renderJumpChapterButton = (input: CheckItemJumpInput) => {
+    if (!onJumpToChapter) return null;
+    return (
+      <Button
+        variant="secondary"
+        size="sm"
+        type="button"
+        onClick={() => onJumpToChapter(input)}
+        className="mt-1.5 h-6 px-2 py-0 text-2xs"
+      >
+        <Edit3 className="size-3" />
+        <span>去对应章修改</span>
+      </Button>
+    );
+  };
 
   const { payload, failed, errorMessage, warnings } = unwrapCheckPayload(raw);
   const normalized = normalizeCompareRows(payload, checkType);
@@ -2178,6 +2368,15 @@ function StructuredCheckView({
                             {row.displaySuggestion && <div className="mt-1 text-primary">建议：{row.displaySuggestion}</div>}
                           </div>
                         )}
+                        {(row.it.effectiveStatus === 'fail' || row.it.effectiveStatus === 'pending') &&
+                          renderJumpChapterButton({
+                            locationClues: [row.it.category, row.displayDetail],
+                            titleClue: row.it.name,
+                            requirement: row.it.name,
+                            gapAnalysis: row.displayDetail,
+                            suggestion: row.displaySuggestion || row.displayDetail,
+                            checkLabel: '废标自查',
+                          })}
                       </div>
                     ))}
                   </div>
@@ -2208,6 +2407,18 @@ function StructuredCheckView({
                           {row.displayDetail && <div>{row.displayDetail}</div>}
                           {row.displaySuggestion && <div className="mt-1 text-primary">建议：{row.displaySuggestion}</div>}
                           {!row.displayDetail && !row.displaySuggestion && '-'}
+                          {(row.it.effectiveStatus === 'fail' || row.it.effectiveStatus === 'pending') && (
+                            <div>
+                              {renderJumpChapterButton({
+                                locationClues: [row.it.category, row.displayDetail],
+                                titleClue: row.it.name,
+                                requirement: row.it.name,
+                                gapAnalysis: row.displayDetail,
+                                suggestion: row.displaySuggestion || row.displayDetail,
+                                checkLabel: '废标自查',
+                              })}
+                            </div>
+                          )}
                         </TableCell>
                       </TableRow>
                     )) : (
@@ -2368,6 +2579,16 @@ function StructuredCheckView({
                             <strong>修正建议：</strong>{strVal(row.c, 'suggestion')}
                           </div>
                         )}
+                        {(row.b === 'fail' || row.b === 'partial') &&
+                          renderJumpChapterButton({
+                            locationClues: [strVal(row.c, 'location_a'), strVal(row.c, 'location_b')],
+                            titleClue: strVal(row.c, 'check_name') || row.checkTypeZh,
+                            requirement: strVal(row.c, 'check_name') || row.checkTypeZh,
+                            suggestion:
+                              strVal(row.c, 'suggestion') ||
+                              `请核对并统一「${strVal(row.c, 'location_a') || '位置A'}」与「${strVal(row.c, 'location_b') || '位置B'}」处表述不一致问题`,
+                            checkLabel: '一致性校验',
+                          })}
                       </div>
                     ))}
                   </div>
@@ -2415,7 +2636,17 @@ function StructuredCheckView({
                           )}
                         </TableCell>
                         <TableCell className="align-top leading-relaxed text-body">
-                          {strVal(row.c, 'suggestion') || <span className="text-muted-foreground">-</span>}
+                          <div>{strVal(row.c, 'suggestion') || <span className="text-muted-foreground">-</span>}</div>
+                          {(row.b === 'fail' || row.b === 'partial') &&
+                            renderJumpChapterButton({
+                              locationClues: [strVal(row.c, 'location_a'), strVal(row.c, 'location_b')],
+                              titleClue: strVal(row.c, 'check_name') || row.checkTypeZh,
+                              requirement: strVal(row.c, 'check_name') || row.checkTypeZh,
+                              suggestion:
+                                strVal(row.c, 'suggestion') ||
+                                `请核对并统一「${strVal(row.c, 'location_a') || '位置A'}」与「${strVal(row.c, 'location_b') || '位置B'}」处表述不一致问题`,
+                              checkLabel: '一致性校验',
+                            })}
                         </TableCell>
                       </TableRow>
                     )) : (
@@ -2629,6 +2860,15 @@ function StructuredCheckView({
                           <strong>修改建议：</strong>{row.suggestion}
                         </div>
                       )}
+                      {(row.bucket === 'fail' || row.bucket === 'partial') &&
+                        renderJumpChapterButton({
+                          locationClues: [row.responseLocation, row.sourceLocation, row.category],
+                          titleClue: row.requirement,
+                          requirement: row.requirement,
+                          gapAnalysis: row.gapAnalysis,
+                          suggestion: row.suggestion,
+                          checkLabel: checkTypeLabel,
+                        })}
                     </div>
                   );
                 }) : (
@@ -2744,6 +2984,18 @@ function StructuredCheckView({
                         )}
                         {!row.gapAnalysis && !row.suggestion && (
                           <span className="text-muted-foreground">-</span>
+                        )}
+                        {(row.bucket === 'fail' || row.bucket === 'partial') && (
+                          <div>
+                            {renderJumpChapterButton({
+                              locationClues: [row.responseLocation, row.sourceLocation, row.category],
+                              titleClue: row.requirement,
+                              requirement: row.requirement,
+                              gapAnalysis: row.gapAnalysis,
+                              suggestion: row.suggestion,
+                              checkLabel: checkTypeLabel,
+                            })}
+                          </div>
                         )}
                       </TableCell>
                     </TableRow>
@@ -3071,7 +3323,15 @@ function StructuredCheckView({
                               {pct}%
                             </Badge>
                           </TableCell>
-                          <TableCell className="leading-normal text-body">{strVal(sec, 'content_preview', 'preview') || '-'}</TableCell>
+                          <TableCell className="leading-normal text-body">
+                            <div>{strVal(sec, 'content_preview', 'preview') || '-'}</div>
+                            {renderJumpChapterButton({
+                              locationClues: [strVal(sec, 'section_a'), strVal(sec, 'section_b')],
+                              titleClue: strVal(sec, 'section_a'),
+                              suggestion: '请改写与其他章节高度重复的片段，补充本项目专属技术参数与实施细节',
+                              checkLabel: checkTypeLabel,
+                            })}
+                          </TableCell>
                         </TableRow>
                       );
                     })}
@@ -3106,7 +3366,15 @@ function StructuredCheckView({
                               {pct}%
                             </Badge>
                           </TableCell>
-                          <TableCell className="leading-normal text-body">{strVal(sec, 'content_preview', 'preview') || '-'}</TableCell>
+                          <TableCell className="leading-normal text-body">
+                            <div>{strVal(sec, 'content_preview', 'preview') || '-'}</div>
+                            {renderJumpChapterButton({
+                              locationClues: [strVal(sec, 'bid_section')],
+                              titleClue: strVal(sec, 'bid_section'),
+                              suggestion: '请重写与外部参考高度相似的段落，确保原创性和项目定制化表述',
+                              checkLabel: checkTypeLabel,
+                            })}
+                          </TableCell>
                         </TableRow>
                       );
                     })}
@@ -3132,6 +3400,13 @@ function StructuredCheckView({
                         {strVal(it, 'location') && <span>位置：{strVal(it, 'location')}</span>}
                         {strVal(it, 'suggestion') && <span>建议：{strVal(it, 'suggestion')}</span>}
                       </div>
+                      {renderJumpChapterButton({
+                        locationClues: [strVal(it, 'location')],
+                        titleClue: strVal(it, 'content'),
+                        requirement: strVal(it, 'content'),
+                        suggestion: strVal(it, 'suggestion') || '请清除模板残留痕迹并替换为本项目定制内容',
+                        checkLabel: checkTypeLabel,
+                      })}
                     </div>
                   ))}
                 </div>
@@ -3152,6 +3427,12 @@ function StructuredCheckView({
                       <div><strong>原文：</strong>{strVal(it, 'original') || '-'}</div>
                       <div className="mt-1 text-destructive"><strong>改写：</strong>{strVal(it, 'paraphrased') || '-'}</div>
                       {strVal(it, 'location') && <div className="mt-1 text-xs text-muted-foreground">位置：{strVal(it, 'location')}</div>}
+                      {renderJumpChapterButton({
+                        locationClues: [strVal(it, 'location')],
+                        titleClue: strVal(it, 'paraphrased') || strVal(it, 'original'),
+                        suggestion: '请彻底重写涉嫌洗稿/改写的段落，结合本项目具体技术指标和方案细节重新组织表达',
+                        checkLabel: checkTypeLabel,
+                      })}
                     </div>
                   ))}
                 </div>
@@ -3317,6 +3598,62 @@ export default function CheckPage() {
   const recheckTenderFileRef = useRef<HTMLInputElement>(null);
   const [projectComparison, setProjectComparison] = useState<RevisionComparison | null>(null);
   const [showComparisonDetails, setShowComparisonDetails] = useState<boolean>(false);
+  const [projectChapters, setProjectChapters] = useState<ProjectChapterRef[]>([]);
+
+  useEffect(() => {
+    if (checkMode !== 'project' || !selectedProjectId) {
+      setProjectChapters([]);
+      return;
+    }
+    const targetPid = selectedProjectId;
+    let cancelled = false;
+    generateApi
+      .listChapters(targetPid)
+      .then((res) => {
+        if (cancelled || selectedProjectIdRef.current !== targetPid) return;
+        const list = Array.isArray(res.data?.chapters) ? res.data.chapters : [];
+        setProjectChapters(
+          list.map((ch) => {
+            const rawSubs = (ch as unknown as { subsections?: Array<{ sub_node_id?: string; title?: string }> }).subsections;
+            return {
+              id: String(ch.id),
+              title: String(ch.title || ''),
+              subsections: Array.isArray(rawSubs)
+                ? rawSubs
+                    .filter((s) => s && typeof s.sub_node_id === 'string' && s.sub_node_id)
+                    .map((s) => ({
+                      sub_node_id: String(s.sub_node_id),
+                      title: String(s.title || ''),
+                    }))
+                : undefined,
+            };
+          }),
+        );
+      })
+      .catch(() => {
+        if (!cancelled && selectedProjectIdRef.current === targetPid) {
+          setProjectChapters([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [checkMode, selectedProjectId]);
+
+  const activeResultBidSource = extractBidSourceSnapshot(results);
+  const canJumpToProjectChapter =
+    checkMode === 'project' &&
+    Boolean(selectedProjectId) &&
+    generateStepAccess.unlocked &&
+    (activeResultBidSource?.source === 'chapters' ||
+      bidSourceInfo?.effective?.source === 'chapters' ||
+      projectChapters.length > 0);
+
+  const handleJumpToChapterFromCheckItem = (input: CheckItemJumpInput) => {
+    if (!selectedProjectId || !generateStepAccess.unlocked) return;
+    setCurrentProject(selectedProjectId);
+    navigate(buildCheckItemJumpRoute(input, projectChapters));
+  };
 
   const snapshotKey =
     checkMode === 'project'
@@ -5482,6 +5819,7 @@ export default function CheckPage() {
                   onSaveSelfcheckManual={checkMode === 'project' ? handleSaveSelfcheckManual : undefined}
                   onRerunSelfcheckMissing={checkMode === 'project' ? handleRerunSelfcheckMissing : undefined}
                   selfcheckBusy={selfcheckBusy}
+                  onJumpToChapter={canJumpToProjectChapter ? handleJumpToChapterFromCheckItem : undefined}
                 />
               </div>
             )}
@@ -5663,6 +6001,7 @@ export default function CheckPage() {
                       raw={item.rawEntry}
                       checkType={item.key}
                       compact
+                      onJumpToChapter={canJumpToProjectChapter ? handleJumpToChapterFromCheckItem : undefined}
                     />
                   </CollapsibleContent>
                 </Collapsible>
@@ -5691,6 +6030,7 @@ export default function CheckPage() {
       onSaveSelfcheckManual={checkMode === 'project' ? handleSaveSelfcheckManual : undefined}
       onRerunSelfcheckMissing={checkMode === 'project' ? handleRerunSelfcheckMissing : undefined}
       selfcheckBusy={selfcheckBusy}
+      onJumpToChapter={canJumpToProjectChapter ? handleJumpToChapterFromCheckItem : undefined}
     />
   );
 
@@ -7021,7 +7361,7 @@ export default function CheckPage() {
                       onClick={() => {
                         if (!generateStepAccess.unlocked) return;
                         setCurrentProject(selectedProjectId);
-                        navigate('/generate');
+                        navigate('/generate?tab=generate');
                       }}
                     >
                       <Edit3 />
@@ -7226,14 +7566,37 @@ export default function CheckPage() {
                         待继续整改条目（{activeComparison.remaining_items.length}）
                       </div>
                       {activeComparison.remaining_items.length > 0 ? (
-                        <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs text-body">
+                        <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-xs text-body">
                           {activeComparison.remaining_items.map((it, idx) => (
-                            <li key={`${it.fingerprint || idx}`} className="flex items-start gap-1.5">
-                              <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-                              <span>
-                                [{it.check_label || getReportTypeLabel(it.check_type)}] {it.title}
-                                {it.suggestion ? ` — ${it.suggestion}` : ''}
+                            <li key={`${it.fingerprint || idx}`} className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="flex min-w-0 flex-1 items-start gap-1.5">
+                                <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                                <span>
+                                  [{it.check_label || getReportTypeLabel(it.check_type)}] {it.title}
+                                  {it.suggestion ? ` — ${it.suggestion}` : ''}
+                                </span>
                               </span>
+                              {canJumpToProjectChapter && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() =>
+                                    handleJumpToChapterFromCheckItem({
+                                      locationClues: [it.detail],
+                                      titleClue: it.title,
+                                      requirement: it.title,
+                                      gapAnalysis: it.detail,
+                                      suggestion: it.suggestion,
+                                      checkLabel: it.check_label || getReportTypeLabel(it.check_type),
+                                    })
+                                  }
+                                  className="h-5.5 shrink-0 px-2 py-0 text-2xs"
+                                >
+                                  <Edit3 className="size-3" />
+                                  <span>去对应章修改</span>
+                                </Button>
+                              )}
                             </li>
                           ))}
                         </ul>

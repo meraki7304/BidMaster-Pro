@@ -30,6 +30,7 @@ import {
   type AssistantInlineToken,
   type OpenGlobalAssistantDetail,
 } from '../../services/companyApi';
+import { buildCleanAssistantHistory } from './companyHelpers';
 import { useCanHover } from '@/hooks/useCanHover';
 import { useResponsive } from '../../hooks/useResponsive';
 import Tooltip from '@/components/common/Tooltip';
@@ -43,11 +44,13 @@ interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  failed?: boolean;
   actions?: AssistantActionItem[];
   suggestedQuestions?: string[];
 }
 
 interface PendingRetryState {
+  userMessageId: string;
   message: string;
   history: AssistantHistoryItem[];
   route: string;
@@ -257,6 +260,9 @@ export default function FloatingAssistant() {
       setLoading(true);
       setErrorMsg(null);
       setPendingRetry(payload);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === payload.userMessageId && m.failed ? { ...m, failed: false } : m)),
+      );
 
       try {
         const res = await companyApi.assistantChat({
@@ -286,6 +292,9 @@ export default function FloatingAssistant() {
         setPendingRetry(null);
       } catch (err: unknown) {
         if (requestSeqRef.current !== seq) return;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === payload.userMessageId ? { ...m, failed: true } : m)),
+        );
         setErrorMsg(getApiErrorMessage(err, 'AI 助手暂时无法响应，请稍后重试'));
       } finally {
         if (requestSeqRef.current === seq) {
@@ -301,9 +310,7 @@ export default function FloatingAssistant() {
       const trimmed = rawText.trim();
       if (!trimmed || loading) return;
 
-      const historySnapshot: AssistantHistoryItem[] = messagesRef.current
-        .slice(-MAX_HISTORY_TURNS)
-        .map((m) => ({ role: m.role, content: m.content }));
+      const historySnapshot = buildCleanAssistantHistory(messagesRef.current, MAX_HISTORY_TURNS);
 
       const userMsg: ChatMessage = {
         id: nextMessageId('user'),
@@ -315,6 +322,7 @@ export default function FloatingAssistant() {
       setInputValue('');
 
       void executeChatRequest({
+        userMessageId: userMsg.id,
         message: trimmed,
         history: historySnapshot,
         route: pageContext.route,
@@ -525,7 +533,9 @@ export default function FloatingAssistant() {
                         className={cn(
                           'rounded-lg px-3 py-2.5 text-sm leading-relaxed break-words',
                           isUser
-                            ? 'rounded-br-xs bg-primary text-primary-foreground shadow-sm shadow-primary/20'
+                            ? msg.failed
+                              ? 'rounded-br-xs border border-destructive-border bg-destructive/10 text-foreground'
+                              : 'rounded-br-xs bg-primary text-primary-foreground shadow-sm shadow-primary/20'
                             : 'rounded-bl-xs border bg-card text-body shadow-xs',
                         )}
                       >
@@ -535,6 +545,13 @@ export default function FloatingAssistant() {
                           <AssistantMessageContent content={msg.content} />
                         )}
                       </div>
+
+                      {isUser && msg.failed && (
+                        <span className="inline-flex items-center gap-1 pr-0.5 text-2xs text-destructive">
+                          <AlertCircle className="size-3" />
+                          <span>发送失败（不会带入后续对话上下文）</span>
+                        </span>
+                      )}
 
                       {!isUser && msg.actions && msg.actions.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">

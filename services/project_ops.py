@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
 import shutil
+import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -123,96 +126,114 @@ def empty_workflow(has_tender_doc: bool = False) -> dict[str, Any]:
     }
 
 
+_WORKFLOW_CHUNK_SIZE = 500
+_ACTIVITY_CHUNK_SIZE = 500
+
+
 async def build_projects_workflow(
     db: AsyncSession,
     project_ids: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """批量聚合项目三步流程真实进度（单次批量 SQL，不拉取大文本字段，避免 N+1）。"""
+    """批量聚合项目三步流程真实进度（分块批量 SQL，不拉取大文本字段，避免 N+1 与 SQLite 变量上限）。"""
     if not project_ids:
         return {}
 
-    doc_rows = (
-        await db.execute(
-            select(
-                Document.project_id,
-                func.count(Document.id),
-                func.sum(
-                    case(
-                        (_trimmed_len(Document.parsed_content) > 0, 1),
-                        else_=0,
-                    )
-                ),
-            )
-            .where(
-                Document.project_id.in_(project_ids),
-                Document.type == DocumentType.TENDER.value,
-            )
-            .group_by(Document.project_id)
-        )
-    ).all()
-    doc_stats = {
-        str(pid): (int(total or 0) > 0, int(parsed or 0) > 0)
-        for pid, total, parsed in doc_rows
-    }
+    unique_ids = list(dict.fromkeys(str(pid) for pid in project_ids if pid))
+    if not unique_ids:
+        return {}
 
-    analysis_rows = (
-        await db.execute(
-            select(Analysis.project_id, Analysis.dimensions).where(
-                Analysis.project_id.in_(project_ids)
-            )
-        )
-    ).all()
-    interpret_done_map = {
-        str(pid): _has_interpret_analysis(dims)
-        for pid, dims in analysis_rows
-    }
+    from services.company_vault import COMPLETED_CHAPTER_STATUSES
 
-    outline_rows = (
-        await db.execute(
-            select(Outline.project_id, Outline.tree).where(
-                Outline.project_id.in_(project_ids)
-            )
-        )
-    ).all()
-    outline_tree_map = {
-        str(pid): (
-            (isinstance(tree, dict) and bool(tree.get("chapters")))
-            or (isinstance(tree, list) and len(tree) > 0)
-        )
-        for pid, tree in outline_rows
-    }
-
+    completed_statuses = tuple(sorted(COMPLETED_CHAPTER_STATUSES))
     has_body = _trimmed_len(Chapter.content) > 0
-    is_partial = func.coalesce(Chapter.status, "") == "partial"
-    chapter_rows = (
-        await db.execute(
-            select(
-                Chapter.project_id,
-                func.count(Chapter.id),
-                func.sum(
-                    case(
-                        (has_body & (~is_partial), 1),
-                        else_=0,
-                    )
-                ),
-                func.sum(
-                    case(
-                        (has_body & is_partial, 1),
-                        else_=0,
-                    )
-                ),
+    normalized_status = func.lower(func.trim(func.coalesce(Chapter.status, "")))
+    is_completed = normalized_status.in_(completed_statuses)
+    is_partial = normalized_status == "partial"
+
+    doc_stats: dict[str, tuple[bool, bool]] = {}
+    interpret_done_map: dict[str, bool] = {}
+    outline_tree_map: dict[str, bool] = {}
+    chapter_stats: dict[str, tuple[int, int, int]] = {}
+
+    for i in range(0, len(unique_ids), _WORKFLOW_CHUNK_SIZE):
+        chunk = unique_ids[i : i + _WORKFLOW_CHUNK_SIZE]
+
+        doc_rows = (
+            await db.execute(
+                select(
+                    Document.project_id,
+                    func.count(Document.id),
+                    func.sum(
+                        case(
+                            (_trimmed_len(Document.parsed_content) > 0, 1),
+                            else_=0,
+                        )
+                    ),
+                )
+                .where(
+                    Document.project_id.in_(chunk),
+                    Document.type == DocumentType.TENDER.value,
+                )
+                .group_by(Document.project_id)
             )
-            .where(Chapter.project_id.in_(project_ids))
-            .group_by(Chapter.project_id)
-        )
-    ).all()
-    chapter_stats = {
-        str(pid): (int(total or 0), int(generated or 0), int(partial or 0))
-        for pid, total, generated, partial in chapter_rows
-    }
+        ).all()
+        for pid, total, parsed in doc_rows:
+            doc_stats[str(pid)] = (int(total or 0) > 0, int(parsed or 0) > 0)
+
+        analysis_rows = (
+            await db.execute(
+                select(Analysis.project_id, Analysis.dimensions).where(
+                    Analysis.project_id.in_(chunk)
+                )
+            )
+        ).all()
+        for pid, dims in analysis_rows:
+            interpret_done_map[str(pid)] = _has_interpret_analysis(dims)
+
+        outline_rows = (
+            await db.execute(
+                select(Outline.project_id, Outline.tree).where(
+                    Outline.project_id.in_(chunk)
+                )
+            )
+        ).all()
+        for pid, tree in outline_rows:
+            outline_tree_map[str(pid)] = (
+                (isinstance(tree, dict) and bool(tree.get("chapters")))
+                or (isinstance(tree, list) and len(tree) > 0)
+            )
+
+        chapter_rows = (
+            await db.execute(
+                select(
+                    Chapter.project_id,
+                    func.count(Chapter.id),
+                    func.sum(
+                        case(
+                            (has_body & is_completed, 1),
+                            else_=0,
+                        )
+                    ),
+                    func.sum(
+                        case(
+                            (has_body & is_partial, 1),
+                            else_=0,
+                        )
+                    ),
+                )
+                .where(Chapter.project_id.in_(chunk))
+                .group_by(Chapter.project_id)
+            )
+        ).all()
+        for pid, total, generated, partial in chapter_rows:
+            chapter_stats[str(pid)] = (
+                int(total or 0),
+                int(generated or 0),
+                int(partial or 0),
+            )
 
     result: dict[str, dict[str, Any]] = {}
-    for pid in project_ids:
+    for pid in unique_ids:
         has_tender_doc, has_parsed_doc = doc_stats.get(pid, (False, False))
         interpret_completed = interpret_done_map.get(pid, False)
         total_chapters, generated_chapters, partial_chapters = chapter_stats.get(pid, (0, 0, 0))
@@ -224,7 +245,7 @@ async def build_projects_workflow(
             or generated_chapters > 0
             or partial_chapters > 0
         )
-        # 至少生成 1 个已完成（非 partial 草稿）章节正文后解锁第 3 步标书导出
+        # 至少生成 1 个已完成（对齐 COMPLETED_CHAPTER_STATUSES）章节正文后解锁第 3 步标书导出
         can_enter_export = can_enter_generate and generated_chapters > 0
         result[pid] = {
             "has_tender_doc": has_tender_doc,
@@ -238,9 +259,6 @@ async def build_projects_workflow(
             "can_enter_export": can_enter_export,
         }
     return result
-
-
-_ACTIVITY_CHUNK_SIZE = 500
 
 
 async def build_projects_last_activity(
@@ -1149,4 +1167,438 @@ def summarize_tender(
         summary["procurement_method"] = procurement_method
         summary["project_overview"] = project_overview[:300]
     return summary
+
+
+_CLONE_STRIPPED_OUTLINE_NODE_KEYS: frozenset[str] = frozenset({
+    "score_mapping",
+    "req_mapping",
+    "chapter_id",
+    "coverage",
+})
+_CLONE_STRIPPED_OUTLINE_TREE_KEYS: frozenset[str] = frozenset({
+    "score_mapping",
+    "coverage",
+    "tender_version",
+})
+
+
+def sync_project_name_in_config(
+    project: Project,
+    old_name: str,
+    new_name: str,
+) -> bool:
+    """重命名项目时同步协调未自定义独立名称的封面 project_name 与默认水印文案。"""
+    if not isinstance(project.config, dict):
+        return False
+
+    old_clean = (old_name or "").strip()
+    new_clean = (new_name or "").strip()
+    if not old_clean or not new_clean or old_clean == new_clean:
+        return False
+
+    cfg = copy.deepcopy(project.config)
+    changed = False
+
+    for cover_key in ("bid_cover", "cover"):
+        cover_obj = cfg.get(cover_key)
+        if isinstance(cover_obj, dict):
+            raw_cover_name = str(cover_obj.get("project_name") or "").strip()
+            if raw_cover_name and raw_cover_name == old_clean:
+                cover_obj["project_name"] = new_clean
+                changed = True
+
+    wm_obj = cfg.get("export_watermark")
+    if isinstance(wm_obj, dict):
+        from services.format.watermark import default_watermark_text
+
+        raw_wm_text = str(wm_obj.get("text") or "").strip()
+        if raw_wm_text and raw_wm_text == default_watermark_text(old_clean):
+            wm_obj["text"] = default_watermark_text(new_clean)
+            changed = True
+
+    if changed:
+        project.config = cfg
+    return changed
+
+
+def _collect_outline_node_ids(nodes: Any, out: set[str]) -> None:
+    if not isinstance(nodes, list):
+        return
+    for item in nodes:
+        if not isinstance(item, dict):
+            continue
+        raw_id = str(item.get("id") or "").strip()
+        if raw_id:
+            out.add(raw_id)
+        _collect_outline_node_ids(item.get("children"), out)
+
+
+def _new_clone_node_id(used_ids: set[str]) -> str:
+    while True:
+        cand = f"node_{uuid.uuid4().hex[:12]}"
+        if cand not in used_ids:
+            used_ids.add(cand)
+            return cand
+
+
+def _clone_outline_nodes_fresh(
+    nodes: list[Any],
+    used_ids: set[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """深拷贝大纲节点树并为所有层级生成全新唯一 node_id，剥离旧招标评分与条款绑定以防串标。"""
+    cloned_list: list[dict[str, Any]] = []
+    orig_top_ids: list[str] = []
+
+    def _clone_one(raw: dict[str, Any]) -> dict[str, Any]:
+        node_copy: dict[str, Any] = {}
+        for k, v in raw.items():
+            if k in _CLONE_STRIPPED_OUTLINE_NODE_KEYS:
+                continue
+            if k == "children":
+                continue
+            node_copy[k] = copy.deepcopy(v)
+        node_copy["id"] = _new_clone_node_id(used_ids)
+        raw_children = raw.get("children")
+        if isinstance(raw_children, list):
+            node_copy["children"] = [
+                _clone_one(child)
+                for child in raw_children
+                if isinstance(child, dict)
+            ]
+        return node_copy
+
+    for item in nodes:
+        if not isinstance(item, dict):
+            continue
+        orig_top_ids.append(str(item.get("id") or "").strip())
+        cloned_list.append(_clone_one(item))
+
+    return cloned_list, orig_top_ids
+
+
+def _build_cloned_project_base_config(
+    source_project: Project,
+    new_name: str,
+    *,
+    include_outline: bool,
+    include_chapter_content: bool,
+) -> dict[str, Any]:
+    """仅提取可安全复用的项目配置（企业档案、排版模板、封面与水印），严禁复制旧招标/解读/审查痕迹。"""
+    src_cfg = source_project.config if isinstance(source_project.config, dict) else {}
+    src_name = (source_project.name or "").strip()
+    new_cfg: dict[str, Any] = {}
+
+    profile_id = str(src_cfg.get("company_profile_id") or "").strip()
+    if profile_id:
+        new_cfg["company_profile_id"] = profile_id
+
+    export_template = str(src_cfg.get("export_template") or "").strip()
+    if export_template:
+        new_cfg["export_template"] = export_template
+
+    for cover_key in ("bid_cover", "cover"):
+        raw_cover = src_cfg.get(cover_key)
+        if isinstance(raw_cover, dict):
+            cloned_cover = copy.deepcopy(raw_cover)
+            raw_cover_name = str(cloned_cover.get("project_name") or "").strip()
+            if raw_cover_name and src_name and raw_cover_name == src_name:
+                cloned_cover["project_name"] = new_name
+            new_cfg[cover_key] = cloned_cover
+
+    raw_wm = src_cfg.get("export_watermark")
+    if isinstance(raw_wm, dict):
+        from services.format.watermark import default_watermark_text
+
+        cloned_wm = copy.deepcopy(raw_wm)
+        raw_wm_text = str(cloned_wm.get("text") or "").strip()
+        if raw_wm_text and src_name and raw_wm_text == default_watermark_text(src_name):
+            cloned_wm["text"] = default_watermark_text(new_name)
+        new_cfg["export_watermark"] = cloned_wm
+
+    new_cfg["cloned_from"] = {
+        "project_id": str(source_project.id),
+        "project_name": src_name,
+        "cloned_at": datetime.now().isoformat(timespec="seconds"),
+        "include_outline": bool(include_outline),
+        "include_chapter_content": bool(include_chapter_content),
+    }
+    return new_cfg
+
+
+async def clone_project_records(
+    db: AsyncSession,
+    source_project: Project,
+    *,
+    owner_user_id: str,
+    new_name: str,
+    include_outline: bool = True,
+    include_chapter_content: bool = False,
+) -> dict[str, Any]:
+    """克隆历史项目为全新独立项目（只 flush 不 commit）。
+
+    - 复用企业档案绑定、排版模板、封面与水印配置；
+    - 可选克隆大纲结构与空白 pending 章节骨架，或连同章节正文与 chapter_supplements 一并克隆；
+    - 所有大纲节点均生成全新 node_id 并重新绑定至新 chapter_id；
+    - 严禁复制旧项目的招标附件 Document、Analysis、CheckReport 及旧评分矩阵映射以防串标。
+    """
+    from services.company_vault import COMPLETED_CHAPTER_STATUSES
+
+    effective_include_outline = bool(include_outline)
+    effective_include_content = effective_include_outline and bool(include_chapter_content)
+
+    new_cfg = _build_cloned_project_base_config(
+        source_project,
+        new_name,
+        include_outline=effective_include_outline,
+        include_chapter_content=effective_include_content,
+    )
+
+    new_project = Project(
+        name=new_name,
+        status=ProjectStatus.CREATED.value,
+        user_id=owner_user_id,
+        tender_doc_id=None,
+        config=new_cfg,
+    )
+    db.add(new_project)
+    await db.flush()
+
+    new_outline: Outline | None = None
+    cloned_chapters: list[Chapter] = []
+    old_to_new_chapter_id: dict[str, str] = {}
+    cloned_content_count = 0
+    completed_chapters_count = 0
+    cloned_sups: dict[str, str] = {}
+
+    if effective_include_outline:
+        source_outline = (
+            await db.execute(
+                select(Outline).where(Outline.project_id == source_project.id)
+            )
+        ).scalar_one_or_none()
+        source_chapters = list(
+            (
+                await db.execute(
+                    select(Chapter)
+                    .where(Chapter.project_id == source_project.id)
+                    .order_by(Chapter.sort_order.asc(), Chapter.created_at.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        # 提取旧 Outline.score_mapping['chapters'] 中的 chapter_id -> node_id 映射
+        old_ch_node_id: dict[str, str] = {}
+        used_node_ids: set[str] = set()
+        if source_outline is not None and isinstance(source_outline.score_mapping, dict):
+            old_ch_map = source_outline.score_mapping.get("chapters")
+            if isinstance(old_ch_map, dict):
+                for cid, meta in old_ch_map.items():
+                    if isinstance(meta, dict):
+                        nid = str(meta.get("node_id") or "").strip()
+                        if nid:
+                            old_ch_node_id[str(cid)] = nid
+                            used_node_ids.add(nid)
+
+        raw_tree = source_outline.tree if source_outline is not None else None
+        raw_top_nodes: list[Any] = []
+        if isinstance(raw_tree, dict) and isinstance(raw_tree.get("chapters"), list):
+            raw_top_nodes = raw_tree["chapters"]
+        elif isinstance(raw_tree, list):
+            raw_top_nodes = raw_tree
+
+        _collect_outline_node_ids(raw_top_nodes, used_node_ids)
+
+        cloned_top_nodes: list[dict[str, Any]] = []
+        matched_source_chapters: list[Chapter | None] = []
+
+        if raw_top_nodes:
+            cloned_top_nodes, orig_top_ids = _clone_outline_nodes_fresh(
+                raw_top_nodes,
+                used_node_ids,
+            )
+            by_node_id: dict[str, list[Chapter]] = defaultdict(list)
+            unmapped_by_title: dict[str, list[Chapter]] = defaultdict(list)
+            all_by_title: dict[str, list[Chapter]] = defaultdict(list)
+            for ch in source_chapters:
+                title_key = (ch.title or "").strip()
+                all_by_title[title_key].append(ch)
+                old_nid = old_ch_node_id.get(str(ch.id), "")
+                if old_nid:
+                    by_node_id[old_nid].append(ch)
+                else:
+                    unmapped_by_title[title_key].append(ch)
+
+            used_src_ids: set[str] = set()
+            matched_source_chapters = [None] * len(cloned_top_nodes)
+
+            # 第一遍：优先按旧 node_id 精确绑定原章节
+            for i, old_nid in enumerate(orig_top_ids):
+                if not old_nid:
+                    continue
+                queue = by_node_id.get(old_nid)
+                while queue:
+                    cand = queue.pop(0)
+                    if str(cand.id) not in used_src_ids:
+                        matched_source_chapters[i] = cand
+                        used_src_ids.add(str(cand.id))
+                        break
+
+            # 第二遍：对旧库无 node_id 映射的章节按标题队列回退匹配
+            for i, node in enumerate(cloned_top_nodes):
+                if matched_source_chapters[i] is not None:
+                    continue
+                title_key = str(node.get("title") or "").strip()
+                for bucket in (unmapped_by_title, all_by_title):
+                    queue = bucket.get(title_key)
+                    if not queue:
+                        continue
+                    while queue:
+                        cand = queue.pop(0)
+                        if str(cand.id) not in used_src_ids:
+                            matched_source_chapters[i] = cand
+                            used_src_ids.add(str(cand.id))
+                            break
+                    if matched_source_chapters[i] is not None:
+                        break
+
+            # 第三遍：数量完全一致时按排序兜底
+            if len(cloned_top_nodes) == len(source_chapters):
+                for i in range(len(cloned_top_nodes)):
+                    if matched_source_chapters[i] is None:
+                        cand = source_chapters[i]
+                        if str(cand.id) not in used_src_ids:
+                            matched_source_chapters[i] = cand
+                            used_src_ids.add(str(cand.id))
+        elif source_chapters:
+            # 兼容仅有 Chapter 记录、无 Outline.tree 的历史项目
+            for idx, src_ch in enumerate(source_chapters):
+                cloned_top_nodes.append(
+                    {
+                        "id": _new_clone_node_id(used_node_ids),
+                        "title": (src_ch.title or f"章节 {idx + 1}").strip(),
+                        "level": 1,
+                        "children": [],
+                    }
+                )
+                matched_source_chapters.append(src_ch)
+
+        if cloned_top_nodes or source_outline is not None:
+            cloned_tree: dict[str, Any] = {}
+            if isinstance(raw_tree, dict):
+                for k, v in raw_tree.items():
+                    if k in _CLONE_STRIPPED_OUTLINE_TREE_KEYS or k == "chapters":
+                        continue
+                    cloned_tree[k] = copy.deepcopy(v)
+            cloned_tree["chapters"] = cloned_top_nodes
+
+            new_outline = Outline(
+                project_id=new_project.id,
+                mode=(source_outline.mode if source_outline and source_outline.mode else "aligned"),
+                tree=cloned_tree,
+                score_mapping={},
+                reviewed=False,
+            )
+            db.add(new_outline)
+            await db.flush()
+
+            node_chapter_pairs: list[tuple[Chapter, dict[str, Any], Chapter | None]] = []
+            for idx, node in enumerate(cloned_top_nodes):
+                src_ch = matched_source_chapters[idx] if idx < len(matched_source_chapters) else None
+                title = str(
+                    node.get("title")
+                    or (src_ch.title if src_ch is not None else "")
+                    or f"章节 {idx + 1}"
+                ).strip()
+                mode = (src_ch.mode if src_ch is not None and src_ch.mode else "A")
+
+                ch_content: str | None = None
+                ch_word_count = 0
+                ch_status = "pending"
+
+                if effective_include_content and src_ch is not None:
+                    raw_body = str(src_ch.content or "")
+                    if raw_body.strip():
+                        ch_content = raw_body
+                        ch_word_count = (
+                            int(src_ch.word_count)
+                            if src_ch.word_count and int(src_ch.word_count) > 0
+                            else len(raw_body.strip())
+                        )
+                        src_st = str(src_ch.status or "").strip().lower()
+                        if src_st in COMPLETED_CHAPTER_STATUSES:
+                            ch_status = src_st
+                            completed_chapters_count += 1
+                        elif src_st == "generating":
+                            # 原项目运行中状态不可直接沿用到副本，降级为 partial 草稿
+                            ch_status = "partial"
+                        elif src_st:
+                            ch_status = src_st
+                        else:
+                            ch_status = "pending"
+                        cloned_content_count += 1
+
+                new_ch = Chapter(
+                    project_id=new_project.id,
+                    outline_id=new_outline.id,
+                    title=title,
+                    content=ch_content,
+                    mode=mode,
+                    status=ch_status,
+                    word_count=ch_word_count,
+                    sort_order=idx,
+                )
+                db.add(new_ch)
+                cloned_chapters.append(new_ch)
+                node_chapter_pairs.append((new_ch, node, src_ch))
+
+            await db.flush()
+
+            new_chapter_meta_map: dict[str, dict[str, Any]] = {}
+            for new_ch, node, src_ch in node_chapter_pairs:
+                new_cid = str(new_ch.id)
+                if src_ch is not None:
+                    old_to_new_chapter_id[str(src_ch.id)] = new_cid
+                meta: dict[str, Any] = {
+                    "node_id": str(node["id"]),
+                    "title": new_ch.title,
+                }
+                if node.get("chapter_type"):
+                    meta["chapter_type"] = str(node["chapter_type"])
+                if node.get("target_words") is not None:
+                    meta["target_words"] = node["target_words"]
+                new_chapter_meta_map[new_cid] = meta
+
+            new_outline.score_mapping = {"chapters": new_chapter_meta_map}
+
+            if effective_include_content:
+                src_cfg = source_project.config if isinstance(source_project.config, dict) else {}
+                raw_sups = src_cfg.get("chapter_supplements")
+                if isinstance(raw_sups, dict):
+                    for old_cid, raw_text in raw_sups.items():
+                        new_cid = old_to_new_chapter_id.get(str(old_cid))
+                        if new_cid and raw_text is not None and str(raw_text).strip():
+                            cloned_sups[new_cid] = str(raw_text)
+                    if cloned_sups:
+                        updated_cfg = dict(new_project.config or {})
+                        updated_cfg["chapter_supplements"] = cloned_sups
+                        new_project.config = updated_cfg
+
+            if completed_chapters_count > 0:
+                new_project.status = ProjectStatus.GENERATING.value
+            elif cloned_top_nodes or cloned_chapters:
+                new_project.status = ProjectStatus.OUTLINING.value
+
+            await db.flush()
+
+    return {
+        "project": new_project,
+        "outline": new_outline,
+        "chapters": cloned_chapters,
+        "chapter_id_map": old_to_new_chapter_id,
+        "cloned_chapters_count": len(cloned_chapters),
+        "cloned_content_chapters_count": cloned_content_count,
+        "cloned_supplements_count": len(cloned_sups),
+    }
 

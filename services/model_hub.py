@@ -159,6 +159,7 @@ class ResolvedProviderConfig:
     enabled: bool = True
     is_builtin: bool = False
     sort_order: int = 100
+    capability: str = ""
 
     @property
     def custom_headers(self) -> dict[str, str]:
@@ -166,6 +167,11 @@ class ResolvedProviderConfig:
 
     @property
     def configured(self) -> bool:
+        if not self.enabled:
+            return False
+        req_cap = (self.capability or "").strip().lower()
+        if req_cap and req_cap not in normalize_capabilities(self.capabilities):
+            return False
         return is_provider_configured(
             self.provider_id,
             self.api_base,
@@ -378,6 +384,8 @@ def _record_to_resolved(
     rec: _ProviderRecord,
     model: str = "",
     binding_config: dict[str, Any] | None = None,
+    *,
+    capability: str = "",
 ) -> ResolvedProviderConfig:
     return ResolvedProviderConfig(
         provider_id=rec.id,
@@ -391,9 +399,10 @@ def _record_to_resolved(
         extra=dict(rec.extra),
         binding_config=dict(binding_config or {}),
         models={k: list(v) for k, v in rec.models.items()},
-        enabled=rec.enabled,
+        enabled=bool(rec.enabled),
         is_builtin=rec.is_builtin,
         sort_order=rec.sort_order,
+        capability=(capability or "").strip().lower(),
     )
 
 
@@ -476,8 +485,10 @@ def _resolve_from_maps(
                 capabilities=list(preset["capabilities"]),
                 extra=dict(preset.get("extra") or {}),
                 binding_config=b_cfg,
+                enabled=True,
                 is_builtin=True,
                 sort_order=preset["sort_order"],
+                capability=cap,
             )
         return ResolvedProviderConfig(
             provider_id=target_pid,
@@ -490,7 +501,9 @@ def _resolve_from_maps(
             capabilities=[cap],
             extra={},
             binding_config=b_cfg,
+            enabled=True,
             is_builtin=False,
+            capability=cap,
         )
 
     explicit_model = (model or "").strip()
@@ -503,7 +516,7 @@ def _resolve_from_maps(
     else:
         resolved_model = ""
 
-    return _record_to_resolved(rec, model=resolved_model, binding_config=b_cfg)
+    return _record_to_resolved(rec, model=resolved_model, binding_config=b_cfg, capability=cap)
 
 
 def resolve_capability(
@@ -600,7 +613,12 @@ def list_provider_snapshots(
         elif cap_filter == "image":
             b_cfg = _merge_binding_config("image", b.config if b else None)
 
-        resolved = _record_to_resolved(rec, model=model, binding_config=b_cfg)
+        resolved = _record_to_resolved(
+            rec,
+            model=model,
+            binding_config=b_cfg,
+            capability=cap_filter or "",
+        )
         if configured_only and not resolved.configured:
             continue
         results.append(resolved)

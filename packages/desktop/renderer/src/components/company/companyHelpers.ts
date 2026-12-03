@@ -631,7 +631,9 @@ const ALLOWED_ROUTE_PREFIXES = [
   '/export',
   '/check',
   '/format',
+  '/template-filler',
   '/settings',
+  '/admin',
 ];
 
 const ALLOWED_ASSISTANT_PATHNAMES = new Set<string>(ALLOWED_ROUTE_PREFIXES);
@@ -644,8 +646,10 @@ const ALLOWED_ASSISTANT_QUERY_KEYS_BY_PATH: Record<string, Set<string>> = {
   '/export': new Set(['tab', 'view']),
   '/check': new Set(['mode', 'tab', 'view']),
   '/format': new Set(['tab', 'mode', 'view']),
+  '/template-filler': new Set(['tab', 'view']),
   '/knowledge': new Set(['tab', 'section', 'slot', 'suggest_kb']),
   '/settings': new Set(['tab', 'view', 'section']),
+  '/admin': new Set(['tab', 'sub']),
 };
 
 const ALLOWED_ASSISTANT_QUERY_VALUES: Record<string, Set<string>> = {
@@ -668,6 +672,7 @@ const ALLOWED_ASSISTANT_QUERY_VALUES: Record<string, Set<string>> = {
     'connection',
   ]),
   '/settings:view': new Set(['agents', 'skills']),
+  '/admin:tab': new Set(['overview', 'projects', 'usage', 'members']),
 };
 
 const SAFE_ASSISTANT_SLUG_RE = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -719,6 +724,38 @@ function hasForbiddenDecodedValueToken(val: string): boolean {
     // 已解码文本中的普通百分号按字面保留（非 suggest_kb 字段会被白名单正则拦截）
   }
   return false;
+}
+
+export interface AssistantHistorySourceItem {
+  role: 'user' | 'assistant';
+  content: string;
+  failed?: boolean;
+}
+
+/** 构造发送给后端的干净对话历史：过滤失败与孤立未回复的 user 消息，确保严格 user/assistant 交替。 */
+export function buildCleanAssistantHistory(
+  messages: readonly AssistantHistorySourceItem[],
+  maxTurns: number = 8,
+): AssistantHistoryItem[] {
+  const deduped: AssistantHistoryItem[] = [];
+  for (const item of messages) {
+    if (!item || item.failed) continue;
+    const content = String(item.content || '').trim();
+    if (!content) continue;
+    if (deduped.length > 0 && deduped[deduped.length - 1].role === item.role) {
+      deduped[deduped.length - 1] = { role: item.role, content };
+    } else {
+      deduped.push({ role: item.role, content });
+    }
+  }
+  while (deduped.length > 0 && deduped[deduped.length - 1].role === 'user') {
+    deduped.pop();
+  }
+  const sliced = maxTurns > 0 ? deduped.slice(-maxTurns) : [];
+  while (sliced.length > 0 && sliced[0].role === 'assistant') {
+    sliced.shift();
+  }
+  return sliced;
 }
 
 export function normalizeAssistantActionRoute(rawRoute?: string | null): string {

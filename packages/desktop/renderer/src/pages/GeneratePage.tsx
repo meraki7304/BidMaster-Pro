@@ -681,6 +681,216 @@ function SortableOutlineItemWrapper({
 
 const STANDALONE_FIG_RE = /^[\[【]插图(?:位置)?[：:\s]*([^\]】]*)[\]】]$/;
 const INLINE_FIG_RE = /[\[【]插图(?:位置)?[：:\s]*([^\]】]+)[\]】]/;
+const ANY_FIG_PLACEHOLDER_RE = /[\[【]插图(?:位置)?(?:[：:\s][^\]】]*)?[\]】]/;
+
+export type GenerateToolDrawer =
+  | 'none'
+  | 'hints'
+  | 'supplement'
+  | 'revision'
+  | 'expand'
+  | 'illustration'
+  | 'versions';
+
+export interface ChapterIllustrationVersionItem {
+  version_id: string;
+  prompt: string;
+  created_at: string;
+  data_url: string;
+  is_current?: boolean;
+}
+
+export function hasIllustrationPlaceholder(content: string): boolean {
+  if (!content) return false;
+  return ANY_FIG_PLACEHOLDER_RE.test(content);
+}
+
+export function resolvePreviewIllustrationUrl(
+  content: string,
+  illustrationUrl: string,
+  isSubsectionMode: boolean,
+): string {
+  if (!illustrationUrl) return '';
+  if (!isSubsectionMode) return illustrationUrl;
+  return hasIllustrationPlaceholder(content) ? illustrationUrl : '';
+}
+
+export function normalizeGenerateChapterTitle(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/[《》「」【】\[\]()（）]/g, ' ')
+    .replace(/第\s*\d+\s*页|p\.?\s*\d+/gi, ' ')
+    .replace(/^第[一二三四五六七八九十百零\d]+[章节篇部分条]\s*/i, '')
+    .replace(/^(?:\d+(?:\.\d+)*|[一二三四五六七八九十百零]+)[、.．:：\s-]+/, '')
+    .replace(/[\s·•\-—_:：,，。；;]+/g, '')
+    .toLowerCase();
+}
+
+export function matchChapterForJump<
+  T extends {
+    id: string;
+    title: string;
+    subsections?: Array<{ sub_node_id: string; title: string }>;
+  },
+>(
+  chapters: T[],
+  query: {
+    chapterId?: string;
+    chapterTitle?: string;
+    subNodeId?: string;
+  },
+): { chapter: T | null; subNodeId: string | null } {
+  const reqId = String(query.chapterId || '').trim();
+  const reqTitle = String(query.chapterTitle || '').trim();
+  const reqSubId = String(query.subNodeId || '').trim();
+
+  if (reqId) {
+    const exactById = chapters.find((c) => c.id === reqId) || null;
+    if (exactById) {
+      return { chapter: exactById, subNodeId: reqSubId || null };
+    }
+  }
+
+  if (reqSubId) {
+    for (const ch of chapters) {
+      if (Array.isArray(ch.subsections) && ch.subsections.some((s) => s.sub_node_id === reqSubId)) {
+        return { chapter: ch, subNodeId: reqSubId };
+      }
+    }
+  }
+
+  if (!reqTitle || chapters.length === 0) {
+    return { chapter: null, subNodeId: reqSubId || null };
+  }
+
+  const reqLower = reqTitle.toLowerCase();
+  const reqNorm = normalizeGenerateChapterTitle(reqTitle);
+  const segs = [reqTitle, ...reqTitle.split(/[·/→>—\-｜|、；;，,]/).map((s) => s.trim()).filter(Boolean)];
+
+  let bestScore = 0;
+  let bestChapter: T | null = null;
+  let bestSubId: string | null = reqSubId || null;
+
+  const scoreTitle = (candRaw: string, targetTitle: string, isSub: boolean): number => {
+    const cLow = candRaw.trim().toLowerCase();
+    const tLow = targetTitle.trim().toLowerCase();
+    if (!cLow || !tLow) return 0;
+    const subBonus = isSub ? 4 : 0;
+    if (cLow === tLow) return 120 + subBonus;
+    const cNorm = normalizeGenerateChapterTitle(candRaw);
+    const tNorm = normalizeGenerateChapterTitle(targetTitle);
+    if (!cNorm || !tNorm) return 0;
+    if (cNorm === tNorm) return 105 + subBonus;
+    if (tNorm.length >= 2 && cNorm.includes(tNorm)) return 80 + Math.min(20, tNorm.length * 2) + subBonus;
+    if (cNorm.length >= 2 && tNorm.includes(cNorm)) return 70 + Math.min(20, cNorm.length * 2) + subBonus;
+    const tokens = candRaw
+      .split(/[\s、,，。；;：:()（）【】《》「」\-—/·]+/)
+      .map((t) => normalizeGenerateChapterTitle(t))
+      .filter((t) => t.length >= 2);
+    let overlap = 0;
+    for (const tok of tokens) {
+      if (tNorm.includes(tok)) overlap += Math.min(12, tok.length * 3);
+    }
+    return overlap >= 6 ? 40 + Math.min(35, overlap) + subBonus : 0;
+  };
+
+  for (const ch of chapters) {
+    if (ch.title.trim().toLowerCase() === reqLower || (reqNorm && normalizeGenerateChapterTitle(ch.title) === reqNorm)) {
+      return { chapter: ch, subNodeId: reqSubId || null };
+    }
+  }
+
+  for (const seg of segs) {
+    for (const ch of chapters) {
+      const chScore = scoreTitle(seg, ch.title, false);
+      if (chScore > bestScore) {
+        bestScore = chScore;
+        bestChapter = ch;
+        bestSubId = reqSubId || null;
+      }
+      if (Array.isArray(ch.subsections)) {
+        for (const sub of ch.subsections) {
+          const subScore = scoreTitle(seg, sub.title, true);
+          if (subScore > bestScore) {
+            bestScore = subScore;
+            bestChapter = ch;
+            bestSubId = reqSubId || sub.sub_node_id;
+          }
+        }
+      }
+    }
+  }
+
+  return bestScore >= 46 && bestChapter
+    ? { chapter: bestChapter, subNodeId: bestSubId }
+    : { chapter: null, subNodeId: reqSubId || null };
+}
+
+export function computeTextareaHighlightScrollTop(
+  content: string,
+  matchIndex: number,
+  metrics: {
+    lineHeightPx: number;
+    clientHeightPx: number;
+    paddingTopPx?: number;
+    scrollHeightPx?: number;
+    charsPerLine?: number;
+  },
+): number {
+  const safeIdx = Math.max(0, Math.min(content.length, Math.floor(matchIndex)));
+  const prefix = content.slice(0, safeIdx);
+  const logicalLines = prefix.split('\n');
+  const charsPerLine =
+    typeof metrics.charsPerLine === 'number' && metrics.charsPerLine > 0
+      ? Math.floor(metrics.charsPerLine)
+      : 0;
+  let visualLineIndex = 0;
+  if (charsPerLine > 0) {
+    for (let i = 0; i < logicalLines.length - 1; i++) {
+      visualLineIndex += Math.max(1, Math.ceil(Math.max(1, logicalLines[i].length) / charsPerLine));
+    }
+    const lastLineLen = logicalLines[logicalLines.length - 1]?.length || 0;
+    visualLineIndex += Math.floor(lastLineLen / charsPerLine);
+  } else {
+    visualLineIndex = Math.max(0, logicalLines.length - 1);
+  }
+  const lineHeight = Math.max(12, Number(metrics.lineHeightPx) || 24);
+  const clientHeight = Math.max(80, Number(metrics.clientHeightPx) || 400);
+  const paddingTop = Math.max(0, Number(metrics.paddingTopPx) || 0);
+  const targetY = paddingTop + visualLineIndex * lineHeight;
+  let scrollTop = Math.max(0, Math.round(targetY - clientHeight / 3));
+  if (
+    typeof metrics.scrollHeightPx === 'number' &&
+    Number.isFinite(metrics.scrollHeightPx) &&
+    metrics.scrollHeightPx > clientHeight
+  ) {
+    scrollTop = Math.min(scrollTop, Math.max(0, Math.round(metrics.scrollHeightPx - clientHeight)));
+  }
+  return scrollTop;
+}
+
+export function resolveToolDrawerAfterChapterSwitch(
+  currentDrawer: GenerateToolDrawer,
+  options: {
+    pendingJumpDrawer?: 'supplement' | 'revision' | null;
+    hasCompletedExpand?: boolean;
+  },
+): GenerateToolDrawer {
+  if (options.pendingJumpDrawer === 'supplement' || options.pendingJumpDrawer === 'revision') {
+    return options.pendingJumpDrawer;
+  }
+  return currentDrawer === 'expand' && options.hasCompletedExpand ? 'expand' : 'none';
+}
+
+export function shouldApplySubsectionGenToEditor(
+  reqChapterId: string,
+  reqSubId: string,
+  currentChapterId: string,
+  currentSubId: string | null,
+): boolean {
+  return Boolean(reqChapterId && reqSubId && currentChapterId === reqChapterId && currentSubId === reqSubId);
+}
 const SUB_HEADING_PREVIEW_RE =
   /^(?:[一二三四五六七八九十]+[、.．]\s*\S|（[一二三四五六七八九十]+）\s*\S|\d+(?:\.\d+)*[.．、\s]+\S|#{1,4}\s+\S)/;
 
@@ -760,6 +970,7 @@ function ChapterRichPreview({
   content,
   chapterTitle,
   illustrationUrl,
+  isSubsectionMode = false,
   aiImageLoading,
   canWriteCompany = true,
   onGenerateForPlaceholder,
@@ -770,6 +981,7 @@ function ChapterRichPreview({
   content: string;
   chapterTitle: string;
   illustrationUrl: string;
+  isSubsectionMode?: boolean;
   aiImageLoading: boolean;
   canWriteCompany?: boolean;
   onGenerateForPlaceholder: (suggestedTitle: string) => void;
@@ -1019,7 +1231,7 @@ function ChapterRichPreview({
     flushTable('tbl-end');
   }
 
-  if (illustrationUrl && !figureRendered) {
+  if (illustrationUrl && !figureRendered && !isSubsectionMode) {
     blocks.push(renderFigureSlot(`${chapterTitle || '本章'}示意图`, 'fig-end'));
   }
 
@@ -1568,7 +1780,24 @@ export default function GeneratePage() {
   const requestedTab = searchParams.get('tab');
   const requestedDrawer = searchParams.get('drawer');
   const requestedChapterId = searchParams.get('chapterId')?.trim() || '';
+  const requestedChapterTitle = searchParams.get('chapterTitle')?.trim() || '';
+  const requestedSubNodeId = searchParams.get('subNodeId')?.trim() || '';
   const requestedHighlight = searchParams.get('highlight')?.trim() || '';
+  const requestedRevision = searchParams.get('revision')?.trim() || '';
+  const requestedJumpDrawer: 'supplement' | 'revision' | null =
+    requestedDrawer === 'supplement' || requestedDrawer === 'revision'
+      ? requestedDrawer
+      : requestedRevision
+        ? 'revision'
+        : null;
+  const hasGenerateJumpParam =
+    requestedTab === 'generate' ||
+    Boolean(requestedJumpDrawer) ||
+    Boolean(requestedChapterId) ||
+    Boolean(requestedChapterTitle) ||
+    Boolean(requestedSubNodeId) ||
+    Boolean(requestedHighlight) ||
+    Boolean(requestedRevision);
   const { currentProjectId, projects, refreshProjects, user, authRequired } = useAppStore();
   const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
   const canWriteCompany = hasPermission(user, 'company.write', authRequired);
@@ -1578,9 +1807,7 @@ export default function GeneratePage() {
     [projects, selectedProjectId],
   );
   const [activeSection, setActiveSection] = useState<'outline' | 'generate'>(() =>
-    requestedTab === 'generate' || requestedDrawer === 'supplement' || Boolean(requestedChapterId)
-      ? 'generate'
-      : 'outline',
+    hasGenerateJumpParam ? 'generate' : 'outline',
   );
   const [error, setError] = useState<string>('');
   const errorBarRef = useRef<HTMLDivElement | null>(null);
@@ -1687,8 +1914,18 @@ export default function GeneratePage() {
   const [pendingHighlight, setPendingHighlight] = useState<{
     chapterId: string;
     marker: string;
+    subNodeId?: string;
   } | null>(null);
-  const pendingEditorSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const pendingEditorSelectionRef = useRef<{ start: number; end: number; content?: string } | null>(null);
+  // 跨页跳转一次性意图缓存：确保 selectedChapterId 切换 useEffect 不会把 URL 刚打开的抽屉和预填意见重置掉
+  const pendingJumpIntentRef = useRef<{
+    chapterId: string;
+    drawer?: 'supplement' | 'revision' | null;
+    revision?: string;
+    subNodeId?: string | null;
+  } | null>(null);
+  // 记录 selectedChapterId 加载 effect 最近一次已执行的章节，消除首次挂载同批次 commit 顺序竞争
+  const lastChapterEffectIdRef = useRef<string>('');
   const [genMode, setGenMode] = useState<string>(
     () => usePreferencesStore.getState().defaultGenMode,
   );
@@ -1703,9 +1940,9 @@ export default function GeneratePage() {
   const [chapterHints, setChapterHints] = useState<ChapterHints | null>(null);
   const [chapterHasIllustration, setChapterHasIllustration] = useState(false);
   const [chapterIllustrationUrl, setChapterIllustrationUrl] = useState<string>('');
-  const [activeToolDrawer, setActiveToolDrawer] = useState<
-    'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration' | 'versions'
-  >(() => (requestedDrawer === 'supplement' ? 'supplement' : 'none'));
+  const [activeToolDrawer, setActiveToolDrawer] = useState<GenerateToolDrawer>(
+    () => requestedJumpDrawer || 'none',
+  );
   const [showPlaceholderMenu, setShowPlaceholderMenu] = useState(false);
   const [placeholderMenuTab, setPlaceholderMenuTab] = useState<'company' | 'cert'>('company');
   // 手机端目录行“更多操作”菜单里选了重命名 / 添加子章节：菜单关闭后把焦点交给新出现的章节名输入框
@@ -1973,6 +2210,22 @@ export default function GeneratePage() {
   const [aiImageHistoryByChapter, setAiImageHistoryByChapter] = useState<
     Record<string, Array<{ prompt: string; url: string; timestamp: number }>>
   >({});
+  // D1: 后端磁盘持久化的配图多版本历史、微调重绘意见、移除/回退操作态
+  const [illustrationVersionsByChapter, setIllustrationVersionsByChapter] = useState<
+    Record<string, ChapterIllustrationVersionItem[]>
+  >({});
+  const [illustrationVersionsLoading, setIllustrationVersionsLoading] = useState(false);
+  const [illustrationRemoving, setIllustrationRemoving] = useState(false);
+  const [illustrationRestoringVersionId, setIllustrationRestoringVersionId] = useState<string | null>(null);
+  const [aiImageRefinementByChapter, setAiImageRefinementByChapter] = useState<Record<string, string>>({});
+  const aiImageRefinement = aiImageRefinementByChapter[currentAiImageKey] ?? '';
+  const setAiImageRefinement = useCallback((nextText: string) => {
+    const key = selectedChapterIdRef.current || '__project__';
+    setAiImageRefinementByChapter((prev) => ({ ...prev, [key]: nextText }));
+  }, []);
+  const chapterIllustrationVersions = selectedChapterId
+    ? (illustrationVersionsByChapter[selectedChapterId] || [])
+    : [];
   const currentAiImageTask = aiImageTasksByChapter[currentAiImageKey] || null;
   const aiImageLoading = Boolean(
     currentAiImageTask || aiImageSyncPendingByChapter[currentAiImageKey],
@@ -3609,6 +3862,48 @@ export default function GeneratePage() {
     [],
   );
 
+  const loadChapterIllustrationVersions = useCallback(
+    async (projectId: string, chapterId: string, expectedProjSeq?: number) => {
+      if (!projectId || !chapterId) return;
+      const reqSeq = expectedProjSeq ?? projectSeqRef.current;
+      setIllustrationVersionsLoading(true);
+      try {
+        const res = await api.get<{
+          success?: boolean;
+          has_illustration?: boolean;
+          illustration_data_url?: string | null;
+          versions?: ChapterIllustrationVersionItem[];
+        }>(`/generate/${projectId}/content/${chapterId}/illustration/versions`);
+        if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) {
+          return;
+        }
+        const versions = Array.isArray(res.data?.versions) ? res.data.versions : [];
+        setIllustrationVersionsByChapter((prev) => ({ ...prev, [chapterId]: versions }));
+        if (selectedChapterIdRef.current === chapterId) {
+          const hasIll = Boolean(res.data?.has_illustration);
+          const dataUrl = String(res.data?.illustration_data_url || '');
+          setChapterHasIllustration(hasIll);
+          setChapterIllustrationUrl(hasIll ? dataUrl : '');
+          if (!hasIll) {
+            setAiImageResultByChapter((prev) => {
+              if (!(chapterId in prev)) return prev;
+              const next = { ...prev };
+              delete next[chapterId];
+              return next;
+            });
+          }
+        }
+      } catch {
+        // 静默忽略配图历史加载失败，不影响章节正文展示
+      } finally {
+        if (reqSeq === projectSeqRef.current && selectedProjectIdRef.current === projectId) {
+          setIllustrationVersionsLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
   const pollAiImageTask = useCallback(
     async (
       projectId: string,
@@ -3760,6 +4055,9 @@ export default function GeneratePage() {
 
               if (projectId) {
                 void loadChapters(projectId);
+                if (chapterId && boundOk) {
+                  void loadChapterIllustrationVersions(projectId, chapterId, reqSeq);
+                }
               }
               const isSameChapter = !chapterId || selectedChapterIdRef.current === chapterId;
               if (isSameChapter) {
@@ -3828,6 +4126,7 @@ export default function GeneratePage() {
     },
     [
       loadChapters,
+      loadChapterIllustrationVersions,
       refreshSelectedChapterContent,
       syncAiImageTasksByChapter,
       setChapterAiImageSyncPending,
@@ -4223,7 +4522,7 @@ export default function GeneratePage() {
 
         // 1) 大纲生成任务恢复 / 终态错误回显
         if (activeOutline) {
-          if (!requestedTab && !requestedChapterId && !activeBatch && activeChapters.length === 0) {
+          if (!requestedTab && !hasGenerateJumpParam && !activeBatch && activeChapters.length === 0) {
             setActiveSection('outline');
           }
           void pollOutlineTask(projectId, activeOutline.task_id, reqSeq, activeOutline);
@@ -4318,7 +4617,7 @@ export default function GeneratePage() {
           syncActiveChapterTasks(nextMap);
           const activeIds = Object.keys(nextMap);
           if (activeIds.length > 0) {
-            if (!requestedTab && !requestedChapterId) {
+            if (!requestedTab && !hasGenerateJumpParam) {
               setActiveSection('generate');
             }
             const targetFocusId =
@@ -4371,7 +4670,7 @@ export default function GeneratePage() {
 
         // 5) 标准目录骨架异步生成任务恢复 / 终态回显
         if (activeStructure) {
-          if (!requestedTab && !requestedChapterId && !activeBatch && activeChapters.length === 0) {
+          if (!requestedTab && !hasGenerateJumpParam && !activeBatch && activeChapters.length === 0) {
             setActiveSection('outline');
           }
           setShowTemplateDrawer(true);
@@ -4499,7 +4798,7 @@ export default function GeneratePage() {
     },
     [
       requestedTab,
-      requestedChapterId,
+      hasGenerateJumpParam,
       pollOutlineTask,
       pollPipelineTask,
       pollBatchTask,
@@ -4616,6 +4915,13 @@ export default function GeneratePage() {
     setSubsectionRevisionInstruction('');
     setPendingHighlight(null);
     pendingEditorSelectionRef.current = null;
+    pendingJumpIntentRef.current = null;
+    lastChapterEffectIdRef.current = '';
+    setIllustrationVersionsByChapter({});
+    setIllustrationVersionsLoading(false);
+    setIllustrationRemoving(false);
+    setIllustrationRestoringVersionId(null);
+    setAiImageRefinementByChapter({});
     setChapterLoading(false);
     setStreamContent('');
     setStreamProgressMessage('');
@@ -4675,7 +4981,7 @@ export default function GeneratePage() {
           }
         : null;
 
-    if (!requestedTab && requestedDrawer !== 'supplement' && !requestedChapterId) {
+    if (!requestedTab && !hasGenerateJumpParam) {
       setActiveSection(snap?.activeSection === 'generate' ? 'generate' : 'outline');
     }
     const latestPrefs = usePreferencesStore.getState();
@@ -4702,7 +5008,7 @@ export default function GeneratePage() {
     if (typeof snap?.aiImageProvider === 'string') {
       setAiImageProvider(snap.aiImageProvider);
     }
-    if (snap?.activeToolDrawer && requestedDrawer !== 'supplement') {
+    if (snap?.activeToolDrawer && !requestedJumpDrawer) {
       setActiveToolDrawer(snap.activeToolDrawer);
     }
     setShowPipelinePanel(Boolean(snap?.showPipelinePanel));
@@ -4823,20 +5129,32 @@ export default function GeneratePage() {
     refreshSelectedChapterContent,
   ]);
 
-  // 响应 URL ?tab=generate / ?tab=outline、?drawer=supplement 及 ?chapterId=&highlight= 参数（如从导出页定位清单或归类助手直达指定章节）
+  // 响应跨页整改直达 URL 参数（?tab=generate&chapterId=...&chapterTitle=...&subNodeId=...&highlight=...&drawer=supplement|revision&revision=...）
   useEffect(() => {
-    if (!requestedTab && !requestedDrawer && !requestedChapterId && !requestedHighlight) return;
-    const wantsSupplementDrawer = requestedDrawer === 'supplement';
-    const wantsGenerate =
-      requestedTab === 'generate' || wantsSupplementDrawer || Boolean(requestedChapterId);
+    if (
+      !requestedTab &&
+      !requestedDrawer &&
+      !requestedChapterId &&
+      !requestedChapterTitle &&
+      !requestedSubNodeId &&
+      !requestedHighlight &&
+      !requestedRevision
+    ) {
+      return;
+    }
+    const wantsGenerate = hasGenerateJumpParam;
     if (!wantsGenerate) {
       if (requestedTab) {
         setActiveSection('outline');
       }
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('tab');
+      nextParams.delete('drawer');
       nextParams.delete('chapterId');
+      nextParams.delete('chapterTitle');
+      nextParams.delete('subNodeId');
       nextParams.delete('highlight');
+      nextParams.delete('revision');
       setSearchParams(nextParams, { replace: true });
       return;
     }
@@ -4845,19 +5163,77 @@ export default function GeneratePage() {
     }
     if (chapters.length > 0) {
       setActiveSection('generate');
-      if (requestedChapterId) {
-        const matchedChapter = chapters.find((c) => c.id === requestedChapterId);
-        if (matchedChapter) {
-          preferredChapterIdRef.current = '';
-          selectedChapterIdRef.current = matchedChapter.id;
-          setSelectedChapterId(matchedChapter.id);
-          if (requestedHighlight) {
-            setPendingHighlight({ chapterId: matchedChapter.id, marker: requestedHighlight });
+      const matched = matchChapterForJump(chapters, {
+        chapterId: requestedChapterId,
+        chapterTitle: requestedChapterTitle,
+        subNodeId: requestedSubNodeId,
+      });
+      const targetChapter =
+        matched.chapter ||
+        chapters.find((c) => c.id === selectedChapterIdRef.current) ||
+        chapters[0] ||
+        null;
+      const targetChapterId = targetChapter?.id || '';
+      const resolvedSubNodeId = matched.subNodeId || (requestedSubNodeId || null);
+      const targetDrawer = requestedJumpDrawer;
+
+      if (targetChapterId) {
+        const isSwitchingChapter = targetChapterId !== selectedChapterIdRef.current;
+        const chapterEffectPending =
+          isSwitchingChapter || lastChapterEffectIdRef.current !== targetChapterId;
+        if (resolvedSubNodeId) {
+          setExpandedSidebarChapterIds((prev) => ({ ...prev, [targetChapterId]: true }));
+          pendingSubsectionIdRef.current = resolvedSubNodeId;
+        }
+        if (chapterEffectPending) {
+          // 缓存一次性跳转意图，防止 selectedChapterId 加载/切换 useEffect 把刚打开的抽屉和预填意见清空
+          pendingJumpIntentRef.current = {
+            chapterId: targetChapterId,
+            drawer: targetDrawer,
+            revision: requestedRevision || undefined,
+            subNodeId: resolvedSubNodeId,
+          };
+          if (isSwitchingChapter) {
+            preferredChapterIdRef.current = '';
+            selectedChapterIdRef.current = targetChapterId;
+            setSelectedChapterId(targetChapterId);
+          }
+        } else {
+          pendingJumpIntentRef.current = null;
+          if (resolvedSubNodeId) {
+            const loadedSub = chapterSubsections.find((s) => s.sub_node_id === resolvedSubNodeId);
+            if (loadedSub) {
+              pendingSubsectionIdRef.current = null;
+              setSelectedSubsectionId(loadedSub.sub_node_id);
+              setSubsectionContent(loadedSub.content || '');
+              setSubsectionDirty(false);
+            } else {
+              void loadChapterSubsections(
+                selectedProjectId,
+                targetChapterId,
+                projectSeqRef.current,
+                chapterLoadSeqRef.current,
+                { focusSubId: resolvedSubNodeId },
+              );
+            }
           }
         }
-      }
-      if (wantsSupplementDrawer) {
-        setActiveToolDrawer('supplement');
+        if (requestedRevision) {
+          setRevisionInstruction(requestedRevision);
+          if (resolvedSubNodeId) {
+            setSubsectionRevisionInstruction(requestedRevision);
+          }
+        }
+        if (targetDrawer) {
+          setActiveToolDrawer(targetDrawer);
+        }
+        if (requestedHighlight) {
+          setPendingHighlight({
+            chapterId: targetChapterId,
+            marker: requestedHighlight,
+            subNodeId: resolvedSubNodeId || undefined,
+          });
+        }
       }
     } else {
       setActiveSection('outline');
@@ -4866,39 +5242,84 @@ export default function GeneratePage() {
     nextParams.delete('tab');
     nextParams.delete('drawer');
     nextParams.delete('chapterId');
+    nextParams.delete('chapterTitle');
+    nextParams.delete('subNodeId');
     nextParams.delete('highlight');
+    nextParams.delete('revision');
     setSearchParams(nextParams, { replace: true });
   }, [
     requestedTab,
     requestedDrawer,
+    requestedJumpDrawer,
+    hasGenerateJumpParam,
     requestedChapterId,
+    requestedChapterTitle,
+    requestedSubNodeId,
     requestedHighlight,
+    requestedRevision,
     selectedProjectId,
     chapters,
     chaptersLoading,
     chaptersLoadedProjectId,
+    chapterSubsections,
+    loadChapterSubsections,
     searchParams,
     setSearchParams,
   ]);
 
-  // 消费来自导出页「前往该章补充」的一次性占位符高亮定位：章节正文就绪后切入编辑态并选中目标标记
+  const applyEditorSelectionAndScroll = useCallback(
+    (el: HTMLTextAreaElement, text: string, start: number, end: number) => {
+      el.focus();
+      el.setSelectionRange(start, end);
+      const style = typeof window !== 'undefined' ? window.getComputedStyle(el) : null;
+      const fontSize = style ? parseFloat(style.fontSize) || 15 : 15;
+      const parsedLineHeight = style ? parseFloat(style.lineHeight) : NaN;
+      const lineHeightPx =
+        Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : fontSize * 1.625;
+      const paddingTopPx = style ? parseFloat(style.paddingTop) || 12 : 12;
+      const paddingX = style
+        ? (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+        : 32;
+      const usableWidth = Math.max(120, (el.clientWidth || 640) - paddingX);
+      const charsPerLine = Math.max(16, Math.floor(usableWidth / (fontSize * 0.85)));
+      el.scrollTop = computeTextareaHighlightScrollTop(text, start, {
+        lineHeightPx,
+        clientHeightPx: el.clientHeight || 420,
+        paddingTopPx,
+        scrollHeightPx: el.scrollHeight,
+        charsPerLine,
+      });
+    },
+    [],
+  );
+
+  // 消费来自导出页/审查页的一次性高亮定位：正文就绪后切入编辑态、选中目标文本并自动滚动到命中行
   useEffect(() => {
     if (!pendingHighlight) return;
     if (selectedChapterId !== pendingHighlight.chapterId) return;
     if (contentLoadedChapterId !== pendingHighlight.chapterId) return;
     if (chapterLoading || isSelectedChapterStreaming) return;
+    if (pendingHighlight.subNodeId && selectedSubsectionId !== pendingHighlight.subNodeId) {
+      return;
+    }
     const marker = pendingHighlight.marker;
+    const activeText =
+      pendingHighlight.subNodeId && selectedSubsectionId === pendingHighlight.subNodeId
+        ? subsectionContent
+        : streamContent;
     setPendingHighlight(null);
-    if (!marker || !streamContent) return;
-    const idx = streamContent.indexOf(marker);
+    if (!marker || !activeText) return;
+    let idx = activeText.indexOf(marker);
+    if (idx < 0) {
+      idx = activeText.toLowerCase().indexOf(marker.toLowerCase());
+    }
     if (idx < 0) return;
-    pendingEditorSelectionRef.current = { start: idx, end: idx + marker.length };
+    pendingEditorSelectionRef.current = { start: idx, end: idx + marker.length, content: activeText };
     if (manualEditMode && manualEditorRef.current) {
       const el = manualEditorRef.current;
       pendingEditorSelectionRef.current = null;
       requestAnimationFrame(() => {
-        el.focus();
-        el.setSelectionRange(idx, idx + marker.length);
+        applyEditorSelectionAndScroll(el, activeText, idx, idx + marker.length);
       });
     } else {
       setManualEditMode(true);
@@ -4906,25 +5327,41 @@ export default function GeneratePage() {
   }, [
     pendingHighlight,
     selectedChapterId,
+    selectedSubsectionId,
     contentLoadedChapterId,
     chapterLoading,
     isSelectedChapterStreaming,
     streamContent,
+    subsectionContent,
     manualEditMode,
+    applyEditorSelectionAndScroll,
   ]);
 
-  // 切入编辑态后执行待处理的编辑器选区聚焦（仅消费一次）
+  // 切入编辑态后执行待处理的编辑器选区聚焦与自动滚屏（仅消费一次）
   useEffect(() => {
     if (!manualEditMode || !pendingEditorSelectionRef.current) return;
     const el = manualEditorRef.current;
     if (!el) return;
-    const { start, end } = pendingEditorSelectionRef.current;
+    const { start, end, content } = pendingEditorSelectionRef.current;
     pendingEditorSelectionRef.current = null;
+    const textForScroll = content ?? (selectedSubsectionId ? subsectionContent : streamContent);
     requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(start, end);
+      applyEditorSelectionAndScroll(el, textForScroll, start, end);
     });
-  }, [manualEditMode, selectedChapterId]);
+  }, [
+    manualEditMode,
+    selectedChapterId,
+    selectedSubsectionId,
+    streamContent,
+    subsectionContent,
+    applyEditorSelectionAndScroll,
+  ]);
+
+  // 打开章节配图抽屉时自动拉取后端本地持久化的多版本历史配图（防旧签名 URL 过期）
+  useEffect(() => {
+    if (activeToolDrawer !== 'illustration' || !selectedProjectId || !selectedChapterId) return;
+    void loadChapterIllustrationVersions(selectedProjectId, selectedChapterId, projectSeqRef.current);
+  }, [activeToolDrawer, selectedProjectId, selectedChapterId, loadChapterIllustrationVersions]);
 
   // 退出编辑态时自动关闭企业信息快捷插入菜单
   useEffect(() => {
@@ -4951,6 +5388,7 @@ export default function GeneratePage() {
     }
 
     if (!selectedProjectId || !selectedChapterId) {
+      lastChapterEffectIdRef.current = '';
       chapterLoadSeqRef.current += 1;
       expandSeqRef.current += 1;
       setExpandLoading(false);
@@ -4984,6 +5422,21 @@ export default function GeneratePage() {
 
     // 若新选中的章节正在后台单章流式生成中：
     if (selectedChapterId in activeChapterTasksRef.current) {
+      lastChapterEffectIdRef.current = selectedChapterId;
+      const streamingJumpIntent =
+        pendingJumpIntentRef.current && pendingJumpIntentRef.current.chapterId === selectedChapterId
+          ? pendingJumpIntentRef.current
+          : null;
+      if (streamingJumpIntent) {
+        pendingJumpIntentRef.current = null;
+        if (streamingJumpIntent.revision) {
+          setRevisionInstruction(streamingJumpIntent.revision);
+          setSubsectionRevisionInstruction(streamingJumpIntent.revision);
+        }
+        if (streamingJumpIntent.drawer) {
+          setActiveToolDrawer(streamingJumpIntent.drawer);
+        }
+      }
       if (activeSseChapterIdRef.current === selectedChapterId) {
         return;
       }
@@ -5026,9 +5479,18 @@ export default function GeneratePage() {
 
     const reqProjectId = selectedProjectId;
     const reqChapterId = selectedChapterId;
+    lastChapterEffectIdRef.current = reqChapterId;
     const reqProjSeq = projectSeqRef.current;
     const reqSeq = ++chapterLoadSeqRef.current;
     expandSeqRef.current += 1;
+    // 读取并消费匹配当前目标章的一次性跨页跳转意图，防止把 URL 刚打开的抽屉与预填修改意见误清空
+    const jumpIntent =
+      pendingJumpIntentRef.current && pendingJumpIntentRef.current.chapterId === reqChapterId
+        ? pendingJumpIntentRef.current
+        : null;
+    if (jumpIntent) {
+      pendingJumpIntentRef.current = null;
+    }
     // 立即清空上一章内容，防止串章显示
     setContentLoadedChapterId('');
     setSelectedSubsectionId(null);
@@ -5037,7 +5499,7 @@ export default function GeneratePage() {
     setSubsectionDirty(false);
     setSubsectionSaving(false);
     setSubsectionGenerating(false);
-    setSubsectionRevisionInstruction('');
+    setSubsectionRevisionInstruction(jumpIntent?.revision || '');
     setStreamContent('');
     setStreamProgressMessage('');
     setChapterSupplement('');
@@ -5046,6 +5508,9 @@ export default function GeneratePage() {
     setChapterIllustrationUrl('');
     setRevisionHistory([]);
     setChapterVersions([]);
+    if (jumpIntent?.revision) {
+      setRevisionInstruction(jumpIntent.revision);
+    }
     setApplyRevisionHistory(usePreferencesStore.getState().defaultApplyRevisionHistory);
     setPreviewVersionId(null);
     setRestoringVersionId(null);
@@ -5061,7 +5526,10 @@ export default function GeneratePage() {
     setExpandSelectionRange(null);
     setChapterLint(null);
     setActiveToolDrawer((prev) =>
-      prev === 'expand' && completedExpandByChapterRef.current[reqChapterId] ? 'expand' : 'none',
+      resolveToolDrawerAfterChapterSwitch(prev, {
+        pendingJumpDrawer: jumpIntent?.drawer || null,
+        hasCompletedExpand: Boolean(completedExpandByChapterRef.current[reqChapterId]),
+      }),
     );
     setChapterLoading(true);
 
@@ -6546,6 +7014,7 @@ export default function GeneratePage() {
     }
     setPendingHighlight(null);
     pendingEditorSelectionRef.current = null;
+    pendingJumpIntentRef.current = null;
     pendingSubsectionIdRef.current = null;
     setSelectedSubsectionId(null);
     setSubsectionContent('');
@@ -6620,11 +7089,13 @@ export default function GeneratePage() {
     const reqChapterSeq = chapterLoadSeqRef.current;
     const activeSub = chapterSubsections.find((s) => s.sub_node_id === reqSubId);
     const subTitle = activeSub?.title || '本小节';
-    const isStale = () =>
+    const isChapterStale = () =>
       reqSeq !== projectSeqRef.current ||
       reqChapterSeq !== chapterLoadSeqRef.current ||
       selectedProjectIdRef.current !== projectId ||
       selectedChapterIdRef.current !== reqChapterId;
+    const isStale = () =>
+      isChapterStale() || selectedSubsectionIdRef.current !== reqSubId;
 
     setSubsectionSaving(true);
     setError('');
@@ -6638,38 +7109,50 @@ export default function GeneratePage() {
         content: subsectionContent,
       });
       if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      if (!isStale()) {
+      if (!isChapterStale()) {
         const savedCh = res.data?.chapter;
         if (savedCh) {
-          setStreamContent(savedCh.content || '');
+          if (!contentDirtyRef.current || selectedSubsectionIdRef.current !== null) {
+            setStreamContent(savedCh.content || '');
+          }
           if (Array.isArray(savedCh.versions)) setChapterVersions(savedCh.versions);
           if (Array.isArray(savedCh.revision_history)) setRevisionHistory(savedCh.revision_history);
         }
         if (Array.isArray(res.data?.subsections)) {
           setChapterSubsections(res.data.subsections);
         }
-        if (res.data?.subsection) {
-          setSubsectionContent(res.data.subsection.content || '');
-        }
-        setSubsectionDirty(false);
-        setContentDirty(false);
-        setChapterSaveMsg({
-          type: 'success',
-          text: `小节《${subTitle}》已保存（同章其余小节原样保留，已自动备份历史版本）`,
-        });
-        setTimeout(() => {
-          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
-            setChapterSaveMsg(null);
+        if (
+          !isStale() &&
+          shouldApplySubsectionGenToEditor(
+            reqChapterId,
+            reqSubId,
+            selectedChapterIdRef.current,
+            selectedSubsectionIdRef.current,
+          )
+        ) {
+          if (res.data?.subsection) {
+            setSubsectionContent(res.data.subsection.content || '');
           }
-        }, 4000);
+          setSubsectionDirty(false);
+          setContentDirty(false);
+          setChapterSaveMsg({
+            type: 'success',
+            text: `小节《${subTitle}》已保存（同章其余小节原样保留，已自动备份历史版本）`,
+          });
+          setTimeout(() => {
+            if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+              setChapterSaveMsg(null);
+            }
+          }, 4000);
+        }
       }
       await loadChapters(projectId);
     } catch (e: unknown) {
-      if (!isStale()) {
+      if (!isChapterStale()) {
         setChapterSaveMsg({ type: 'error', text: getApiErrorMessage(e, `保存小节《${subTitle}》失败`) });
       }
     } finally {
-      if (!isStale()) setSubsectionSaving(false);
+      if (!isChapterStale()) setSubsectionSaving(false);
     }
   };
 
@@ -6692,11 +7175,13 @@ export default function GeneratePage() {
     const activeSub = chapterSubsections.find((s) => s.sub_node_id === reqSubId);
     const subTitle = activeSub?.title || '本小节';
     const revText = (options?.revisionInstruction ?? subsectionRevisionInstruction).trim();
-    const isStale = () =>
+    const isChapterStale = () =>
       reqSeq !== projectSeqRef.current ||
       reqChapterSeq !== chapterLoadSeqRef.current ||
       selectedProjectIdRef.current !== projectId ||
       selectedChapterIdRef.current !== reqChapterId;
+    const isStale = () =>
+      isChapterStale() || selectedSubsectionIdRef.current !== reqSubId;
 
     setSubsectionGenerating(true);
     setError('');
@@ -6721,30 +7206,48 @@ export default function GeneratePage() {
         { timeout: 300000 },
       );
       if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      if (!isStale()) {
+      if (!isChapterStale()) {
         const savedCh = res.data?.chapter;
         if (savedCh) {
-          setStreamContent(savedCh.content || '');
+          if (!contentDirtyRef.current || selectedSubsectionIdRef.current !== null) {
+            setStreamContent(savedCh.content || '');
+          }
           if (Array.isArray(savedCh.versions)) setChapterVersions(savedCh.versions);
           if (Array.isArray(savedCh.revision_history)) setRevisionHistory(savedCh.revision_history);
         }
         if (Array.isArray(res.data?.subsections)) {
           setChapterSubsections(res.data.subsections);
         }
-        if (res.data?.subsection) {
-          setSubsectionContent(res.data.subsection.content || '');
-        } else if (typeof res.data?.content === 'string') {
-          setSubsectionContent(res.data.content);
+        if (
+          !isStale() &&
+          shouldApplySubsectionGenToEditor(
+            reqChapterId,
+            reqSubId,
+            selectedChapterIdRef.current,
+            selectedSubsectionIdRef.current,
+          )
+        ) {
+          if (res.data?.subsection) {
+            setSubsectionContent(res.data.subsection.content || '');
+          } else if (typeof res.data?.content === 'string') {
+            setSubsectionContent(res.data.content);
+          }
+          setSubsectionDirty(false);
+          setContentDirty(false);
+          if (revText) setSubsectionRevisionInstruction('');
+          setChapterSaveMsg({
+            type: 'success',
+            text: revText
+              ? `已按意见重写小节《${subTitle}》（同章其他小节原样保留，原稿已备份至历史版本）`
+              : `已单独生成小节《${subTitle}》（同章其他小节原样保留）`,
+          });
+        } else {
+          // 用户已切换到同章其他小节或整章视图：仅后台刷新 chapterSubsections 与整章正文，绝不覆盖正在看的小节编辑器
+          setChapterSaveMsg({
+            type: 'success',
+            text: `后台小节《${subTitle}》已完成并无损合入本章正文（未覆盖当前编辑区）`,
+          });
         }
-        setSubsectionDirty(false);
-        setContentDirty(false);
-        if (revText) setSubsectionRevisionInstruction('');
-        setChapterSaveMsg({
-          type: 'success',
-          text: revText
-            ? `已按意见重写小节《${subTitle}》（同章其他小节原样保留，原稿已备份至历史版本）`
-            : `已单独生成小节《${subTitle}》（同章其他小节原样保留）`,
-        });
         setTimeout(() => {
           if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
             setChapterSaveMsg(null);
@@ -6753,11 +7256,11 @@ export default function GeneratePage() {
       }
       await loadChapters(projectId);
     } catch (e: unknown) {
-      if (!isStale()) {
+      if (!isChapterStale()) {
         setError(getApiErrorMessage(e, revText ? `重写小节《${subTitle}》失败` : `生成小节《${subTitle}》失败`));
       }
     } finally {
-      if (!isStale()) setSubsectionGenerating(false);
+      if (!isChapterStale()) setSubsectionGenerating(false);
     }
   };
 
@@ -6854,20 +7357,26 @@ export default function GeneratePage() {
   const countOutlineNodes = (nodes: OutlineNode[]): number =>
     nodes.reduce((acc, n) => acc + 1 + countOutlineNodes(n.children || []), 0);
 
-  const handleGenerateAiImage = async (promptOverride?: string) => {
+  const handleGenerateAiImage = async (
+    promptOverride?: string,
+    options?: { refinementInstruction?: string; previousPrompt?: string },
+  ) => {
     const reqChapterId = selectedChapterId;
     const chapterKey = reqChapterId || '__project__';
     const overrideText = (promptOverride || '').trim();
+    const refinementText = (options?.refinementInstruction || '').trim();
+    const previousPromptText = (options?.previousPrompt || '').trim();
     if (overrideText) {
       setAiImagePromptsByChapter((prev) => ({ ...prev, [chapterKey]: overrideText }));
     }
     const rawPrompt = overrideText || (aiImagePromptsByChapterRef.current[chapterKey] || '').trim();
     const promptText =
       rawPrompt ||
+      previousPromptText ||
       (selectedChapter?.title
         ? `Professional technical diagram for bidding section: ${selectedChapter.title}`
         : '');
-    if (!promptText) return;
+    if (!promptText && !refinementText) return;
     if (
       aiImageTasksByChapterRef.current[chapterKey] ||
       aiImageSyncPendingByChapterRef.current[chapterKey]
@@ -6888,19 +7397,43 @@ export default function GeneratePage() {
     });
     setError('');
     try {
-      const res = await aiImageApi.generate(
-        {
-          prompt: promptText,
-          provider: aiImageProvider || 'default',
-          provider_id: aiImageProvider || '',
-          image_size: aiImageSize,
-          remove_watermark: removeWatermark,
-          ...(projectId ? { project_id: projectId } : {}),
-          ...(reqChapterId ? { chapter_id: reqChapterId } : {}),
-        },
-        { asyncMode: true },
-      );
+      const payload: Record<string, unknown> = {
+        prompt: promptText,
+        provider: aiImageProvider || 'default',
+        provider_id: aiImageProvider || '',
+        image_size: aiImageSize,
+        remove_watermark: removeWatermark,
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(reqChapterId ? { chapter_id: reqChapterId } : {}),
+      };
+      if (refinementText) {
+        payload.refinement_instruction = refinementText;
+        payload.previous_prompt = previousPromptText || promptText;
+      }
+      const res = await api.post<{
+        success?: boolean;
+        task_id?: string;
+        status?: string;
+        error?: string;
+        saved_illustration?: boolean;
+        data?: {
+          image_url?: string;
+          url?: string;
+          base64?: string;
+          saved_illustration?: unknown;
+          user_prompt?: string;
+        };
+      }>('/ai-image/generate', payload, {
+        timeout: 120000,
+        params: { async_mode: true },
+      });
       if (isProjectStale()) return;
+      if (refinementText) {
+        setAiImageRefinementByChapter((prev) => ({ ...prev, [chapterKey]: '' }));
+      }
+      const displayPrompt = refinementText
+        ? `${previousPromptText || promptText}（微调：${refinementText}）`
+        : promptText;
       const body = res.data;
       if (body?.task_id) {
         void pollAiImageTask(
@@ -6913,10 +7446,10 @@ export default function GeneratePage() {
             task_type: 'chapter_image_gen',
             status: (body.status as BackgroundTaskResponse['status']) || 'pending',
             progress: 0.08,
-            progress_message: '正在生成本章配图...',
-            meta: { chapter_id: reqChapterId || '', prompt: promptText.slice(0, 80) },
+            progress_message: refinementText ? '正在按修改意见微调重绘本章配图...' : '正在生成本章配图...',
+            meta: { chapter_id: reqChapterId || '', prompt: displayPrompt.slice(0, 80) },
           },
-          promptText,
+          displayPrompt,
         );
         return;
       }
@@ -6941,7 +7474,8 @@ export default function GeneratePage() {
           await generateApi.saveChapterIllustration(projectId, reqChapterId, {
             image_url: inner.image_url || inner.url,
             base64: inner.base64,
-          });
+            prompt: inner.user_prompt || displayPrompt,
+          } as { image_url?: string; base64?: string });
           boundOk = true;
         } catch (saveErr: unknown) {
           // 落盘失败保留前端预览，但必须明确告知未绑定
@@ -6965,7 +7499,7 @@ export default function GeneratePage() {
         setAiImageHistoryByChapter((prev) => ({
           ...prev,
           [chapterKey]: [
-            { prompt: promptText, url: imageUrl, timestamp: Date.now() },
+            { prompt: displayPrompt, url: imageUrl, timestamp: Date.now() },
             ...(prev[chapterKey] || []),
           ].slice(0, 5),
         }));
@@ -6973,6 +7507,9 @@ export default function GeneratePage() {
       if (boundOk) {
         if (projectId) {
           void loadChapters(projectId);
+          if (reqChapterId) {
+            void loadChapterIllustrationVersions(projectId, reqChapterId, reqSeq);
+          }
         }
         if (!reqChapterId || selectedChapterIdRef.current === reqChapterId) {
           setChapterHasIllustration(true);
@@ -7024,11 +7561,125 @@ export default function GeneratePage() {
         setChapterHasIllustration(true);
       }
       void loadChapters(projectId);
+      void loadChapterIllustrationVersions(projectId, reqChapterId, reqSeq);
     } catch (e: unknown) {
       if (isProjectStale()) return;
       setError(`配图未保存，请重试：${getApiErrorMessage(e, '保存配图失败')}`);
     } finally {
       if (!isProjectStale()) setChapterAiImageSyncPending(chapterKey, false);
+    }
+  };
+
+  // 一键回退至后端持久保留的本地历史配图版本（不依赖外部可能过期的签名 URL）
+  const handleRestoreIllustrationVersion = async (versionId: string) => {
+    if (!selectedProjectId || !selectedChapterId || !versionId || illustrationRestoringVersionId || illustrationRemoving) {
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const chapterKey = reqChapterId;
+    const reqSeq = projectSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    setIllustrationRestoringVersionId(versionId);
+    setError('');
+    try {
+      const res = await api.post<{
+        success?: boolean;
+        has_illustration?: boolean;
+        illustration_data_url?: string;
+        prompt?: string;
+        versions?: ChapterIllustrationVersionItem[];
+      }>(
+        `/generate/${projectId}/content/${reqChapterId}/illustration/versions/${encodeURIComponent(versionId)}/restore`,
+      );
+      if (isProjectStale()) return;
+      const restoredUrl = String(res.data?.illustration_data_url || '');
+      if (Array.isArray(res.data?.versions)) {
+        setIllustrationVersionsByChapter((prev) => ({ ...prev, [reqChapterId]: res.data.versions || [] }));
+      }
+      setAiImageUnsavedUrlByChapter((prev) => {
+        if (!(chapterKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[chapterKey];
+        return next;
+      });
+      if (restoredUrl) {
+        setAiImageResultByChapter((prev) => ({ ...prev, [chapterKey]: restoredUrl }));
+      }
+      if (selectedChapterIdRef.current === reqChapterId) {
+        setChapterHasIllustration(true);
+        if (restoredUrl) setChapterIllustrationUrl(restoredUrl);
+        if (res.data?.prompt) {
+          setAiImagePromptsByChapter((prev) => ({ ...prev, [chapterKey]: String(res.data?.prompt || '') }));
+        }
+        setChapterSaveMsg({ type: 'success', text: '已一键恢复选中的历史配图版本' });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+        }, 4000);
+      }
+      void loadChapters(projectId);
+    } catch (e: unknown) {
+      if (!isProjectStale()) {
+        setError(getApiErrorMessage(e, '恢复历史配图失败'));
+      }
+    } finally {
+      if (!isProjectStale()) setIllustrationRestoringVersionId(null);
+    }
+  };
+
+  // 一键移除并解绑当前章节配图（自动保留历史版本可供误删找回）
+  const handleRemoveChapterIllustration = async () => {
+    if (!selectedProjectId || !selectedChapterId || illustrationRemoving || aiImageLoading) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const chapterKey = reqChapterId;
+    const reqSeq = projectSeqRef.current;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    setIllustrationRemoving(true);
+    setError('');
+    try {
+      const res = await api.delete<{
+        success?: boolean;
+        removed?: boolean;
+        has_illustration?: boolean;
+        versions?: ChapterIllustrationVersionItem[];
+      }>(`/generate/${projectId}/content/${reqChapterId}/illustration`);
+      if (isProjectStale()) return;
+      if (Array.isArray(res.data?.versions)) {
+        setIllustrationVersionsByChapter((prev) => ({ ...prev, [reqChapterId]: res.data.versions || [] }));
+      }
+      setAiImageResultByChapter((prev) => {
+        if (!(chapterKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[chapterKey];
+        return next;
+      });
+      setAiImageUnsavedUrlByChapter((prev) => {
+        if (!(chapterKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[chapterKey];
+        return next;
+      });
+      if (selectedChapterIdRef.current === reqChapterId) {
+        setChapterHasIllustration(false);
+        setChapterIllustrationUrl('');
+        setChapterSaveMsg({
+          type: 'success',
+          text: '已移除本章配图（历史版本仍保留在下方，可随时一键找回）',
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq) setChapterSaveMsg(null);
+        }, 4500);
+      }
+      void loadChapters(projectId);
+    } catch (e: unknown) {
+      if (!isProjectStale()) {
+        setError(getApiErrorMessage(e, '移除本章配图失败'));
+      }
+    } finally {
+      if (!isProjectStale()) setIllustrationRemoving(false);
     }
   };
 
@@ -11760,59 +12411,183 @@ export default function GeneratePage() {
                                   src={drawerPreviewUrl}
                                   alt="当前章节已绑定 AI 配图预览"
                                 />
-                                <div className="min-w-0 flex-1">
-                                  {previewIsUnsaved ? (
-                                    <div
-                                      className={cn('flex flex-wrap items-center gap-2', aiImageHistory.length > 1 ? 'mb-2' : 'mb-0')}
-                                    >
-                                      <span className="text-xs font-semibold text-destructive">
-                                        配图未保存到本章，导出时不会包含
-                                      </span>
+                                <div className="flex min-w-0 flex-1 flex-col gap-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    {previewIsUnsaved ? (
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs font-semibold text-destructive">
+                                          配图未保存到本章，导出时不会包含
+                                        </span>
+                                        <Button
+                                          variant="secondary"
+                                          size="sm"
+                                          type="button"
+                                          onClick={() => void handleSelectHistoryImage(unsavedImageUrl)}
+                                          disabled={aiImageLoading}
+                                        >
+                                          <RefreshCw />
+                                          <span>重新保存</span>
+                                        </Button>
+                                      </div>
+                                    ) : (
+                                      <div className="text-xs font-semibold text-success-strong">
+                                        已绑定本章配图（导出 Word / PDF 自动嵌入）
+                                      </div>
+                                    )}
+                                    {selectedProjectId && selectedChapterId && !previewIsUnsaved && (
                                       <Button
-                                        variant="secondary"
+                                        variant="danger"
                                         size="sm"
                                         type="button"
-                                        onClick={() => void handleSelectHistoryImage(unsavedImageUrl)}
-                                        disabled={aiImageLoading}
+                                        onClick={() => void handleRemoveChapterIllustration()}
+                                        disabled={aiImageLoading || illustrationRemoving || Boolean(illustrationRestoringVersionId)}
+                                        className="h-6.5 px-2.5 py-0 text-xs"
                                       >
-                                        <RefreshCw />
-                                        <span>重新保存</span>
+                                        {illustrationRemoving ? (
+                                          <Spinner aria-hidden="true" className="size-3" />
+                                        ) : (
+                                          <Trash2 className="size-3" />
+                                        )}
+                                        <span>{illustrationRemoving ? '移除中...' : '移除本章配图'}</span>
                                       </Button>
-                                    </div>
-                                  ) : (
-                                    <div
-                                      className={cn('text-xs font-semibold text-success-strong', aiImageHistory.length > 1 ? 'mb-2' : 'mb-0')}
+                                    )}
+                                  </div>
+
+                                  {/* 基于上一轮提示词输入修改意见微调重绘 */}
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <Input
+                                      size="sm"
+                                      type="text"
+                                      value={aiImageRefinement}
+                                      onChange={(e) => setAiImageRefinement(e.target.value)}
+                                      disabled={aiImageLoading || illustrationRemoving}
+                                      placeholder="输入微调修改意见（如：改为深蓝科技配色、增加数据流向箭头、精简文字）"
+                                      className="min-w-0 flex-[1_1_100%] md:flex-1"
+                                    />
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      type="button"
+                                      disabled={aiImageLoading || illustrationRemoving || !aiImageRefinement.trim()}
+                                      onClick={() => {
+                                        const activeVerPrompt =
+                                          chapterIllustrationVersions.find((v) => v.is_current)?.prompt ||
+                                          chapterIllustrationVersions[0]?.prompt ||
+                                          aiImageHistory[0]?.prompt ||
+                                          '';
+                                        const basePrev =
+                                          aiImagePrompt.trim() ||
+                                          activeVerPrompt.trim() ||
+                                          (selectedChapter?.title
+                                            ? `Professional technical diagram for bidding section: ${selectedChapter.title}`
+                                            : '');
+                                        void handleGenerateAiImage(undefined, {
+                                          refinementInstruction: aiImageRefinement.trim(),
+                                          previousPrompt: basePrev,
+                                        });
+                                      }}
                                     >
-                                      已绑定本章配图（导出 Word / PDF 自动嵌入）
-                                    </div>
-                                  )}
-                                  {aiImageHistory.length > 1 && (
-                                    <div className="flex flex-wrap gap-1.5">
-                                      {aiImageHistory.slice(0, 4).map((item, idx) => (
-                                        <Tooltip key={idx} content={item.prompt}>
-                                          <Button
-                                            variant="ghost"
-                                            type="button"
-                                            className={cn(
-                                              'h-auto rounded-xs bg-transparent p-0 leading-none hover:not-disabled:bg-transparent',
-                                              drawerPreviewUrl === item.url ? 'border-2 border-primary' : 'border-border',
-                                            )}
-                                            onClick={() => void handleSelectHistoryImage(item.url)}
-                                            disabled={aiImageLoading}
-                                            aria-label="使用此配图"
-                                            aria-pressed={drawerPreviewUrl === item.url}
-                                          >
-                                            <img
-                                              className="w-12 h-8.5 rounded-xs object-cover"
-                                              src={item.url}
-                                              alt=""
-                                            />
-                                          </Button>
-                                        </Tooltip>
-                                      ))}
-                                    </div>
+                                      <Wand2 className="size-3.5" />
+                                      <span>微调重绘</span>
+                                    </Button>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 持久化本地历史配图缩略图（移除当前图后仍保留，支持误删一键找回；最多 5 版） */}
+                            {(chapterIllustrationVersions.length > 0 || illustrationVersionsLoading) && (
+                              <div className="flex flex-col gap-1.5 rounded-md border bg-card px-3 py-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                                    <History className="size-3.5 text-primary" />
+                                    <span>
+                                      持久历史配图（{chapterIllustrationVersions.length}/5 版，点击缩略图一键回退）
+                                    </span>
+                                  </div>
+                                  {illustrationVersionsLoading && (
+                                    <Spinner aria-hidden="true" className="size-3 text-muted-foreground" />
                                   )}
                                 </div>
+                                <div className="flex flex-wrap gap-2">
+                                  {chapterIllustrationVersions.map((ver, idx) => {
+                                    const isRestoring = illustrationRestoringVersionId === ver.version_id;
+                                    const tipText = [
+                                      ver.is_current ? '【当前使用】' : `历史版本 #${idx + 1}`,
+                                      ver.prompt ? `提示词：${ver.prompt}` : '',
+                                      ver.created_at ? `时间：${ver.created_at}` : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ');
+                                    return (
+                                      <Tooltip key={ver.version_id} content={tipText}>
+                                        <Button
+                                          variant="ghost"
+                                          type="button"
+                                          className={cn(
+                                            'relative h-auto rounded-sm bg-transparent p-0.5 leading-none hover:not-disabled:bg-transparent',
+                                            ver.is_current
+                                              ? 'border-2 border-primary ring-1 ring-primary/30'
+                                              : 'border border-border hover:border-primary/60',
+                                          )}
+                                          onClick={() => void handleRestoreIllustrationVersion(ver.version_id)}
+                                          disabled={
+                                            aiImageLoading ||
+                                            illustrationRemoving ||
+                                            Boolean(illustrationRestoringVersionId) ||
+                                            Boolean(ver.is_current && chapterHasIllustration)
+                                          }
+                                          aria-label={`恢复历史配图版本 ${idx + 1}`}
+                                          aria-pressed={Boolean(ver.is_current)}
+                                        >
+                                          <img
+                                            className="h-11 w-16 rounded-xs object-cover"
+                                            src={ver.data_url}
+                                            alt={ver.prompt || `历史配图 ${idx + 1}`}
+                                          />
+                                          {ver.is_current && (
+                                            <span className="absolute right-0.5 bottom-0.5 rounded-xs bg-primary px-1 py-0.5 text-[10px] leading-none font-semibold text-primary-foreground">
+                                              当前
+                                            </span>
+                                          )}
+                                          {isRestoring && (
+                                            <span className="absolute inset-0 flex items-center justify-center rounded-xs bg-background/70">
+                                              <Spinner aria-hidden="true" className="size-3.5" />
+                                            </span>
+                                          )}
+                                        </Button>
+                                      </Tooltip>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 会话内未落盘历史兜底（仅当后端持久版本为空且本地有历史时显示） */}
+                            {chapterIllustrationVersions.length === 0 && aiImageHistory.length > 1 && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {aiImageHistory.slice(0, 4).map((item, idx) => (
+                                  <Tooltip key={idx} content={item.prompt}>
+                                    <Button
+                                      variant="ghost"
+                                      type="button"
+                                      className={cn(
+                                        'h-auto rounded-xs bg-transparent p-0 leading-none hover:not-disabled:bg-transparent',
+                                        drawerPreviewUrl === item.url ? 'border-2 border-primary' : 'border-border',
+                                      )}
+                                      onClick={() => void handleSelectHistoryImage(item.url)}
+                                      disabled={aiImageLoading}
+                                      aria-label="使用此配图"
+                                      aria-pressed={drawerPreviewUrl === item.url}
+                                    >
+                                      <img
+                                        className="w-12 h-8.5 rounded-xs object-cover"
+                                        src={item.url}
+                                        alt=""
+                                      />
+                                    </Button>
+                                  </Tooltip>
+                                ))}
                               </div>
                             )}
                           </div>
@@ -12441,7 +13216,12 @@ export default function GeneratePage() {
                       <ChapterRichPreview
                         content={activeSubsection ? subsectionContent : streamContent}
                         chapterTitle={activeSubsection ? activeSubsection.title : (selectedChapter?.title || '')}
-                        illustrationUrl={chapterIllustrationUrl}
+                        illustrationUrl={resolvePreviewIllustrationUrl(
+                          activeSubsection ? subsectionContent : streamContent,
+                          chapterIllustrationUrl,
+                          Boolean(activeSubsection),
+                        )}
+                        isSubsectionMode={Boolean(activeSubsection)}
                         aiImageLoading={aiImageLoading}
                         canWriteCompany={canWriteCompany}
                         onGenerateForPlaceholder={(title) => {

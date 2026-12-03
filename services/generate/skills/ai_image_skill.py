@@ -360,8 +360,30 @@ class AiImageSkill(Skill):
             model=explicit_model or _BUILTIN_DEFAULT_MODELS.get(proto, ""),
         )
 
+    @staticmethod
+    def compose_iterated_prompt(
+        prompt: str,
+        previous_prompt: str = "",
+        refinement_instruction: str = "",
+    ) -> str:
+        """结合基础描述、上一轮提示词与微调修改意见，生成确定性迭代配图提示词。"""
+        base_prompt = str(prompt or "").strip()
+        prev_prompt = str(previous_prompt or "").strip()
+        refine = str(refinement_instruction or "").strip()
+        if refine:
+            anchor = prev_prompt or base_prompt
+            if anchor and base_prompt and base_prompt != anchor:
+                return f"{anchor}. Updated focus: {base_prompt}. Refinement adjustments: {refine}"
+            if anchor:
+                return f"{anchor}. Refinement adjustments: {refine}"
+            return refine
+        return base_prompt or prev_prompt
+
     async def execute(self, ctx: SkillContext) -> SkillResult:
-        prompt = str(ctx.parameters.get("prompt") or "").strip()
+        raw_prompt = str(ctx.parameters.get("prompt") or "").strip()
+        previous_prompt = str(ctx.parameters.get("previous_prompt") or "").strip()
+        refinement_instruction = str(ctx.parameters.get("refinement_instruction") or "").strip()
+        prompt = self.compose_iterated_prompt(raw_prompt, previous_prompt, refinement_instruction)
         if not prompt:
             return SkillResult(success=False, error="缺少图片描述prompt")
 
@@ -515,6 +537,13 @@ class AiImageSkill(Skill):
 
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("AI 配图任务已取消")
+
+        if result.success and isinstance(result.data, dict):
+            result.data["user_prompt"] = prompt
+            if previous_prompt:
+                result.data["previous_prompt"] = previous_prompt
+            if refinement_instruction:
+                result.data["refinement_instruction"] = refinement_instruction
 
         if result.success and remove_watermark:
             await _report_progress(0.88, "正在下载图像并执行去水印核验...")

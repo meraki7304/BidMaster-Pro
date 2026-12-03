@@ -153,6 +153,13 @@ def _extract_profile_sensitive_state(profile: CompanyProfile) -> tuple[str, str,
     )
 
 
+def _profile_has_sensitive_data(profile: CompanyProfile) -> bool:
+    """判断企业档案是否已填写任意非空敏感字段（身份证号、银行账号或股东信息）。"""
+    legal_id, auth_id, shareholders = _extract_profile_sensitive_state(profile)
+    bank_acct = str(profile.bank_account or "").strip()
+    return bool(legal_id or auth_id or bank_acct or shareholders)
+
+
 # ── 元数据端点 ────────────────────────────────────────────────────────
 
 @router.get("/meta")
@@ -404,6 +411,24 @@ async def delete_company_profile(
     if not profile:
         raise HTTPException(status_code=404, detail="企业档案不存在")
 
+    has_sensitive_asset = (
+        await db.execute(
+            select(CompanyAsset.id)
+            .where(
+                CompanyAsset.profile_id == profile.id,
+                CompanyAsset.is_sensitive.is_(True),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none() is not None
+    if (_profile_has_sensitive_data(profile) or has_sensitive_asset) and not await _has_sensitive_permission(
+        current_user, db
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="权限不足: 该企业档案包含敏感身份信息或敏感证照原件，删除需要 company.sensitive 权限",
+        )
+
     was_default = bool(profile.is_default)
     pid = str(profile.id)
     profile_name = profile.name or ""
@@ -515,6 +540,9 @@ async def upload_company_asset(
     if not profile:
         raise HTTPException(status_code=404, detail="企业档案不存在")
 
+    pid = str(profile.id)
+    profile_name = profile.name or ""
+
     clean_slot = (slot_key or "").strip().lower()
     if not is_valid_slot_key(clean_slot):
         raise HTTPException(
@@ -528,6 +556,27 @@ async def upload_company_asset(
     can_sensitive = await _has_sensitive_permission(current_user, db)
     if resolved_sensitive and not can_sensitive:
         raise HTTPException(status_code=403, detail="权限不足: 需要 company.sensitive")
+
+    should_replace = (
+        (not default_slot_multi_allowed(clean_slot))
+        if replace_existing is None
+        else bool(replace_existing)
+    )
+    # 落盘前先检查同槽位待替换记录，防止无 company.sensitive 权限时用 is_sensitive=false&replace_existing=true 覆盖销毁敏感证照
+    if should_replace:
+        precheck_old_rows = (
+            await db.execute(
+                select(CompanyAsset).where(
+                    CompanyAsset.profile_id == pid,
+                    CompanyAsset.slot_key == clean_slot,
+                )
+            )
+        ).scalars().all()
+        if not can_sensitive and any(bool(old.is_sensitive) for old in precheck_old_rows):
+            raise HTTPException(
+                status_code=403,
+                detail="权限不足: 替换包含敏感证照的槽位需要 company.sensitive 权限",
+            )
 
     try:
         normalized_issue_date = (
@@ -557,95 +606,104 @@ async def upload_company_asset(
             ingest_asset_file_sync,
             raw_bytes,
             file.filename or "certificate.png",
-            str(profile.id),
+            pid,
             new_asset_id,
             assets_root,
             slot_key=clean_slot,
             page_range=page_range,
         )
     except ValueError as exc:
+        delete_asset_files(pid, new_asset_id)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        delete_asset_files(pid, new_asset_id)
+        raise
 
-    should_replace = (
-        (not default_slot_multi_allowed(clean_slot))
-        if replace_existing is None
-        else bool(replace_existing)
-    )
     replaced_asset_ids: list[str] = []
-    if should_replace:
-        old_rows = (
-            await db.execute(
-                select(CompanyAsset).where(
-                    CompanyAsset.profile_id == profile.id,
-                    CompanyAsset.slot_key == clean_slot,
+    try:
+        if should_replace:
+            old_rows = (
+                await db.execute(
+                    select(CompanyAsset).where(
+                        CompanyAsset.profile_id == pid,
+                        CompanyAsset.slot_key == clean_slot,
+                    )
                 )
-            )
-        ).scalars().all()
-        for old in old_rows:
-            replaced_asset_ids.append(str(old.id))
-            await db.delete(old)
-        if old_rows:
-            await db.flush()
+            ).scalars().all()
+            if not can_sensitive and any(bool(old.is_sensitive) for old in old_rows):
+                raise HTTPException(
+                    status_code=403,
+                    detail="权限不足: 替换包含敏感证照的槽位需要 company.sensitive 权限",
+                )
+            for old in old_rows:
+                replaced_asset_ids.append(str(old.id))
+                await db.delete(old)
+            if old_rows:
+                await db.flush()
 
-    existing_count = len(
-        (
-            await db.execute(
-                select(CompanyAsset.id).where(CompanyAsset.profile_id == profile.id)
-            )
-        ).all()
-    )
+        existing_count = len(
+            (
+                await db.execute(
+                    select(CompanyAsset.id).where(CompanyAsset.profile_id == pid)
+                )
+            ).all()
+        )
 
-    clean_title = (title or "").strip() or get_slot_label(clean_slot)
-    asset = CompanyAsset(
-        id=new_asset_id,
-        profile_id=str(profile.id),
-        slot_key=clean_slot,
-        title=clean_title,
-        cert_no=cert_no.strip(),
-        issued_by=issued_by.strip(),
-        issue_date=normalized_issue_date,
-        expires_at=normalized_expires_at,
-        is_sensitive=resolved_sensitive,
-        notes=notes.strip(),
-        original_filename=ingest_info["original_filename"],
-        mime_type=ingest_info["mime_type"],
-        file_size=ingest_info["file_size"],
-        original_file=ingest_info["original_file"],
-        page_images=ingest_info["page_images"],
-        page_count=ingest_info["page_count"],
-        width=ingest_info["width"],
-        height=ingest_info["height"],
-        sort_order=existing_count,
-    )
-    db.add(asset)
-    await record_audit(
-        db,
-        actor=current_user,
-        request=request,
-        category="company",
-        action="company.asset.upload",
-        target_type="company_asset",
-        target_id=str(asset.id),
-        target_name=clean_title,
-        result="success",
-        detail={
-            "profile_id": str(profile.id),
-            "profile_name": profile.name or "",
-            "slot_key": clean_slot,
-            "is_sensitive": resolved_sensitive,
-            "expires_at": asset.expires_at or "",
-            "replaced_count": len(replaced_asset_ids),
-            "page_count": ingest_info["page_count"],
-            "source_page_count": ingest_info.get("source_page_count", ingest_info["page_count"]),
-            "selected_page_range": ingest_info.get("selected_page_range", ""),
-        },
-    )
-    await db.commit()
-    await db.refresh(asset)
+        clean_title = (title or "").strip() or get_slot_label(clean_slot)
+        asset = CompanyAsset(
+            id=new_asset_id,
+            profile_id=pid,
+            slot_key=clean_slot,
+            title=clean_title,
+            cert_no=cert_no.strip(),
+            issued_by=issued_by.strip(),
+            issue_date=normalized_issue_date,
+            expires_at=normalized_expires_at,
+            is_sensitive=resolved_sensitive,
+            notes=notes.strip(),
+            original_filename=ingest_info["original_filename"],
+            mime_type=ingest_info["mime_type"],
+            file_size=ingest_info["file_size"],
+            original_file=ingest_info["original_file"],
+            page_images=ingest_info["page_images"],
+            page_count=ingest_info["page_count"],
+            width=ingest_info["width"],
+            height=ingest_info["height"],
+            sort_order=existing_count,
+        )
+        db.add(asset)
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="company",
+            action="company.asset.upload",
+            target_type="company_asset",
+            target_id=str(asset.id),
+            target_name=clean_title,
+            result="success",
+            detail={
+                "profile_id": pid,
+                "profile_name": profile_name,
+                "slot_key": clean_slot,
+                "is_sensitive": resolved_sensitive,
+                "expires_at": asset.expires_at or "",
+                "replaced_count": len(replaced_asset_ids),
+                "page_count": ingest_info["page_count"],
+                "source_page_count": ingest_info.get("source_page_count", ingest_info["page_count"]),
+                "selected_page_range": ingest_info.get("selected_page_range", ""),
+            },
+        )
+        await db.commit()
+        await db.refresh(asset)
+    except Exception:
+        await db.rollback()
+        delete_asset_files(pid, new_asset_id)
+        raise
 
     # DB 提交后再清理被替换的旧磁盘文件
     for old_id in replaced_asset_ids:
-        delete_asset_files(str(profile.id), old_id)
+        delete_asset_files(pid, old_id)
 
     return {
         "success": True,

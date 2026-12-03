@@ -39,8 +39,10 @@ ALLOWED_ASSISTANT_PATHS: frozenset[str] = frozenset({
     "/export",
     "/check",
     "/format",
+    "/template-filler",
     "/knowledge",
     "/settings",
+    "/admin",
 })
 
 ALLOWED_QUERY_KEYS_BY_PATH: dict[str, frozenset[str]] = {
@@ -51,8 +53,10 @@ ALLOWED_QUERY_KEYS_BY_PATH: dict[str, frozenset[str]] = {
     "/export": frozenset({"tab", "view"}),
     "/check": frozenset({"mode", "tab", "view"}),
     "/format": frozenset({"tab", "mode", "view"}),
+    "/template-filler": frozenset({"tab", "view"}),
     "/knowledge": frozenset({"tab", "section", "slot", "suggest_kb"}),
     "/settings": frozenset({"tab", "view", "section"}),
+    "/admin": frozenset({"tab", "sub"}),
 }
 
 _ALLOWED_QUERY_VALUES: dict[tuple[str, str], frozenset[str]] = {
@@ -68,6 +72,7 @@ _ALLOWED_QUERY_VALUES: dict[tuple[str, str], frozenset[str]] = {
         "rbac", "users", "usage", "connection",
     }),
     ("/settings", "view"): frozenset({"agents", "skills"}),
+    ("/admin", "tab"): frozenset({"overview", "projects", "usage", "members"}),
 }
 
 _SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
@@ -230,8 +235,10 @@ def _default_action_label(route: str) -> str:
         "/export": "前往标书导出",
         "/check": "前往标书合规审查",
         "/format": "前往 Word 排版",
+        "/template-filler": "前往需求书填充",
         "/knowledge": "前往知识库",
         "/settings": "前往平台设置",
+        "/admin": "前往管理中心",
     }
     return labels.get(path, "前往对应页面")
 
@@ -284,7 +291,7 @@ def _normalize_context(current_route: str, current_tab: str) -> tuple[str, str]:
 def _normalize_history(history: list[Any] | None) -> list[dict[str, str]]:
     if not history:
         return []
-    items: list[dict[str, str]] = []
+    deduped: list[dict[str, str]] = []
     for entry in history:
         if isinstance(entry, AssistantHistoryItem):
             role = entry.role
@@ -299,8 +306,20 @@ def _normalize_history(history: list[Any] | None) -> list[dict[str, str]]:
         trimmed = content.strip()[:MAX_HISTORY_ITEM_CHARS]
         if not trimmed:
             continue
-        items.append({"role": role, "content": trimmed})
-    return items[-MAX_HISTORY_TURNS:]
+        # 清洗连续同角色项（如失败请求残留的孤立 user），确保严格角色交替
+        if deduped and deduped[-1]["role"] == role:
+            deduped[-1] = {"role": role, "content": trimmed}
+        else:
+            deduped.append({"role": role, "content": trimmed})
+
+    # 清洗末尾孤立 user 项：调用模型网关时会在 history 后追加本次 user 消息，防止尾部连续 user 报 400
+    while deduped and deduped[-1]["role"] == "user":
+        deduped.pop()
+
+    cleaned = deduped[-MAX_HISTORY_TURNS:]
+    while cleaned and cleaned[0]["role"] == "assistant":
+        cleaned.pop(0)
+    return cleaned
 
 
 # ── 文件归类意图识别（与操作/教程类问题严格区分） ───────────────────────
@@ -806,6 +825,108 @@ def _answer_module_overview(path: str, tab: str = "") -> tuple[dict[str, Any], d
                 "双版本修订对比增删方向反了怎么办？",
             ],
             topic="format",
+        )
+
+    if path == "/template-filler":
+        return _build_rule_response(
+            reply=(
+                "**需求书填充**用于按招标需求书或指定 Word 模板原位自动填充企业资料与技术响应：\n"
+                "1. **原位保真排版**：在原 `.docx` 表格与段落位置直接回填，**不破坏原有表格边框、列宽、字体样式与合并单元格**。\n"
+                "2. **企业隐私本地隔离**：企业档案中的法人/授权代表身份证号、银行账号、股东表均严格在本地回填，**绝不外发给外部大模型**。\n"
+                "3. **防编造与多轮微调**：知识库与档案里没有的数据会标注 `【待补：...】` 绝不编造；支持勾选指定字段按意见定向重填，并可随时回退历史版本。"
+            ),
+            actions=[
+                {"label": "前往需求书填充", "route": "/template-filler"},
+                {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
+                {"label": "管理参考文档库", "route": "/knowledge?tab=kb"},
+            ],
+            suggestions=[
+                "需求书填充会修改原模板的表格边框和合并单元格吗？",
+                "企业档案里的身份证号和银行账号会外发给大模型吗？",
+                "知识库里没有数据的字段会被 AI 编造吗？",
+            ],
+            topic="template_filler",
+        )
+
+    if path == "/admin":
+        if tab == "projects":
+            return _build_rule_response(
+                reply=(
+                    "**管理中心 · 全部项目**用于统筹全团队标书进度与截标提醒：\n"
+                    "1. 支持按负责人与状态筛选团队全部项目，集中查看进度与临近截标提醒。\n"
+                    "2. 管理员可直接审阅或修改任意成员的项目，也可转交项目负责人或清理作废项目。\n"
+                    "- 提示：普通成员各自独立管理自己的项目；管理员也可在工作台一键切换「我的项目 / 全部项目」。"
+                ),
+                actions=[
+                    {"label": "管理中心 · 全部项目", "route": "/admin?tab=projects"},
+                    {"label": "管理中心 · 数据总览", "route": "/admin?tab=overview"},
+                    {"label": "返回工作台", "route": "/dashboard"},
+                ],
+                suggestions=[
+                    "费用账单里的模型单价在哪里配置？",
+                    "普通成员和管理员的权限有什么区别？",
+                    "管理员怎么查看和修改团队全部项目？",
+                ],
+                topic="admin_projects",
+            )
+        if tab == "usage":
+            return _build_rule_response(
+                reply=(
+                    "**管理中心 · 用量与费用**用于统计团队 Token 消耗并核算费用账单：\n"
+                    "1. 支持按时间范围、模型与成员维度查看调用次数、Token 用量与费用汇总。\n"
+                    "2. 点击页内 **「模型单价配置」** 即可为各供应商与模型维护输入/输出单价，费用账单自动按最新单价核算。\n"
+                    "- 提示：如需新增或切换模型供应商，请前往「平台设置 → 模型配置」。"
+                ),
+                actions=[
+                    {"label": "管理中心 · 用量与费用", "route": "/admin?tab=usage"},
+                    {"label": "前往模型配置", "route": "/settings?tab=llm"},
+                ],
+                suggestions=[
+                    "如何查看全团队项目进度与截标提醒？",
+                    "普通成员和管理员的权限有什么区别？",
+                    "怎么配置对话 LLM、向量和 AI 配图模型？",
+                ],
+                topic="admin_usage",
+            )
+        if tab == "members":
+            return _build_rule_response(
+                reply=(
+                    "**管理中心 · 成员与日志**集中查看团队成员活跃状态、在线会话与操作审计日志：\n"
+                    "1. 支持按分类与时间检索关键操作审计轨迹，并可强制下线异常在线会话。\n"
+                    "2. 如需新增成员账号或调整角色权限，请前往「平台设置 → 用户管理 / 权限管理」。"
+                ),
+                actions=[
+                    {"label": "管理中心 · 成员与日志", "route": "/admin?tab=members"},
+                    {"label": "前往用户管理", "route": "/settings?tab=users"},
+                    {"label": "前往权限管理", "route": "/settings?tab=rbac"},
+                ],
+                suggestions=[
+                    "普通成员和管理员的权限有什么区别？",
+                    "如何查看全团队项目进度与截标提醒？",
+                    "费用账单里的模型单价在哪里配置？",
+                ],
+                topic="admin_members",
+            )
+        return _build_rule_response(
+            reply=(
+                "**管理中心**供管理员统筹团队编标进度、模型成本与安全审计，包含四个页签：\n"
+                "1. **数据总览**：查看团队项目总数、截标提醒与近期调用趋势。\n"
+                "2. **全部项目**：筛选查看并管理全团队项目进度，支持审阅、转交负责人与删除。\n"
+                "3. **用量与费用**：统计成员与模型 Token 消耗与费用账单，并可直接维护模型单价。\n"
+                "4. **成员与日志**：管理在线会话并检索系统操作审计日志。"
+            ),
+            actions=[
+                {"label": "管理中心 · 数据总览", "route": "/admin?tab=overview"},
+                {"label": "管理中心 · 全部项目", "route": "/admin?tab=projects"},
+                {"label": "管理中心 · 用量与费用", "route": "/admin?tab=usage"},
+                {"label": "管理中心 · 成员与日志", "route": "/admin?tab=members"},
+            ],
+            suggestions=[
+                "如何查看全团队项目进度与截标提醒？",
+                "费用账单里的模型单价在哪里配置？",
+                "普通成员和管理员的权限有什么区别？",
+            ],
+            topic="admin",
         )
 
     if path == "/knowledge":
@@ -1326,6 +1447,48 @@ def _match_specific_topic(
             topic="settings_rbac",
         )
 
+    # ── 12.8 管理中心：模型单价/费用账单 & 全团队项目进度/截标提醒 ───────
+    if any(k in text_low for k in ("模型单价", "费用账单", "用量与费用", "单价在哪里", "单价怎么配")):
+        return _build_rule_response(
+            reply=(
+                "费用账单中的 **模型单价** 在 **「管理中心 → 用量与费用」** 中直接配置：\n"
+                "1. 进入「管理中心 → 用量与费用」，点击 **「模型单价配置」** 即可为各供应商与模型维护输入/输出单价。\n"
+                "2. 保存后，团队账单会自动按所配单价实时核算各成员与各项目的模型费用。\n"
+                "- 提示：如需新增或切换模型供应商与 API Key，请前往「平台设置 → 模型配置」。"
+            ),
+            actions=[
+                {"label": "管理中心 · 用量与费用", "route": "/admin?tab=usage"},
+                {"label": "前往模型配置", "route": "/settings?tab=llm"},
+            ],
+            suggestions=[
+                "如何查看全团队项目进度与截标提醒？",
+                "普通成员和管理员的权限有什么区别？",
+                "怎么配置对话 LLM、向量和 AI 配图模型？",
+            ],
+            topic="admin_usage_pricing",
+        )
+
+    if any(k in text_low for k in ("截标提醒", "全团队项目进度", "团队项目进度")):
+        return _build_rule_response(
+            reply=(
+                "管理员可通过 **「管理中心」** 全局掌握团队项目进度与截标提醒：\n"
+                "1. **数据总览**：进入「管理中心 → 数据总览」一眼查看活跃项目分布与临近截标提醒。\n"
+                "2. **全部项目**：进入「管理中心 → 全部项目」按负责人或阶段筛选查看全团队标书进度，并可审阅或转交负责人。\n"
+                "- 提示：在工作台顶栏也可一键切换「我的项目 / 全部项目」。"
+            ),
+            actions=[
+                {"label": "管理中心 · 数据总览", "route": "/admin?tab=overview"},
+                {"label": "管理中心 · 全部项目", "route": "/admin?tab=projects"},
+                {"label": "返回工作台", "route": "/dashboard"},
+            ],
+            suggestions=[
+                "费用账单里的模型单价在哪里配置？",
+                "普通成员和管理员的权限有什么区别？",
+                "管理员怎么查看和修改团队全部项目？",
+            ],
+            topic="admin_projects_overview",
+        )
+
     # ── 13. 平台设置：模型配置（LLM / Embedding / AI 配图） ─────────────
     if any(k in text_low for k in ("模型配置", "api key", "apikey", "配图模型", "文生图", "配置模型", "哪些模型", "供应商", "对话模型")) or (
         ("llm" in text_low or "模型" in text_low) and any(k in text_low for k in ("配置", "设置", "绑定"))
@@ -1533,6 +1696,31 @@ def _match_specific_topic(
             topic="privacy_boundary",
         )
 
+    # ── 22. 需求书填充：保真表格边框/合并单元格与缺失字段防编造 ──────────
+    if any(k in text_low for k in ("需求书填充", "模板填充", "合并单元格", "表格边框")) or (
+        current_path == "/template-filler"
+        and any(k in text_low for k in ("没有数据", "编造", "边框", "重填", "版本"))
+    ):
+        return _build_rule_response(
+            reply=(
+                "**需求书填充**采用原位精准写入策略，确保版式不乱、数据不编造：\n"
+                "1. **保留原模板格式**：仅在目标单元格/段落内写入内容，**不会破坏原 Word 模板的表格边框、列宽、字体样式与合并单元格结构**。\n"
+                "2. **缺省不编造**：企业档案与知识库中查不到的数据会自动标为 `【待补：...】` 等待人工核实，绝不虚构。\n"
+                "3. **本地隐私隔离 & 多轮微调**：身份证号、银行账号与股东信息仅在本地回填、永不外发外部模型；填充后支持勾选字段定向重填并回退任意历史版本。"
+            ),
+            actions=[
+                {"label": "前往需求书填充", "route": "/template-filler"},
+                {"label": "维护企业基础档案", "route": "/knowledge?tab=profile"},
+                {"label": "管理参考文档库", "route": "/knowledge?tab=kb"},
+            ],
+            suggestions=[
+                "企业档案里的身份证号和银行账号会外发给大模型吗？",
+                "参考文档库、企业档案、资质证照库有啥区别？",
+                "导出的 Word 目录没页码怎么更新？",
+            ],
+            topic="template_filler_tips",
+        )
+
     return None
 
 
@@ -1555,7 +1743,9 @@ _MODULE_NAME_MATCHERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/export", ("标书导出", "导出标书", "导出word")),
     ("/check", ("合规审查", "标书检查", "标书审查", "查废标")),
     ("/format", ("word排版", "word 排版", "文档排版", "排版工具")),
+    ("/template-filler", ("需求书填充", "模板填充", "需求书模板")),
     ("/knowledge", ("企业知识库", "参考文档库", "参考文档", "文档知识库", "企业档案", "资质证照库", "证照原件库", "证照库", "知识库")),
+    ("/admin", ("管理中心", "数据总览", "费用账单", "用量与费用")),
     ("/settings", ("平台设置", "系统设置", "设置页")),
     ("/dashboard", ("工作台", "首页", "全流程")),
 )
@@ -1664,13 +1854,15 @@ _CONCISE_PRODUCT_MANUAL = """你是 BidMaster-Pro（全流程智能招投标平�
 7. Word排版(/format): 仅支持未加密标准.docx(老.doc/.wps需先另存.docx)；双重编号勾选「深度美化」；双版本修订对比(/format?tab=revision)固定左旧右新。
 8. 知识库（含参考文档、企业档案与资质证照）(/knowledge): 三者分工——参考文档库(/knowledge?tab=kb，RAG检索可提取文字的方案/历史标书/脱敏台账，纯图片扫描PDF无法检索且严禁上传敏感原件)、企业基础档案(/knowledge?tab=profile，结构化字段+本地敏感区section=sensitive永不入向量库/LLM)、资质证照库(/knowledge?tab=assets，高清图片/扫描PDF证照原件本地保存供[[证照:*]]贴图与有效期预警，常规<=20页、审计报告<=80页且支持按页码范围截取，身份证与审计报告默认敏感隔离)。团队模式下均属企业共享知识库，普通成员只读检索与引用（敏感证件受隐私保护显示****，导出标书时服务端自动完成本地贴图），维护更新由管理员负责。
 9. 平台设置(/settings): 模型配置(/settings?tab=llm，首次使用只需先填1个对话LLM的API Key即可开写，向量Embedding与AI配图可按需后续补充，换向量模型需新建知识库重传或切回原模型)、样式模板(/settings?tab=templates，内置5套模板，管理员维护，成员可查看选用)、运行参数(/settings?tab=preferences)、成员与权限管理(/settings?tab=rbac与/settings?tab=users，仅内置「管理员+普通成员」双角色极简体系；管理员可在「平台设置 → 权限管理」按需为普通成员调整细分权限；回答业务用户时使用自然清晰的中文表述，避免向普通用户暴露生硬的英文权限码)。
+10. 需求书填充(/template-filler): 原位回填指定 Word 模板，保留原表格边框与合并单元格；企业敏感字段本地回填绝不外发 LLM，知识库无数据标【待补】绝不编造，支持勾选字段定向重填与版本历史回退。
+11. 管理中心(/admin): 管理员全局统筹入口，含数据总览(/admin?tab=overview，看项目进度与截标提醒)、全部项目(/admin?tab=projects)、用量与费用(/admin?tab=usage，查 Token 消耗并配置模型单价)、成员与日志(/admin?tab=members，在线会话与操作审计日志)。
 
 【隐私与红牌禁传铁律】
 - 严禁上传内部报价底价表/成本毛利核算表、透明底电子公章/私章原图、CA私钥/U盾密码、含全员身份证/薪资花名册到任何库；若用户询问此类资料，必须明确拒绝并给脱敏替代建议，且绝不提供上传跳转路由。
 
 【严格输出格式（仅返回 JSON）】
 {"reply":"简洁清晰的中文解答","actions":[{"label":"按钮文案","route":"/allowed_path"}],"suggested_questions":["追问1","追问2"]}
-- `actions[].route` 仅允许白名单站内路径：/dashboard, /news, /interpret, /generate, /export, /check, /format, /knowledge, /settings（可带合法 tab/section/slot/suggest_kb/drawer/mode/view 参数），严禁输出外部 URL。"""
+- `actions[].route` 仅允许白名单站内路径：/dashboard, /news, /interpret, /generate, /export, /check, /format, /template-filler, /knowledge, /settings, /admin（可带合法 tab/sub/section/slot/suggest_kb/drawer/mode/view 参数），严禁输出外部 URL。"""
 
 
 def _merge_llm_response(

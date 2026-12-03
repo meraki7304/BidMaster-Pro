@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +22,7 @@ from services.middleware.rbac_middleware import (
     get_current_user,
     has_permission,
     load_project_with_access,
+    require_any_permission,
     require_permission,
 )
 from services.models import Document, DocumentType, Project, ProjectStatus, User
@@ -30,11 +32,13 @@ from services.project_ops import (
     archive_project_state,
     build_projects_last_activity as _build_projects_last_activity,
     build_projects_workflow as _build_projects_workflow,
+    clone_project_records,
     delete_project_cascade,
     empty_workflow as _empty_workflow,
     execute_pending_disk_cleanup,
     restore_project_state,
     status_str,
+    sync_project_name_in_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,56 @@ MAX_FILE_SIZE = 100 * 1024 * 1024
 UPLOAD_CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".wps", ".md"}
 STAGING_SUBDIR = "_staging"
+_OWNER_QUERY_CHUNK_SIZE = 500
+_MAX_PROJECT_NAME_LEN = 200
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = None
+
+
+class ProjectCloneRequest(BaseModel):
+    name: str | None = None
+    include_outline: bool = True
+    include_chapter_content: bool = False
+
+
+def _validate_project_name(raw_name: str | None) -> str:
+    cleaned = (raw_name or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="项目名称不能为空")
+    if len(cleaned) > _MAX_PROJECT_NAME_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"项目名称不能超过 {_MAX_PROJECT_NAME_LEN} 个字符",
+        )
+    return cleaned
+
+
+def _build_default_clone_name(source_name: str | None) -> str:
+    suffix = " - 副本"
+    base = (source_name or "").strip() or "未命名项目"
+    max_base_len = max(1, _MAX_PROJECT_NAME_LEN - len(suffix))
+    return f"{base[:max_base_len]}{suffix}"
+
+
+async def _resolve_owner_display(
+    db: AsyncSession,
+    project: Project,
+    current_user: User,
+) -> tuple[str, str]:
+    if project.user_id is None:
+        return "", ""
+    if str(project.user_id) == str(current_user.id):
+        return current_user.name or "", current_user.email or ""
+    owner_row = (
+        await db.execute(
+            select(User.name, User.email).where(User.id == project.user_id)
+        )
+    ).first()
+    if owner_row is None:
+        return "", ""
+    return str(owner_row[0] or ""), str(owner_row[1] or "")
 
 
 def _clean_filename(filename: str | None) -> str:
@@ -168,18 +222,18 @@ async def list_projects(
     workflow_map = await _build_projects_workflow(db, project_ids)
     activity_map = await _build_projects_last_activity(db, projects)
 
-    owner_ids = {str(p.user_id) for p in projects if p.user_id is not None}
+    owner_ids = list({str(p.user_id) for p in projects if p.user_id is not None})
     owner_map: dict[str, tuple[str, str]] = {}
     if owner_ids:
-        owner_rows = (
-            await db.execute(
-                select(User.id, User.name, User.email).where(User.id.in_(owner_ids))
-            )
-        ).all()
-        owner_map = {
-            str(uid): (str(uname or ""), str(uemail or ""))
-            for uid, uname, uemail in owner_rows
-        }
+        for i in range(0, len(owner_ids), _OWNER_QUERY_CHUNK_SIZE):
+            chunk = owner_ids[i : i + _OWNER_QUERY_CHUNK_SIZE]
+            owner_rows = (
+                await db.execute(
+                    select(User.id, User.name, User.email).where(User.id.in_(chunk))
+                )
+            ).all()
+            for uid, uname, uemail in owner_rows:
+                owner_map[str(uid)] = (str(uname or ""), str(uemail or ""))
 
     projects.sort(
         key=lambda p: (
@@ -352,21 +406,7 @@ async def get_project(
     workflow_map = await _build_projects_workflow(db, [pid])
     activity_map = await _build_projects_last_activity(db, [project])
     last_dt = activity_map.get(pid) or project.updated_at or project.created_at
-    owner_name = ""
-    owner_email = ""
-    if project.user_id is not None:
-        if str(project.user_id) == str(current_user.id):
-            owner_name = current_user.name or ""
-            owner_email = current_user.email or ""
-        else:
-            owner_row = (
-                await db.execute(
-                    select(User.name, User.email).where(User.id == project.user_id)
-                )
-            ).first()
-            if owner_row is not None:
-                owner_name = str(owner_row[0] or "")
-                owner_email = str(owner_row[1] or "")
+    owner_name, owner_email = await _resolve_owner_display(db, project, current_user)
     return {
         "id": pid,
         "name": project.name,
@@ -378,6 +418,148 @@ async def get_project(
         "created_at": project.created_at.isoformat() if project.created_at else None,
         "updated_at": last_dt.isoformat() if last_dt else None,
         "workflow": workflow_map.get(pid, _empty_workflow()),
+    }
+
+
+@router.patch("/{project_id}")
+async def update_project(
+    project_id: str,
+    request: Request,
+    payload: ProjectUpdateRequest | None = Body(default=None),
+    name: str | None = Query(default=None, description="新项目名称（1~200 字符）"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_any_permission("project.update", "project.write", "project.create")
+    ),
+):
+    """重命名项目：校验写权限与合法长度，协调未自定义的封面/默认水印并记录审计日志。"""
+    project = await load_project_with_access(db, project_id, current_user, access="write")
+    raw_name = payload.name if (payload is not None and payload.name is not None) else name
+    cleaned_name = _validate_project_name(raw_name)
+
+    old_name = str(project.name or "")
+    if cleaned_name != old_name:
+        project.name = cleaned_name
+        project.updated_at = datetime.now()
+        config_synced = sync_project_name_in_config(project, old_name, cleaned_name)
+        await record_audit(
+            db,
+            actor=current_user,
+            request=request,
+            category="project",
+            action="project.rename",
+            target_type="project",
+            target_id=str(project.id),
+            target_name=cleaned_name,
+            result="success",
+            detail={
+                "old_name": old_name,
+                "new_name": cleaned_name,
+                "config_synced": config_synced,
+                "via": "projects_router",
+            },
+        )
+        await db.commit()
+
+    pid = str(project.id)
+    workflow_map = await _build_projects_workflow(db, [pid])
+    activity_map = await _build_projects_last_activity(db, [project])
+    last_dt = activity_map.get(pid) or project.updated_at or project.created_at
+    owner_name, owner_email = await _resolve_owner_display(db, project, current_user)
+    return {
+        "id": pid,
+        "project_id": pid,
+        "name": project.name,
+        "user_id": str(project.user_id) if project.user_id is not None else None,
+        "owner_name": owner_name,
+        "owner_email": owner_email,
+        "status": status_str(project.status),
+        "config": project.config,
+        "created_at": project.created_at.isoformat() if project.created_at else None,
+        "updated_at": last_dt.isoformat() if last_dt else None,
+        "workflow": workflow_map.get(pid, _empty_workflow()),
+    }
+
+
+@router.post("/{project_id}/clone")
+async def clone_project(
+    project_id: str,
+    request: Request,
+    payload: ProjectCloneRequest | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("project.create")),
+):
+    """克隆复用历史项目：复制大纲、企业档案绑定、排版模板/封面/水印及可选章节正文与补充素材。"""
+    source = await load_project_with_access(db, project_id, current_user, access="read")
+    req = payload or ProjectCloneRequest()
+
+    raw_name = req.name
+    if raw_name is None or not str(raw_name).strip():
+        cleaned_name = _build_default_clone_name(source.name)
+    else:
+        cleaned_name = _validate_project_name(raw_name)
+
+    include_outline = bool(req.include_outline)
+    include_chapter_content = include_outline and bool(req.include_chapter_content)
+
+    clone_res = await clone_project_records(
+        db,
+        source,
+        owner_user_id=str(current_user.id),
+        new_name=cleaned_name,
+        include_outline=include_outline,
+        include_chapter_content=include_chapter_content,
+    )
+    new_project: Project = clone_res["project"]
+    new_pid = str(new_project.id)
+
+    await record_audit(
+        db,
+        actor=current_user,
+        request=request,
+        category="project",
+        action="project.clone",
+        target_type="project",
+        target_id=new_pid,
+        target_name=new_project.name or "",
+        result="success",
+        detail={
+            "source_project_id": str(source.id),
+            "source_project_name": source.name or "",
+            "new_project_id": new_pid,
+            "new_project_name": new_project.name or "",
+            "include_outline": include_outline,
+            "include_chapter_content": include_chapter_content,
+            "cloned_chapters_count": clone_res["cloned_chapters_count"],
+            "cloned_content_chapters_count": clone_res["cloned_content_chapters_count"],
+            "cloned_supplements_count": clone_res["cloned_supplements_count"],
+            "status": status_str(new_project.status),
+            "via": "projects_router",
+        },
+    )
+    await db.commit()
+
+    workflow_map = await _build_projects_workflow(db, [new_pid])
+    return {
+        "id": new_pid,
+        "project_id": new_pid,
+        "name": new_project.name,
+        "user_id": str(new_project.user_id) if new_project.user_id is not None else None,
+        "owner_name": current_user.name or "",
+        "owner_email": current_user.email or "",
+        "status": status_str(new_project.status),
+        "config": new_project.config,
+        "created_at": new_project.created_at.isoformat() if new_project.created_at else None,
+        "updated_at": (
+            new_project.updated_at.isoformat()
+            if new_project.updated_at
+            else (new_project.created_at.isoformat() if new_project.created_at else None)
+        ),
+        "workflow": workflow_map.get(new_pid, _empty_workflow()),
+        "cloned_from": str(source.id),
+        "cloned_chapters_count": clone_res["cloned_chapters_count"],
+        "cloned_content_chapters_count": clone_res["cloned_content_chapters_count"],
+        "cloned_supplements_count": clone_res["cloned_supplements_count"],
     }
 
 

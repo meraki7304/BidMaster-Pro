@@ -1022,9 +1022,9 @@ export default function CompanyProfilePanel({
                       id="company-profile-bank-account"
                       type="text"
                       value={form.bank_account}
-                      disabled={!canWrite}
+                      disabled={!canWrite || !canSensitive}
                       onChange={(e) => updateField('bank_account', e.target.value)}
-                      placeholder="如：1100 1016 5000 5300 1234"
+                      placeholder={canSensitive ? '如：1100 1016 5000 5300 1234' : '无权限查看'}
                       className="font-mono"
                     />
                   </Field>

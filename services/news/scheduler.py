@@ -307,7 +307,10 @@ class NewsMonitorScheduler:
                 return []
 
             from services.llm_factory import get_llm_gateway
-            from services.news.skills.news_crawler_skill import NewsCrawlerSkill
+            from services.news.skills.news_crawler_skill import (
+                NewsCrawlerSkill,
+                summarize_all_sources_failure,
+            )
             from services.routers.news import _get_global_fingerprints, _save_crawl_results
 
             session_factory = async_session()
@@ -407,49 +410,55 @@ class NewsMonitorScheduler:
                                     failed_error = skill_result.error
                                 else:
                                     data = skill_result.data or {}
-                                    items = data.get("results", [])
-                                    saved_count = await _save_crawl_results(task_db, task_id, items)
-                                    record_task_success(task, outcome_now)
+                                    all_failed_err = summarize_all_sources_failure(data)
+                                    if all_failed_err is not None:
+                                        await task_db.rollback()
+                                        is_skill_failure = True
+                                        failed_error = all_failed_err
+                                    else:
+                                        items = data.get("results", [])
+                                        saved_count = await _save_crawl_results(task_db, task_id, items)
+                                        record_task_success(task, outcome_now)
 
-                                    notified = False
-                                    if saved_count > 0:
-                                        notif_title = f"监控任务「{task_name}」发现 {saved_count} 条新标讯"
-                                        summary_text = format_notice_summary(task_name, items, saved_count)
-                                        await send_in_app_notification(
-                                            task_db,
-                                            task_uid,
-                                            title=notif_title,
-                                            content=summary_text,
-                                        )
-                                        notified = True
-
-                                        webhook_target = (
-                                            (getattr(task, "webhook_url", None) or "").strip()
-                                            or (os.getenv("BIDMASTER_WEBHOOK_URL") or "").strip()
-                                        )
-                                        if webhook_target:
-                                            webhook_job = (
-                                                webhook_target,
-                                                notif_title,
-                                                summary_text,
-                                                saved_count,
-                                                items,
+                                        notified = False
+                                        if saved_count > 0:
+                                            notif_title = f"监控任务「{task_name}」发现 {saved_count} 条新标讯"
+                                            summary_text = format_notice_summary(task_name, items, saved_count)
+                                            await send_in_app_notification(
+                                                task_db,
+                                                task_uid,
+                                                title=notif_title,
+                                                content=summary_text,
                                             )
+                                            notified = True
 
-                                    await task_db.commit()
-                                    completed_entry = {
-                                        "task_id": task_id,
-                                        "name": task_name,
-                                        "status": "completed",
-                                        "crawled_count": int(data.get("total_crawled", len(items))),
-                                        "saved_count": saved_count,
-                                        "notified": notified,
-                                        "webhook_sent": False,
-                                        "last_attempt_at": outcome_now.isoformat(),
-                                        "last_run_at": outcome_now.isoformat(),
-                                        "consecutive_failures": 0,
-                                        "next_retry_at": None,
-                                    }
+                                            webhook_target = (
+                                                (getattr(task, "webhook_url", None) or "").strip()
+                                                or (os.getenv("BIDMASTER_WEBHOOK_URL") or "").strip()
+                                            )
+                                            if webhook_target:
+                                                webhook_job = (
+                                                    webhook_target,
+                                                    notif_title,
+                                                    summary_text,
+                                                    saved_count,
+                                                    items,
+                                                )
+
+                                        await task_db.commit()
+                                        completed_entry = {
+                                            "task_id": task_id,
+                                            "name": task_name,
+                                            "status": "completed",
+                                            "crawled_count": int(data.get("total_crawled", len(items))),
+                                            "saved_count": saved_count,
+                                            "notified": notified,
+                                            "webhook_sent": False,
+                                            "last_attempt_at": outcome_now.isoformat(),
+                                            "last_run_at": outcome_now.isoformat(),
+                                            "consecutive_failures": 0,
+                                            "next_retry_at": None,
+                                        }
                         except Exception:
                             await task_db.rollback()
                             raise
